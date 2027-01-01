@@ -47,7 +47,8 @@ impl ColumnNotes {
     ) -> RegionLayoutOutput {
         let options = &notes.page_state.footnote_options;
         let space = NoteSpace::of(options, notes.doc);
-        let bottom = fit.bottom_wpu();
+        // The leading adjustment of the last line of text may reach into the notes.
+        let bottom = fit.bottom_wpu() + notes.page_state.leading_wpu.max(0);
         let mut out = fill(fit);
         let mut found = notes.in_column(&out.lines, (x, width));
         let needed = footnote_block_height_wpu(&found, space);
@@ -65,7 +66,7 @@ impl ColumnNotes {
                 block = with_new;
             }
             let limit = limit.min(bottom - block);
-            let less = fill(PageFit { footnotes_h_wpu: fit.max_y_wpu - limit, ..fit });
+            let less = fill(PageFit { footnotes_h_wpu: (fit.max_y_wpu - limit).max(0), ..fit });
             if !less.lines.is_empty() {
                 found = notes.in_column(&less.lines, (x, width));
                 out = less;
@@ -87,9 +88,10 @@ impl ColumnNotes {
         if placed.is_empty() {
             return out;
         }
+        let text_end = (out.end_y_wpu - notes.page_state.leading_wpu.max(0)).max(0);
         let (first_line, first_rule) = (self.lines.len(), self.rules.len());
-        self.rules.extend(separator_rules(notes.doc, options, (x, x + width), out.end_y_wpu));
-        let mut y = out.end_y_wpu + space.head;
+        self.rules.extend(separator_rules(notes.doc, options, (x, x + width), text_end));
+        let mut y = text_end + space.head;
         for mut lines in placed {
             let height = super::note_height_wpu(&lines);
             shift_lines_y(&mut lines, y);

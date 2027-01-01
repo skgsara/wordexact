@@ -181,6 +181,20 @@ impl MergeView {
         self.hidden == 0 && !self.opening && (self.shows_hidden_text || !self.in_hidden_text)
     }
 
+    /// Inside text with the attribute Hidden while such text is not shown. Notes in it are neither
+    /// printed nor counted.
+    pub(crate) fn hides_text(&self) -> bool {
+        self.in_hidden_text && !self.shows_hidden_text
+    }
+
+    /// Follow `tok` for [`Self::hides_text`] alone, and say whether hidden text leaves it out.
+    pub(crate) fn hides(&mut self, tok: &Token) -> bool {
+        if let Token::RawVariable(rv) = tok {
+            self.in_hidden_text = rv.hidden_text().unwrap_or(self.in_hidden_text);
+        }
+        self.hides_text()
+    }
+
     pub(crate) fn show(&mut self, tok: &Token) -> MergeShown {
         let opening = std::mem::replace(&mut self.opening, false);
         if let Token::RawVariable(rv) = tok {
@@ -238,12 +252,12 @@ impl MergeView {
     }
 }
 
-/// Text, line ends, tabs and notes: what hidden text takes from the page.
+/// Text, line ends, tabs, notes and numbers: what hidden text takes from the page.
 fn is_shown(tok: &Token) -> bool {
     tok.to_plain_text().is_some()
         || tok.is_line_break()
         || tok.is_tab()
-        || matches!(tok, Token::RawVariable(rv) if rv.note_on().is_some())
+        || matches!(tok, Token::RawVariable(rv) if rv.note_on().is_some() || rv.inline_number_on().is_some())
 }
 
 impl RawVariableFunction {

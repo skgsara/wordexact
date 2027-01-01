@@ -93,6 +93,7 @@ impl Document {
     pub fn show_hidden_text(&mut self, show: bool) {
         if show != self.shows_hidden_text() {
             self.change_settings(|d| d[14] = if show { d[14] & !HIDES_TEXT } else { d[14] | HIDES_TEXT });
+            self.count_notes_again();
         }
     }
 

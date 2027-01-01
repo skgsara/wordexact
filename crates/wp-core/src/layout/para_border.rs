@@ -100,10 +100,11 @@ impl ParagraphBorder {
 }
 
 /// A frame on the page.
+#[derive(Clone)]
 pub(super) struct Frame {
     border: Arc<ParagraphBorder>,
-    /// Left and right margin.
-    sides: (i32, i32),
+    /// Left and right margin, from a height on. Each paragraph keeps its own in one frame.
+    sides: Vec<(i32, (i32, i32))>,
     top: i32,
     bottom: Option<i32>,
 }
@@ -114,27 +115,111 @@ impl LayoutState {
         self.open_border.as_ref().map_or(0, |b| b.below_paragraph())
     }
 
+    /// Room a frame needs below the last line in it.
+    pub(super) fn frame_foot(&self) -> i32 {
+        self.open_border.as_ref().map_or(0, |b| b.foot())
+    }
+
+    /// Room below a line of a cell or column that has to stay on its page, besides its height: that
+    /// of a frame, but not the leading adjustment.
+    pub(super) fn foot_of_line(&self) -> i32 {
+        self.frame_foot() - self.leading_wpu.max(0)
+    }
+
     /// A line starts at `y_top`: close the frame above it and open the one it stands in.
     pub(super) fn enter_frame(&mut self, y_top: &mut i32, frames: &mut Vec<Frame>) {
-        if self.border == self.open_border {
+        if self.border.is_none() && self.open_border.is_none() {
             return;
         }
-        if let Some(open) = self.open_border.take() {
-            // The space below the text and outside of the line stands there already.
-            *y_top += open.line(BOTTOM) - open.between.as_ref().map_or(0, LineStyle::thickness);
-            if let Some(frame) = frames.last_mut() {
-                frame.bottom = Some(*y_top - open.outside(BOTTOM));
+        let sides = (
+            self.margin_left_wpu + self.para_format.left,
+            self.page_width_wpu - self.margin_right_wpu - self.para_format.right,
+        );
+        if self.border == self.open_border {
+            if let Some(frame) = frames.last_mut().filter(|f| f.sides.last().is_some_and(|s| s.1 != sides)) {
+                frame.sides.push((*y_top, sides));
             }
-            *y_top += open.shadow_below();
+            return;
         }
+        self.close_frame(y_top, frames);
         if let Some(border) = &self.border {
-            let sides = (self.margin_left_wpu, self.page_width_wpu - self.margin_right_wpu);
             *y_top += border.outside(TOP);
-            frames.push(Frame { border: border.clone(), sides, top: *y_top, bottom: None });
+            frames.push(Frame { border: border.clone(), sides: vec![(*y_top, sides)], top: *y_top, bottom: None });
             *y_top += border.line(TOP) + border.inside(TOP);
         }
         self.open_border = self.border.clone();
     }
+
+    /// End the open frame at `y_top`, where the space below the last paragraph already stands.
+    fn close_frame(&mut self, y_top: &mut i32, frames: &mut [Frame]) {
+        let Some(open) = self.open_border.take() else { return };
+        // The space below the text and outside of the line stands there already.
+        *y_top += open.line(BOTTOM) - open.between.as_ref().map_or(0, LineStyle::thickness);
+        if let Some(frame) = frames.last_mut() {
+            frame.bottom = Some(*y_top - open.outside(BOTTOM));
+        }
+        *y_top += open.shadow_below();
+    }
+
+    /// End the open frame below `lines`: a table, columns or the end of a cell follow.
+    pub(super) fn leave_frame(&mut self, y_top: &mut i32, frames: &mut [Frame], lines: &[LayoutLine]) {
+        let text_end = lines.last().map_or(i32::MIN, |l| l.y_top_wpu + l.line_height_wpu);
+        if *y_top <= text_end {
+            *y_top += self.space_in_frame();
+        }
+        self.close_frame(y_top, frames);
+    }
+
+    /// As [`Self::leave_frame`], before a table. WP leaves the room for the top of a frame above a
+    /// table where none is open yet, but draws nothing there.
+    pub(super) fn leave_frame_for_table(&mut self, y_top: &mut i32, frames: &mut [Frame], lines: &[LayoutLine]) {
+        match &self.border {
+            Some(b) if self.open_border.is_none() => *y_top += b.outside(TOP) + b.line(TOP) + b.inside(TOP),
+            _ => self.leave_frame(y_top, frames, lines),
+        }
+    }
+}
+
+impl Frame {
+    /// From the top of the frame to its first line.
+    fn head(&self) -> i32 {
+        self.border.line(TOP) + self.border.inside(TOP)
+    }
+
+    fn has(&self, line: &LayoutLine) -> bool {
+        line.y_top_wpu >= self.top && self.bottom.is_none_or(|b| line.y_top_wpu < b)
+    }
+}
+
+/// Room above a line of a flow that stands first in a column: that of the frame around it.
+pub(super) fn room_above(frames: &[Frame], line: &LayoutLine) -> i32 {
+    frames.iter().find(|f| f.has(line)).map_or(0, |f| f.border.outside(TOP) + f.head())
+}
+
+/// The parts of `frames` around lines that balanced columns took from a flow of text: `flow` as
+/// they stood there and `placed`, moved by `dx`, as they stand now. Also the end of the last frame.
+pub(super) fn frames_in_column(
+    frames: &[Frame],
+    flow: &[LayoutLine],
+    placed: &[LayoutLine],
+    dx: i32,
+) -> (Vec<Frame>, Option<i32>) {
+    let (mut out, mut end) = (Vec::new(), None);
+    for f in frames {
+        let mut inside = flow.iter().zip(placed).filter(|(line, _)| f.has(line)).map(|(_, now)| now);
+        let Some(first) = inside.next() else { continue };
+        let last = inside.next_back().unwrap_or(first);
+        let bottom = last.y_top_wpu + last.line_height_wpu + f.border.inside(BOTTOM) + f.border.line(BOTTOM);
+        let mut sides: Vec<(i32, (i32, i32))> = Vec::new();
+        for &(y, (left, right)) in &f.sides {
+            let Some((_, now)) = flow.iter().zip(placed).find(|(line, _)| line.y_top_wpu >= y) else { continue };
+            sides.pop_if(|s| s.0 == now.y_top_wpu);
+            sides.push((now.y_top_wpu, (left + dx, right + dx)));
+        }
+        end = Some(bottom + f.border.outside(BOTTOM) + f.border.shadow_below());
+        out.push(Frame { border: f.border.clone(), sides, top: first.y_top_wpu - f.head(), bottom: Some(bottom) });
+    }
+    (out, end)
 }
 
 /// Draw the frames of a page. One that is still open ends below the last of `lines`. Returns the
@@ -153,37 +238,79 @@ pub(super) fn draw(
         if end <= f.top {
             continue;
         }
-        let x0 = f.sides.0 - b.inside(LEFT) - b.line(LEFT);
-        let x1 = f.sides.1 + b.inside(RIGHT) + b.line(RIGHT);
-        let area = LayoutRect {
-            x_wpu: x0,
-            y_wpu: f.top,
-            width_wpu: (x1 - x0).max(1),
-            height_wpu: bottom - f.top,
-            rgb: b.fill.map_or([0xFF; 3], |fill| fill.0),
-        };
-        match b.fill {
-            Some((_, Some(pattern))) => {
-                let fill = painted(area, Some(pattern), Vec::new());
-                patterns.push(LayoutGraphicsBox { anchor: BoxAnchor::Paragraph, ..fill });
-            },
-            Some(_) => fills.push(area),
-            None => {}
-        }
-        if let Some(between) = &b.between {
-            for pair in lines.windows(2) {
-                let foot = pair[0].y_top_wpu + pair[0].line_height_wpu;
-                if pair[0].ended_by == LineBreakKind::HardReturn && pair[0].y_top_wpu >= f.top && pair[1].y_top_wpu < bottom {
-                    style_rules(rules, between, false, x0, foot + b.inside(BOTTOM), x1 - x0);
+        for (i, &(from, sides)) in f.sides.iter().enumerate() {
+            let (first, last) = (i == 0, i + 1 == f.sides.len());
+            let from = if first { f.top } else { from };
+            let to = f.sides.get(i + 1).map_or(bottom, |next| next.0);
+            if to <= from {
+                continue;
+            }
+            let x0 = sides.0 - b.inside(LEFT) - b.line(LEFT);
+            let x1 = sides.1 + b.inside(RIGHT) + b.line(RIGHT);
+            let area = LayoutRect {
+                x_wpu: x0,
+                y_wpu: from,
+                width_wpu: (x1 - x0).max(1),
+                height_wpu: to - from,
+                rgb: b.fill.map_or([0xFF; 3], |fill| fill.0),
+            };
+            match b.fill {
+                Some((_, Some(pattern))) => {
+                    let fill = painted(area, Some(pattern), Vec::new());
+                    patterns.push(LayoutGraphicsBox { anchor: BoxAnchor::Paragraph, ..fill });
+                }
+                Some(_) => fills.push(area),
+                None => {}
+            }
+            if let Some(between) = &b.between {
+                for pair in lines.windows(2) {
+                    let foot = pair[0].y_top_wpu + pair[0].line_height_wpu;
+                    if pair[0].ended_by == LineBreakKind::HardReturn && pair[0].y_top_wpu >= from && pair[1].y_top_wpu < to {
+                        style_rules(rules, between, false, x0, foot + b.inside(BOTTOM), x1 - x0);
+                    }
                 }
             }
-        }
-        if let Some(border) = &b.border {
-            border_rules(rules, border, &area);
-            fills.extend(shadow_rects(border, &area));
+            if let Some(border) = &b.border {
+                let mut part = border.clone();
+                part.edges[TOP] = part.edges[TOP].take().filter(|_| first);
+                part.edges[BOTTOM] = part.edges[BOTTOM].take().filter(|_| last);
+                border_rules(rules, &part, &area);
+                let strips = shadow_rects(border, &area);
+                let beside_end = if matches!(border.shadow.0, 2 | 3) { last } else { first };
+                fills.extend(strips.into_iter().enumerate().filter(|(n, _)| *n == 0 || beside_end).map(|s| s.1));
+            }
         }
     }
     patterns
+}
+
+/// [`draw`] for a cell, a column, a header or a note. Patterns go with the first line in them.
+pub(super) fn draw_in_region(
+    frames: Vec<Frame>,
+    lines: &mut [LayoutLine],
+    fills: &mut Vec<LayoutRect>,
+    rules: &mut Vec<LayoutRule>,
+) {
+    for pattern in draw(frames, lines, fills, rules) {
+        if let Some(line) = lines.iter_mut().find(|l| l.y_top_wpu >= pattern.y_wpu) {
+            line.boxes.push(pattern);
+        }
+    }
+}
+
+/// [`draw`] for text that is known by its lines alone, as notes are: all goes with the first line
+/// in a frame.
+pub(super) fn draw_in_lines(frames: Vec<Frame>, lines: &mut [LayoutLine]) {
+    for frame in frames {
+        let (top, mut fills, mut rules) = (frame.top, Vec::new(), Vec::new());
+        let patterns = draw(vec![frame], lines, &mut fills, &mut rules);
+        let Some(line) = lines.iter_mut().find(|l| l.y_top_wpu >= top) else { continue };
+        let paragraph = |b: LayoutGraphicsBox| LayoutGraphicsBox { anchor: BoxAnchor::Paragraph, ..b };
+        let around = LayoutRect { x_wpu: 0, y_wpu: top, width_wpu: 1, height_wpu: 1, rgb: [0xFF; 3] };
+        line.boxes.extend(fills.into_iter().map(|area| paragraph(painted(area, None, Vec::new()))));
+        line.boxes.extend(patterns);
+        line.boxes.push(paragraph(painted(around, None, rules)));
+    }
 }
 
 /// The lines of a border around `area`, which they are part of.
@@ -206,9 +333,12 @@ pub(super) fn border_rules(rules: &mut Vec<LayoutRule>, border: &Border, area: &
                 let t = i32::from(line.width);
                 let from_outside = thick(edge) - from_inside - t;
                 let at = if matches!(edge, TOP | LEFT) { from_outside } else { from_inside };
-                let inset = if length > 2 * from_outside { from_outside } else { 0 };
+                let room = if length > 2 * from_outside { from_outside } else { 0 };
+                // Where a side is missing the lines go on to the end.
+                let ends = if vertical { [TOP, BOTTOM] } else { [LEFT, RIGHT] };
+                let [inset, last] = ends.map(|e| if border.edges[e].is_some() { room } else { 0 });
                 let (x, y) = if vertical { (x + at, y + inset) } else { (x + inset, y + at) };
-                style_rules(rules, &own, vertical, x, y, length - 2 * inset);
+                style_rules(rules, &own, vertical, x, y, length - inset - last);
                 from_inside += t + if i + 1 < n { i32::from(line.gap) } else { 0 };
             }
         }

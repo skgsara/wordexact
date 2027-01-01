@@ -812,6 +812,12 @@ impl Document {
         }
     }
 
+    /// What decides which notes count has changed.
+    pub(crate) fn count_notes_again(&mut self) {
+        self.notes_changed = true;
+        self.settle_note_numbers();
+    }
+
     pub(crate) fn note_prefix_mutated(&mut self) {
         self.record_full_doc_dirty();
     }
@@ -2621,6 +2627,7 @@ impl Document {
                 || rv.note_set_number().is_some()
                 || rv.note_number_step().is_some()
                 || rv.note_numbering().is_some()
+                || rv.hidden_text().is_some()
                 || rv.endnote_placement().is_some())
     }
 
@@ -2650,6 +2657,7 @@ impl Document {
         let mut number_on: Option<usize> = None;
         let mut edits: Vec<(usize, usize, String)> = Vec::new();
         let mut notes: Vec<(u16, NoteKind, String)> = Vec::new();
+        let mut hidden_text = crate::merge_codes::MergeView::new(self.wpd_prefix());
         for (i, tok) in self.tokens.iter().enumerate() {
             match Self::undo_mark(tok) {
                 Some(0) => hidden += 1,
@@ -2657,6 +2665,7 @@ impl Document {
                 _ => {}
             }
             let Token::RawVariable(rv) = tok else { continue };
+            let unseen = hidden_text.hides(tok);
             if hidden > 0 {
                 continue;
             }
@@ -2680,7 +2689,7 @@ impl Document {
                 methods[slot(kind)] = method;
             } else if rv.endnote_placement() == Some(true) {
                 seq[1] = 0;
-            } else if let Some((kind, pid)) = rv.note_on() {
+            } else if let Some((kind, pid)) = rv.note_on().filter(|_| !unseen) {
                 seq[slot(kind)] += 1;
                 let text = methods[slot(kind)].format_number(seq[slot(kind)]);
                 open = Some((kind, text.clone())).filter(|_| !(by_page && kind == NoteKind::Footnote));

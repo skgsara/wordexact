@@ -65,7 +65,6 @@ pub(super) struct NumberedPage<'a> {
     pub(super) undone: usize,
     pub(super) tokens: Range<usize>,
     pub(super) lines: &'a [LayoutLine],
-    pub(super) endnote_lines: &'a [LayoutLine],
 }
 
 /// Where a line stands.
@@ -189,12 +188,10 @@ pub(super) fn number_lines(
     let (mut place, mut margin) = (Place::default(), page.entry.margin_left_wpu);
     let mut last_row = None;
     let mut out = Vec::new();
-    // The endnotes start on the empty line behind the text.
-    let notes_top = page.endnote_lines.first().map(|l| l.y_top_wpu);
-    let text = page.lines.iter().filter(|l| !(l.glyphs.is_empty() && Some(l.y_top_wpu) == notes_top));
-    for (line, is_note) in text.map(|l| (l, false)).chain(page.endnote_lines.iter().map(|l| (l, true))) {
+    // Endnotes have no numbers, but the empty line behind the text that they start on has one.
+    for line in page.lines {
         // Codes in front of the text of a line count for that line.
-        let at = if is_note { page.tokens.end } else { line.glyphs.first().map_or(line.end_token, |g| g.token_index) };
+        let at = line.glyphs.first().map_or(line.end_token, |g| g.token_index);
         while done < changes.len() && (changes[done].0 < at || done < 2) {
             match &changes[done].1 {
                 Change::Place(p) => place = p.clone(),
@@ -212,7 +209,7 @@ pub(super) fn number_lines(
         last_row = place.row;
         let Some(def) = now.def.clone() else { continue };
         let (mut edge, mut left) = (0, margin);
-        if let Some(columns) = place.columns.as_deref().filter(|_| !is_note) {
+        if let Some(columns) = place.columns.as_deref() {
             let nth = columns.1.iter().rposition(|(x, _)| *x <= line.x_start_wpu.max(line.margin_left_wpu)).unwrap_or(0);
             if nth > 0 {
                 if !def.all_columns || !matches!(columns.0, ColumnType::Newspaper | ColumnType::BalancedNewspaper) {
@@ -223,7 +220,7 @@ pub(super) fn number_lines(
                 edge = left - (left - before.0 - before.1) / 2;
             }
         }
-        if !def.count_blank_lines && !is_note && is_blank(line, tokens) {
+        if !def.count_blank_lines && is_blank(line, tokens) {
             continue;
         }
         let number = now.next;

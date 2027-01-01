@@ -1962,6 +1962,7 @@ impl LayoutState {
                             || rv.text_color_rgb().is_some()
                             || rv.tab_set_def().is_some()
                             || rv.leading_adjustment().is_some()
+                            || (rv.group, rv.subgroup) == (0xD3, 0x0F)
                             || line_numbers::is_code(rv)) =>
                 {
                     self.apply_inline_formatting_token(tok, doc);
@@ -3619,6 +3620,7 @@ fn layout_subdocument(
     let mut dummy_cursor = None;
     let mut boxes = boxes::RegionBoxes::default();
     let mut art = SubdocumentText::default();
+    let mut frames: Vec<para_border::Frame> = Vec::new();
     let mut table_tokens: Option<TokenBuffer> = None;
     let (mut table_end, mut cap_end) = (0, 0);
 
@@ -3793,6 +3795,7 @@ fn layout_subdocument(
                     );
                     (cur_sub_wpu, last_char, last_break_after) = (0, None, None);
                 }
+                state.leave_frame_for_table(&mut y_top_wpu, &mut frames, &lines);
                 let tokens = &*table_tokens.get_or_insert_with(|| TokenBuffer::from_vec(sub_tokens.to_vec()));
                 let width = state.page_width_wpu - state.margin_left_wpu - state.margin_right_wpu;
                 let table = parse_table_at(doc, tokens, tok_index, width.max(120)).into();
@@ -3847,6 +3850,9 @@ fn layout_subdocument(
             }
             if let Some(on_kind) = raw.inline_number_on() {
                 // Guard against unclosed previous tag by overriding cleanly.
+                if current.is_empty() {
+                    state.enter_frame(&mut y_top_wpu, &mut frames);
+                }
                 let expanded = match on_kind {
                     InlineNumberKind::PageNumber => {
                         state.page_number_method.format_number(displayed_page_num)
@@ -3901,6 +3907,9 @@ fn layout_subdocument(
         if is_brk {
             // Unclosed inline number tag ends cleanly at line break.
             skip_inline_number = None;
+            if current.is_empty() {
+                state.enter_frame(&mut y_top_wpu, &mut frames);
+            }
             let fb = default_metrics_for(&state, metrics);
             finalize_line_into(
                 &mut lines,
@@ -3988,6 +3997,9 @@ fn layout_subdocument(
             }
         }
 
+        if current.is_empty() && takes_room(tok) {
+            state.enter_frame(&mut y_top_wpu, &mut frames);
+        }
         if let Some(cap) = drop_cap::due(&mut state, &current, tok) {
             let tokens = &*table_tokens.get_or_insert_with(|| TokenBuffer::from_vec(sub_tokens.to_vec()));
             let place = (line_margin_left + div_round_i64(cur_sub_wpu, SUB_WPU_PER_WPU) as i32, y_top_wpu);
@@ -4072,6 +4084,9 @@ fn layout_subdocument(
     let open_line = table_end == sub_tokens.len()
         || lines.last().is_some_and(|line| line.ended_by == LineBreakKind::HardReturn);
     if !current.is_empty() || lines.is_empty() || open_line {
+        if current.is_empty() {
+            state.enter_frame(&mut y_top_wpu, &mut frames);
+        }
         let fb = default_metrics_for(&state, metrics);
         finalize_line_into(
             &mut lines,
@@ -4097,7 +4112,9 @@ fn layout_subdocument(
         g.token_index = 0;
     }
     let lines_end = lines.last().map_or(start_y_wpu, |l| l.y_top_wpu + l.line_height_wpu);
-    let end_y_wpu = if table_end > 0 { y_top_wpu.max(lines_end) } else { lines_end };
+    let mut end_y_wpu = if table_end > 0 { y_top_wpu.max(lines_end) } else { lines_end };
+    state.leave_frame(&mut end_y_wpu, &mut frames, &lines);
+    para_border::draw_in_lines(frames, &mut lines);
     SubdocumentText { lines, end_y_wpu, ..art }
 }
 
@@ -4737,6 +4754,8 @@ pub(crate) fn shift_rects_rules(
 }
 
 struct RegionLayoutOutput {
+    /// Frames of Paragraph Border, for balanced columns, which divide the lines again.
+    frames: Vec<para_border::Frame>,
     lines: Vec<LayoutLine>,
     fills: Vec<LayoutRect>,
     rules: Vec<LayoutRule>,
@@ -4902,6 +4921,8 @@ fn layout_region_lines(
 ) -> RegionLayoutOutput {
     let stop_at_y = fit.map(|f| f.bottom_wpu());
     let mut state = base_state.clone();
+    state.open_border = None;
+    let mut frames: Vec<para_border::Frame> = Vec::new();
     let mut table_resume_in = state.table_resume.take();
     let mut table_resume_out: Option<TableResume> = None;
     let mr = (state.page_width_wpu - x_right_wpu).max(0);
@@ -5037,6 +5058,15 @@ fn layout_region_lines(
             if break_on_hcol && rv.group == 0xD0 && rv.subgroup == 0x1A {
                 if !current.is_empty() || ends_in_empty_line(tokens, &lines) {
                     let fb = default_metrics_for(&state, metrics);
+                    if let Some(max_y) = stop_at_y {
+                        let (_, _, lh) = compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
+                        if !lines.is_empty() && y_top_wpu + lh + state.foot_of_line() > max_y {
+                            stopped_reason = RegionStopReason::OverflowY;
+                            stopped_at_tok = line_start_tok;
+                            current.clear();
+                            break;
+                        }
+                    }
                     finalize_line_into(
                         &mut lines,
                         &mut y_top_wpu,
@@ -5061,6 +5091,15 @@ fn layout_region_lines(
             if break_on_hcol && rv.is_hard_column() {
                 if !current.is_empty() || lines.is_empty() || ends_in_empty_line(tokens, &lines) {
                     let fb = default_metrics_for(&state, metrics);
+                    if let Some(max_y) = stop_at_y {
+                        let (_, _, lh) = compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
+                        if !lines.is_empty() && y_top_wpu + lh + state.foot_of_line() > max_y {
+                            stopped_reason = RegionStopReason::OverflowY;
+                            stopped_at_tok = line_start_tok;
+                            current.clear();
+                            break;
+                        }
+                    }
                     finalize_line_into(
                         &mut lines,
                         &mut y_top_wpu,
@@ -5103,6 +5142,9 @@ fn layout_region_lines(
                     );
                     last_char = None;
                     last_break_after = None;
+                }
+                if table_resume_in.as_ref().is_none_or(|tr| tr.table_start_tok != idx) {
+                    state.leave_frame_for_table(&mut y_top_wpu, &mut frames, &lines);
                 }
                 let content_w = (x_right_wpu - x_left_wpu).max(120);
                 let tbl = match notes.scratch.filter(|_| fit.is_some()) {
@@ -5171,7 +5213,7 @@ fn layout_region_lines(
                     if let Some(max_y) = stop_at_y {
                         let (lh, _, _) =
                             compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
-                        if !lines.is_empty() && y_top_wpu + lh > max_y {
+                        if !lines.is_empty() && y_top_wpu + lh + state.foot_of_line() > max_y {
                             stopped_reason = RegionStopReason::OverflowY;
                             stopped_at_tok = line_start_tok;
                             current.clear();
@@ -5238,11 +5280,14 @@ fn layout_region_lines(
 
         let is_brk = matches!(tok, Token::HardReturn | Token::HardPage)
             || matches!(tok, Token::RawVariable(r) if r.is_hard_eol() || r.is_hard_page() || r.is_hard_eol_soft_page());
+        if current.is_empty() && (is_brk || takes_room(tok)) {
+            state.enter_frame(&mut y_top_wpu, &mut frames);
+        }
         if is_brk {
             let fb = default_metrics_for(&state, metrics);
             if let Some(max_y) = stop_at_y {
                 let (_, _, lh) = compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
-                if !lines.is_empty() && y_top_wpu + lh > max_y {
+                if !lines.is_empty() && y_top_wpu + lh + state.foot_of_line() > max_y {
                     stopped_reason = RegionStopReason::OverflowY;
                     stopped_at_tok = line_start_tok;
                     current.clear();
@@ -5380,7 +5425,7 @@ fn layout_region_lines(
                 if let Some(max_y) = stop_at_y {
                     let (_, _, lh) =
                         compute_line_height_and_baseline(&current[..head_len], line_spacing_fp16, fb);
-                    if !lines.is_empty() && y_top_wpu + lh > max_y {
+                    if !lines.is_empty() && y_top_wpu + lh + state.foot_of_line() > max_y {
                         stopped_reason = RegionStopReason::OverflowY;
                         stopped_at_tok = line_start_tok;
                         current.clear();
@@ -5492,6 +5537,9 @@ fn layout_region_lines(
             || lines.is_empty()
             || ((break_on_hcol || table_cell.is_some()) && ends_in_empty_line(tokens, &lines)))
     {
+        if current.is_empty() {
+            state.enter_frame(&mut y_top_wpu, &mut frames);
+        }
         // The last line of a table cell is never spaced.
         if table_cell.is_some() {
             line_spacing_fp16 = 65_536;
@@ -5499,12 +5547,12 @@ fn layout_region_lines(
         let fb = default_metrics_for(&state, metrics);
         if let Some(max_y) = stop_at_y {
             let (_, _, lh) = compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
-            if !lines.is_empty() && y_top_wpu + lh > max_y {
+            if !lines.is_empty() && y_top_wpu + lh + state.foot_of_line() > max_y {
                 stopped_reason = RegionStopReason::OverflowY;
                 stopped_at_tok = line_start_tok;
-                drop_cap::finish(boxes.take_caps(), &mut lines, &mut fills, &mut rules);
-    y_top_wpu += boxes.finish(&mut lines);
+                finish_region(boxes, &mut lines, &mut y_top_wpu, &mut fills, &mut rules, (&mut state, &mut frames), break_on_hcol);
                 return RegionLayoutOutput {
+                    frames,
                     lines,
                     fills,
                     rules,
@@ -5534,11 +5582,17 @@ fn layout_region_lines(
             cursor_tok,
             &mut cursor_pos,
         );
+        // Nor does it have the leading adjustment.
+        if let Some(line) = lines.last_mut().filter(|_| table_cell.is_some()) {
+            let leading = state.leading_wpu.max(1 - line.line_height_wpu);
+            line.line_height_wpu -= leading.max(0);
+            y_top_wpu -= leading.max(0);
+        }
     }
 
-    drop_cap::finish(boxes.take_caps(), &mut lines, &mut fills, &mut rules);
-    y_top_wpu += boxes.finish(&mut lines);
+    finish_region(boxes, &mut lines, &mut y_top_wpu, &mut fills, &mut rules, (&mut state, &mut frames), break_on_hcol);
     RegionLayoutOutput {
+        frames,
         lines,
         fills,
         rules,
@@ -5549,6 +5603,44 @@ fn layout_region_lines(
         table_resume: table_resume_out,
         line_tops: LineTops::default(),
         indents: line_indents,
+    }
+}
+
+/// Put drop caps, boxes and frames where they belong once all lines of a region stand.
+#[allow(clippy::too_many_arguments)]
+fn finish_region(
+    mut boxes: boxes::RegionBoxes,
+    lines: &mut [LayoutLine],
+    y_top_wpu: &mut i32,
+    fills: &mut Vec<LayoutRect>,
+    rules: &mut Vec<LayoutRule>,
+    (state, frames): (&mut LayoutState, &mut Vec<para_border::Frame>),
+    in_columns: bool,
+) {
+    if in_columns {
+        drop_cap::finish_in_lines(boxes.take_caps(), lines);
+    } else {
+        drop_cap::finish(boxes.take_caps(), lines, fills, rules);
+    }
+    *y_top_wpu += boxes.finish(lines);
+    state.leave_frame(y_top_wpu, frames, lines);
+    if !in_columns {
+        para_border::draw_in_region(std::mem::take(frames), lines, fills, rules);
+    }
+}
+
+/// Whether a token stands for something on its line, so that the line has begun with it.
+fn takes_room(tok: &Token) -> bool {
+    match tok {
+        Token::RawVariable(rv) => {
+            rv.group == 0xE0
+                || rv.is_hard_eol()
+                || rv.is_hard_eol_soft_page()
+                || rv.inline_number_on().is_some()
+                || rv.overstrike_chars().is_some()
+                || crate::native_graphics::is_graphics_code(rv)
+        }
+        _ => true,
     }
 }
 
@@ -5661,6 +5753,7 @@ fn clip_cell(cell: &mut Rc<RegionLayoutOutput>, bottom_wpu: i32) {
         c.line_height_wpu = last.line_height_wpu;
     }
     *cell = Rc::new(RegionLayoutOutput {
+        frames: Vec::new(),
         fills: cell.fills.iter().filter(|f| f.y_wpu < end_y_wpu).cloned().collect(),
         rules: cell.rules.iter().filter(|r| r.y1_wpu < end_y_wpu).cloned().collect(),
         lines,
@@ -6416,6 +6509,8 @@ fn layout_columns_on_page(
                     let code_is_cut =
                         out.stopped_at_tok <= pos && !out.lines.is_empty() && out.table_resume.is_none();
                     let base_li = out_lines.len();
+                    let mut out = out;
+                    para_border::draw_in_region(out.frames, &mut out.lines, &mut out.fills, &mut out.rules);
                     for (k, mut l) in out.lines.into_iter().enumerate() {
                         l.line_index = base_li + k;
                         out_lines.push(l);
@@ -6539,7 +6634,7 @@ fn layout_columns_on_page(
                     col_state.pass_columns(doc, tokens, passed..s, None);
                     passed = s;
                     let lay = || {
-                        layout_region_lines(
+                        let mut out = layout_region_lines(
                             doc,
                             tokens,
                             s,
@@ -6555,7 +6650,10 @@ fn layout_columns_on_page(
                             cursor,
                             0,
                             notes,
-                        )
+                        );
+                        let frames = std::mem::take(&mut out.frames);
+                        para_border::draw_in_region(frames, &mut out.lines, &mut out.fills, &mut out.rules);
+                        out
                     };
                     let out = match notes.scratch {
                         Some(scr) => scr.region((s, e, cx, cx + cw, 0, cursor), &col_state, notes, lay),
@@ -6720,6 +6818,7 @@ fn balanced_row(
     left = left.saturating_add((0..total).fold(0, |block, i| footnote_block_add(block, &notes_at(i, cols[0]), space)));
 
     let mut lines = Vec::with_capacity(total);
+    let (mut fills, mut rules) = (flow.fills.clone(), flow.rules.clone());
     let mut cursor = None;
     let mut max_y = start_y_wpu;
     let mut from = 0;
@@ -6731,7 +6830,8 @@ fn balanced_row(
             ..=1 => i32::MAX,
             n => left.saturating_add(n - 1) / n,
         };
-        let (mut to, mut used, mut block) = (from, 0i32, 0);
+        let above = para_border::room_above(&flow.frames, &flow.lines[from]);
+        let (mut to, mut used, mut block) = (from, above, 0);
         while to < total && used.saturating_add(block) < target {
             used = used.saturating_add(height(to));
             block = footnote_block_add(block, &notes_at(to, (cx, cw)), space);
@@ -6741,7 +6841,7 @@ fn balanced_row(
         let force = fit.page_is_empty && ci == 0;
         let fill = |fit: PageFit| {
             let mut placed: Vec<LayoutLine> = Vec::new();
-            let mut y = start_y_wpu;
+            let mut y = start_y_wpu + above;
             for (li, line) in flow.lines.iter().enumerate().take(to).skip(from) {
                 if y + line.line_height_wpu > fit.bottom_wpu() && !(force && placed.is_empty()) {
                     break;
@@ -6751,11 +6851,15 @@ fn balanced_row(
                 y += height(li);
                 placed.push(l);
             }
+            let (own, end) = para_border::frames_in_column(&flow.frames, &flow.lines[from..], &placed, cx - col0_x);
+            let (mut fills, mut rules) = (Vec::new(), Vec::new());
+            para_border::draw_in_region(own, &mut placed, &mut fills, &mut rules);
             RegionLayoutOutput {
+                frames: Vec::new(),
                 lines: placed,
-                fills: Vec::new(),
-                rules: Vec::new(),
-                end_y_wpu: y,
+                fills,
+                rules,
+                end_y_wpu: y.max(end.unwrap_or(y)),
                 cursor: None,
                 stopped_at_tok: range.start,
                 stopped_reason: RegionStopReason::EndOfSlice,
@@ -6778,6 +6882,8 @@ fn balanced_row(
         }
         left = left.saturating_sub(out.end_y_wpu - start_y_wpu);
         max_y = max_y.max(out.end_y_wpu);
+        fills.extend(out.fills);
+        rules.extend(out.rules);
         for mut l in out.lines {
             l.line_index = lines.len();
             lines.push(l);
@@ -6786,8 +6892,8 @@ fn balanced_row(
     }
     let mut out = ColumnsPageOutput {
         lines,
-        fills: flow.fills,
-        rules: flow.rules,
+        fills,
+        rules,
         end_y_wpu: max_y,
         cursor,
         next_tok: flow_end,
@@ -6996,6 +7102,7 @@ fn walk_codes(
             _ if undo_depth > 0 => {}
             Token::RawSingleByte(byte @ (HIDDEN_TEXT_ON | HIDDEN_TEXT_OFF)) => hidden = *byte == HIDDEN_TEXT_ON,
             tok @ Token::RawVariable(rv) => {
+                let hidden = state.merge.hides(tok) || hidden;
                 if let Some((kind, pid)) = rv.note_on() {
                     if hidden {
                         continue;
@@ -7686,13 +7793,15 @@ fn layout_single_page(
             if lines_empty {
                 return false;
             }
+            // The leading adjustment of the last line may reach into the margin.
+            let lh = lh - state.leading_wpu.max(0);
             let (earlier, new) = footnotes.split_at(earlier_footnotes.min(footnotes.len()));
             let gap = NoteSpace::of(&state.footnote_options, doc);
             !footnotes_allow_line(
                 footnote_block_height_wpu(earlier, gap),
                 new,
                 gap,
-                chrome.body_bottom_wpu - (y_top + lh) - state.open_border.as_ref().map_or(0, |b| b.foot()),
+                chrome.body_bottom_wpu - (y_top + lh) - state.frame_foot(),
             )
         };
         let check_overflow = |lines_empty: bool,
@@ -7822,7 +7931,7 @@ fn layout_single_page(
                     idx += 1;
                     continue;
                 }
-                if let Some((kind, pid)) = rv.note_on() {
+                if let Some((kind, pid)) = rv.note_on().filter(|_| !state.merge.hides_text()) {
                     match kind {
                         crate::codes::NoteKind::Footnote => {
                             let num = state.footnote_seq;
@@ -7869,6 +7978,9 @@ fn layout_single_page(
                 }
                 let number_left = number_text.as_ref().filter(|n| n.0 == idx).map(|n| n.1.len());
                 if let (Some(on_kind), None | Some(0)) = (rv.inline_number_on(), number_left) {
+                    if current.is_empty() {
+                        state.enter_frame(&mut y_top_wpu, &mut frames);
+                    }
                     if number_left.is_some() {
                         skip_inline_number = Some(on_kind);
                         idx += 1;
@@ -8060,6 +8172,9 @@ fn layout_single_page(
             }
             if let Token::RawVariable(rv) = tok {
                 if let Some(chars) = rv.overstrike_chars().filter(|c| !c.is_empty()) {
+                    if current.is_empty() {
+                        state.enter_frame(&mut y_top_wpu, &mut frames);
+                    }
                     for item in overstrike_items(idx, &chars, &state, metrics, options) {
                         cur_sub_wpu += item.sub_wpu_width;
                         current.push(item);
@@ -8214,6 +8329,7 @@ fn layout_single_page(
                         (page_width_wpu - state.margin_left_wpu - state.margin_right_wpu).max(120);
                     let tbl = scratch.table(doc, tokens, idx, default_cw);
                     max_inspected_tok = max_inspected_tok.max(tbl.end_tok);
+                    state.leave_frame_for_table(&mut y_top_wpu, &mut frames, &lines);
                     let notes = BlockNotes::collect(
                         doc,
                         tokens,
@@ -8356,6 +8472,7 @@ fn layout_single_page(
                     max_inspected_tok = tokens.len();
                     state.active_columns = Some(col_def.clone());
                     let columns_tok = idx + 1;
+                    state.leave_frame(&mut y_top_wpu, &mut frames, &lines);
                     let notes = BlockNotes::collect(
                         doc,
                         tokens,
@@ -8682,10 +8799,7 @@ fn layout_single_page(
             ended_after_block = false;
 
             // Every line starts beside the boxes, also an empty one.
-            let takes_room = match tok {
-                Token::RawVariable(rv) => rv.group == 0xE0 || rv.is_hard_eol() || rv.is_hard_eol_soft_page(),
-                _ => true,
-            };
+            let takes_room = takes_room(tok);
             if takes_room && current.is_empty() {
                 state.enter_frame(&mut y_top_wpu, &mut frames);
             }
@@ -9873,7 +9987,7 @@ fn layout_single_page(
             let (placed, rest) = fit_footnotes(
                 std::mem::take(&mut page_footnotes),
                 gap,
-                chrome.body_bottom_wpu - content_end_y,
+                chrome.body_bottom_wpu - content_end_y + state.leading_wpu.max(0),
                 only_footnotes,
                 Some(&messages).filter(|_| state.footnote_options.continued_message),
             );
@@ -9944,7 +10058,6 @@ fn layout_single_page(
             undone: f1_skip_depth_at_page_start,
             tokens: page_start_tok..next_page_start_tok,
             lines: &lines,
-            endnote_lines: &endnote_lines,
         };
         let mut line_numbers = line_numbers::number_lines(
             doc,
@@ -10291,6 +10404,7 @@ pub fn collect_layout_index(
     let mut active_list: Option<(String, Vec<Token>, (u32, PageNumberMethod))> = None;
     let mut gen_depth = 0usize;
     let mut deleted_depth = 0usize;
+    let mut hidden_text = MergeView::new(doc.wpd_prefix());
 
     for (idx, tok) in tokens.iter().enumerate() {
         while page_starts.next_if(|&start| start <= idx).is_some() {
@@ -10308,6 +10422,7 @@ pub fn collect_layout_index(
             continue;
         }
         if let Token::RawVariable(rv) = tok {
+            hidden_text.hides(tok);
             if rv.is_gen_txt_begin() {
                 gen_depth = gen_depth.saturating_add(1);
                 continue;
@@ -10330,7 +10445,7 @@ pub fn collect_layout_index(
                     crate::codes::NoteKind::Endnote => &mut endnote_seq,
                 };
                 *seq = crate::note_options::stepped(*seq, step, 0);
-            } else if let Some((kind, _)) = rv.note_on() {
+            } else if let Some((kind, _)) = rv.note_on().filter(|_| !hidden_text.hides_text()) {
                 match kind {
                     crate::codes::NoteKind::Footnote => footnote_seq = footnote_seq.saturating_add(1),
                     crate::codes::NoteKind::Endnote => endnote_seq = endnote_seq.saturating_add(1),

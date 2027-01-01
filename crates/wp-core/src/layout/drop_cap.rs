@@ -2,6 +2,7 @@
 //! PostScript of WP 8.1; see `docs/re/35-format-commands.md`.
 
 use super::boxes::style_rules;
+use super::para_border::painted;
 use super::*;
 use crate::codes::BoxWrapType;
 use crate::drop_cap::DropCap;
@@ -38,6 +39,9 @@ pub(super) struct CapRoom {
     pub(super) height_wpu: i32,
 }
 
+/// Most letters a drop cap has: what the code can count, so that a word of any length has an end.
+const MOST_LETTERS: usize = u8::MAX as usize;
+
 /// The letters of the drop cap that starts at `from`: token and character of each.
 fn letters(cap: &DropCap, tokens: &TokenBuffer, from: usize) -> Vec<(usize, char)> {
     let mut out = Vec::new();
@@ -55,7 +59,8 @@ fn letters(cap: &DropCap, tokens: &TokenBuffer, from: usize) -> Vec<(usize, char
         }
         out.push((at, c));
         count += usize::from(c != ' ');
-        if cap.characters != 0 && count >= usize::from(cap.characters) {
+        let most = if cap.characters == 0 { MOST_LETTERS } else { cap.characters.into() };
+        if count >= most || out.len() >= 2 * MOST_LETTERS {
             break;
         }
     }
@@ -252,6 +257,24 @@ pub(super) fn margins(state: &LayoutState, y_top: i32) -> (i32, i32) {
         Some(area) if y_top < area.y1_wpu => (left.max(area.x1_wpu), right),
         _ => (left, right),
     }
+}
+
+/// As [`finish`] for a text whose lines are still moved to their columns one by one: the borders
+/// go with their lines.
+pub(super) fn finish_in_lines(caps: Vec<PlacedCap>, lines: &mut [LayoutLine]) {
+    for mut cap in caps {
+        let (at, fill, rules) = (cap.line, cap.fill.take(), std::mem::take(&mut cap.rules));
+        finish(vec![cap], lines, &mut Vec::new(), &mut Vec::new());
+        let (Some(line), Some(area)) = (lines.get_mut(at), fill.or_else(|| frame_of(&rules))) else { continue };
+        line.boxes.push(LayoutGraphicsBox { anchor: crate::codes::BoxAnchor::Paragraph, ..painted(area, None, rules) });
+    }
+}
+
+/// The place a border without a fill takes.
+fn frame_of(rules: &[LayoutRule]) -> Option<LayoutRect> {
+    let (x, y) = (rules.iter().map(|r| r.x0_wpu).min()?, rules.iter().map(|r| r.y0_wpu).min()?);
+    let (x1, y1) = (rules.iter().map(|r| r.x1_wpu).max()?, rules.iter().map(|r| r.y1_wpu).max()?);
+    Some(LayoutRect { x_wpu: x, y_wpu: y, width_wpu: x1 - x, height_wpu: y1 - y, rgb: [0xFF; 3] })
 }
 
 /// Put the letters into their lines, and their borders on the page.
