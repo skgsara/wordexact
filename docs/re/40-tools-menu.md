@@ -94,7 +94,7 @@ ONERROR, PROMPT, STATUSPROMPT, WAIT and LOOK leave the text of the result as it 
 makes WP wait for a key after every step; here it is skipped with a warning.
 
 A form is a file that may come from anybody. So the window asks once before it plays the macros of a form, and
-once before it prints. Macros, like all files a form names, come only from the folder of the form.
+once before it prints. The Enter key answers the first question with No. A macro and a form that start each other end after four rounds. Macros, like all files a form names, come only from the folder of the form.
 
 **Select Records** (`MergeCondition`, `MergeSelect`, `MergeMark`), 76 cases equal: a record must meet all
 conditions of one row; `a;b` is a list, `!` in front means all but these, `*` and `?` stand for letters, capitals do
@@ -231,6 +231,6 @@ longer with rough widths.
 ## 7. How to check
 
 - `python3 scripts/test_tools_gui_xvfb.py --display N`: the window, with every dialog of this note.
-- `python3 scripts/gate_phase11_unknown.py --only 'definitions|own_outlines|note_styles|language|_map$'`: live WP
+- `python3 scripts/gate_phase11_unknown.py --only 'definitions|outlines|note_styles|language|_map$'`: live WP
   opens and saves our files without an unknown code.
 - `cargo test -p wp-core --test reference_tools --test macro_dialogs --test native_merge`.

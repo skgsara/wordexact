@@ -466,6 +466,16 @@ def own_outlines(s):
     s.text("numbers only")
 
 
+def wp_outlines(s):
+    """WP's own outlines with the styles of their levels, and contents whose last level wraps."""
+    down = "".join(f'HardReturn ()\nOutlineParagraphDemote ()\nType ("level {n}")\n' for n in range(2, 9))
+    for name in ("Legal_2OutlnStyle", "HeadingsOutlnStyle", "BulletsOutlnStyle", "NumbersOutlnStyle"):
+        s.send(cmd="play_macro", source=f'OutlineBeginNew ({name}!)\nType ("level 1")\n{down}PosDocBottom ()\n')
+    s.send(cmd="play_macro", source="""HardReturn ()
+ToCDefine (Yes!; ; {ToC1Style!; DefNone!; ToC2Style!; DefLeader!})
+GenerateDoc (DontSave!; NoUndo!)""")
+
+
 def note_styles(s):
     """The number of a note in the text and in the note, as the Styles Editor changes them."""
     s.text("Text")
@@ -530,7 +540,7 @@ FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
     subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps,
-    format_menu, note_options, definitions, own_outlines, note_styles, language, greek_map, cyrillic_map, macro_parts)}
+    format_menu, note_options, definitions, own_outlines, wp_outlines, note_styles, language, greek_map, cyrillic_map, macro_parts)}
 
 
 def build(cli: Path, name: str, dest: Path) -> str | None:
