@@ -43,9 +43,9 @@ the subject of the other notes.
 | Version Control > Retrieve Current... |  | working | see note 41 |
 | Version Control > Retrieve Document... |  | working | see note 41 |
 | Version Control > Preferences... |  | working | see note 41 |
-| Document > Subdocument... |  | shallow | one Master Document dialog serves all three |
-| Document > Expand Master... |  | shallow | same dialog |
-| Document > Condense Master... |  | shallow | same dialog |
+| Document > Subdocument... |  | working | see [note 40](40-tools-menu.md) |
+| Document > Expand Master... |  | working | see note 40 |
+| Document > Condense Master... |  | working | see note 40 |
 | Document > Default Font... |  | working | see [note 37](37-format-commands.md) |
 | Document > Current Document Style... |  | working | the codes of the style in a window of their own; no Description and no Use as Default, [note 40](40-tools-menu.md) |
 | Document > Redline Method... |  | working | see note 37 |
@@ -290,16 +290,16 @@ the subject of the other notes.
 
 | Menu | Commands | Working | Shallow | Missing |
 |---|---:|---:|---:|---:|
-| File | 32 | 16 | 5 | 11 |
-| Edit | 23 | 17 | 2 | 4 |
-| View | 13 | 8 | 3 | 2 |
-| Insert | 46 | 25 | 6 | 15 |
-| Format | 51 | 49 | 1 | 1 |
-| Tools | 32 | 16 | 9 | 7 |
+| File | 32 | 31 | 0 | 1 |
+| Edit | 23 | 23 | 0 | 0 |
+| View | 13 | 13 | 0 | 0 |
+| Insert | 46 | 46 | 0 | 0 |
+| Format | 51 | 50 | 1 | 0 |
+| Tools | 32 | 30 | 2 | 0 |
 | Window | 5 | 5 | 0 | 0 |
 | Help | 6 | 5 | 1 | 0 |
-| Program (control window) | 8 | 3 | 2 | 3 |
-| **All** | 216 | 144 | 29 | 43 |
+| Program (control window) | 8 | 7 | 1 | 0 |
+| **All** | 216 | 210 | 5 | 1 |
 
 Format > Page > Page Setup repeats the four commands of File > Page Setup; they are counted in both
 places, because both are in WP's menus.
@@ -311,7 +311,7 @@ its menus stay where removing them would lose a function:
 
 | Command | Why it stays |
 |---|---|
-| File > Save Password-Protected... | WP asks for the password from its Save As dialog (Save with Password); that check box is grey in wordexact's |
+| File > Save Password-Protected... | WP asks for the password from its Save As dialog (Save with Password), and so does wordexact's now |
 | File > Export PDF..., Export PostScript... | WP 8.1 for Linux has no PDF export |
 | File > Preferences..., Exit, Save All | in WP's control window (Preferences button, Program menu); wordexact has one window |
 | File > Document > Remove Strikeout Only, Reject Compare Changes | choices of WP's Remove Compare Markings dialog |
