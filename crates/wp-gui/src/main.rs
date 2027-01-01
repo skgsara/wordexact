@@ -513,11 +513,11 @@ fn schedule_frame(st: &Rc<RefCell<AppState>>, chrome: &Rc<RefCell<Option<ChromeH
     }
     let (last, cost) = LAST_FRAME.get();
     let since = last.map_or(1.0, |t| t.elapsed().as_secs_f64());
-    let wait = ((cost * 3.0).clamp(0.015, 0.25) - since).max(0.0);
+    let wait = frame_wait(cost, since);
     let (st, chrome) = (Rc::clone(st), Rc::clone(chrome));
     app::add_timeout3(wait, move |_| {
         FRAME.set(false);
-        let start = Instant::now();
+        let start = WorkClock::now();
         if st.try_borrow_mut().is_ok_and(|mut s| s.flush_render()) {
             let handles = chrome.borrow().clone();
             if let Some(mut h) = handles {
@@ -527,9 +527,45 @@ fn schedule_frame(st: &Rc<RefCell<AppState>>, chrome: &Rc<RefCell<Option<ChromeH
                 app::flush();
             }
         }
-        LAST_FRAME.set((Some(Instant::now()), start.elapsed().as_secs_f64()));
+        LAST_FRAME.set((Some(Instant::now()), start.elapsed_secs()));
         schedule_background(&st, &chrome);
     });
+}
+
+/// Seconds to wait before the next frame, `since` seconds after the last one, which took `cost`
+/// seconds of work: three times its cost between frames, at least 15 ms and at most 250 ms.
+fn frame_wait(cost: f64, since: f64) -> f64 {
+    ((cost * 3.0).clamp(0.015, 0.25) - since).max(0.0)
+}
+
+/// Measures the work of a frame: the time this thread has run, where the system tells it, and
+/// not the time that has passed. A program that is given a tenth of a processor (a container,
+/// a busy machine) is stopped for 90 ms now and then; a frame that was stopped once would
+/// otherwise count as a slow frame and hold the next one back by a quarter of a second.
+struct WorkClock {
+    started: Instant,
+    ran_ns: Option<u64>,
+}
+
+impl WorkClock {
+    /// Nanoseconds this thread has run (Linux; the first number of its `schedstat`).
+    fn thread_ran_ns() -> Option<u64> {
+        let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+        stat.split_whitespace().next()?.parse().ok()
+    }
+
+    fn now() -> Self {
+        Self { started: Instant::now(), ran_ns: Self::thread_ran_ns() }
+    }
+
+    fn elapsed_secs(&self) -> f64 {
+        let passed = self.started.elapsed().as_secs_f64();
+        match (self.ran_ns, Self::thread_ran_ns()) {
+            // Never more than the time that has passed.
+            (Some(a), Some(b)) => (b.saturating_sub(a) as f64 / 1e9).min(passed),
+            _ => passed,
+        }
+    }
 }
 
 /// Finish the layout of the rest of the document while the user is not typing.
@@ -3942,4 +3978,40 @@ fn main() {
     }
 
     app.run().expect("FLTK event loop exited with error");
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::{frame_wait, WorkClock};
+
+    #[test]
+    fn frames_keep_three_times_their_cost_apart() {
+        assert_eq!(frame_wait(0.001, 0.0), 0.015);
+        assert_eq!(frame_wait(0.001, 0.020), 0.0);
+        assert!((frame_wait(0.020, 0.010) - 0.050).abs() < 1e-9);
+        assert_eq!(frame_wait(2.0, 0.0), 0.25);
+    }
+
+    /// A frame during which the program was stopped is not a slow frame: the time it waited
+    /// is not work. (Where the system does not tell the two apart, the time that passed counts.)
+    #[test]
+    fn a_frame_costs_the_time_the_program_ran() {
+        let clock = WorkClock::now();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let cost = clock.elapsed_secs();
+        if WorkClock::thread_ran_ns().is_some() {
+            assert!(cost < 0.06, "{cost} s for a frame that slept");
+            assert_eq!(frame_wait(cost, 0.12), 0.0);
+        } else {
+            assert!(cost >= 0.12);
+        }
+        // Work counts.
+        let clock = WorkClock::now();
+        let mut sum = 0u64;
+        let spin = std::time::Instant::now();
+        while spin.elapsed().as_millis() < 30 {
+            sum = sum.wrapping_mul(31).wrapping_add(7);
+        }
+        assert!(sum != 1 && clock.elapsed_secs() > 0.001, "{}", clock.elapsed_secs());
+    }
 }
