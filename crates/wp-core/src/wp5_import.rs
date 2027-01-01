@@ -1983,6 +1983,57 @@ mod tests {
         assert_eq!(&doc.to_wpd_bytes()[14..16], &[0, 0]);
     }
 
+    /// A definition of two columns with margins of 100, 100, 120 and 10, and a row whose cells have lines: double
+    /// above and at the left of the first, single below.
+    fn table(between: &[u8]) -> Vec<u8> {
+        let one: Vec<u8> = [words(&[0, 2, 0, 1200, 100, 100, 120, 10]), vec![0; 8], words(&[3000, 3000]), vec![0; 6]].concat();
+        let mut half = one.clone();
+        half[12..16].fill(0);
+        let row = [vec![0, 0, 0, 0], vec![0, 0, 0, 0x84], vec![2 | 2 << 3, 1, 2, 1]].concat();
+        let cell = |col: u8| var(0xDC, 0x00, &[0, col, 1, 1, 0, 0, 0, 0, 0, 0]);
+        [var(0xD2, 0x0B, &[half, one].concat()), var(0xDC, 0x01, &row), between.to_vec(), cell(0), b"a".to_vec(), cell(1), b"b".to_vec()].concat()
+    }
+
+    /// The numbers `cvt` writes for such tables: 16 for a single and 48 for a double line.
+    #[test]
+    fn cell_margins_of_wp5_count_from_the_line() {
+        let doc = import(&table(b""));
+        let columns: Vec<Vec<u8>> = doc
+            .tokens()
+            .iter()
+            .filter_map(|t| match t {
+                Token::RawVariable(v) if (v.group, v.subgroup) == (0xD4, 0x2C) => Some(v.body[6..10].to_vec()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(columns, [words(&[148, 100]), words(&[100, 100])]);
+        let row = doc.tokens().iter().find_map(|t| match t {
+            Token::RawVariable(v) if (v.group, v.subgroup) == (0xD0, 0x0B) => Some(v.body.clone()),
+            _ => None,
+        });
+        let row = row.expect("a row");
+        let at = row.iter().position(|&b| b == 0x82).expect("margins");
+        assert_eq!(row[at + 1..at + 3], words(&[168]));
+        assert_eq!(row[at + 5..at + 7], words(&[26]));
+    }
+
+    #[test]
+    fn margins_with_old_values_out_of_date_still_change() {
+        let area = [var(0xD0, 0x05, &words(&[1200, 1200, 960, 960])), var(0xD0, 0x05, &words(&[1200, 1200, 1200, 960]))].concat();
+        let codes: Vec<(u8, u16)> = translated(&area).chunks(12).map(|c| (c[1], u16::from_le_bytes([c[7], c[8]]))).collect();
+        assert_eq!(codes, [(0, 960), (1, 960), (0, 1200), (1, 960)]);
+    }
+
+    #[test]
+    fn page_numbers_keep_the_text_around_them() {
+        let mut format = vec![0u8; 60];
+        format[30..33].copy_from_slice(b"B-\x02");
+        let doc = import(&[var(0xD3, 0x12, &format), b"See ".to_vec(), var(0xD8, 0x03, b"B-\x02\0")].concat());
+        let layout = crate::layout::layout_document_pages(&doc, &crate::layout::FallbackMetrics, &Default::default());
+        assert_eq!(layout.pages[0].lines[0].text(), "See B-1");
+        assert!(doc.reveal_codes_string().contains("[Formatted Pg Num"), "{}", doc.reveal_codes_string());
+    }
+
     #[test]
     fn cell_spans_without_inner_block() {
         // Cell of a WP 6.0 or converted table: no inner block, border gate, then 3 columns by 2 rows.

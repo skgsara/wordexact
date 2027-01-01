@@ -96,3 +96,32 @@ fn a_page_box_in_a_footer_stands_at_the_foot_with_the_number_of_its_page() {
         assert_eq!(lines[0].text(), (i + 1).to_string());
     }
 }
+
+#[test]
+fn a_block_protect_start_without_an_end_does_nothing() {
+    let pages = |starts: usize| {
+        let mut doc = Document::new();
+        doc.insert_str(&"x\n".repeat(40));
+        for _ in 0..starts {
+            doc.insert_block_protect(true);
+            doc.insert_str(&"block\n".repeat(20));
+        }
+        doc.insert_block_protect(false);
+        lay(&doc).pages[0].lines.len()
+    };
+    // Twenty lines do not fit any more: one block goes to the next page, and only the last of two is one.
+    assert_eq!(pages(1), 40);
+    assert_eq!(pages(2), 48);
+}
+
+#[test]
+fn a_tab_into_the_room_of_a_double_indent_does_nothing() {
+    use wp_core::TabAction;
+    let mut doc = Document::new();
+    let stop = |pos_wpu| wp_core::TabStop { pos_wpu, align: wp_core::TabAlign::Left, dot_leader: false };
+    doc.insert_tab_set(&wp_core::TabSetDef { relative: true, origin_wpu: 1200, stops: vec![stop(1800), stop(8700)] });
+    doc.insert_tab_action(TabAction::DoubleIndent);
+    doc.insert_str("intro\t2");
+    let lines = lay(&doc).pages[0].lines.clone();
+    assert_eq!((lines.len(), lines[0].text()), (1, "intro2".to_string()));
+}

@@ -212,5 +212,5 @@ lines high, several letters in the margin, paragraph borders outside of the text
 numbers beside endnotes, leading at the end of cells and pages. Now 1786 of 1797 rows of text stand where WP has
 them (5 WPU). The others: a framed drop cap one line high whose letters are smaller than the text, a face that is
 not in the free set, the x of an overstrike (read wrongly from WP's file), and parallel columns with a border and
-1.5 line spacing, where the last line of a column is 112 WPU lower than in WP.
+1.5 line spacing, which [note 39](39-editing-selections.md), section 13, has corrected since.
 `crates/wp-core/tests/format_layout.rs` and `format_damage.rs` keep the findings.

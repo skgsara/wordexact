@@ -239,3 +239,30 @@ now, except where it is said.
   if it began at the top margin, and the footer grows to hold it. That was the line missing on page 81 of the same
   file, and on all its odd pages. A page number in a box or a cell is that of its page, not the one cached in
   the file.
+
+## 14. WP 5.x files
+
+What made page counts differ from WP's in 7 of the 25 WP 5.x files that still did, found in its converter's
+output (`cvt`) and its print:
+
+- **Table margins.** The definition has a top and a bottom margin behind the left and right ones (offsets 12 and
+  14); they were not read. WP 5.x counts a margin from the inside of the line, WP 6 from the edge of the cell, so
+  `cvt` adds 16 for a single and 48 for a double line: to the top and bottom margin of a row the thickest line of its
+  cells there, and to the left and right margin of a column the thickest one of all rows. 1,022 of 1,046 rows and
+  101 of 104 tables have `cvt`'s numbers. Not explained: the last row with a double line below it, and one file.
+- **Margins.** A code holds the old and the new values. The old ones can be out of date; `cvt` writes a side also
+  when it differs from the margin in force.
+- **Page number** (`D8 03`): `D4 40` and `D4 41`, [Formatted Pg Num]: the page number with the text of its format. The
+  format is the second text of 30 letters in `D3 12`, in which `02` stands for the number; it becomes `D1 18` with packet `62`.
+- **A header code between a row and its first cell** belongs in front of the row.
+- **Delay Codes in a table cell** count from the page that shows the cell.
+- **Block Protect** starts without an end have no effect when another start follows.
+- **A soft tab** to a stop between the right end of a double-indented line and the margin does nothing.
+
+## 15. View > Web Page (not built)
+
+Seen in WP: a warning that formatting can be lost, with *Do not show me this message next time*. Then a gray
+(`C0C0C0`) background, text as wide as the window with margins of 0.1 inch and without page ends, and other menus and bars
+(Format has Font, Monospaced, Justification, Columns, Custom HTML, Title, Text/Background Colors; View has View in
+Web Browser). The saved file has `D1 00` and `D1 01` with 300 WPU, a `D3 0F` with a border packet and Times New Roman in its
+initial style, and byte 7 of packet `6D` is 1. It needs a layout without pages and the meaning of `D3 0F`.
