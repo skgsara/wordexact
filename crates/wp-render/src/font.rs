@@ -1197,7 +1197,7 @@ impl FontCatalog {
                 }
             }
         }
-        if let Some(latin) = crate::fallback_glyphs::latin_look_alike(ch) {
+        if let Some(latin) = wp_core::stroke_signs::latin_look_alike(ch) {
             return self.rasterize_uncached_compact(slot_id, style, dpi, mode, latin);
         }
         if !ch.is_ascii() {
@@ -1333,8 +1333,9 @@ impl FontMetricsProvider for FontCatalog {
         if let Some(width) = self.table_face(style).and_then(|face| face.width(ch)) {
             return width;
         }
-        if is_postscript_font(style) && !ch.is_ascii() && wp_core::export::unicode_to_winansi_opt(ch).is_none() {
-            // Not in the printer's font: WP prints such a character from its symbol fonts.
+        let lacks = || wp_core::export::unicode_to_winansi_opt(ch).is_none() && wp_core::export::unicode_to_adobe_symbol(ch).is_none();
+        if is_postscript_font(style) && !ch.is_ascii() && lacks() {
+            // In no font of the printer, its Symbol included: WP prints such a character from its own symbol fonts.
             let family = match wp_core::base14_font_name(style).as_bytes()[0] {
                 b'H' => "Helve-WP",
                 b'C' => "Courier-WP",

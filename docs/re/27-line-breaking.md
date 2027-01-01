@@ -445,7 +445,8 @@ code and a face code both carrying the size:
 | the same, 150, 190, 200, 201, 203, 245, 555 to 601, 700, 1000 | 120, 200 |
 | Line printer (`LinePrinter Regular` of `2ad3`) 100, 200, 1000, 1600; 350 and 600 in bold | 72, 149 |
 
-A face code alone (`D4 1A`) with another size in it does not change the size in WP.
+A face code alone (`D4 1A`) with another size in it does not change the size in WP. Since 2027-01-01 wordexact does not
+either, but for face codes with flags 0x87, whose effect alone was not tried.
 
 Real files after this rule (soft line ends equal to WP's): `eeb3` 123 of 123 (before 38), `dfca` 211 of 211
 (before 127), `2ad3` 365 of 381 (before 364); their page counts are now those of WP's window.

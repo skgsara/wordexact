@@ -29,6 +29,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -189,7 +190,7 @@ def gate(a: argparse.Namespace) -> int:
                 for p in a.files]
     elif a.real:
         docs = [f for f in CP.collect(["native", "shipped"])
-                if f["name"] in REAL or f["name"].split("_")[0] in REAL or f["name"].split("_")[-1].split(".")[0] in REAL]
+                if f["name"] in REAL or f["set"] == "native" and any(part in REAL for part in re.split("[_.]", f["name"]))]
     else:
         docs = [f for f in CP.collect(["fixtures"]) if not a.only or a.only in f["name"]]
     CP.print_missing(docs, f"{os.environ.get('WORDEXACT_CONTAINER', 'wordexact')}_gate_{os.getpid()}", (0, 1))

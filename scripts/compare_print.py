@@ -466,6 +466,7 @@ def read_ours(path: Path) -> list[dict]:
         prev: list[bytes] = []
         seg: list[tuple] = []
         width, depth = 0.0, 0
+        drawn = False  # inside the strokes of a letter
         for ln in chunk.split(b"\n"):
             t = OUR_TEXT.match(ln)
             if t:
@@ -474,6 +475,13 @@ def read_ours(path: Path) -> list[dict]:
                 continue
             f = ln.split()
             if not f:
+                continue
+            if ln.startswith(b"% U+") and len(f) == 4:  # a letter drawn as strokes
+                p.glyphs.append((float(f[2]) * k, h - float(f[3]) * k, chr(int(f[1][2:], 16)), pt * k, *face[:2], True))
+                drawn = True
+                continue
+            if drawn:
+                drawn = f != [b"grestore"]
                 continue
             op = f[-1]
             if op == b"SF":

@@ -41,6 +41,146 @@
   "pages": 1,
   "rows": 6
  },
+ "0efea9fd4d5f_501954": {
+  "extra": 26634,
+  "ink": 32727,
+  "lines": 714,
+  "pages": 1,
+  "rows": 59
+ },
+ "0efea9fd4d5f_501954 corel": {
+  "extra": 16372,
+  "ink": 38806,
+  "lines": 714,
+  "pages": 1,
+  "rows": 59
+ },
+ "1a03c8ba7ca2_658759": {
+  "extra": 8518,
+  "ink": 17985,
+  "lines": 383,
+  "pages": 1,
+  "rows": 39
+ },
+ "1a03c8ba7ca2_658759 corel": {
+  "extra": 322,
+  "ink": 25777,
+  "lines": 383,
+  "pages": 1,
+  "rows": 39
+ },
+ "336216fd04e5_138289": {
+  "extra": 27859,
+  "ink": 39813,
+  "lines": 806,
+  "pages": 1,
+  "rows": 59
+ },
+ "336216fd04e5_138289 corel": {
+  "extra": 4398,
+  "ink": 57055,
+  "lines": 806,
+  "pages": 1,
+  "rows": 59
+ },
+ "43d5eb629559_186698": {
+  "extra": 12945,
+  "ink": 24976,
+  "lines": 1845,
+  "pages": 1,
+  "rows": 70
+ },
+ "43d5eb629559_186698 corel": {
+  "extra": 8163,
+  "ink": 29340,
+  "lines": 1845,
+  "pages": 1,
+  "rows": 70
+ },
+ "7076783455b3_227524": {
+  "extra": 40753,
+  "ink": 29392,
+  "lines": 318,
+  "pages": 1,
+  "rows": 41
+ },
+ "7076783455b3_227524 corel": {
+  "extra": 1647,
+  "ink": 49140,
+  "lines": 318,
+  "pages": 1,
+  "rows": 43
+ },
+ "8d6cbe252cc4_660382": {
+  "extra": 12541,
+  "ink": 44884,
+  "lines": 59,
+  "pages": 1,
+  "rows": 58
+ },
+ "8d6cbe252cc4_660382 corel": {
+  "extra": 0,
+  "ink": 50078,
+  "lines": 59,
+  "pages": 1,
+  "rows": 58
+ },
+ "8ee3dd3b2b29_145272": {
+  "extra": 34794,
+  "ink": 39713,
+  "lines": 86,
+  "pages": 1,
+  "rows": 172
+ },
+ "8ee3dd3b2b29_145272 corel": {
+  "extra": 32552,
+  "ink": 40717,
+  "lines": 86,
+  "pages": 1,
+  "rows": 178
+ },
+ "97a76ace5645_147845": {
+  "extra": 39057,
+  "ink": 59215,
+  "lines": 488,
+  "pages": 1,
+  "rows": 67
+ },
+ "97a76ace5645_147845 corel": {
+  "extra": 4777,
+  "ink": 82909,
+  "lines": 488,
+  "pages": 1,
+  "rows": 72
+ },
+ "f3e76282921f_233401": {
+  "extra": 52754,
+  "ink": 145604,
+  "lines": 510,
+  "pages": 1,
+  "rows": 90
+ },
+ "f3e76282921f_233401 corel": {
+  "extra": 22726,
+  "ink": 160654,
+  "lines": 510,
+  "pages": 1,
+  "rows": 90
+ },
+ "lawfax": {
+  "extra": 6813,
+  "ink": 15480,
+  "lines": 18,
+  "pages": 1,
+  "rows": 17
+ },
+ "lawfax corel": {
+  "extra": 3499,
+  "ink": 16562,
+  "lines": 18,
+  "pages": 1,
+  "rows": 17
+ },
  "legacy_reference_codes": {
   "extra": 2635,
   "ink": 6667,
@@ -125,6 +265,20 @@
   "pages": 1,
   "rows": 3
  },
+ "memo1": {
+  "extra": 8794,
+  "ink": 7801,
+  "lines": 13,
+  "pages": 1,
+  "rows": 0
+ },
+ "memo1 corel": {
+  "extra": 3257,
+  "ink": 10822,
+  "lines": 13,
+  "pages": 1,
+  "rows": 5
+ },
  "minimal_hello": {
   "extra": 93,
   "ink": 552,
@@ -175,11 +329,11 @@
   "rows": 10
  },
  "phase2_gate 150 %": {
-  "extra": 2695,
-  "ink": 19964,
+  "extra": 2129,
+  "ink": 20530,
   "lines": 10,
   "pages": 1,
-  "rows": 9
+  "rows": 10
  },
  "phase2_gate 150 % corel": {
   "extra": 775,
@@ -217,11 +371,11 @@
   "rows": 41
  },
  "phase5_m2_tables_cols_styles 150 %": {
-  "extra": 5770,
-  "ink": 32619,
+  "extra": 5255,
+  "ink": 33134,
   "lines": 20,
   "pages": 1,
-  "rows": 14
+  "rows": 15
  },
  "phase5_m2_tables_cols_styles 150 % corel": {
   "extra": 4720,
@@ -259,11 +413,11 @@
   "rows": 27
  },
  "phase5_m3_export_layout 150 %": {
-  "extra": 9464,
-  "ink": 59968,
+  "extra": 8717,
+  "ink": 60715,
   "lines": 29,
   "pages": 1,
-  "rows": 21
+  "rows": 22
  },
  "phase5_m3_export_layout 150 % corel": {
   "extra": 3042,
@@ -628,5 +782,61 @@
   "lines": 13,
   "pages": 1,
   "rows": 13
+ },
+ "report": {
+  "extra": 12225,
+  "ink": 63135,
+  "lines": 53,
+  "pages": 1,
+  "rows": 53
+ },
+ "report corel": {
+  "extra": 696,
+  "ink": 71262,
+  "lines": 53,
+  "pages": 1,
+  "rows": 53
+ },
+ "report1": {
+  "extra": 5772,
+  "ink": 6803,
+  "lines": 18,
+  "pages": 1,
+  "rows": 13
+ },
+ "report1 corel": {
+  "extra": 11,
+  "ink": 11507,
+  "lines": 18,
+  "pages": 1,
+  "rows": 18
+ },
+ "report3": {
+  "extra": 6211,
+  "ink": 6571,
+  "lines": 20,
+  "pages": 1,
+  "rows": 15
+ },
+ "report3 corel": {
+  "extra": 49,
+  "ink": 11643,
+  "lines": 20,
+  "pages": 1,
+  "rows": 18
+ },
+ "resume": {
+  "extra": 6443,
+  "ink": 9277,
+  "lines": 22,
+  "pages": 1,
+  "rows": 18
+ },
+ "resume corel": {
+  "extra": 14,
+  "ink": 15501,
+  "lines": 22,
+  "pages": 1,
+  "rows": 22
  }
 }

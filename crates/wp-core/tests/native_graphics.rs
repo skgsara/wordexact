@@ -114,7 +114,8 @@ fn lines_at_a_set_position_do_not_move_text() {
     assert!(ruled.pages.iter().all(|p| p.graphics_boxes.len() == 3 && p.graphics_boxes.iter().all(|b| b.y_wpu == 0)));
 }
 
-/// A text line that holds nothing but a graphics line is as high as that line.
+/// A text line that holds nothing but a graphics line is one unit lower than that line is thick: in WP's print the
+/// texts above and below a line of 16 stand 239 apart (`row_heights.rs` has other thicknesses).
 #[test]
 fn line_on_the_baseline_takes_only_its_own_height() {
     let mut doc = Document::new();
@@ -125,8 +126,8 @@ fn line_on_the_baseline_takes_only_its_own_height() {
     doc.insert_str("Below");
     let out = layout(&doc);
     let lines = &out.pages[0].lines;
-    assert_eq!(lines[1].line_height_wpu, 16);
-    assert_eq!(lines[2].y_top_wpu, lines[1].y_top_wpu + 16);
+    assert_eq!(lines[1].line_height_wpu, 15);
+    assert_eq!(lines[2].baseline_y_wpu, lines[0].baseline_y_wpu + 239);
 }
 
 /// WP writes only what differs from the box style, in the order of the flag bits.

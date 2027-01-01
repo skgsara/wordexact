@@ -2103,9 +2103,11 @@ impl LayoutState {
                         handled = true;
                     }
                 }
-                // A code for the face holds the size in force too; WP does not go by it (live: a file whose
-                // face code says 10 point and that has no size code is shown in 12 point).
-                if let Some(sz) = raw.font_size_50pt().filter(|_| raw.subgroup == 0x1B) {
+                // A code for the face holds a size too. WP does not go by it (live: a file whose face code says
+                // 10 point and that has no size code is shown in 12 point), but for the one with flags 0x87:
+                // `336216fd04e5` has a size code of 10 point before such a one of 11 and goes on in 11.
+                let by_face = raw.subgroup == 0x1A && raw.flags() != Some(0x87);
+                if let Some(sz) = raw.font_size_50pt().filter(|_| !by_face) {
                     // WP 8.1 writes some size changes as a pair with flags 0x87 and 0x86. The
                     // second one brings back the size from before the first, whatever size it
                     // holds, and does nothing without a first one. Pairs do not nest: after

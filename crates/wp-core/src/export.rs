@@ -480,6 +480,35 @@ pub fn adobe_symbol_to_unicode(byte: u8) -> Option<char> {
         .find_map(|&(b, mapped)| (b == byte).then_some(mapped))
 }
 
+/// How a character that no font of a printer has is drawn instead of `?`.
+enum Missing {
+    /// By the Latin letter that looks the same.
+    Like(char),
+    Strokes(crate::stroke_signs::StrokeSign),
+}
+
+fn missing_character(ch: char) -> Option<Missing> {
+    if is_box_drawing_char(ch) || unicode_to_winansi_opt(ch).is_some() || unicode_to_adobe_symbol(ch).is_some() {
+        return None;
+    }
+    let like = crate::stroke_signs::latin_look_alike(ch).map(Missing::Like);
+    like.or_else(|| crate::stroke_signs::stroke_sign(ch).map(Missing::Strokes))
+}
+
+/// The polylines of a drawn character in hundredths of a point, and the width of their pen.
+fn stroke_lines(sign: &crate::stroke_signs::StrokeSign, x_c: i64, y_c: i64, size_c: i64, bold: bool) -> Vec<(Vec<(i64, i64)>, i64)> {
+    let pen = if bold { 80 } else { 42 };
+    let at = |em: i32| (i64::from(em) * size_c).div_euclid(1000);
+    let lines = sign.strokes.iter().map(|stroke| {
+        let mut points: Vec<(i64, i64)> = stroke.points.iter().map(|&(x, y)| (x_c + at(x), y_c + at(y))).collect();
+        if points.len() == 1 {
+            points.push(points[0]);
+        }
+        (points, at(if stroke.dot { pen * 3 / 2 } else { pen }).max(1))
+    });
+    lines.collect()
+}
+
 fn should_route_to_symbol(ch: char) -> Option<u8> {
     if is_box_drawing_char(ch) || unicode_to_winansi_opt(ch).is_some() {
         return None;
@@ -2531,12 +2560,31 @@ fn render_ps_lines<'a>(
             let x_c = wpu_to_centipt(g.x_wpu);
             let y_c = page_y_centipt(page_height_wpu, g.baseline_y_wpu);
             let size_c = size_50pt_to_centipt(g.style.size_50pt);
+            let missing = missing_character(g.ch);
+            if let Some(Missing::Strokes(sign)) = &missing {
+                emit_ps_rgb(ps, cur_rgb, fg_rgb);
+                // The comment says which character this is, for scripts that read the file.
+                let _ = writeln!(ps, "% U+{:04X} {} {}", u32::from(g.ch), fmt_centipt(x_c), fmt_centipt(y_c));
+                ps.push_str("gsave 1 setlinecap 1 setlinejoin\n");
+                for (points, pen) in stroke_lines(sign, x_c, y_c, size_c, g.style.bold || g.style.family.contains("Bold")) {
+                    let _ = writeln!(ps, "{} setlinewidth", fmt_centipt(pen));
+                    for (i, (x, y)) in points.iter().enumerate() {
+                        let op = if i == 0 { "moveto" } else { "lineto" };
+                        let start = if i == 0 { "newpath " } else { "" };
+                        let _ = writeln!(ps, "{start}{} {} {op}", fmt_centipt(*x), fmt_centipt(*y));
+                    }
+                    ps.push_str("stroke\n");
+                }
+                ps.push_str("grestore\n");
+                continue;
+            }
+            let shown = if let Some(Missing::Like(latin)) = missing { latin } else { g.ch };
             let (ps_font_id, lit) = if let Some(sym_byte) = should_route_to_symbol(g.ch) {
                 ("/Symbol".to_string(), format_byte_literal(sym_byte))
             } else {
                 let font_name = registry.font_name_for(&g.style);
                 let slanted = if registry.is_slanted(&g.style) { "_Slanted" } else { "" };
-                (format!("/WE_{font_name}{slanted}"), format_glyph_string(g.ch))
+                (format!("/WE_{font_name}{slanted}"), format_glyph_string(shown))
             };
 
             if cur_font
@@ -3444,17 +3492,51 @@ fn render_pdf_lines<'a>(
                 }
                 continue;
             }
+            let x_c = wpu_to_centipt(g.x_wpu);
+            let y_c = page_y_centipt(page_height_wpu, g.baseline_y_wpu);
+            let size_c = size_50pt_to_centipt(g.style.size_50pt);
+            let missing = missing_character(g.ch);
+            if let Some(Missing::Strokes(sign)) = &missing {
+                if *in_text {
+                    content.push_str("ET\n");
+                    *in_text = false;
+                }
+                emit_pdf_rgb(content, cur_rgb, fg_rgb);
+                content.push_str("q 1 J 1 j\n");
+                for (points, pen) in stroke_lines(sign, x_c, y_c, size_c, g.style.bold || g.style.family.contains("Bold")) {
+                    let _ = write!(content, "{} w", fmt_centipt(pen));
+                    for (i, (x, y)) in points.iter().enumerate() {
+                        let op = if i == 0 { 'm' } else { 'l' };
+                        let _ = write!(content, " {} {} {op}", fmt_centipt(*x), fmt_centipt(*y));
+                    }
+                    content.push_str(" S\n");
+                }
+                content.push_str("Q\n");
+            }
             if !*in_text {
                 content.push_str("BT\n");
                 *in_text = true;
             }
-            let x_c = wpu_to_centipt(g.x_wpu);
-            let y_c = page_y_centipt(page_height_wpu, g.baseline_y_wpu);
-            let size_c = size_50pt_to_centipt(g.style.size_50pt);
+            // What stands in for a character says which one it is, so that the text can be searched and copied.
+            let shown = match missing {
+                Some(Missing::Like(latin)) => latin,
+                Some(Missing::Strokes(_)) => 'x',
+                None => g.ch,
+            };
+            if missing.is_some() {
+                let mut units = [0u16; 2];
+                let text: String = g.ch.encode_utf16(&mut units).iter().map(|u| format!("{u:04X}")).collect();
+                let _ = writeln!(content, "/Span <</ActualText <FEFF{text}>>> BDC");
+                if shown == 'x' {
+                    // As wide as the letter it stands for, so that words stay together.
+                    let half_em = i64::from((g.style.size_50pt / 6).max(1));
+                    let _ = writeln!(content, "{} Tz", (i64::from(g.advance_wpu) * 100 / half_em).clamp(10, 400));
+                }
+            }
             let (font_name, lit) = if let Some(sym_byte) = should_route_to_symbol(g.ch) {
                 ("Symbol", format_byte_literal(sym_byte))
             } else {
-                (registry.font_name_for(&g.style), format_glyph_string(g.ch))
+                (registry.font_name_for(&g.style), format_glyph_string(shown))
             };
             let matrix = registry.pdf_text_matrix(&g.style, g.ch);
 
@@ -3466,7 +3548,7 @@ fn render_pdf_lines<'a>(
                 let _ = writeln!(content, "/{res_name} {} Tf", fmt_centipt(size_c));
                 *cur_font = Some((font_name.to_string(), size_c));
             }
-            if g.shadow {
+            if g.shadow && !matches!(missing, Some(Missing::Strokes(_))) {
                 if *cur_tr != 0 {
                     content.push_str("0 Tr\n");
                     *cur_tr = 0;
@@ -3479,7 +3561,8 @@ fn render_pdf_lines<'a>(
                     fmt_centipt(y_c - 60)
                 );
             }
-            let want_tr = if g.outline { 1 } else { 0 };
+            // The letter under drawn strokes is not painted.
+            let want_tr = if matches!(missing, Some(Missing::Strokes(_))) { 3 } else { u8::from(g.outline) };
             if *cur_tr != want_tr {
                 if want_tr == 1 {
                     content.push_str("0.30 w\n");
@@ -3494,6 +3577,9 @@ fn render_pdf_lines<'a>(
                 fmt_centipt(x_c),
                 fmt_centipt(y_c)
             );
+            if missing.is_some() {
+                content.push_str(if shown == 'x' { "100 Tz\nEMC\n" } else { "EMC\n" });
+            }
         }
 
         // 3. Merged underline / double-underline / strikeout runs.
@@ -4532,5 +4618,21 @@ mod tests {
         assert!(pdf.contains("/Filter /ASCIIHexDecode"));
         assert!(pdf.contains("/Im1 Do"));
         assert!(pdf.contains("re W n"));
+    }
+
+    /// Letters no printer font has were printed as `?`.
+    #[test]
+    fn cyrillic_is_drawn_and_can_be_searched() {
+        let mut doc = Document::new();
+        doc.insert_str("Жук и ещё");
+        let layout = crate::layout::layout_document_pages(&doc, &crate::layout::FallbackMetrics, &Default::default());
+        let options = ExportOptions::default();
+        let ps = String::from_utf8_lossy(&export_postscript_with_options(&layout, &options, None).unwrap()).into_owned();
+        let pdf = String::from_utf8_lossy(&export_pdf_with_options(&layout, &options, None).unwrap()).into_owned();
+        assert!(!ps.contains("(?)") && !pdf.contains("(?)"));
+        assert_eq!(ps.matches("1 setlinecap").count(), 4, "Ж, к, и, щ");
+        for unit in "Жукиещё".encode_utf16() {
+            assert!(pdf.contains(&format!("/ActualText <FEFF{unit:04X}>")), "{unit:04X}");
+        }
     }
 }

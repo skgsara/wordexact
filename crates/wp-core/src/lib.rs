@@ -43,6 +43,7 @@ pub mod print;
 pub mod proofing;
 pub mod refs;
 mod table_edit;
+pub mod stroke_signs;
 pub mod table_formula;
 pub mod sheet;
 pub mod undo;

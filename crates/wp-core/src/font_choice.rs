@@ -58,8 +58,10 @@ pub fn layout_face(data: &[u8], name: Option<&str>) -> Option<String> {
                 (false, true) => PRINTER_UNIVERS,
                 (false, false) => PRINTER_TIMES,
             };
-            // Bold of the descriptor alone is not printed (four descriptors, weight 0x90 and 0xA0); italic is.
-            return Some(styled(face, false, italic));
+            // Bold of the descriptor alone is not printed (`Univers` and others with weight 0x90 and 0xA0), but
+            // for one without a name (`c4ad052906d7`). Italic is.
+            let nameless = name.is_none_or(|name| name.trim().is_empty());
+            return Some(styled(face, bold && nameless, italic));
         }
         return Some(match (fixed, sans) {
             // Average width of 16.67 letters to the inch; Courier has 0x3C.
