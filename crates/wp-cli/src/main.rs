@@ -2772,4 +2772,14 @@ mod tests {
             assert_eq!(sess.execute(cmd).unwrap()["ok"], true);
         }
     }
+
+    #[test]
+    fn the_manual_page_names_every_command() {
+        use clap::CommandFactory;
+        let page = include_str!("../../../packaging/linux/data/wordexact-cli.1");
+        for cmd in Cli::command().get_subcommands() {
+            let entry = format!(".TP\n.B {}\n", cmd.get_name().replace('-', "\\-"));
+            assert!(page.contains(&entry), "{} is not in the manual page", cmd.get_name());
+        }
+    }
 }
