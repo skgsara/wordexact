@@ -309,8 +309,10 @@ code. `tests/fixtures/phase9_m3_old_boxes.wpd` is such a file.
 
 ## Open
 
-- Fill patterns 19 to 24, 26, 30 and 31 (tiles, shingles, waves and other pictures) are drawn as
-  a tint of the same darkness. Gradients and patterns in tables and paragraph borders are not read.
+- Fill patterns 19 to 24, 26, 30 and 31 are pictures (bricks on a slope, fish scale, honeycomb, small clouds,
+  wire fence, weave, balls, waves, round stones). WP's are artwork and are not copied: wordexact draws its own by
+  rules, with the same repeat of 16 pixels (`fill.rs`, `picture_dot`). Seen beside WP's at 100%; they are not equal
+  and not meant to be. Gradients and patterns in tables and paragraph borders are not read.
 - A box as high as the page with text in the same paragraph: wordexact puts the text below the margin.
 - The print of boxes, captions, dashes, shapes and equations was compared with WP's PostScript
   ([note 38](38-graphics.md)); pictures were compared on the screen only.
