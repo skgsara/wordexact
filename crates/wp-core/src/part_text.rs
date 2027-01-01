@@ -22,6 +22,8 @@ pub enum PartKind {
     /// The text of a text box or the source of an equation.
     BoxText,
     Caption,
+    /// The full form of a table of authorities.
+    FullForm,
 }
 
 /// Something shown in the text, and the tokens it comes from.
@@ -121,6 +123,10 @@ impl Document {
             (0xD6, 0..=1) => (PartKind::Header, *rv.prefix_ids().first()?),
             (0xD6, 2..=3) => (PartKind::Footer, *rv.prefix_ids().first()?),
             (0xD6, 4..=5) => (PartKind::Watermark, *rv.prefix_ids().first()?),
+            (0xD4, 0x07) => match self.ref_code(rv)? {
+                crate::refs::RefCode::ToaFull { text_pid, .. } => (PartKind::FullForm, text_pid),
+                _ => return None,
+            },
             (0xDF, 0..=2) => {
                 let spec = BoxSpec::read(rv, prefix)?;
                 match caption {

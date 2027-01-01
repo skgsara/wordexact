@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod outlines;
 mod block_edit;
 pub(crate) use block_edit::nested_tables_as_text;
 pub use block_edit::DEFAULT_HIGHLIGHT;
@@ -830,7 +831,7 @@ impl Document {
         })
     }
 
-    fn snapshot_prefix_replace_if_capturing(&mut self) {
+    pub(crate) fn snapshot_prefix_replace_if_capturing(&mut self) {
         if let Some(cap) = self.undo_capture.as_mut() {
             if !matches!(cap.prefix_delta, PrefixDelta::Replace { .. }) {
                 // Packets the same edit added before are not part of the state to go back to.
@@ -4127,11 +4128,17 @@ impl Document {
         } else {
             off_tokens.to_vec()
         };
+        self.update_style_parts(pid, on_tokens, &[], &resolved_off)
+    }
+
+    /// [`Self::update_style`] with both start parts of a paragraph style.
+    pub(crate) fn update_style_parts(&mut self, pid: u16, on_tokens: &[Token], second: &[Token], resolved_off: &[Token]) -> bool {
+        let whole = [on_tokens, second].concat();
         self.snapshot_prefix_replace_if_capturing();
         let ok = self
             .wpd_prefix
             .as_mut()
-            .is_some_and(|p| p.update_style_data_packet(pid, on_tokens, &[], &[], &resolved_off));
+            .is_some_and(|p| p.update_style_data_packet(pid, on_tokens, second, &[], resolved_off));
         if !ok {
             return false;
         }
@@ -4145,23 +4152,22 @@ impl Document {
             };
             let (end_kind, replacement) = match marker {
                 Some((StyleMarkerKind::CharBeginOn, Some(p))) if p == pid => {
-                    (StyleMarkerKind::CharBeginOff, on_tokens)
+                    (StyleMarkerKind::CharBeginOff, whole.as_slice())
                 }
                 Some((StyleMarkerKind::CharEndOn, Some(p))) if p == pid => {
-                    (StyleMarkerKind::CharEndOff, resolved_off.as_slice())
+                    (StyleMarkerKind::CharEndOff, resolved_off)
                 }
                 Some((StyleMarkerKind::ParaBeginOn1, Some(p))) if p == pid => {
                     (StyleMarkerKind::ParaBeginOff1, on_tokens)
                 }
-                // The packet's second On part was just cleared.
                 Some((StyleMarkerKind::ParaBeginOn2, Some(p))) if p == pid => {
-                    (StyleMarkerKind::ParaBeginOff2, [].as_slice())
+                    (StyleMarkerKind::ParaBeginOff2, second)
                 }
                 Some((StyleMarkerKind::ParaEndOn, Some(p))) if p == pid => {
-                    (StyleMarkerKind::ParaEndOff, resolved_off.as_slice())
+                    (StyleMarkerKind::ParaEndOff, resolved_off)
                 }
                 Some((StyleMarkerKind::OpenOn, Some(p))) if p == pid => {
-                    (StyleMarkerKind::OpenOff, on_tokens)
+                    (StyleMarkerKind::OpenOff, whole.as_slice())
                 }
                 _ => {
                     i += 1;
@@ -4177,8 +4183,14 @@ impl Document {
                 let span_start = i + 1;
                 let span_end = span_start + rel_end;
                 let old_len = rel_end;
+                // The paragraph's own Hard Return can stand in the end codes, with WP's marks.
+                let mut replacement = replacement.to_vec();
+                if end_kind == StyleMarkerKind::ParaEndOff {
+                    let own = |t: &&Token| t.is_paragraph_end() || t.is_unseen_mark();
+                    replacement.extend(self.tokens.iter_range(span_start..span_end).filter(own).cloned());
+                }
                 let new_len = replacement.len();
-                self.splice_tokens_raw(span_start, span_end, replacement.to_vec());
+                self.splice_tokens_raw(span_start, span_end, replacement);
                 if self.cursor >= span_end {
                     if new_len >= old_len {
                         self.cursor += new_len - old_len;
@@ -4645,12 +4657,22 @@ impl Document {
     }
 
     fn insert_note_internal(&mut self, kind: crate::codes::NoteKind, body_tokens: &[Token]) -> u16 {
-        let (pid, seq) = Self::note_tokens(self.ensure_wpd_prefix_mut(), kind, body_tokens);
+        let num_kind = kind.inline_number();
+        let has_inline_num = body_tokens.iter().any(|t| {
+            matches!(t, Token::RawVariable(rv) if rv.inline_number_on() == Some(num_kind))
+        });
+        let mut sub_toks = if has_inline_num { Vec::new() } else { self.note_start_codes(kind) };
+        sub_toks.extend(body_tokens.iter().cloned());
+        let pid = self.ensure_wpd_prefix_mut().add_subdocument_packet(&sub_toks);
+        let mut seq = vec![Token::RawVariable(RawVariableFunction::note_on_code(kind, pid))];
+        seq.extend(self.note_reference_codes(kind));
+        seq.push(Token::RawVariable(RawVariableFunction::note_off_code(kind)));
         self.insert_tokens(&seq);
         pid
     }
 
-    /// The codes of a note with this text, and the number of the packet that holds it.
+    /// The codes of a note with this text and WP's standard numbers, and the number of the packet
+    /// that holds it. For a document that is being built; [`Self::insert_footnote`] follows its styles.
     pub(crate) fn note_tokens(
         prefix: &mut WpdPrefix,
         kind: crate::codes::NoteKind,
@@ -4682,6 +4704,36 @@ impl Document {
             Token::RawVariable(RawVariableFunction::note_off_code(kind)),
         ];
         (pid, seq)
+    }
+
+    /// Take the text and the packets of `before`, an earlier state of this document. The cursor goes
+    /// where the two differ, behind what has come back.
+    pub(crate) fn go_back_to(&mut self, before: &Document) {
+        self.snapshot_prefix_replace_if_capturing();
+        self.wpd_prefix = before.wpd_prefix.clone();
+        self.mark_prefix_dirty();
+        let (now, then) = (self.tokens.len(), before.tokens.len());
+        let front = (0..now.min(then)).take_while(|&i| self.tokens.get(i) == before.tokens.get(i)).count();
+        let back = (1..=now.min(then) - front).take_while(|&i| self.tokens.get(now - i) == before.tokens.get(then - i)).count();
+        let returned: Vec<Token> = before.tokens.iter_range(front..then - back).cloned().collect();
+        let mut end = front + returned.len();
+        self.splice_tokens_raw(front, now - back, returned);
+        // Live WP 8.1 puts the cursor in front of the space behind a deleted word.
+        if end > front && matches!(self.tokens.get(end - 1), Some(Token::Char(' '))) {
+            end -= 1;
+        }
+        self.cursor = end.clamp(self.min_cursor(), self.tokens.len());
+    }
+
+    /// Put `new` in the place of `[start, end)`; the cursor stays at its text.
+    pub(crate) fn replace_tokens(&mut self, start: usize, end: usize, new: Vec<Token>) {
+        let new_end = start + new.len();
+        self.splice_tokens_raw(start, end, new);
+        if self.cursor >= end {
+            self.cursor = self.cursor - end + new_end;
+        } else if self.cursor > start {
+            self.cursor = new_end;
+        }
     }
 
     /// Insert a Footnote (`0xD7 0x00/0x01`) with a `0x08` subdocument packet and inline number.
@@ -5150,6 +5202,9 @@ impl Document {
             return self.insert_bullet_item(level);
         }
         self.leave_expansion();
+        if self.outline_pid_at_cursor().is_some() && self.insert_level_style(level) {
+            return;
+        }
         let pos = self.cursor.max(self.min_cursor());
         let mut seq = match self.outline_item_at(pos, level) {
             Some(seq) => seq,
@@ -5158,7 +5213,11 @@ impl Document {
                 self.outline_item_at(self.cursor, level).unwrap_or_default()
             }
         };
-        seq.push(Token::Tab);
+        // In WP's own definition "numbers only" nothing stands between the number and the text.
+        let plain = self.outline_in_force(self.cursor).is_some_and(|(_, d)| d.is_numbers_only());
+        if !plain {
+            seq.push(Token::Tab);
+        }
         self.insert_tokens(&seq);
     }
 
@@ -5173,6 +5232,14 @@ impl Document {
     }
 
     fn shift_outline_level_at_cursor(&mut self, delta: i8) -> bool {
+        if let Some(level) = self.outline_item_level() {
+            let next = (level as i8 + delta).clamp(1, 8) as u8;
+            let moved = next != level && self.insert_level_style(next);
+            if moved {
+                self.renumber_outline_items();
+            }
+            return moved;
+        }
         let (line_start, line_end) = self.line_bounds(self.cursor);
         let scan_end = (line_end + 1).min(self.tokens.len());
         let shifted = |level: u8| (level as i8 + delta).clamp(1, 8) as u8;
@@ -5195,7 +5262,9 @@ impl Document {
             }
         }
         let Some((start, level, bullet_pid)) = found else {
-            return false;
+            let Some(level) = self.next_plain_level(delta) else { return false };
+            self.insert_outline_item(level, false, "");
+            return true;
         };
         let next = shifted(level);
         if next == level {
@@ -5323,11 +5392,18 @@ impl Document {
 
     /// Mark `[start, end)` as a Table of Contents entry (`0xD4 0x0A`..`0x0B`).
     pub fn mark_toc_range(&mut self, level: u8, start: usize, end: usize) {
+        let end = self.before_paragraph_end(start, end);
         self.wrap_range(start, end, |_| crate::refs::toc_mark(level).map(Some));
+    }
+
+    /// WP leaves the hard return at the end of a marked paragraph outside the mark.
+    fn before_paragraph_end(&self, start: usize, end: usize) -> usize {
+        (start..end.min(self.tokens.len())).rev().find(|&i| !self.tokens[i].is_paragraph_end()).map_or(start, |i| i + 1)
     }
 
     /// Mark `[start, end)` as an entry of the list `name` (`0xD4 0x0C`..`0x0D`).
     pub fn mark_list_range(&mut self, name: &str, start: usize, end: usize) {
+        let end = self.before_paragraph_end(start, end);
         self.wrap_range(start, end, |prefix| prefix.list_mark(name).map(Some));
     }
 
@@ -5375,6 +5451,12 @@ impl Document {
     /// Insert the definition of a table or list (`0xD3 0x16`), followed by the place of its
     /// text (`0xD3 0x08`..`0x09`) with WP's own note in it and a line break, all as WP does.
     fn insert_definition(&mut self, def: crate::refs::RefDefinition) {
+        if let Some(code) = self.ensure_wpd_prefix_mut().ref_code(&crate::refs::RefCode::Define(def.clone())) {
+            self.insert_definition_code(&def, code, true);
+        }
+    }
+
+    pub(crate) fn insert_definition_code(&mut self, def: &crate::refs::RefDefinition, code: Token, line_end: bool) {
         use crate::refs::{generated_begin, generated_end, RefDefinition};
         let what = match def {
             RefDefinition::Toc(_) => "Table of Contents",
@@ -5382,10 +5464,12 @@ impl Document {
             RefDefinition::Index { .. } => "Index",
             RefDefinition::Toa(_) => "Table of Authorities",
         };
-        self.insert_ref_code(&crate::refs::RefCode::Define(def));
-        let mut seq = vec![generated_begin()];
+        let mut seq = vec![code, generated_begin()];
         seq.extend(format!("<< {what} will generate here >>").chars().map(Token::Char));
-        seq.extend([generated_end(), Token::HardReturn]);
+        seq.push(generated_end());
+        if line_end {
+            seq.push(Token::HardReturn);
+        }
         self.insert_tokens(&seq);
     }
 
@@ -5637,6 +5721,40 @@ impl Document {
                 Some((ti, r, cell.col_idx))
             })
         })
+    }
+
+    /// Where the text of a cell begins: `B2` in the table of the cursor (or the first one), or with
+    /// the name of a table, `Calendar.B2`, or of a cell, `Calendar.Month`.
+    pub(crate) fn find_table_cell(&self, name: &str) -> Option<usize> {
+        let tables = scan_doc_tables(&self.tokens);
+        let (table, cell) = match name.trim().rsplit_once('.') {
+            Some((table, cell)) => (Some(table.trim()), cell.trim()),
+            None => (None, name.trim()),
+        };
+        let here = self.table_cell_at(self.cursor).map_or(0, |c| c.0);
+        let named = |i: usize, t: &ScannedTable| match table {
+            Some(table) => self.table_name_at(t.table_start, i).eq_ignore_ascii_case(table),
+            None => i == here,
+        };
+        let (_, t) = tables.iter().enumerate().find(|(i, t)| named(*i, t))?;
+        let names = match (self.tokens.get(t.table_start), self.wpd_prefix()) {
+            (Some(Token::RawVariable(v)), Some(prefix)) => prefix.table_cell_names(v),
+            _ => Vec::new(),
+        };
+        let (row, column) = match names.iter().find(|n| n.0.eq_ignore_ascii_case(cell)) {
+            Some(n) => (n.1, n.2),
+            None => crate::table_formula::CalcTable::parse_cell_ref(cell)?,
+        };
+        let found = t.rows.get(row)?.cells.iter().find(|c| (c.col_idx..c.col_idx + usize::from(c.col_span.max(1))).contains(&column))?;
+        Some(found.body_start)
+    }
+
+    /// The text of the cell of the cursor.
+    pub(crate) fn cell_body_at_cursor(&self) -> Option<std::ops::Range<usize>> {
+        let (table, row, column) = self.table_cell_at(self.cursor)?;
+        let tables = scan_doc_tables(&self.tokens);
+        let cell = tables.get(table)?.rows.get(row)?.cells.iter().find(|c| c.col_idx == column)?;
+        Some(cell.body_start..cell.end_tok)
     }
 
     /// Start of every cell in the row (or column) of the cursor.

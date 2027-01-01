@@ -171,7 +171,7 @@ fn cursor_commands_extend_the_block_while_select_mode_is_on() {
         "Type (\"aaa bbb ccc ddd\")\nPosLineBegin ()\nPosWordNext ()\nSelectMode (On!)\nPosCharNext ()\n\
          PosCharNext ()\nPosCharNext ()\nSelectDelete ()\nType (\"Z\")\n",
     );
-    assert_eq!(doc.plain_text(), "aaa Z ccc ddd");
+    assert_eq!(doc.plain_text(), "aaaZ ccc ddd", "WP takes a space along with a whole word");
     // Text typed while the block is on takes its place.
     let (doc, _) = play(
         "Type (\"aaa bbb ccc ddd\")\nPosLineBegin ()\nSelectMode (On!)\nPosLineEnd ()\nPosWordPrevious ()\n\

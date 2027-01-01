@@ -51,6 +51,14 @@ impl FileLock {
     }
 }
 
+/// Write a file that belongs to no window. It is refused while a window or program has it open.
+pub fn write_unopened(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if FileLock::take(path).is_read_only() {
+        return Err(format!("{} is open in another window or program.", path.display()));
+    }
+    wp_core::atomic_write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// `Some(true)` with the lock, `Some(false)` if somebody else has it, `None` where files cannot be locked.
 #[cfg(not(windows))]
 fn try_lock(file: &File) -> Option<bool> {

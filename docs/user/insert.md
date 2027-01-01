@@ -29,7 +29,7 @@
 - **Footnote > Create** and **Endnote > Create** put a number at the cursor and open a window for the note. File > Close puts the note into the document.
 - **Footnote > Edit...** and **Endnote > Edit...** ask for the number of the note to change.
 - **Footnote > New Number...** and **Endnote > New Number...** set the number of the next note.
-- **Footnote > Options...** and **Endnote > Options...** choose the kind of numbers; for footnotes also the line above them and the space between them.
+- **Footnote > Options...** and **Endnote > Options...** choose the kind of numbers; for footnotes also the line above them and the space between them. Edit Numbering Style opens the number in the text or in the note, so that you can write it as `1)` or in another font.
 - **Endnote > Placement...** puts the endnotes that come before the cursor here instead of at the end.
 
 ## Watermark

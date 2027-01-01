@@ -85,7 +85,7 @@ A setting from this menu holds from the cursor on, to the next setting of its ki
 ## Styles
 <!-- index: Styles; Create Style; styles; headings -->
 
-**Styles...** keeps formatting under a name (Alt+F8). Change the style, and all text that uses it changes. Five heading levels are there from the start, and they are in the property bar too.
+**Styles...** keeps formatting under a name (Alt+F8). **Edit...** opens the codes of a style in a window of their own; OK on the bar keeps them, and all text that uses the style changes. Five heading levels are there from the start, and they are in the property bar too.
 
 ## Table
 <!-- index: Table Format; Table Borders & Fill; Table Formula; table, rows and columns; join cells; split a cell; formula; calculate -->

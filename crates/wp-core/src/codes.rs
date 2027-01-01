@@ -1184,6 +1184,7 @@ impl RawVariableFunction {
             (0xD3, 0x13) => "Force",
             (0xD3, 0x17) => "Dropcap Definition",
             (0xD4, 0x1C) => "Lang",
+            (0xD4, 0x2D) => "Writing Tools",
             (0xD4, 0x20) => "Date",
             (0xD4, 0x22) => "Date Fmt",
             (0xD4, 0x23) => "Wrd/Ltr Spacing",
@@ -1850,6 +1851,14 @@ impl RawVariableFunction {
         }
     }
 
+    /// Whether the writing tools are off from here on (`0xD4 0x2D`).
+    pub fn writing_tools_off(&self) -> Option<bool> {
+        if (self.group, self.subgroup) != (0xD4, 0x2D) {
+            return None;
+        }
+        self.non_deletable_and_deletable()?.0.first().map(|b| *b != 0)
+    }
+
     /// Decode Letter and Word Spacing (`0xD4 0x23`): widths in percent of the normal ones.
     pub fn letter_word_spacing(&self) -> Option<(u16, u16)> {
         if (self.group, self.subgroup) != (0xD4, 0x23) {
@@ -2491,16 +2500,17 @@ impl RawVariableFunction {
 
     /// Build Outline Define (`0xD3 0x0E`), referencing a `0x31` Outline Style packet.
     ///
-    /// The trailing flag byte is WP 8.1's own "Paragraph Numbers" value: items stay plain
-    /// `[Para Num]` codes instead of being rewrapped in per-level paragraph styles.
-    pub fn outline_define_code(pid: u16, hash: u16, methods: &[u8; 8]) -> Self {
+    /// WP repeats the flag byte of the packet; its paragraph styles too.
+    pub fn outline_define_code(pid: u16, style: &crate::outline::OutlineStylePacket) -> Self {
         let mut body = vec![0x80, 0x09];
         body.extend_from_slice(&pid.to_le_bytes());
-        body.extend_from_slice(&[0; 16]); // no per-level paragraph styles
+        for style in style.styles {
+            body.extend_from_slice(&style.to_le_bytes());
+        }
         body.extend_from_slice(&[0x0B, 0x00]);
-        body.extend_from_slice(&hash.to_le_bytes());
-        body.extend_from_slice(methods);
-        body.push(OUTLINE_FLAGS_PLAIN_NUMBERS);
+        body.extend_from_slice(&style.hash.to_le_bytes());
+        body.extend_from_slice(&style.methods);
+        body.push(style.flags);
         RawVariableFunction::new(0xD3, 0x0E, body)
     }
 
@@ -2518,7 +2528,7 @@ impl RawVariableFunction {
     /// (WP 8.1 keeps counting across definitions unless told otherwise).
     pub fn outline_start_codes(pid: u16, style: &crate::outline::OutlineStylePacket) -> [Self; 2] {
         [
-            Self::outline_define_code(pid, style.hash, &style.methods),
+            Self::outline_define_code(pid, style),
             Self::para_number_set_code(&[0; 8]),
         ]
     }
@@ -2609,6 +2619,13 @@ impl RawVariableFunction {
         }
         let (nd, _) = self.non_deletable_and_deletable()?;
         Some(nd.get(2)?.min(&7) + 1)
+    }
+
+    /// The number of the outline definition that an item (`0xD4 0x32`) was made with.
+    pub(crate) fn outline_item_hash(&self) -> Option<u16> {
+        self.outline_item_on()?;
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        Some(u16::from_le_bytes([*nd.first()?, *nd.get(1)?]))
     }
 
     /// Build Paragraph Number Off (`0xD4 0x33`).
@@ -4449,6 +4466,8 @@ impl Token {
                 // style WP changed by itself; the state of its checks while typing.
                 (0xD1, 0x0F) => v.binding_offset().is_none_or(|(_, width)| width == 0),
                 (0xD4, 0x10 | 0x11 | 0x54 | 0x5F) => true,
+                // An index mark that a concordance made.
+                (0xD4, 0x14) => true,
                 _ => false,
             },
             _ => false,

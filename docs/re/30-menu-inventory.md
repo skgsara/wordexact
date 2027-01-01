@@ -47,7 +47,7 @@ the subject of the other notes.
 | Document > Expand Master... |  | shallow | same dialog |
 | Document > Condense Master... |  | shallow | same dialog |
 | Document > Default Font... |  | working | see [note 37](37-format-commands.md) |
-| Document > Current Document Style... |  | shallow | margins, justification and line spacing; other codes are kept but not edited, see note 37 |
+| Document > Current Document Style... |  | working | the codes of the style in a window of their own; no Description and no Use as Default, [note 40](40-tools-menu.md) |
 | Document > Redline Method... |  | working | see note 37 |
 | Document > Add Compare Markings... |  | working |  |
 | Document > Remove Compare Markings... |  | working | three menu items instead of one dialog |
@@ -120,11 +120,11 @@ the subject of the other notes.
 | Footnote > Create |  | working | an empty note in an editing window, see note 33 |
 | Footnote > Edit... |  | working | WP's dialog, then the editing window |
 | Footnote > New Number... |  | working | Increase, Decrease and New Number, see note 37 |
-| Footnote > Options... |  | shallow | WP's dialog with its separator dialog; not Edit Numbering Style, see note 37 |
+| Footnote > Options... |  | working | with the separator dialog (note 37) and the number styles ([note 40](40-tools-menu.md)) |
 | Endnote > Create |  | working | as Footnote |
 | Endnote > Edit... |  | working | as Footnote |
 | Endnote > New Number... |  | working | as Footnote |
-| Endnote > Options... |  | shallow | as Footnote |
+| Endnote > Options... |  | working | as Footnote |
 | Endnote > Placement... |  | working |  |
 | Watermark... |  | working | WP's dialog and an editing window of its own, as in WP; an image as watermark is not offered |
 | Graphics > From File... | F11 | working |  |
@@ -221,35 +221,35 @@ the subject of the other notes.
 |---|---|---|---|
 | Spell Check... | Ctrl+F1 | working |  |
 | Thesaurus... | Shift+Ctrl+F1 | working | Alt+F1 too |
-| Grammatik... |  | missing | Alt+Shift+F1 in WP |
+| Grammatik... |  | shallow | Alt+Shift+F1 too; a checker of our own with 29 rule classes that looks at a few words at a time, [note 40](40-tools-menu.md) |
 | QuickCorrect... |  | working |  |
 | Proofread > Off |  | working |  |
 | Proofread > Spell-As-You-Go |  | working |  |
-| Proofread > Grammar-As-You-Go |  | missing |  |
-| Proofread > Prompt-As-You-Go |  | missing |  |
-| Language > Settings... |  | missing |  |
+| Proofread > Grammar-As-You-Go |  | shallow | the same rules, without those of style |
+| Proofread > Prompt-As-You-Go |  | working | corrections and words of a similar meaning on the property bar |
+| Language > Settings... |  | working | spelling follows it where a hunspell list is installed, hyphenation only for English, [note 40](40-tools-menu.md) |
 | Language > Hyphenation... |  | working |  |
-| Language > Character Mapping... |  | missing |  |
-| Macro > Play... | Shift+Ctrl+F10 | shallow | Alt+F10 and Shift+F10 too; many macro commands are not implemented |
-| Macro > Record... | Ctrl+F10 | shallow |  |
+| Language > Character Mapping... |  | working | US ASCII, Cyrillic and Greek with our own tables, [note 40](40-tools-menu.md) |
+| Macro > Play... | Shift+Ctrl+F10 | working | Alt+F10 and Shift+F10 too; macros can show their dialogs, [note 40](40-tools-menu.md) |
+| Macro > Record... | Ctrl+F10 | working | [note 40](40-tools-menu.md) |
 | Macro > Pause |  | working |  |
 | Macro > Edit... |  | working |  |
-| Macro > Macro Toolbar |  | missing |  |
-| Address Book... |  | missing |  |
-| Merge... | Shift+F9 | shallow | about 29 merge commands only warn |
+| Macro > Macro Toolbar |  | working | Play, Command Inserter, Save & Compile, Save As, Options |
+| Address Book... |  | working | our own; WP for Linux only starts a program of somebody else, [note 40](40-tools-menu.md) |
+| Merge... | Shift+F9 | working | WP's dialogs and bars, [note 40](40-tools-menu.md) |
 | Sort... | Shift+Ctrl+F9 | working | Alt+F9 too |
-| Define Outline... |  | shallow | WP's seven definitions; no Create, Edit and Options |
+| Define Outline... |  | working | Create, Edit, Copy, Delete, Retrieve, Save As; no Associated Style, Setup and Reset, [note 40](40-tools-menu.md) |
 | Highlight > On |  | working |  |
 | Highlight > Print/Show |  | working | see note 37 |
 | Highlight > Remove |  | working |  |
 | Highlight > Color... |  | working |  |
 | Hyperlink... |  | working |  |
 | Bookmark... |  | working | Ctrl+Q finds and Shift+Ctrl+Q sets the QuickMark in WP |
-| Reference > List |  | shallow | one Mark Text dialog serves all five |
-| Reference > Index |  | shallow |  |
-| Reference > Cross-Reference |  | shallow |  |
-| Reference > Table of Contents |  | shallow |  |
-| Reference > Table of Authorities |  | shallow |  |
+| Reference > List |  | working | bar and dialogs, [note 40](40-tools-menu.md) |
+| Reference > Index |  | working | with concordance |
+| Reference > Cross-Reference |  | working | with counters and captions |
+| Reference > Table of Contents |  | working |  |
+| Reference > Table of Authorities |  | working | full and short forms |
 | Reference > Generate... | Ctrl+F9 | working |  |
 
 ### Window

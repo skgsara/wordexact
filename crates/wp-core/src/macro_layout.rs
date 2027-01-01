@@ -4,18 +4,19 @@
 use crate::codes::Token;
 use crate::document::{Document, TabKeyPlace};
 use crate::layout::DocumentLayout;
+use crate::layout::OutputDevice;
 use std::cell::RefCell;
 use std::sync::Arc;
 
 /// Lays out the document of a macro when a command asks for it, and keeps the result until the
 /// document changes.
 pub struct MacroLayout<'a> {
-    make: &'a dyn Fn(&Document) -> DocumentLayout,
+    make: &'a dyn Fn(&Document, OutputDevice) -> DocumentLayout,
     last: RefCell<Option<(u64, u64, Arc<DocumentLayout>)>>,
 }
 
 impl<'a> MacroLayout<'a> {
-    pub fn new(make: &'a dyn Fn(&Document) -> DocumentLayout) -> Self {
+    pub fn new(make: &'a dyn Fn(&Document, OutputDevice) -> DocumentLayout) -> Self {
         Self { make, last: RefCell::new(None) }
     }
 
@@ -24,11 +25,16 @@ impl<'a> MacroLayout<'a> {
         match &*last {
             Some((id, revision, layout)) if (*id, *revision) == (doc.doc_id(), doc.revision()) => layout.clone(),
             _ => {
-                let layout = Arc::new((self.make)(doc));
+                let layout = Arc::new((self.make)(doc, OutputDevice::Screen));
                 *last = Some((doc.doc_id(), doc.revision(), layout.clone()));
                 layout
             }
         }
+    }
+
+    /// The document as it is printed, for export and printing.
+    pub fn printed(&self, doc: &Document) -> DocumentLayout {
+        (self.make)(doc, OutputDevice::PostScriptPrinter)
     }
 }
 

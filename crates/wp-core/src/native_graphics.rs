@@ -991,7 +991,8 @@ fn ensure_number_style(prefix: &mut WpdPrefix, counter: u8) -> u16 {
     ensure_system_style(prefix, number, 0x13, number_style(counter).0, [codes, rest])
 }
 
-fn ensure_counter(prefix: &mut WpdPrefix, counter: u8) -> u16 {
+/// WP's counter for the captions of a kind of box, `0x81` figure to `0x85` equation.
+pub(crate) fn counter_packet(prefix: &mut WpdPrefix, counter: u8) -> u16 {
     let found = prefix
         .packets
         .iter()
@@ -1026,7 +1027,7 @@ fn ensure_box_style(prefix: &mut WpdPrefix, style: i16) -> u16 {
     let s = BoxSpec::system(style);
     let mut kids = Vec::new();
     if s.counter != 0 {
-        kids.push(ensure_counter(prefix, s.counter));
+        kids.push(counter_packet(prefix, s.counter));
     }
     if s.content == CONTENT_TEXT {
         kids.push(ensure_text_style(prefix, 0xA2));
@@ -1535,6 +1536,31 @@ pub(crate) fn caption_updates<'a>(
         updates.push((s.caption_pid, text));
     }
     updates
+}
+
+/// The counter of the box `rv` and the text of its caption, if it has both.
+pub(crate) fn numbered_caption(prefix: &WpdPrefix, rv: &RawVariableFunction) -> Option<(u8, Vec<Token>)> {
+    if rv.group != 0xDF {
+        return None;
+    }
+    let spec = BoxSpec::read(rv, prefix).filter(|s| (0x81..=0x85).contains(&s.counter))?;
+    Some((spec.counter, prefix.subdocument_tokens(spec.caption_pid).unwrap_or_default()))
+}
+
+/// What WP's own caption of box number `number` starts with ("Figure 2").
+pub(crate) fn standard_number(counter: u8, number: u32) -> Vec<Token> {
+    number_tokens(counter, number).into_iter().filter(|t| !matches!(t, Token::RawVariable(_) | Token::RawFixed { .. })).collect()
+}
+
+/// The number in a caption with the words and attributes around it: what stands in its number style.
+pub(crate) fn caption_number(caption: &[Token]) -> Vec<Token> {
+    let code = |t: &Token, sub: u8| matches!(t, Token::RawVariable(r) if r.group == 0xDA && r.subgroup == sub);
+    let Some(from) = caption.iter().position(|t| code(t, 2)) else { return Vec::new() };
+    let open = |t: &Token, sub: u8| matches!(t, Token::RawVariable(r) if r.group == 0xDD && r.subgroup == sub);
+    let start = caption[..from].iter().rposition(|t| open(t, 0x0A)).map_or(from, |n| n + 1);
+    let end = caption[from..].iter().position(|t| open(t, 0x0B)).map_or(caption.len(), |n| from + n);
+    let shown = |t: &&Token| !matches!(t, Token::RawVariable(_) | Token::RawFixed { .. });
+    caption[start..end].iter().filter(shown).cloned().collect()
 }
 
 fn numbered_box(prefix: &WpdPrefix, t: &Token) -> Option<BoxSpec> {

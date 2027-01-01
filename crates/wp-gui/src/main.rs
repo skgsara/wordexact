@@ -8,6 +8,7 @@
 // A window program on Windows: no console opens beside it (see `console`).
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod address_forms;
 mod backup;
 mod block_format;
 mod border_forms;
@@ -33,7 +34,14 @@ mod ruler;
 #[cfg(test)]
 mod paint_fuzz;
 mod part_dialogs;
+mod macro_forms;
+mod merge_actions;
+mod merge_forms;
+mod proof_forms;
+mod reference_forms;
 mod state;
+mod tool_bar;
+mod tools_actions;
 mod table_dialogs;
 mod wp_dialogs;
 
@@ -57,7 +65,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 use wp_core::{
-    Attribute, CondenseOptions, Document, Justification, Token,
+    Attribute, Document, Justification, Token,
 };
 use wp_render::{PageRenderer, RenderConfig, ViewMode};
 
@@ -378,7 +386,13 @@ fn build_initial_state(opts: &CliOptions) -> Result<Startup, String> {
         state.prefs_path = Some(prefs_path.clone());
     } else if opts.dump_canvas.is_none() && opts.smoke_exit_ms.is_none() {
         // Captures and smoke tests must not depend on who runs them.
-        warning = state.load_default_preferences(&AppState::default_prefs_path());
+        let path = AppState::default_prefs_path();
+        warning = state.load_default_preferences(&path);
+        state.use_word_lists(path.parent());
+        // Settings of the writing tools are kept there from the moment they are changed.
+        if warning.is_none() {
+            state.prefs_path = Some(path);
+        }
         // Options on the command line win over the saved preferences.
         if opts.two_page || opts.draft || opts.fit_page {
             state.set_view_mode(config.view_mode);
@@ -535,6 +549,7 @@ struct ChromeHandles {
     menu: MenuBar,
     toolbar: Group,
     propbar: Group,
+    tool_bar: tool_bar::ToolBar,
     ruler_bar: RulerBar,
     doc_tabs: MdiTabBar,
     workspace: MdiWorkspace,
@@ -569,6 +584,7 @@ struct ChromeHandles {
     ch_spacing: Choice,
     ch_style: Choice,
     ch_zoom: Choice,
+    prompt: fltk::menu::MenuButton,
     bar_vis: Rc<Cell<(bool, bool, bool, bool)>>,
     syncing_chrome: Rc<Cell<bool>>,
     last_styles_sig: Rc<RefCell<Vec<String>>>,
@@ -699,6 +715,50 @@ fn set_active(button: &mut Button, on: bool) {
 }
 
 impl ChromeHandles {
+    /// Prompt-As-You-Go: look the word at the caret up once the keys have been still for a moment.
+    fn follow_prompt(&mut self, shared: &Rc<RefCell<AppState>>) {
+        type Place = (u64, u64, usize, bool);
+        thread_local! {
+            static PLACE: Cell<Place> = const { Cell::new((0, 0, 0, false)) };
+            static WAITING: Cell<bool> = const { Cell::new(false) };
+        }
+        fn place(st: &AppState) -> Place {
+            let doc = st.document();
+            (doc.doc_id(), doc.revision(), doc.cursor(), st.preferences().proofing.prompt_as_you_go)
+        }
+        let Ok(now) = shared.try_borrow().map(|s| place(&s)) else { return };
+        if now.3 != self.prompt.visible() {
+            if now.3 { self.prompt.show() } else { self.prompt.hide() }
+        }
+        if PLACE.get() == now || !now.3 || WAITING.replace(true) {
+            return;
+        }
+        let (shared, mut field, dispatch) = (Rc::clone(shared), self.prompt.clone(), Rc::clone(&self.dispatch));
+        app::add_timeout3(0.3, move |timer| {
+            let Ok(st) = shared.try_borrow() else {
+                app::repeat_timeout3(0.3, timer);
+                return;
+            };
+            // An open menu, perhaps that of the field itself, must not change.
+            if st.idle_for().as_millis() < 250 || app::grab().is_some() {
+                app::repeat_timeout3(0.3, timer);
+                return;
+            }
+            WAITING.set(false);
+            PLACE.set(place(&st));
+            let prompt = st.prompt_as_you_go();
+            let of = (st.document().doc_id(), st.document().revision());
+            proof_forms::show_prompt(&mut field, prompt.as_ref());
+            let dispatch = Rc::clone(&dispatch);
+            field.set_callback(move |m| {
+                let Some(p) = &prompt else { return };
+                if let Some(text) = usize::try_from(m.value()).ok().and_then(|i| p.offers.get(i)) {
+                    dispatch(UiAction::Tools(tools_actions::ToolsAction::TakePrompt { of, start: p.span.0, end: p.span.1, text: text.clone() }));
+                }
+            });
+        });
+    }
+
     /// Draw the ruler again if it shows something else.
     fn redraw_ruler(&mut self, st: &Rc<RefCell<AppState>>) {
         if !self.ruler_bar.visible() {
@@ -832,7 +892,26 @@ impl ChromeHandles {
             return;
         };
 
+        self.follow_prompt(shared_state);
+        let wanted = shared_state.try_borrow_mut().map(|mut st| std::mem::take(&mut st.after_macro)).unwrap_or_default();
+        if !wanted.is_empty() {
+            let dispatch = Rc::clone(&self.dispatch);
+            app::add_timeout3(0.0, move |_| wanted.iter().for_each(|a| dispatch(a.clone())));
+        }
         let (_, _, vis_rl, _) = self.bar_vis.get();
+        let bar = shared_state.try_borrow_mut().ok().map(|mut st| st.tool_bar());
+        if let Some(bar) = bar {
+            let before = self.tool_bar.is_shown();
+            if self.tool_bar.show(bar) && before != self.tool_bar.is_shown() {
+                let h = if before { 0 } else { tool_bar::TOOL_BAR_H };
+                self.root_col.fixed(&self.tool_bar.group, h);
+                self.root_col.layout();
+                if let Ok(st) = shared_state.try_borrow() {
+                    self.workspace.layout_children(&st);
+                }
+                self.window.redraw();
+            }
+        }
 
         let scroll_sig = [
             scroll.max_y,
@@ -856,8 +935,8 @@ impl ChromeHandles {
             let c = s.config();
             [c.show_graphics, c.table_gridlines, s.document().shows_hidden_text(), c.show_highlight]
         });
-        let (spell_ayg, show_comments, show_symbols) = shared_state.try_borrow().map_or((false, true, false), |s| {
-            (s.show_spell_as_you_go(), s.config().show_comments, s.config().show_symbols)
+        let (proofread, show_comments, show_symbols) = shared_state.try_borrow().map_or(((0, false), true, false), |s| {
+            ((s.proofread(), s.preferences().proofing.prompt_as_you_go), s.config().show_comments, s.config().show_symbols)
         });
 
         // Everything else on the bars and menus. Nothing below runs unless one of these changed.
@@ -870,7 +949,7 @@ impl ChromeHandles {
                     show_guides,
                     view_mode,
                     zoom_pct,
-                    spell_ayg,
+                    proofread,
                     show_comments,
                     show_symbols,
                     views
@@ -1065,8 +1144,10 @@ impl ChromeHandles {
         set_menu_active(&mut self.menu, "Edit/Redo", can_redo);
         set_menu_active(&mut self.menu, "Tools/Macro/Pause", macro_recording);
         set_menu_checked(&mut self.menu, "Tools/Macro/Pause", macro_paused);
-        set_menu_checked(&mut self.menu, "Tools/Proofread/Off", !spell_ayg);
-        set_menu_checked(&mut self.menu, "Tools/Proofread/Spell-As-You-Go", spell_ayg);
+        for (i, name) in ["Off", "Spell-As-You-Go", "Grammar-As-You-Go"].into_iter().enumerate() {
+            set_menu_checked(&mut self.menu, &format!("Tools/Proofread/{name}"), proofread.0 as usize == i);
+        }
+        set_menu_checked(&mut self.menu, "Tools/Proofread/Prompt-As-You-Go", proofread.1);
         set_menu_checked(&mut self.menu, "View/Ruler", vis_rl);
         set_menu_checked(&mut self.menu, "Window/Document Tabs", tabs_override || tabs_vis);
         set_menu_checked(&mut self.menu, "View/Reveal Codes", show_reveal);
@@ -1237,6 +1318,10 @@ impl ChromeHandles {
 }
 
 fn try_save_current(state: &Rc<RefCell<AppState>>, force_save_as: bool) -> bool {
+    let active = state.borrow().active_document_index();
+    if state.borrow().is_macro_window(active) {
+        return tools_actions::save_macro(state, force_save_as);
+    }
     let need = if force_save_as {
         SaveNeed::FileName
     } else {
@@ -1472,44 +1557,6 @@ fn confirm_exit_all(state: &Rc<RefCell<AppState>>) -> bool {
         }
     }
     true
-}
-
-/// Do what the Merge dialog asked for.
-fn run_merge_request(st_rc: &Rc<RefCell<AppState>>, request: dialogs::MailMergeDialogResult) {
-    use dialogs::MailMergeDialogResult as Request;
-    match request {
-        Request::InsertCommand { command, params } => {
-            st_rc.borrow_mut().insert_merge_command(command, &params);
-        }
-        Request::Display(display) => st_rc.borrow_mut().set_merge_display(display),
-        Request::RunMerge { data_path, remove_blank_lines } => {
-            let options = wp_core::MergeOptions {
-                remove_blank_lines_from_empty_fields: remove_blank_lines,
-                ..wp_core::MergeOptions::default()
-            };
-            // The merge can ask questions, so the state must not stay borrowed.
-            let form = st_rc.borrow().document().clone();
-            let folder = st_rc.borrow().file_path().and_then(|p| p.parent().map(PathBuf::from));
-            let folder = folder.or_else(|| data_path.parent().map(PathBuf::from));
-            let mut host =
-                dialogs::DialogMergeHost(wp_core::merge_engine::FolderMergeHost(folder.unwrap_or_default()));
-            let merged = std::fs::read(&data_path).map_err(|e| e.to_string()).and_then(|bytes| {
-                let prefs = st_rc.borrow().preferences().convert.clone();
-                let data = wp_core::MergeDataSource::from_file_bytes(&bytes, Some(&data_path), &prefs);
-                wp_core::execute_mail_merge_with_host(&form, &data, &options, &mut host)
-                    .map_err(|e| e.to_string())
-            });
-            match merged {
-                Ok((merged, report)) => {
-                    st_rc.borrow_mut().open_merged_document(merged, &report);
-                    if !report.warnings.is_empty() {
-                        dialogs::show_error_dialog(&report.warnings.join("\n"));
-                    }
-                }
-                Err(err) => dialogs::show_error_dialog(&err),
-            }
-        }
-    }
 }
 
 fn main() {
@@ -2438,99 +2485,14 @@ fn main() {
                     }
                     None => {}
                 },
-                UiAction::ShowMarkTextDialog => {
-                    if let Some(res) = dialogs::show_mark_text_dialog() {
-                        let mut st = st_rc.borrow_mut();
-                        match res {
-                            dialogs::MarkTextDialogResult::MarkToc { level } => {
-                                st.mark_toc_selection(level);
-                            }
-                            dialogs::MarkTextDialogResult::MarkIndex {
-                                heading,
-                                subheading,
-                            } => st.insert_index_mark(&heading, &subheading),
-                            dialogs::MarkTextDialogResult::MarkToaFull {
-                                section,
-                                short_form,
-                                full_text,
-                            } => st.insert_toa_full(&section, &short_form, &full_text),
-                            dialogs::MarkTextDialogResult::MarkToaShort { short_form } => {
-                                st.insert_toa_short(&short_form);
-                            }
-                            dialogs::MarkTextDialogResult::CrossRefTarget(name) => {
-                                st.insert_cross_ref_target(&name);
-                            }
-                            dialogs::MarkTextDialogResult::CrossRef { kind, target } => {
-                                st.insert_cross_ref(&kind, &target);
-                            }
-                            dialogs::MarkTextDialogResult::MarkList { name } => {
-                                st.mark_list_selection(&name);
-                            }
-                            dialogs::MarkTextDialogResult::DefList(def) => st.insert_def_list(&def),
-                            dialogs::MarkTextDialogResult::DefToc(def) => st.insert_def_toc(&def),
-                            dialogs::MarkTextDialogResult::DefIndex(fmt) => {
-                                st.insert_def_index(fmt);
-                            }
-                            dialogs::MarkTextDialogResult::DefToa(def) => st.insert_def_toa(&def),
-                        }
-                        need_redraw = true;
-                    }
-                }
-                UiAction::RunGenerate => {
-                    st_rc.borrow_mut().generate_all();
-                    need_full_redraw = true;
-                }
-                UiAction::ShowMasterDocDialog => {
-                    if let Some(res) = dialogs::show_master_doc_dialog() {
-                        match res {
-                            dialogs::MasterDocDialogResult::InsertLink(path) => {
-                                st_rc.borrow_mut().insert_subdoc_link(&path);
-                                need_redraw = true;
-                            }
-                            dialogs::MasterDocDialogResult::Expand => {
-                                if let Err(err) = st_rc.borrow_mut().expand_master() {
-                                    dialogs::show_error_dialog(&err);
-                                } else {
-                                    need_full_redraw = true;
-                                }
-                            }
-                            dialogs::MasterDocDialogResult::Condense { save_subdocs } => {
-                                let mut options = CondenseOptions { save_subdocs, ..Default::default() };
-                                let mut res = st_rc.borrow_mut().condense_master(options);
-                                let mut keep = false;
-                                let unsaved = res.as_ref().map_or(&[][..], |r| &r.unsaved_paths);
-                                if !unsaved.is_empty() {
-                                    match dialogs::show_unsaved_subdocuments_dialog(unsaved) {
-                                        dialogs::UnsavedSubdocs::Save => options.save_subdocs = true,
-                                        dialogs::UnsavedSubdocs::Discard => options.discard_unsaved = true,
-                                        dialogs::UnsavedSubdocs::Keep => keep = true,
-                                    }
-                                    if !keep {
-                                        res = st_rc.borrow_mut().condense_master(options);
-                                    }
-                                }
-                                let changed = res.as_ref().map_or(&[][..], |r| &r.changed_paths);
-                                if !changed.is_empty()
-                                    && dialogs::show_changed_subdocuments_dialog(changed)
-                                {
-                                    options.overwrite_changed = true;
-                                    res = st_rc.borrow_mut().condense_master(options);
-                                }
-                                match res {
-                                    Ok(rep) if !rep.problems.is_empty() && !keep => {
-                                        dialogs::show_error_dialog(&format!(
-                                            "Subdocument(s) left expanded:\n{}",
-                                            rep.problems.join("\n")
-                                        ));
-                                    }
-                                    Ok(_) => {}
-                                    Err(err) => dialogs::show_error_dialog(&err),
-                                }
-                                need_full_redraw = true;
-                            }
+                UiAction::Tools(tools_actions::ToolsAction::ChooseCounter) => {
+                    if let Some(name) = tools_actions::choose_counter(&st_rc) {
+                        if let Some(handles) = chrome_rc.borrow_mut().as_mut() {
+                            handles.tool_bar.use_counter(&name);
                         }
                     }
                 }
+                UiAction::Tools(action) => need_full_redraw |= tools_actions::run(action, &st_rc),
                 UiAction::ShowCompareDialog => {
                     if let Some(res) = dialogs::show_document_compare_dialog() {
                         match st_rc
@@ -3056,8 +3018,8 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::ShowMacroPlayDialog => {
-                    let dir = st_rc.borrow().preferences().files.macros_dir.clone();
-                    if let Some(path) = dialogs::show_macro_play_dialog(&dir) {
+                    let folder = st_rc.borrow().macro_folder();
+                    if let Some(path) = macro_forms::choose_macro("Play Macro", "Play", &folder) {
                         let res = st_rc.borrow_mut().play_macro_file(&path);
                         report_macro_problems(&st_rc, res.err());
                         need_full_redraw = true;
@@ -3067,11 +3029,20 @@ fn main() {
                     let recording = st_rc.borrow().is_macro_recording();
                     if recording {
                         finish_macro_recording(&st_rc);
+                        // Edit After Recording Macro.
+                        let edit = st_rc.borrow_mut().take_macro_to_edit();
+                        if let Some(path) = edit {
+                            let opened = st_rc.borrow_mut().open_macro_window(&path);
+                            report_macro_problems(&st_rc, opened.err());
+                            need_full_redraw = true;
+                        }
                         need_redraw = true;
                     } else {
-                        let dir = st_rc.borrow().preferences().files.macros_dir.clone();
-                        if let Some(path) = dialogs::show_macro_record_dialog(&dir) {
-                            st_rc.borrow_mut().start_macro_recording(Some(path));
+                        let folder = st_rc.borrow().macro_folder();
+                        if let Some((path, edit)) = macro_forms::record_macro(&folder) {
+                            let mut st = st_rc.borrow_mut();
+                            st.start_macro_recording(Some(path.clone()));
+                            st.edit_after_recording(edit.then_some(path));
                             need_redraw = true;
                         }
                     }
@@ -3079,38 +3050,6 @@ fn main() {
                 UiAction::ToggleMacroPause => {
                     st_rc.borrow_mut().toggle_macro_pause();
                     need_redraw = true;
-                }
-                UiAction::ShowMacroEditorDialog => {
-                    let (last_path, initial_src, loaded) = {
-                        let st = st_rc.borrow();
-                        let p = st.last_macro_path().map(|x| x.to_path_buf());
-                        let file = p
-                            .as_deref()
-                            .and_then(|path| std::fs::read(path).ok())
-                            .and_then(|b| Some((wp_core::decode_wcm_source(&b).ok()?, b)));
-                        match file {
-                            Some((src, bytes)) => (p, src, Some(bytes)),
-                            None => (p, "Application (A1; \"WordPerfect\"; Default; \"US\")\nType ({Text: \"Hello from macro\"})\n".to_string(), None),
-                        }
-                    };
-                    if let Some(action) =
-                        dialogs::show_macro_editor_dialog(&initial_src, last_path.as_deref(), loaded)
-                    {
-                        match action {
-                            dialogs::MacroEditorAction::Play(src) => {
-                                let res = st_rc.borrow_mut().play_macro_source(&src);
-                                report_macro_problems(&st_rc, res.err());
-                                need_full_redraw = true;
-                            }
-                            dialogs::MacroEditorAction::Saved { path, bytes } => {
-                                st_rc.borrow_mut().set_status_message(format!(
-                                    "Saved macro {} ({bytes} bytes)",
-                                    path.display()
-                                ));
-                                need_redraw = true;
-                            }
-                        }
-                    }
                 }
                 UiAction::ShowMarginsDialog => {
                     let page = *st_rc.borrow().document().page();
@@ -3219,6 +3158,22 @@ fn main() {
                             dialogs::StylesDialogResult::ApplyExisting(pid) => {
                                 st_rc.borrow_mut().apply_style(pid);
                             }
+                            dialogs::StylesDialogResult::Edit(which) => {
+                                let pid = match *which {
+                                    dialogs::StylesDialogResult::ApplyExisting(pid) => Some(pid),
+                                    dialogs::StylesDialogResult::ApplyHeading(level) => {
+                                        let mut pid = None;
+                                        st_rc.borrow_mut().apply_m1_edit("Style", |doc, _| pid = Some(doc.ensure_builtin_heading_style(level)));
+                                        pid
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(pid) = pid {
+                                    let style = wp_core::style_contents::EditedStyle::Style(pid);
+                                    tools_actions::run(tools_actions::ToolsAction::EditStyle(style), &st_rc);
+                                    need_full_redraw = true;
+                                }
+                            }
                             dialogs::StylesDialogResult::CreateAndApply {
                                 name,
                                 kind,
@@ -3280,13 +3235,6 @@ fn main() {
                             need_redraw = true;
                         }
                     }
-                }
-                UiAction::SetSpellAsYouGo(on) => {
-                    let now = st_rc.borrow().preferences().proofing.spell_as_you_go;
-                    if now != on {
-                        st_rc.borrow_mut().toggle_spell_as_you_go();
-                    }
-                    need_full_redraw = true;
                 }
                 UiAction::ShowToolbarsDialog => {
                     let (tb, pb, rl, ab) = bar_vis_cb.get();
@@ -3406,13 +3354,6 @@ fn main() {
                         need_full_redraw = true;
                     }
                 }
-                UiAction::ShowMailMergeDialog => {
-                    let display = st_rc.borrow().document().merge_display();
-                    if let Some(res) = dialogs::show_mail_merge_dialog(display) {
-                        run_merge_request(&st_rc, res);
-                        need_full_redraw = true;
-                    }
-                }
                 UiAction::ShowSubdivideDialog => {
                     let (_, old) = st_rc.borrow().document().sheet_at_cursor();
                     if let Some((cols, rows)) = dialogs::show_subdivide_dialog(old) {
@@ -3429,6 +3370,7 @@ fn main() {
                 }
                 UiAction::ShowEnvelopeDialog => {
                     let detected = wp_core::detect_mailing_address(st_rc.borrow().document());
+                    address_forms::use_book(address_forms::book_path(&st_rc.borrow()));
                     if let Some(req) = dialogs::show_envelope_dialog(detected.as_deref()) {
                         st_rc
                             .borrow_mut()
@@ -3437,6 +3379,7 @@ fn main() {
                     }
                 }
                 UiAction::ShowLabelsDialog => {
+                    address_forms::use_book(address_forms::book_path(&st_rc.borrow()));
                     let req = dialogs::show_labels_dialog();
                     if let Some(req) = &req {
                         match &req.form {
@@ -3713,8 +3656,21 @@ fn main() {
         ch_zoom.add_choice(lbl);
     }
     ch_zoom.set_value(2);
+    px += 80;
+
+    // WP's Prompt-As-You-Go: other words for the one at the caret.
+    let mut prompt = fltk::menu::MenuButton::new(px, py, (win_w - px - 6).clamp(60, 116), ph, "");
+    prompt.set_label_size(11);
+    prompt.set_text_size(11);
+    prompt.set_align(Align::Left | Align::Inside | Align::Clip);
+    prompt.visible_focus(false);
+    prompt.set_tooltip("Prompt-As-You-Go");
     propbar.end();
     root_col.fixed(&propbar, PROPBAR_H);
+
+    // The bar of a tool (Tools > Reference, a macro), shown when it is asked for.
+    let tool_bar = tool_bar::ToolBar::new(0, prop_y + PROPBAR_H, win_w, Rc::clone(&dispatch));
+    root_col.fixed(&tool_bar.group, 0);
 
     // Optional WP 8.1 horizontal Ruler Bar (hidden by default; Alt+Shift+F3 or --ruler).
     let mut ruler_bar = RulerBar::new(
@@ -4030,6 +3986,7 @@ fn main() {
         menu,
         toolbar,
         propbar,
+        tool_bar,
         ruler_bar,
         doc_tabs,
         workspace: workspace.clone(),
@@ -4064,6 +4021,7 @@ fn main() {
         ch_spacing,
         ch_style,
         ch_zoom,
+        prompt,
         bar_vis,
         syncing_chrome,
         last_styles_sig,
@@ -4111,6 +4069,7 @@ fn main() {
     // Timed Backup: a cheap check every few seconds against the interval in the preferences.
     let interactive = opts.smoke_exit_ms.is_none();
     if interactive {
+        shared_state.borrow_mut().interactive = true;
         shared_state
             .borrow_mut()
             .enable_backups(backup::default_recovery_dir());

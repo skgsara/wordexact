@@ -858,9 +858,9 @@ class Phase14(Suite):
         self.answer(g, "Footnote Number")  # Increase
         g.key("ctrl+Home")
         self.menu(g, "i", "f", sub=3)
-        self.answer(g, "Footnote Options", (90, 108, "0.3"), (270, 160, "0.7"), clicks=((24, 184), (24, 233)))
+        self.answer(g, "Footnote Options", (245, 108, "0.3"), (270, 160, "0.7"), clicks=((24, 184), (24, 233)))
         self.menu(g, "i", "e", sub=3)
-        self.answer(g, "Endnote Options", (90, 108, "0.25"))
+        self.answer(g, "Endnote Options", (245, 108, "0.25"))
         codes, data = self.saved(g, doc)
         for name, code in {"decrease": "dc070e0000010000" "0100", "increase": "db070e0000010000" "0000",
                            "space": "d1070e000002006801c800", "minimum": "d1090e0000020048035802",
@@ -880,7 +880,12 @@ class Phase14(Suite):
         self.menu(g, "f", "d", sub=7)
         self.answer(g, "Font", (210, 33, "20"), shot="default_font")
         self.menu(g, "f", "d", sub=8)
-        self.answer(g, "Current Document Style", (90, 35, "2"))
+        # WP's Styles Editor: the codes in a window of their own; Close keeps them.
+        time.sleep(0.8)
+        g.key("ctrl+F8")
+        self.answer(g, "Margins", (110, 33, "2"), shot="styles_editor")
+        g.key("ctrl+F4")
+        time.sleep(0.6)
         self.menu(g, "f", "d", sub=9)
         self.answer(g, "Redline Method", clicks=((24, 57),))  # Mark Left Margin
         self.submenu(g, "r", "g", at=[0, 3])
@@ -957,7 +962,7 @@ class Phase14(Suite):
         doc = self.make("outline.wpd", {"cmd": "insert_text", "text": "Text\n"})
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         self.menu(g, "t", "o")
-        self.answer(g, "Define Outline")
+        self.answer(g, "Outline Define")
         codes, _ = self.saved(g, doc)
         assert "[Outline" in codes, codes
         return "OK"
@@ -969,17 +974,17 @@ CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows", "
           "view_toggles", "quickformat", "outline")
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+def main(suite_class=Phase14, checks=CHECKS, about: str | None = __doc__, folder: str = "phase14_gui") -> int:
+    ap = argparse.ArgumentParser(description=about)
     ap.add_argument("--binary", type=Path, default=REPO_ROOT / "target/debug/wp-gui")
     ap.add_argument("--cli", type=Path, default=REPO_ROOT / "target/debug/wp-cli")
     ap.add_argument("--display", type=int, default=97)
-    ap.add_argument("--shots", type=Path, default=REPO_ROOT / "reference" / "phase14_gui")
+    ap.add_argument("--shots", type=Path, default=REPO_ROOT / "reference" / folder)
     ap.add_argument("--only", help="run one check by name")
     ap.add_argument("--list", action="store_true", help="print the names of the checks")
     args = ap.parse_args()
     if args.list:
-        print("\n".join(CHECKS))
+        print("\n".join(checks))
         return 0
     tmp = Path(tempfile.mkdtemp(prefix="wx_p14_"))
     xvfb = subprocess.Popen(
@@ -987,11 +992,11 @@ def main() -> int:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    suite = Phase14(args, tmp)
+    suite = suite_class(args, tmp)
     failed = 0
     try:
         time.sleep(1.0)
-        for name in CHECKS:
+        for name in checks:
             if args.only and args.only != name:
                 continue
             try:
@@ -1013,7 +1018,7 @@ def main() -> int:
         xvfb.wait()
         shutil.rmtree(tmp, ignore_errors=True)
     if not failed and not args.only:
-        print("ALL PHASE 14 XVFB CHECKS PASSED!")
+        print("ALL CHECKS PASSED!")
     return 1 if failed else 0
 
 

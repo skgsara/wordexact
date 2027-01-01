@@ -4,6 +4,7 @@ mod diff;
 mod file_commands;
 mod format_commands;
 mod json_session;
+mod tools_commands;
 
 pub use json_session::{Command, JsonSession};
 
@@ -218,6 +219,9 @@ enum Subcommands {
         input: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
+        /// JSON list of answers for the dialogs the macro shows: [{"button": "OK", "values": {"Name": "x"}}].
+        #[arg(long)]
+        answers: Option<PathBuf>,
         #[arg(long = "font-dir")]
         font_dirs: Vec<PathBuf>,
         #[arg(long)]
@@ -1021,6 +1025,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             macro_path,
             input,
             out,
+            answers,
             font_dirs,
             dump_codes,
             fixed_date,
@@ -1037,7 +1042,13 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 host.doc_path = Some(p.to_string_lossy().into_owned());
             }
             host.fixed_date = fixed_date;
-            let lay_out = |doc: &Document| renderer.layout_document(doc, true);
+            if let Some(p) = answers {
+                host.answers = serde_json::from_slice(&fs::read(&p)?)?;
+            }
+            let lay_out = |doc: &Document, device| {
+                let options = wp_core::LayoutOptions { enable_kerning: true, device, ..Default::default() };
+                renderer.layout_document_with_options(doc, &options)
+            };
             host.layout = Some(wp_core::MacroLayout::new(&lay_out));
             let run = execute_macro(&source, &mut host, DEFAULT_MAX_MACRO_STEPS)?;
             let out_bytes = doc.to_wpd_bytes_with_layout(&renderer.layout_document(&doc, true));
@@ -1168,7 +1179,10 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 enable_kerning: kerning,
                 ..LayoutOptions::default()
             };
-            let report = wp_core::generate_document(&mut doc, &catalog, &opts);
+            let (report, missing) = wp_core::generate::generate_document_in(&mut doc, &catalog, &opts, input.parent());
+            for file in missing {
+                eprintln!("the concordance file {file} was not found");
+            }
             let out_bytes = if doc.save_needs_layout() {
                 doc.to_wpd_bytes_with_layout(&wp_core::layout_document_pages(&doc, &catalog, &opts))
             } else {
@@ -2570,6 +2584,7 @@ mod tests {
             .execute(Command::PlayMacro {
                 path: Some(wcm_path),
                 source: None,
+                answers: Vec::new(),
             })
             .unwrap();
         assert_eq!(run["ok"], true);

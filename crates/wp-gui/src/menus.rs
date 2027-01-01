@@ -5,8 +5,11 @@
 use crate::canvas::UiAction;
 use crate::file_actions::FileAction as X;
 use crate::format_actions::FormatAction as F;
+use crate::tool_bar::BarKind;
+use crate::tools_actions::ToolsAction as T;
 use fltk::enums::{Key, Shortcut};
 use fltk::menu::MenuFlag;
+use wp_core::style_contents::EditedStyle;
 use wp_core::{
     CaseMode, InlineNumberKind, Justification, NoteKind, PartNumber, RemoveMarkingsMode,
     TabAction,
@@ -95,9 +98,9 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&File/&Version Control/&Retrieve Current...", none, div, A::File(X::VersionRetrieve));
     add("&File/&Version Control/Retrieve &Document...", none, normal, A::File(X::VersionRetrieveDocument));
     add("&File/&Version Control/&Preferences...", none, normal, A::File(X::VersionPreferences));
-    add("&File/&Document/&Subdocument...", none, normal, A::ShowMasterDocDialog);
-    add("&File/&Document/&Expand Master...", none, normal, A::ShowMasterDocDialog);
-    add("&File/&Document/&Condense Master...", none, div, A::ShowMasterDocDialog);
+    add("&File/&Document/&Subdocument...", none, normal, A::Tools(T::IncludeSubdocument));
+    add("&File/&Document/&Expand Master...", none, normal, A::Tools(T::ExpandMaster));
+    add("&File/&Document/&Condense Master...", none, div, A::Tools(T::CondenseMaster));
     add("&File/&Document/&Add Compare Markings...", none, normal, A::ShowCompareDialog);
     add(
         "&File/&Document/&Remove Compare Markings",
@@ -119,7 +122,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
         A::RemoveCompareMarkings(RemoveMarkingsMode::RejectChanges),
     );
     add("&File/&Document/Default &Font...", none, normal, A::Format(F::DefaultFont));
-    add("&File/&Document/Current Document St&yle...", none, normal, A::Format(F::CurrentStyle));
+    add("&File/&Document/Current Document St&yle...", none, normal, A::Tools(T::EditStyle(EditedStyle::Document)));
     add("&File/&Document/Redline &Method...", none, normal, A::Format(F::RedlineMethod));
     add("&File/Pa&ge Setup/Page &Size...", none, normal, A::ShowPageSizeDialog);
     add("&File/Pa&ge Setup/Sub&divide Page...", none, normal, A::ShowSubdivideDialog);
@@ -372,17 +375,24 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     // Tools
     add("&Tools/&Spell Check...", ctrl | f(1), normal, A::ShowSpellCheckerDialog);
     add("&Tools/&Thesaurus...", sc | f(1), normal, A::ShowThesaurusDialog);
+    add("&Tools/&Grammatik...", Shortcut::Alt | Shortcut::Shift | f(1), div, A::Tools(T::Grammatik));
     add("&Tools/&QuickCorrect...", none, normal, A::ShowQuickCorrectDialog);
-    add("&Tools/Proof&read/&Off", none, radio, A::SetSpellAsYouGo(false));
-    add("&Tools/Proof&read/&Spell-As-You-Go", none, radio, A::SetSpellAsYouGo(true));
-    add("&Tools/&Language/&Hyphenation...", none, div, A::ShowHyphenationDialog);
+    add("&Tools/Proof&read/&Off", none, radio, A::Tools(T::Proofread(0)));
+    add("&Tools/Proof&read/&Spell-As-You-Go", none, radio, A::Tools(T::Proofread(1)));
+    add("&Tools/Proof&read/&Grammar-As-You-Go", none, radio | MenuFlag::MenuDivider, A::Tools(T::Proofread(2)));
+    add("&Tools/Proof&read/&Prompt-As-You-Go", none, MenuFlag::Toggle, A::Tools(T::TogglePrompt));
+    add("&Tools/&Language/&Settings...", none, normal, A::Tools(T::Language));
+    add("&Tools/&Language/&Hyphenation...", none, normal, A::ShowHyphenationDialog);
+    add("&Tools/&Language/&Character Mapping...", none, div, A::Tools(T::CharacterMap));
     add("&Tools/&Macro/&Play...", sc | f(10), normal, A::ShowMacroPlayDialog);
     add("&Tools/&Macro/&Record...", ctrl | f(10), normal, A::ShowMacroRecordDialog);
     add("&Tools/&Macro/Pa&use", none, MenuFlag::Inactive, A::ToggleMacroPause);
-    add("&Tools/&Macro/&Edit...", none, div, A::ShowMacroEditorDialog);
-    add("&Tools/M&erge...", shift | f(9), normal, A::ShowMailMergeDialog);
+    add("&Tools/&Macro/&Edit...", none, div, A::Tools(T::EditMacro));
+    add("&Tools/&Macro/Macro &Toolbar", none, normal, A::Tools(T::Bar(BarKind::Macro)));
+    add("&Tools/&Address Book...", none, normal, A::Tools(T::AddressBook));
+    add("&Tools/M&erge...", shift | f(9), normal, A::Tools(crate::tools_actions::ToolsAction::Merge(crate::merge_actions::MergeAction::Start)));
     add("&Tools/So&rt...", sc | f(9), normal, A::ShowSortDialog);
-    add("&Tools/Define &Outline...", none, normal, A::Format(F::DefineOutline));
+    add("&Tools/Define &Outline...", none, normal, A::Tools(T::DefineOutline));
     // ours: in WP these two are on the outline property bar.
     add("&Tools/Outline Promote", none, normal, A::PromoteOutline);
     add("&Tools/Outline Demote", none, normal, A::DemoteOutline);
@@ -395,12 +405,12 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     // ours: in WP the QuickMark is set and found from the Bookmark dialog and with these keys.
     add("&Tools/Set QuickMark", sc | 'q', normal, A::SetQuickMark);
     add("&Tools/Find QuickMark", ctrl | 'q', normal, A::FindQuickMark);
-    add("&Tools/Re&ference/&List", none, normal, A::ShowMarkTextDialog);
-    add("&Tools/Re&ference/&Index", none, normal, A::ShowMarkTextDialog);
-    add("&Tools/Re&ference/&Cross-Reference", none, normal, A::ShowMarkTextDialog);
-    add("&Tools/Re&ference/&Table of Contents", none, normal, A::ShowMarkTextDialog);
-    add("&Tools/Re&ference/Table of &Authorities", none, div, A::ShowMarkTextDialog);
-    add("&Tools/Re&ference/&Generate...", ctrl | f(9), normal, A::RunGenerate);
+    add("&Tools/Re&ference/&List", none, normal, A::Tools(T::Bar(BarKind::List)));
+    add("&Tools/Re&ference/&Index", none, normal, A::Tools(T::Bar(BarKind::Index)));
+    add("&Tools/Re&ference/&Cross-Reference", none, normal, A::Tools(T::Bar(BarKind::CrossReference)));
+    add("&Tools/Re&ference/&Table of Contents", none, normal, A::Tools(T::Bar(BarKind::Contents)));
+    add("&Tools/Re&ference/Table of &Authorities", none, div, A::Tools(T::Bar(BarKind::Authorities)));
+    add("&Tools/Re&ference/&Generate...", ctrl | f(9), normal, A::Tools(T::Generate));
 
     // Window
     add("&Window/&Cascade", none, radio, A::SetMdiCascade);

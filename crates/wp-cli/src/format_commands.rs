@@ -35,6 +35,7 @@ impl Looks {
             border_color: self.border_color,
             fill: fill.transpose()?,
             fill_colors: self.fill_colors,
+            spacing: Default::default(),
         })
     }
 }

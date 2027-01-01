@@ -652,3 +652,74 @@ fn a_second_repeatrow_has_only_the_first_field_left() {
     assert_eq!(merged.plain_text(), "Ann end\nBob end\nCy end");
     assert_eq!(report.warnings.len(), 1);
 }
+
+/// Live WP 8.1 (docs/re/40): NESTMACRO and EMBEDMACRO play their macro where they stand,
+/// CHAINMACRO after the last record, SYSTEM(page) gives the page of the result, and PRINT sends
+/// what was made so far and goes on with an empty document.
+#[test]
+fn a_host_plays_the_macros_of_a_form_and_prints() {
+    use wp_core::merge_engine::{play_merge_macro, MergeHost, MergeMacro};
+    struct Host {
+        printed: Vec<String>,
+        allowed: bool,
+    }
+    impl MergeHost for Host {
+        fn play_macro(&mut self, what: &MergeMacro, doc: &mut Document) -> Result<(), String> {
+            let MergeMacro::Source(_) = what else {
+                // A file: stands for one with this text.
+                return play_merge_macro(std::path::Path::new("."), &MergeMacro::Source("Type (\"ZZ\")".into()), doc);
+            };
+            if self.allowed { play_merge_macro(std::path::Path::new("."), what, doc) } else { Err("is not allowed".into()) }
+        }
+        fn print(&mut self, doc: &Document) -> bool {
+            self.printed.push(doc.plain_text());
+            self.allowed
+        }
+    }
+    let data = MergeDataSource::from_wpd_data_doc(&reload(&people(&[["Ann", "Rome"], ["Bob", "Oslo"]])));
+    let run = |command: &str, param: &str, allowed: bool| {
+        let command = wp_core::merge_codes::merge_command_by_name(command).unwrap();
+        let mut form = Document::new();
+        form.insert_str("A ");
+        form.insert_merge_command(command, param);
+        form.insert_str(" ");
+        form.insert_merge_field("Name");
+        let mut host = Host { printed: Vec::new(), allowed };
+        let (doc, report) =
+            wp_core::execute_mail_merge_with_host(&reload(&form), &data, &MergeOptions::default(), &mut host).unwrap();
+        (doc.plain_text().replace('\u{c}', "|"), host.printed, report.warnings.len())
+    };
+    let text = |s: (String, Vec<String>, usize)| (s.0.split_whitespace().collect::<Vec<_>>().join(" "), s.2);
+    assert_eq!(text(run("NESTMACRO", "zz", true)).1, 0);
+    assert!(run("NESTMACRO", "zz", true).0.matches("A ZZ ").count() == 2, "{:?}", run("NESTMACRO", "zz", true));
+    assert!(run("EMBEDMACRO", "Type (\"YY\")", true).0.contains("A YY Bob"));
+    let refused = run("EMBEDMACRO", "Type (\"YY\")", false);
+    assert!(!refused.0.contains("YY") && refused.2 == 1, "{refused:?}");
+    assert!(run("CHAINMACRO", "zz", true).0.trim_end().ends_with("A  BobZZ"), "{:?}", run("CHAINMACRO", "zz", true));
+    assert!(run("SYSTEM", "page", true).0.contains("A 2 Bob"), "{:?}", run("SYSTEM", "page", true));
+    let (rest, printed, _) = run("PRINT", "", true);
+    assert_eq!((rest.trim(), printed.len()), ("Bob", 2));
+    assert!(printed[1].contains("Ann") && printed[1].trim_end().ends_with('A'), "{printed:?}");
+    let (kept, _, warnings) = run("PRINT", "", false);
+    assert!(kept.contains("Ann") && warnings == 1, "{kept}");
+}
+
+/// A macro that merges the form which plays it ends instead of filling the stack.
+#[test]
+fn a_form_and_its_macro_cannot_start_each_other_for_ever() {
+    use wp_core::merge_engine::{play_merge_macro, MergeMacro};
+    let dir = std::env::temp_dir().join(format!("wx_nest_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut form = Document::new();
+    form.insert_str("A");
+    form.insert_merge_command(wp_core::merge_codes::merge_command_by_name("NESTMACRO").unwrap(), "again");
+    std::fs::write(dir.join("form.wpd"), form.to_wpd_bytes()).unwrap();
+    std::fs::write(dir.join("data.wpd"), people(&[["Ann", "Rome"]]).to_wpd_bytes()).unwrap();
+    let source = format!("MergeRun (FormFile!; \"{0}/form.wpd\"; DataFile!; \"{0}/data.wpd\"; ToNewDoc!)", dir.display());
+    std::fs::write(dir.join("again.wcm"), wp_core::encode_wcm_bytes(&source)).unwrap();
+    let mut doc = Document::new();
+    play_merge_macro(&dir, &MergeMacro::File("again".into()), &mut doc).unwrap();
+    assert!(play_merge_macro(std::path::Path::new(""), &MergeMacro::File("again".into()), &mut doc).is_err());
+    assert!(play_merge_macro(&dir, &MergeMacro::File("..".into()), &mut doc).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

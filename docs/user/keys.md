@@ -26,6 +26,7 @@ Shift+Ctrl with a function key does the same as Alt with it, except for F4.
 | Key | What it does |
 |---|---|
 | Shift+Ctrl+F4 | Exit |
+| Alt+Shift+F1 | Grammatik |
 | Alt+Shift+F3 | Ruler |
 | Alt+Shift+F7 | Decimal tab |
 

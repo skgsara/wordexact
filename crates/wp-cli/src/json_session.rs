@@ -8,7 +8,7 @@ use wp_core::merge_codes;
 use wp_core::{
     compare_documents, condense_master_document_with, CondenseOptions, decode_wcm_source, encode_wcm_bytes,
     execute_macro, expand_master_document, export_pdf_with_options,
-    export_postscript_with_options, generate_document, remove_compare_markings, sha256_hex,
+    export_postscript_with_options, remove_compare_markings, sha256_hex,
     AdvanceKind, Attribute, CaseMode, CenterPageMode, ColumnType, CompareGranularity,
     CompareOptions, CounterAction, CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, Document,
     DocumentSummary, ExportMetadata, ExportOptions, FindOptions, FontEmbedMode, FootnoteOptions,
@@ -350,6 +350,9 @@ pub enum Command {
         path: Option<PathBuf>,
         #[serde(default)]
         source: Option<String>,
+        /// Answers for the dialogs the macro shows, in their order.
+        #[serde(default)]
+        answers: Vec<wp_core::macro_dialogs::DialogAnswer>,
     },
     FindReplace {
         find: String,
@@ -901,6 +904,17 @@ pub enum Command {
         keep_blank_lines: bool,
         #[serde(default)]
         delimiter: Option<String>,
+        /// What WP's Select Records chooses: `range`, `marked`, `fields`, `conditions`.
+        #[serde(default)]
+        selection: Option<wp_core::merge_select::RecordSelection>,
+        #[serde(default)]
+        copies: Option<usize>,
+        /// `false` writes all records after one another without page breaks.
+        #[serde(default)]
+        separate_pages: Option<bool>,
+        /// Play the macros of the form; they are looked for in this folder.
+        #[serde(default)]
+        macro_folder: Option<PathBuf>,
     },
     CreateEnvelope {
         #[serde(default)]
@@ -996,20 +1010,26 @@ pub enum Command {
     /// Commands of the File menu and of linked spreadsheets.
     #[serde(skip)]
     File(crate::file_commands::FileCommand),
+    /// Commands of the Tools menu, read by [`Command::parse`].
+    #[serde(skip)]
+    Tools(crate::tools_commands::ToolsCommand),
 }
 
 impl Command {
     /// Read one line of JSON. The error is that of the command the line names.
     pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
-        let unknown = |e: &serde_json::Error| e.to_string().starts_with("unknown variant");
-        serde_json::from_str(json).or_else(|err| match serde_json::from_str(json) {
-            Ok(command) => Ok(Self::Format(command)),
-            Err(other) if unknown(&other) => match serde_json::from_str(json) {
-                Ok(command) => Ok(Self::File(command)),
-                Err(other) if unknown(&other) => Err(err),
-                Err(other) => Err(other),
-            },
-            Err(other) => Err(other),
+        fn other<T: serde::de::DeserializeOwned>(json: &str) -> Option<Result<T, serde_json::Error>> {
+            let read = serde_json::from_str(json);
+            (!matches!(&read, Err(e) if e.to_string().starts_with("unknown variant"))).then_some(read)
+        }
+        serde_json::from_str(json).or_else(|err| {
+            if let Some(command) = other(json) {
+                return command.map(Self::Format);
+            }
+            if let Some(command) = other(json) {
+                return command.map(Self::File);
+            }
+            other(json).map_or(Err(err), |command| command.map(Self::Tools))
         })
     }
 }
@@ -1055,11 +1075,21 @@ struct SessionMacroHost<'a> {
     clipboard: &'a mut String,
     messages: &'a mut Vec<String>,
     layout: wp_core::MacroLayout<'a>,
+    answers: std::collections::VecDeque<wp_core::macro_dialogs::DialogAnswer>,
 }
 
 impl MacroHost for SessionMacroHost<'_> {
+    fn show_dialog(&mut self, dialog: &mut wp_core::macro_dialogs::MacroDialog) -> Option<String> {
+        self.answers.pop_front().map(|answer| dialog.apply(&answer))
+    }
+    fn get_string(&mut self, _prompt: &str, _title: &str) -> Option<String> {
+        self.answers.pop_front().map(|answer| answer.button)
+    }
     fn laid_out(&self) -> Option<std::sync::Arc<wp_core::DocumentLayout>> {
         Some(self.layout.of(self.doc))
+    }
+    fn laid_out_for_print(&self) -> Option<wp_core::DocumentLayout> {
+        Some(self.layout.printed(self.doc))
     }
     fn document(&self) -> &Document {
         self.doc
@@ -1384,7 +1414,7 @@ impl JsonSession {
         let cmd = match lower.as_str() {
             "return" | "enter" => {
                 self.delete_active_selection();
-                self.doc.insert_token(Token::HardReturn);
+                self.doc.press_enter_key();
                 self.macro_recorder.record(RecordedAction::HardReturn);
                 self.preferred_x_wpu = None;
                 return Ok(self.state_json());
@@ -2859,7 +2889,7 @@ impl JsonSession {
                     "sha256": sha,
                 }))
             }
-            Command::PlayMacro { path, source } => {
+            Command::PlayMacro { path, source, answers } => {
                 let src = match (path, source) {
                     (Some(p), _) => {
                         let bytes = fs::read(&p)?;
@@ -2874,7 +2904,10 @@ impl JsonSession {
                 // The dictionary leaves the renderer, which lays out lines meanwhile.
                 let mut spell_dict = std::mem::take(self.renderer.spell_dictionary_mut());
                 let (renderer, kerning) = (&self.renderer, self.config.enable_kerning);
-                let lay_out = |doc: &Document| renderer.layout_document(doc, kerning);
+                let lay_out = |doc: &Document, device| {
+                    let options = wp_core::LayoutOptions { enable_kerning: kerning, device, ..Default::default() };
+                    renderer.layout_document_with_options(doc, &options)
+                };
                 let mut host = SessionMacroHost {
                     doc: &mut self.doc,
                     selection_anchor: &mut self.selection_anchor,
@@ -2889,6 +2922,7 @@ impl JsonSession {
                     doc_password: &mut self.doc_password,
                     clipboard: &mut self.clipboard,
                     messages: &mut self.macro_messages,
+                    answers: answers.into(),
                     layout: wp_core::MacroLayout::new(&lay_out),
                 };
                 let run = execute_macro(&src, &mut host, DEFAULT_MAX_MACRO_STEPS);
@@ -3241,6 +3275,11 @@ impl JsonSession {
             }
             Command::Format(command) => {
                 let done = command.run(&mut self.doc)?;
+                self.sync_render_selection();
+                Ok(done)
+            }
+            Command::Tools(command) => {
+                let done = command.run(self)?;
                 self.sync_render_selection();
                 Ok(done)
             }
@@ -3664,8 +3703,14 @@ impl JsonSession {
                     size_ratios: self.config.size_ratios,
                     ..LayoutOptions::default()
                 };
-                let report = generate_document(&mut self.doc, self.renderer.catalog(), &opts);
-                Ok(serde_json::json!({ "ok": true, "report": report }))
+                let dir = crate::tools_commands::document_directory(self);
+                let (report, missing) =
+                    wp_core::generate::generate_document_in(&mut self.doc, self.renderer.catalog(), &opts, dir.as_deref());
+                let mut done = serde_json::json!({ "ok": true, "report": report });
+                if !missing.is_empty() {
+                    done["concordance_not_found"] = missing.into();
+                }
+                Ok(done)
             }
             Command::InsertSubdocLink { path } => {
                 self.doc.insert_subdoc_link(&path);
@@ -3698,7 +3743,7 @@ impl JsonSession {
                 let rep = condense_master_document_with(
                     &mut self.doc,
                     &dir,
-                    CondenseOptions { save_subdocs, overwrite_changed, discard_unsaved },
+                    CondenseOptions { save_subdocs, overwrite_changed, discard_unsaved, ..Default::default() },
                 )?;
                 Ok(serde_json::json!({ "ok": true, "report": rep }))
             }
@@ -4034,6 +4079,10 @@ impl JsonSession {
                 fixed_date,
                 keep_blank_lines,
                 delimiter,
+                selection,
+                copies,
+                separate_pages,
+                macro_folder,
             } => {
                 let bytes = fs::read(&data_path)?;
                 let mut conv_prefs = self.preferences.convert.clone();
@@ -4044,9 +4093,18 @@ impl JsonSession {
                 let opts = wp_core::MergeOptions {
                     remove_blank_lines_from_empty_fields: !keep_blank_lines,
                     fixed_date: fixed_date.or_else(|| self.fixed_date.clone()),
+                    selection,
+                    copies_per_record: copies.unwrap_or(1).clamp(1, 999),
+                    separate_pages: separate_pages.unwrap_or(true),
                     ..wp_core::MergeOptions::default()
                 };
-                let (merged, report) = wp_core::execute_mail_merge(&self.doc, &ds, &opts)?;
+                let (merged, report) = match macro_folder {
+                    Some(folder) => {
+                        let mut host = wp_core::merge_engine::MacroMergeHost(wp_core::merge_engine::FolderMergeHost(folder));
+                        wp_core::execute_mail_merge_with_host(&self.doc, &ds, &opts, &mut host)?
+                    }
+                    None => wp_core::execute_mail_merge(&self.doc, &ds, &opts)?,
+                };
                 let wpd_bytes = merged.to_wpd_bytes_laid_out();
                 let sha = sha256_hex(&wpd_bytes);
                 if let Some(op) = out_path {

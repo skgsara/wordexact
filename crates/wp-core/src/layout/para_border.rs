@@ -5,7 +5,7 @@ use super::boxes::style_rules;
 use super::{LayoutBoxContent, LayoutGraphicsBox, LineBreakKind, LayoutLine, LayoutRect, LayoutRule, LayoutState};
 use crate::codes::{BoxAnchor, BoxWrapType, GraphicsBoxKind, RawVariableFunction};
 use crate::document::Document;
-use crate::border_styles::own_colors;
+use crate::border_styles::{own_colors, own_spacing};
 use crate::fill::{FillKind, FillPattern};
 use crate::native_graphics::{line_between_columns, read_border, read_fill_in, tint, Border, LineStyle};
 use std::sync::Arc;
@@ -41,6 +41,14 @@ pub(super) fn read_pids(rv: &RawVariableFunction, doc: &Document) -> (Option<Bor
     if let (Some(border), Some([r, g, b, shade])) = (&mut border, border_color) {
         let lines = border.edges.iter_mut().flatten().flat_map(|edge| &mut edge.lines);
         lines.for_each(|line| line.rgb = tint([r, g, b], shade));
+    }
+    if let Some(border) = &mut border {
+        let own = own_spacing(rv);
+        if own.automatic == Some(false) {
+            border.exact_spacing = true;
+            border.inside = own.inside.unwrap_or(border.inside);
+            border.outside = own.outside.unwrap_or(border.outside);
+        }
     }
     let fill = pid(1).zip(prefix).and_then(|(p, prefix)| read_fill_in(prefix, p, fill_colors));
     (border, fill.filter(|f| !matches!(f.1, Some(FillPattern { kind: FillKind::Gradient { .. }, .. }))))

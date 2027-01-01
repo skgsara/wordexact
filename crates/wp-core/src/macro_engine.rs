@@ -10,7 +10,7 @@ use crate::atomic_file::{atomic_write, backup_original};
 use crate::chart::{ChartSeries, ChartSpec, ChartType};
 use crate::codes::{
     InlineNumberKind, PartNumber, PartNumberOp,
-    Attribute, BorderEdgeStyle, BorderLineStyle, ColumnType, CrossRefKind, DefList, DefToa, DefToc,
+    Attribute, BorderEdgeStyle, BorderLineStyle, ColumnType, CrossRefKind, DefToa, DefToc,
     GraphicsBoxDef, HeaderFooterKind, HeaderFooterOccurrence, HyperlinkDef, NoteKind,
     PageNumberMethod, PageNumberPosition, RawVariableFunction, TabAlign, TabSetDef, TabStop,
     TocPageFormat, Token, WatermarkKind,
@@ -18,7 +18,7 @@ use crate::codes::{
 use crate::compare::{compare_documents, remove_compare_markings, CompareOptions, RemoveMarkingsMode};
 use crate::convert::{detect_format, export_document, import_document, DocumentFormat};
 use crate::document::{CaseMode, Document, FindOptions};
-use crate::generate::{condense_master_document_with, CondenseOptions, expand_master_document, generate_document};
+use crate::generate::{condense_master_document_with, CondenseOptions, expand_master_document};
 use crate::layout::{layout_document_pages, FallbackMetrics, Justification, LayoutOptions};
 use crate::dates::{date_format_from_text, DateTime};
 use crate::merge_codes::{
@@ -265,6 +265,8 @@ pub enum Stmt {
     Quit,
     OnError(Option<String>),
     OnCancel(Option<String>),
+    /// Where to go when a search finds nothing. `true`: call the label and come back.
+    OnNotFound(Option<String>, bool),
     If {
         branches: Vec<(Expr, Vec<Stmt>)>,
         else_body: Vec<Stmt>,
@@ -788,8 +790,13 @@ impl Parser {
                 }
                 return Ok(Stmt::Quit);
             }
-            "onerror" | "oncancel" => {
+            "onerror" | "oncancel" | "onnotfound" => {
                 self.bump();
+                // `OnNotFound Call (Label@)`.
+                let calls = matches!(&self.peek().kind, TokKind::Ident(w) if w.eq_ignore_ascii_case("call"));
+                if calls {
+                    self.bump();
+                }
                 let target = if matches!(self.peek().kind, TokKind::LParen) {
                     self.bump();
                     let t = match self.peek().kind.clone() {
@@ -814,7 +821,9 @@ impl Parser {
                 } else {
                     None
                 };
-                return if lower == "onerror" {
+                return if lower == "onnotfound" {
+                    Ok(Stmt::OnNotFound(target, calls))
+                } else if lower == "onerror" {
                     Ok(Stmt::OnError(target))
                 } else {
                     Ok(Stmt::OnCancel(target))
@@ -1436,6 +1445,10 @@ pub trait MacroHost {
     fn laid_out(&self) -> Option<std::sync::Arc<crate::layout::DocumentLayout>> {
         None
     }
+    /// The current document as it is printed; `None` if this host has no fonts.
+    fn laid_out_for_print(&self) -> Option<crate::layout::DocumentLayout> {
+        None
+    }
     fn log_message(&mut self, _msg: &str) {}
     fn on_beep(&mut self) {}
     fn spell_dictionary_mut(&mut self) -> Option<&mut SpellDictionary> {
@@ -1488,6 +1501,20 @@ pub trait MacroHost {
     fn close_document(&mut self) -> Option<bool> {
         None
     }
+    /// `XDialogDisplay`: show a dialog the macro has made and fill in what the person chose. Returns
+    /// the name of the button. `None` if nobody can answer; it then counts as cancelled.
+    fn show_dialog(&mut self, _dialog: &mut crate::macro_dialogs::MacroDialog) -> Option<String> {
+        None
+    }
+    /// `GetString`: text from the person.
+    fn get_string(&mut self, _prompt: &str, _title: &str) -> Option<String> {
+        None
+    }
+    /// One of the commands that open a dialog of the program, such as `fontdlg`. `false` if it
+    /// cannot be opened.
+    fn open_dialog(&mut self, _name: &str) -> bool {
+        false
+    }
     /// `SwitchDoc`: make the document with this number the current one, as WP counts its
     /// windows. `Some(false)` if there is none, `None` if this host cannot switch.
     fn switch_document(&mut self, _number: i64) -> Option<bool> {
@@ -1520,6 +1547,8 @@ pub struct HeadlessMacroHost<'a> {
     pub spell_as_you_go: bool,
     pub fixed_date: Option<String>,
     pub layout: Option<MacroLayout<'a>>,
+    /// Answers for the dialogs of the macro, in their order.
+    pub answers: std::collections::VecDeque<crate::macro_dialogs::DialogAnswer>,
     /// Documents that are open behind the current one, the last one used at the end.
     other_documents: Vec<OtherDocument>,
     /// Number of the current document's window, as `SwitchDoc` counts.
@@ -1544,6 +1573,7 @@ impl<'a> HeadlessMacroHost<'a> {
             spell_as_you_go: false,
             fixed_date: None,
             layout: None,
+            answers: Default::default(),
             other_documents: Vec::new(),
             document_number: 1,
         }
@@ -1592,11 +1622,20 @@ impl MacroHost for HeadlessMacroHost<'_> {
     fn laid_out(&self) -> Option<std::sync::Arc<crate::layout::DocumentLayout>> {
         Some(self.layout.as_ref()?.of(self.doc))
     }
+    fn laid_out_for_print(&self) -> Option<crate::layout::DocumentLayout> {
+        Some(self.layout.as_ref()?.printed(self.doc))
+    }
     fn log_message(&mut self, msg: &str) {
         self.messages.push(msg.to_string());
     }
     fn on_beep(&mut self) {
         self.beeps += 1;
+    }
+    fn show_dialog(&mut self, dialog: &mut crate::macro_dialogs::MacroDialog) -> Option<String> {
+        self.answers.pop_front().map(|answer| dialog.apply(&answer))
+    }
+    fn get_string(&mut self, _prompt: &str, _title: &str) -> Option<String> {
+        self.answers.pop_front().map(|answer| answer.button)
     }
     fn spell_dictionary_mut(&mut self) -> Option<&mut SpellDictionary> {
         Some(&mut self.spell_dict)
@@ -1712,9 +1751,85 @@ struct Interpreter {
     graphics: Option<crate::macro_graphics::Draft>,
     import: crate::macro_files::Import,
     format: Option<crate::macro_format::Draft>,
+    outline: Option<crate::macro_refs::OutlineDraft>,
     messages: Vec<String>,
     unknown_commands: Vec<String>,
     keep_blank_merge_lines: bool,
+    merge_selection: crate::merge_select::RecordSelection,
+    merge_copies: usize,
+    merge_joined: bool,
+    dialogs: Vec<crate::macro_dialogs::Draft>,
+    /// Notes, headers and styles the macro is inside of.
+    parts: Vec<crate::macro_parts::Part>,
+    search: SearchSettings,
+    /// The label for a search that finds nothing, and whether it is called.
+    on_not_found: Option<(String, bool)>,
+    /// `NotFound (Off!)`: such a search does not end the macro.
+    not_found_off: bool,
+    /// Where a command sends the macro.
+    jump: Option<(String, bool)>,
+    /// States before changes, kept only for a macro that has an `Undo` command.
+    undo: Option<MacroUndo>,
+}
+
+/// What `SearchCaseSensitive`, `MatchPositionAfter` and the like have set.
+#[derive(Default)]
+struct SearchSettings {
+    case_sensitive: bool,
+    whole_word: bool,
+    in_selection: bool,
+    wrap: bool,
+    place: MatchPlace,
+}
+
+/// What a search leaves behind.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum MatchPlace {
+    #[default]
+    Select,
+    Extend,
+    Before,
+    After,
+}
+
+/// A document before a change.
+struct Before {
+    /// The document it belongs to: each open document, and each note or header while the macro is
+    /// inside of it, is undone by itself.
+    of: u64,
+    doc: Document,
+    /// One `Undo` more is needed for it.
+    more: bool,
+}
+
+/// The states that `Undo` keeps together have no more codes than this, but for the last one.
+const UNDO_TOKENS: usize = 8_000_000;
+
+#[derive(Default)]
+struct MacroUndo {
+    states: Vec<Before>,
+    last: LastChange,
+}
+
+/// What the command before did.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum LastChange {
+    /// A move, a deletion, or nothing yet.
+    #[default]
+    Other,
+    Code,
+    Typing,
+}
+
+/// Whether the macro has a command of this name anywhere.
+fn uses_command(stmts: &[Stmt], wanted: &str) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Command { name, .. } => name.eq_ignore_ascii_case(wanted),
+        Stmt::If { branches, else_body } => branches.iter().any(|b| uses_command(&b.1, wanted)) || uses_command(else_body, wanted),
+        Stmt::While { body, .. } | Stmt::Repeat { body, .. } | Stmt::ForNext { body, .. } | Stmt::ForEach { body, .. } => uses_command(body, wanted),
+        Stmt::Switch { cases, default_body, .. } => cases.iter().any(|c| uses_command(&c.1, wanted)) || uses_command(default_body, wanted),
+        _ => false,
+    })
 }
 
 impl Interpreter {
@@ -1743,9 +1858,20 @@ impl Interpreter {
             graphics: None,
             import: Default::default(),
             format: None,
+            outline: None,
             messages: Vec::new(),
             unknown_commands: Vec::new(),
             keep_blank_merge_lines: false,
+            merge_selection: Default::default(),
+            merge_copies: 1,
+            merge_joined: false,
+            dialogs: Vec::new(),
+            parts: Vec::new(),
+            search: SearchSettings::default(),
+            on_not_found: None,
+            not_found_off: false,
+            jump: None,
+            undo: uses_command(&program.statements, "Undo").then(MacroUndo::default),
         }
     }
 
@@ -1758,6 +1884,13 @@ impl Interpreter {
     }
 
     fn run_root(&mut self, stmts: &[Stmt], host: &mut dyn MacroHost) -> Result<bool, MacroError> {
+        let done = self.run_statements(stmts, host);
+        // A macro that ends inside a note leaves it, with what it has written there.
+        while crate::macro_parts::leave(&mut self.parts, host, true) {}
+        done
+    }
+
+    fn run_statements(&mut self, stmts: &[Stmt], host: &mut dyn MacroHost) -> Result<bool, MacroError> {
         let mut slice: Vec<Stmt> = stmts.to_vec();
         let mut quit_early = false;
         loop {
@@ -1853,6 +1986,10 @@ impl Interpreter {
                 Ok(Flow::None)
             }
             Stmt::OnCancel(_) => Ok(Flow::None),
+            Stmt::OnNotFound(target, calls) => {
+                self.on_not_found = target.clone().map(|t| (t, *calls));
+                Ok(Flow::None)
+            }
             Stmt::If {
                 branches,
                 else_body,
@@ -1997,10 +2134,261 @@ impl Interpreter {
             }
             Stmt::Command { name, args } => {
                 self.commands_executed += 1;
+                let kept = self.undo.as_ref().map(|u| (u.states.len(), u.last, (host.document().doc_id(), host.document().revision())));
+                self.keep_for_undo(name, host);
                 self.exec_command(name, args, host)?;
-                Ok(Flow::None)
+                if let (Some((states, last, revision)), Some(undo)) = (kept, &mut self.undo) {
+                    if undo.states.len() > states && (host.document().doc_id(), host.document().revision()) == revision {
+                        // Nothing was changed: there is nothing to take back.
+                        undo.states.truncate(states);
+                        undo.last = last;
+                    }
+                }
+                match self.jump.take() {
+                    Some((label, true)) => self.exec_stmt(&Stmt::Call(label), host),
+                    Some((label, false)) => Ok(Flow::Jump(label)),
+                    None => Ok(Flow::None),
+                }
             }
         }
+    }
+
+    /// Keep the document as it is before the command `name` changes it, if the macro has `Undo`.
+    fn keep_for_undo(&mut self, name: &str, host: &dyn MacroHost) {
+        let Some(undo) = &mut self.undo else { return };
+        let name = name.to_ascii_lowercase();
+        let now = |more: bool| Before { of: host.document().doc_id(), doc: host.document().clone(), more };
+        if name == "undo" || name.starts_with("pos") || name.starts_with("select") {
+            undo.last = LastChange::Other;
+        } else if matches!(&name[..], "type" | "typechar" | "hardreturn" | "tab" | "hardspace") {
+            if undo.last != LastChange::Typing {
+                // Live WP 8.1 takes typed text back at once only behind a code that was put in just
+                // before; otherwise its first `Undo` does nothing.
+                undo.states.push(now(undo.last == LastChange::Other));
+            }
+            undo.last = LastChange::Typing;
+        } else {
+            undo.states.push(now(false));
+            undo.last = if name.starts_with("delete") { LastChange::Other } else { LastChange::Code };
+        }
+        let mut left = UNDO_TOKENS;
+        let kept = undo.states.iter().rev().take(100).take_while(|s| {
+            let fits = left > 0;
+            left = left.saturating_sub(s.doc.tokens().len());
+            fits
+        });
+        let over = undo.states.len() - kept.count();
+        undo.states.drain(..over);
+    }
+
+    fn undo_change(&mut self, host: &mut dyn MacroHost) {
+        let Some(undo) = &mut self.undo else { return };
+        let id = host.document().doc_id();
+        let Some(at) = undo.states.iter().rposition(|s| s.of == id) else { return };
+        if std::mem::take(&mut undo.states[at].more) {
+            return;
+        }
+        let before = undo.states.remove(at);
+        host.set_selection_anchor(None);
+        let doc = host.document_mut();
+        doc.go_back_to(&before.doc);
+        // Attribute codes with nothing between them go too.
+        while let (Some(Token::AttrOn(on)), Some(Token::AttrOff(off))) = (doc.cursor().checked_sub(1).and_then(|i| doc.tokens().get(i)), doc.tokens().get(doc.cursor())) {
+            if on != off {
+                break;
+            }
+            doc.delete_range(doc.cursor() - 1, doc.cursor() + 1);
+        }
+    }
+
+    /// A search or a command found nothing.
+    fn not_found(&mut self, what: &str) -> Result<(), MacroError> {
+        match &self.on_not_found {
+            Some(target) => self.jump = Some(target.clone()),
+            None if self.not_found_off => {}
+            None => return Err(MacroError::RuntimeError(format!("{what} found nothing, and the macro has no OnNotFound"))),
+        }
+        Ok(())
+    }
+
+    /// Size of the letters at the end of the block, or at the cursor, in 1/50 point.
+    fn font_size_here(&mut self, host: &mut dyn MacroHost) -> u32 {
+        let cursor = host.document().cursor();
+        let end = host.selection_anchor().map_or(cursor, |a| a.max(cursor));
+        host.document_mut().set_cursor(end);
+        // `?FontSize` has units of 1/1200 inch; a code in front of the cursor has the size itself.
+        let doc = host.document();
+        let code = doc.tokens().iter_range(0..doc.cursor()).rev().find_map(|t| match t {
+            Token::RawVariable(v) => v.font_size_50pt(),
+            _ => None,
+        });
+        let rough = (self.eval_sysvar("fontsize", host).as_i64() * 3).clamp(50, 1_000_000) as u32;
+        let size = code.unwrap_or((rough + 2) / 5 * 5);
+        host.document_mut().set_cursor(cursor);
+        size
+    }
+
+    /// Put in a code at the cursor; with selected text in front of it, and behind it the code
+    /// `back`, so that what follows stays as it was.
+    fn format_block(&mut self, host: &mut dyn MacroHost, put: impl FnOnce(&mut Document), back: impl FnOnce(&mut Document)) {
+        let cursor = host.document().cursor();
+        let Some((lo, hi)) = host.selection_anchor().map(|a| (a.min(cursor), a.max(cursor))).filter(|b| b.0 < b.1) else {
+            return put(host.document_mut());
+        };
+        host.set_selection_anchor(None);
+        let doc = host.document_mut();
+        // Counted from the end: the first font of a document puts codes in front of the text.
+        let behind = doc.tokens().len() - hi;
+        let (before, front) = (doc.tokens().len(), doc.min_cursor());
+        doc.set_cursor(lo);
+        put(doc);
+        let codes = (doc.tokens().len() - before).saturating_sub(doc.min_cursor().saturating_sub(front));
+        let end = doc.tokens().len() - behind;
+        doc.set_cursor(end);
+        back(doc);
+        // The block stays, now with the two codes: what is typed next takes its place, as in WP.
+        let start = end - (hi - lo) - codes;
+        let end = doc.tokens().len() - behind;
+        doc.set_cursor(end);
+        host.set_selection_anchor(Some(start));
+    }
+
+    /// The variables among the arguments, with the indices of arrays worked out.
+    fn targets(&mut self, args: &[CallArg], host: &mut dyn MacroHost) -> Result<Vec<Option<crate::macro_dialogs::Target>>, MacroError> {
+        let mut out = Vec::with_capacity(args.len());
+        for arg in args {
+            out.push(match &arg.expr {
+                Expr::Var(name) => Some(crate::macro_dialogs::Target { name: name.to_ascii_lowercase(), key: None }),
+                Expr::Index { name, indices } => {
+                    let mut key = Vec::with_capacity(indices.len());
+                    for i in indices {
+                        key.push(self.eval_expr(i, host)?.as_string());
+                    }
+                    Some(crate::macro_dialogs::Target { name: name.to_ascii_lowercase(), key: Some(key.join(";")) })
+                }
+                _ => None,
+            });
+        }
+        Ok(out)
+    }
+
+    fn assign(&mut self, target: crate::macro_dialogs::Target, value: MacroValue) {
+        match target.key {
+            Some(key) => drop(self.arrays.entry(target.name).or_default().insert(key, value)),
+            None => drop(self.vars.insert(target.name, value)),
+        }
+    }
+
+    /// Commands that need the variables among their arguments. `false` if `name` is none of them.
+    fn run_with_variables(&mut self, name: &str, raw: &[CallArg], args: &[(Option<String>, MacroValue)], host: &mut dyn MacroHost) -> Result<bool, MacroError> {
+        use crate::macro_dialogs as d;
+        if !(name.starts_with("xdialog") || matches!(name, "getstring" | "fileexists" | "discard" | "numstr")) {
+            return Ok(false);
+        }
+        let given = d::Given { variables: self.targets(raw, host)?, values: args };
+        match name {
+            "getstring" => {
+                let prompt = given.text(&["prompt"], 1).replace('\u{F90A}', "\n");
+                let typed = host.get_string(&prompt, &given.text(&["title"], 2));
+                if typed.is_none() {
+                    self.messages.push(format!("GetString: nobody answered \"{prompt}\""));
+                }
+                if let (Some(target), Some(typed)) = (given.target(&["macrovar"], 0), typed) {
+                    self.assign(target, MacroValue::Str(typed));
+                }
+            }
+            "fileexists" => {
+                let there = Path::new(&given.text(&["filename"], 1)).exists();
+                if let Some(target) = given.target(&["variable"], 0) {
+                    self.assign(target, MacroValue::Bool(there));
+                }
+            }
+            // The old form of the function: the variable, the decimals, the number.
+            "numstr" => {
+                if let (Some(target), [_, decimals, number, ..]) = (given.target(&[], 0), args) {
+                    let value = self.eval_builtin_fn("numstr", &[number.clone(), decimals.clone()], host)?;
+                    self.assign(target, value);
+                }
+            }
+            "discard" => {
+                for target in given.variables.into_iter().flatten() {
+                    match target.key {
+                        Some(key) => drop(self.arrays.get_mut(&target.name).and_then(|a| a.remove(&key))),
+                        None => {
+                            self.vars.remove(&target.name);
+                            self.arrays.remove(&target.name);
+                        }
+                    }
+                }
+            }
+            "xdialogdefine" => {
+                let draft = d::Draft::define(&given);
+                self.dialogs.retain(|x| !x.dialog.name.eq_ignore_ascii_case(&draft.dialog.name));
+                self.dialogs.push(draft);
+            }
+            "xdialogdestroy" => {
+                let wanted = given.text(&["dialog"], 0);
+                self.dialogs.retain(|x| !x.dialog.name.eq_ignore_ascii_case(&wanted));
+            }
+            "xdialogdisplay" => {
+                let wanted = given.text(&["dialog"], 0);
+                let Some(at) = self.dialogs.iter().position(|x| x.dialog.name.eq_ignore_ascii_case(&wanted)) else {
+                    return Err(MacroError::RuntimeError(format!("XDialogDisplay: no dialog {wanted}")));
+                };
+                let draft = &mut self.dialogs[at];
+                draft.dialog.first = given.text(&["control"], 1);
+                let answer = host.show_dialog(&mut draft.dialog);
+                let results = draft.results();
+                if answer.is_none() {
+                    self.messages.push(format!("the dialog \"{}\" was not answered; it counts as cancelled", draft.dialog.title));
+                }
+                let button = answer.unwrap_or_else(|| d::CANCEL.into());
+                if button != d::CANCEL {
+                    for (target, value) in results {
+                        self.assign(target, value);
+                    }
+                }
+                let value = button.parse().map_or_else(|_| MacroValue::Str(button.clone()), MacroValue::Int);
+                self.vars.insert("macrodialogresult".into(), value);
+            }
+            _ => {
+                let Some(what) = name.strip_prefix("xdialogadd") else { return Ok(false) };
+                let wanted = given.text(&["dialog"], 0);
+                let Some(draft) = self.dialogs.iter_mut().rev().find(|x| x.is(&wanted)) else {
+                    return Err(MacroError::RuntimeError(format!("{name}: no dialog {wanted}")));
+                };
+                return Ok(draft.add(what, &given));
+            }
+        }
+        Ok(true)
+    }
+
+    /// `SearchNext` and `SearchPrevious` with what the Search and Match commands have set.
+    fn search(&mut self, backward: bool, host: &mut dyn MacroHost) -> Result<(), MacroError> {
+        let doc = host.document();
+        let cursor = doc.cursor();
+        let options = FindOptions { backward, wrap: self.search.wrap, case_sensitive: self.search.case_sensitive, whole_word: self.search.whole_word };
+        let block = host.selection_anchor().map(|a| (a.min(cursor), a.max(cursor))).filter(|_| self.search.in_selection);
+        let from = match block {
+            Some((lo, hi)) => if backward { hi } else { lo },
+            None => cursor,
+        };
+        let found = doc.find_text(&self.search_string, from, options);
+        let Some((lo, hi)) = found.filter(|f| block.is_none_or(|b| f.0 >= b.0 && f.1 <= b.1)) else {
+            host.set_selection_anchor(None);
+            return self.not_found("the search");
+        };
+        self.search_matches += 1;
+        let (anchor, at) = match self.search.place {
+            MatchPlace::Select => (Some(lo), hi),
+            // A block that is there grows.
+            MatchPlace::Extend => (Some(host.selection_anchor().unwrap_or(cursor)), if backward { lo } else { hi }),
+            MatchPlace::Before => (None, lo),
+            MatchPlace::After => (None, hi),
+        };
+        host.set_selection_anchor(anchor);
+        host.document_mut().set_cursor(at);
+        Ok(())
     }
 
     fn eval_args(
@@ -2144,6 +2532,15 @@ impl Interpreter {
                 Some(first) => self.eval_expr(first, host),
                 None => Ok(MacroValue::Empty),
             },
+            Expr::Call { name, args } if name.eq_ignore_ascii_case("exists") => {
+                // Whether a variable has been given a value.
+                let target = self.targets(args, host)?.into_iter().next().flatten();
+                let there = target.is_some_and(|t| match t.key {
+                    Some(key) => self.arrays.get(&t.name).is_some_and(|a| a.contains_key(&key)),
+                    None => self.vars.contains_key(&t.name),
+                });
+                Ok(MacroValue::Int(i64::from(there)))
+            }
             Expr::Call { name, args } => {
                 let evaled = self.eval_args(args, host)?;
                 self.eval_builtin_fn(name, &evaled, host)
@@ -2481,6 +2878,7 @@ impl Interpreter {
                 MacroValue::Int(n as i64)
             }
             "docblank" => MacroValue::Int(i64::from(doc.plain_text().is_empty())),
+            "substructure" if !self.parts.is_empty() => MacroValue::Int(1),
             "substructure" | "tableintable" => MacroValue::Int(i64::from(doc.table_context_at_cursor().is_some())),
             "justification" => {
                 let j = tokens
@@ -2530,6 +2928,30 @@ impl Interpreter {
         }
         host.set_selection_anchor(None);
         self.select_mode = false;
+    }
+
+    /// Delete the block. With whole words live WP 8.1 takes the space in front along, or where there
+    /// is none, as at the start of a line, the one behind.
+    fn delete_block(&mut self, host: &mut dyn MacroHost) {
+        let doc = host.document();
+        let (cursor, min) = (doc.cursor(), doc.min_cursor());
+        let Some((lo, hi)) = host.selection_anchor().map(|a| (a.min(cursor), a.max(cursor))).filter(|b| b.0 < b.1) else {
+            return self.delete_active_selection(host);
+        };
+        let shown = |i: usize| doc.tokens().get(i).and_then(|t| t.to_plain_text());
+        let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        let (front, behind) = (lo.checked_sub(1).filter(|i| *i >= min).and_then(shown), shown(hi));
+        let whole = word(shown(lo)) && word(shown(hi - 1)) && !word(front) && !word(behind);
+        let space = match (front, behind) {
+            _ if !whole => None,
+            (Some(' '), _) => Some(lo - 1),
+            (_, Some(' ')) => Some(lo), // where it stands then
+            _ => None,
+        };
+        self.delete_active_selection(host);
+        if let Some(at) = space {
+            host.document_mut().delete_range(at, at + 1);
+        }
     }
 
     /// A cursor command ends a block unless `SelectMode (On!)` holds it: then the block grows
@@ -2691,6 +3113,32 @@ impl Interpreter {
     ) -> Result<(), MacroError> {
         let lower = name.to_ascii_lowercase();
         let args = self.eval_args(raw_args, host)?;
+        if self.run_with_variables(&lower, raw_args, &args, host)? {
+            return Ok(());
+        }
+        if lower == "stylecreate" && args.iter().any(|(_, v)| matches!(v, MacroValue::Enum(e) if e.to_ascii_lowercase().starts_with("createfromcurrent"))) {
+            // The style begins with the font, the color and the attributes at the cursor.
+            let (font, size) = (self.eval_sysvar("font", host).as_string(), self.font_size_here(host));
+            crate::macro_more::create_style(&args, host.document_mut(), Some((&font, size)));
+            return Ok(());
+        }
+        // `FootnoteCreate ()` and the like, unless a box or a border is being made.
+        if self.graphics.is_none() || lower != "substructureexit" {
+            match crate::macro_parts::run(&mut self.parts, &lower, &args, host) {
+                Some(true) => return Ok(()),
+                Some(false) => return self.not_found(name),
+                None => {}
+            }
+        }
+        if lower == "columnsdefinition" {
+            let list = raw_args.iter().find_map(|a| match &a.expr {
+                Expr::List(items) => Some(items),
+                _ => None,
+            });
+            let values = list.into_iter().flatten().map(|e| self.eval_expr(e, host)).collect::<Result<Vec<_>, _>>()?;
+            crate::macro_more::define_columns(&args, &values, host);
+            return Ok(());
+        }
         if crate::macro_tables::run(&lower, &args, host.document_mut(), Self::parse_attr_enum) {
             return Ok(());
         }
@@ -2701,6 +3149,22 @@ impl Interpreter {
             return Ok(());
         }
         if crate::macro_files::run(&mut self.import, &lower, &args, host)? {
+            return Ok(());
+        }
+        if lower == "tocdefine" {
+            let list = raw_args.iter().find_map(|a| match &a.expr {
+                Expr::List(items) => Some(items),
+                _ => None,
+            });
+            let levels = list.into_iter().flatten().map(|e| self.eval_expr(e, host)).collect::<Result<Vec<_>, _>>()?;
+            crate::macro_refs::define_contents(&args, &levels, host);
+            return Ok(());
+        }
+        if crate::macro_refs::run(&mut self.outline, &lower, &args, host) {
+            // What is typed next changes the full form, until `SubstructureExit`.
+            if lower == "toamark" {
+                crate::macro_parts::enter_full_form(&mut self.parts, host);
+            }
             return Ok(());
         }
 
@@ -2738,10 +3202,10 @@ impl Interpreter {
             "typeover" => {
                 self.typeover = Self::arg(&args, &["state"], 0).map(MacroValue::as_bool).unwrap_or(!self.typeover);
             }
-            "selectdelete" => self.delete_active_selection(host),
+            "selectdelete" => self.delete_block(host),
             "linecenterend" | "endcenteroralignment" => {
                 self.delete_active_selection(host);
-                host.document_mut().insert_token(Token::RawSingleByte(crate::codes::END_CENTER_ALIGN));
+                host.document_mut().end_aligned_text();
             }
             "stylesystemon" | "styleon" => {
                 let sname = Self::arg(&args, &["style", "name"], 0).map(MacroValue::as_string).unwrap_or_default();
@@ -2749,7 +3213,7 @@ impl Interpreter {
                 // The headings; WP's other system styles are not built.
                 let name = sname.to_ascii_lowercase();
                 let level = name.strip_prefix("heading").and_then(|rest| rest.trim_end_matches("style").parse::<u8>().ok());
-                let pid = match (named.filter(|_| lower == "styleon"), level.filter(|l| (1..=5).contains(l))) {
+                let pid = match (named.filter(|_| lower == "styleon" || level.is_none()), level.filter(|l| (1..=5).contains(l))) {
                     (Some(def), _) => Some(def.pid),
                     (None, Some(level)) => Some(host.document_mut().ensure_builtin_heading_style(level)),
                     (None, None) => None,
@@ -2799,7 +3263,7 @@ impl Interpreter {
             }
             "hardreturn" | "hrt" => {
                 self.delete_active_selection(host);
-                host.document_mut().insert_token(Token::HardReturn);
+                host.document_mut().press_enter_key();
             }
             "tabkey" if host.document().table_context_at_cursor().is_some() => {
                 host.document_mut().table_move_next_cell(true);
@@ -2835,14 +3299,14 @@ impl Interpreter {
             }
             "deletecharprevious" | "backspace" => {
                 if host.selection_anchor().is_some_and(|a| a != host.document().cursor()) {
-                    self.delete_active_selection(host);
+                    self.delete_block(host);
                 } else if host.show_reveal_codes() || crate::macro_layout::step_to_letter(host.document_mut(), false) {
                     host.document_mut().delete_backward();
                 }
             }
             "deletecharnext" | "delete" => {
                 if host.selection_anchor().is_some_and(|a| a != host.document().cursor()) {
-                    self.delete_active_selection(host);
+                    self.delete_block(host);
                 } else if host.show_reveal_codes() || crate::macro_layout::step_to_letter(host.document_mut(), true) {
                     host.document_mut().delete_forward();
                 }
@@ -2933,19 +3397,22 @@ impl Interpreter {
             "font" => {
                 if let Some(fam) = Self::arg(&args, &["name", "fontname", "family"], 0) {
                     let sz = Self::arg(&args, &["size"], 1).map(|v| (v.as_f64() * 50.0).round() as u32);
-                    host.document_mut().insert_font_face(&fam.as_string(), sz);
+                    let old = (self.eval_sysvar("font", host).as_string(), self.font_size_here(host));
+                    self.format_block(host, |doc| { doc.insert_font_face(&fam.as_string(), sz); }, |doc| { doc.insert_font_face(&old.0, sz.map(|_| old.1)); });
                 }
             }
             "fontsize" => {
                 if let Some(v) = Self::arg(&args, &["fontsize", "size"], 0) {
                     let val = v.as_f64();
                     // Values > 72 are likely WPU (matching WP 8.1 ?FontSize); else points.
-                    let sz_50pt = if val > 72.0 {
-                        (val * 3.0).round() as u32
-                    } else {
-                        (val * 50.0).round() as u32
-                    };
-                    host.document_mut().insert_font_size(sz_50pt.max(50));
+                    let sz_50pt = if val > 72.0 { val * 3.0 } else { val * 50.0 };
+                    // Live WP 8.1 has tenths of a point: `20p` comes as 333 units and is 20 points.
+                    let sz_50pt = (sz_50pt / 5.0).round() as u32 * 5;
+                    let old = self.font_size_here(host);
+                    if sz_50pt == old && host.selection_anchor().is_none() {
+                        return Ok(()); // WP writes no code for the size that is there
+                    }
+                    self.format_block(host, |doc| doc.insert_font_size(sz_50pt.max(50)), |doc| doc.insert_font_size(old));
                 }
             }
             "highlightcolor" => {
@@ -2978,10 +3445,19 @@ impl Interpreter {
                 }
             }
             "textcolor" => {
-                let r = Self::arg(&args, &["red", "r"], 0).map(|v| v.as_i64().clamp(0, 255) as u8).unwrap_or(0);
-                let g = Self::arg(&args, &["green", "g"], 1).map(|v| v.as_i64().clamp(0, 255) as u8).unwrap_or(0);
-                let b = Self::arg(&args, &["blue", "b"], 2).map(|v| v.as_i64().clamp(0, 255) as u8).unwrap_or(0);
-                host.document_mut().insert_text_color(r, g, b);
+                // WP's first parameter is the name of the color, which can be left empty; three numbers
+                // alone are the older form of this engine.
+                let first = usize::from(args.len() > 3 || matches!(args.first(), Some((None, v)) if !matches!(v, MacroValue::Int(_) | MacroValue::Float(_))));
+                let part = |names: &[&str], at: usize| Self::arg(&args, names, first + at).map_or(0, |v| v.as_i64().clamp(0, 255) as u8);
+                let [r, g, b] = [part(&["red", "r"], 0), part(&["green", "g"], 1), part(&["blue", "b"], 2)];
+                let doc = host.document();
+                let end = host.selection_anchor().map_or(doc.cursor(), |a| a.max(doc.cursor()));
+                let old = (0..end).rev().find_map(|i| match doc.tokens().get(i) {
+                    Some(Token::RawVariable(v)) => v.text_color_rgb(),
+                    _ => None,
+                });
+                let [or, og, ob] = old.unwrap_or_default();
+                self.format_block(host, |doc| doc.insert_text_color(r, g, b), |doc| doc.insert_text_color(or, og, ob));
             }
             "justification" => {
                 if let Some(v) = Self::arg(&args, &["justification", "mode"], 0) {
@@ -3014,7 +3490,9 @@ impl Interpreter {
             }
             "linespacing" => {
                 if let Some(v) = Self::arg(&args, &["spacing"], 0) {
-                    host.document_mut().insert_line_spacing(v.as_f64());
+                    // WP puts the code at the start of the paragraph.
+                    let spacing = (v.as_f64().clamp(0.5, 8.0) * 65_536.0).round() as u32;
+                    host.document_mut().insert_paragraph_code(crate::codes::RawVariableFunction::line_spacing(spacing));
                 }
             }
             "hangingindent" | "paragraphhangingindent" => {
@@ -3512,12 +3990,9 @@ impl Interpreter {
             }
             "editcut" => {
                 if let Some(a) = host.selection_anchor() {
-                    host.set_selection_anchor(None);
                     let c = host.document().cursor();
-                    let lo = a.min(c);
-                    let hi = a.max(c);
-                    self.copy(host, lo, hi);
-                    host.document_mut().delete_range(lo, hi);
+                    self.copy(host, a.min(c), a.max(c));
+                    self.delete_block(host);
                 }
             }
             "editcopy" => {
@@ -3528,7 +4003,9 @@ impl Interpreter {
             }
             "editpaste" => {
                 let text = host.clipboard_get();
-                if !text.is_empty() {
+                // A box alone has no text, but there is something to paste.
+                let codes = matches!(&self.copied, Some((of, copied, _)) if *of == text && !copied.is_plain());
+                if !text.is_empty() || codes {
                     self.delete_active_selection(host);
                     match &self.copied {
                         Some((of, copied, prefix)) if *of == text => {
@@ -3551,22 +4028,30 @@ impl Interpreter {
                     self.replace_string = v.as_string();
                 }
             }
-            "searchnext" | "searchprevious" => {
-                let backward = lower == "searchprevious";
-                let cur = host.document().cursor();
-                let opts = FindOptions {
-                    backward,
-                    wrap: false,
-                    ..FindOptions::default()
-                };
-                if let Some((lo, hi)) = host.document().find_text(&self.search_string, cur, opts) {
-                    host.set_selection_anchor(Some(lo));
-                    host.document_mut().set_cursor(hi);
-                    self.search_matches += 1;
-                } else {
-                    host.set_selection_anchor(None);
-                }
+            "searchnext" | "searchprevious" => self.search(lower == "searchprevious", host)?,
+            "searchcasesensitive" | "searchfindwholewordsonly" | "searchinselection" | "searchwrap" => {
+                let on = Self::arg(&args, &["state"], 0).is_none_or(MacroValue::as_bool);
+                let set = &mut self.search;
+                *match lower.as_str() {
+                    "searchcasesensitive" => &mut set.case_sensitive,
+                    "searchfindwholewordsonly" => &mut set.whole_word,
+                    "searchinselection" => &mut set.in_selection,
+                    _ => &mut set.wrap,
+                } = on;
             }
+            "matchselection" => self.search.place = MatchPlace::Select,
+            "matchextendselection" => self.search.place = MatchPlace::Extend,
+            "matchpositionbefore" => self.search.place = MatchPlace::Before,
+            "matchpositionafter" => self.search.place = MatchPlace::After,
+            // Off is how every search here works; a search for a font is not built.
+            "matchwithattributes" | "matchwithfont" | "matchwithfontsize" if !Self::arg(&args, &["state"], 0).is_none_or(MacroValue::as_bool) => {}
+            "notfound" => {
+                self.not_found_off = Self::arg(&args, &["state"], 0).is_some_and(|v| v.as_string().to_ascii_lowercase().starts_with("off"));
+            }
+            "undo" => self.undo_change(host),
+            "blockoff" => host.set_selection_anchor(None),
+            // Only the person starts programs.
+            "appexecute" => self.messages.push(format!("AppExecute: {} was not started", Self::arg(&args, &["commandline"], 0).map(MacroValue::as_string).unwrap_or_default())),
             "replacecurrent" => {
                 if let Some(a) = host.selection_anchor() {
                     host.set_selection_anchor(None);
@@ -3756,7 +4241,10 @@ impl Interpreter {
                 host.document_mut().set_cursor(e);
             }
             "selectparagraph" => {
-                let (s, e) = host.document().line_token_bounds(host.document().cursor());
+                // With its hard return.
+                let doc = host.document();
+                let (s, mut e) = doc.line_token_bounds(doc.cursor());
+                e += usize::from(doc.tokens().get(e).is_some_and(|t| t.is_paragraph_end()));
                 host.set_selection_anchor((s != e).then_some(s));
                 host.document_mut().set_cursor(e);
             }
@@ -4066,7 +4554,7 @@ impl Interpreter {
                 }
             }
             "listmark" => {
-                let name = Self::arg(&args, &["name"], 0).map(MacroValue::as_string).unwrap_or_default();
+                let name = Self::arg(&args, &["listname", "name"], 0).map(MacroValue::as_string).unwrap_or_default();
                 let cursor = host.document().cursor();
                 let (lo, hi) = match host.selection_anchor() {
                     Some(a) => (a, cursor),
@@ -4074,10 +4562,6 @@ impl Interpreter {
                 };
                 host.document_mut().mark_list_range(&name, lo, hi);
                 host.set_selection_anchor(None);
-            }
-            "listdefinition" => {
-                let name = Self::arg(&args, &["name"], 0).map(MacroValue::as_string).unwrap_or_default();
-                host.document_mut().insert_def_list(&DefList { name, ..DefList::default() });
             }
             "indexmark" | "marktextindex" => {
                 let heading = Self::arg(&args, &["heading"], 0)
@@ -4150,13 +4634,21 @@ impl Interpreter {
                 host.document_mut().insert_cross_ref(&kind, &target);
             }
             "generatedoc" | "generate" => {
-                let _ = generate_document(
-                    host.document_mut(),
-                    &FallbackMetrics,
-                    &LayoutOptions::default(),
-                );
+                let base = host.doc_path().and_then(|p| Path::new(p).parent()).map(Path::to_path_buf);
+                let mut work = crate::generate::Generator::start(host.document_mut(), base.as_deref());
+                while !work.is_done() {
+                    let laid_out = host.laid_out();
+                    work.pass(host.document_mut(), |doc| {
+                        laid_out.unwrap_or_else(|| {
+                            std::sync::Arc::new(layout_document_pages(doc, &FallbackMetrics, &LayoutOptions::default()))
+                        })
+                    });
+                }
+                for file in &work.missing {
+                    host.log_message(&format!("{name}: the concordance file {file} was not found"));
+                }
             }
-            "subdocinclude" | "subdocumentinclude" => {
+            "subdocumentinclude" => {
                 if let Some(v) = Self::arg(&args, &["filename", "path"], 0) {
                     host.document_mut().insert_subdoc_link(&v.as_string());
                 }
@@ -4184,6 +4676,7 @@ impl Interpreter {
                     save_subdocs: save,
                     overwrite_changed: overwrite,
                     discard_unsaved: discard,
+                    ..CondenseOptions::default()
                 };
                 let rep = condense_master_document_with(host.document_mut(), Path::new(&dir), options)?;
                 if !rep.missing_paths.is_empty() {
@@ -4490,7 +4983,76 @@ impl Interpreter {
                     .is_some_and(|v| v.as_string().to_ascii_lowercase().starts_with("leave"));
                 self.keep_blank_merge_lines = leave;
             }
-            // WP: MergeRun (FormFile!; "form"; DataFile!; "data"; ToNewDoc!)
+            "language" | "writingtoolsdisable" => {
+                let doc = host.document();
+                let selected = host.selection_anchor().map(|a| (a.min(doc.cursor()), a.max(doc.cursor()))).filter(|s| s.0 < s.1);
+                let mut new = doc.writing_at(selected.map_or(doc.cursor(), |s| s.0));
+                if lower == "language" {
+                    let code = Self::arg(&args, &["language"], 0).map(MacroValue::as_string).unwrap_or_default();
+                    new.language = crate::language::code_from_text(&code)
+                        .ok_or_else(|| MacroError::RuntimeError(format!("Language: no language \"{code}\"")))?;
+                } else {
+                    new.tools_off = true;
+                }
+                let behind = host.document().tokens().len() - selected.map_or(0, |s| s.1);
+                host.document_mut().set_writing(new, selected);
+                if let Some((lo, _)) = selected {
+                    host.set_selection_anchor(Some(lo));
+                    let end = host.document().tokens().len() - behind;
+                    host.document_mut().set_cursor(end);
+                }
+            }
+            "setdocumentmapping" => {
+                use crate::language::CharacterMap;
+                let name = Self::arg(&args, &["mapname"], 0).map(MacroValue::as_string).unwrap_or_default();
+                let map = CharacterMap::ALL.into_iter().find(|m| m.name().eq_ignore_ascii_case(name.trim()));
+                let map = map.ok_or_else(|| MacroError::RuntimeError(format!("SetDocumentMapping: no map \"{name}\"")))?;
+                host.document_mut().set_character_map(map);
+            }
+            "mergeselect" => {
+                let kind = Self::arg(&args, &["selecttype"], 0).map(|v| v.as_string().to_ascii_lowercase()).unwrap_or_default();
+                let number = |name: &str, at: usize| Self::arg(&args, &[name], at).map(|v| v.as_i64().max(1) as usize);
+                let conditions = (self.merge_selection.fields.clone(), self.merge_selection.conditions.clone());
+                self.merge_selection = crate::merge_select::RecordSelection::default();
+                match kind.trim_end_matches('!') {
+                    "range" | "2" => self.merge_selection.range = number("begin", 1).zip(number("end", 2)),
+                    "marked" | "1" => self.merge_selection.marked = Some(Vec::new()),
+                    _ => {}
+                }
+                (self.merge_selection.fields, self.merge_selection.conditions) = conditions;
+            }
+            "mergemark" => {
+                if let Some(n) = Self::arg(&args, &["recordnum"], 0) {
+                    self.merge_selection.marked.get_or_insert_with(Vec::new).push(n.as_i64().max(1) as usize);
+                }
+            }
+            "mergecondition" => {
+                let all: Vec<String> = (0..15)
+                    .map(|i| Self::arg(&args, &[&format!("condition{}", i + 1)], i).map(MacroValue::as_string).unwrap_or_default())
+                    .collect();
+                let three = |c: &[String]| [c[0].clone(), c[1].clone(), c[2].clone()];
+                self.merge_selection.fields = three(&all[..3]);
+                self.merge_selection.conditions = all[3..].chunks(3).map(three).collect();
+            }
+            "mergerepeat" => {
+                self.merge_copies = Self::arg(&args, &["numbertorepeat"], 0).map_or(1, |v| v.as_i64().clamp(1, 999) as usize);
+            }
+            "mergepagebreak" => {
+                self.merge_joined = !Self::arg(&args, &["state"], 0).is_none_or(MacroValue::as_bool);
+            }
+            "mergefiletype" => {
+                use crate::merge_codes::MergeFileKind as Kind;
+                let kind = Self::arg(&args, &["filetype"], 0).map(|v| v.as_string().to_ascii_lowercase()).unwrap_or_default();
+                let kind = match kind.trim_end_matches('!') {
+                    "form" | "1" => Some(Kind::Form),
+                    "tabledata" | "2" => Some(Kind::TableData),
+                    "textdata" | "4" => Some(Kind::TextData),
+                    _ => None,
+                };
+                host.document_mut().set_merge_file(kind, None);
+            }
+            // WP: MergeRun (FormFile!; "form"; DataFile!; "data"; ToNewDoc!). What the commands
+            // above have set holds for every merge after them, as in WP.
             "mergerun" => {
                 let native = matches!(args.first(), Some((_, MacroValue::Enum(_))));
                 let path = |v: Option<&MacroValue>| v.map(MacroValue::as_string).filter(|p| !p.is_empty());
@@ -4520,6 +5082,9 @@ impl Interpreter {
                 let opts = MergeOptions {
                     fixed_date: host.fixed_date().map(str::to_string),
                     remove_blank_lines_from_empty_fields: !self.keep_blank_merge_lines,
+                    selection: Some(self.merge_selection.clone()),
+                    copies_per_record: self.merge_copies.max(1),
+                    separate_pages: !self.merge_joined,
                     ..MergeOptions::default()
                 };
                 let folder = form_path
@@ -4527,7 +5092,8 @@ impl Interpreter {
                     .and_then(|p| Path::new(p).parent())
                     .map(Path::to_path_buf)
                     .unwrap_or_default();
-                let mut files = FolderMergeHost(folder);
+                // Who plays this macro has agreed to the macros of its form.
+                let mut files = crate::merge_engine::MacroMergeHost(FolderMergeHost(folder));
                 let form = form.as_ref().unwrap_or(host.document());
                 let result = if form_path.is_some() {
                     execute_mail_merge_with_host(form, &data, &opts, &mut files)
@@ -4537,6 +5103,9 @@ impl Interpreter {
                 let (merged, _rep) =
                     result.map_err(|e| MacroError::RuntimeError(format!("MergeRun: {e}")))?;
                 if let Some(op) = out_path {
+                    if host.file_in_use(&op) {
+                        return Err(file_error("MergeRun", &op, "the file is open in another window or program"));
+                    }
                     atomic_write(&op, &merged.to_wpd_bytes())
                         .map_err(|e| file_error("MergeRun", &op, e))?;
                 } else {
@@ -4726,11 +5295,7 @@ impl Interpreter {
             "exportpdf" | "exportpostscript" => {
                 if let Some(v) = Self::arg(&args, &["filename", "path", "out"], 0) {
                     let p = v.as_string();
-                    let dl = layout_document_pages(
-                        host.document(),
-                        &FallbackMetrics,
-                        &LayoutOptions::default(),
-                    );
+                    let dl = printed_by(host);
                     let bytes = if lower == "exportpdf" {
                         crate::export::export_pdf_document(&dl)
                     } else {
@@ -4749,11 +5314,7 @@ impl Interpreter {
                     .unwrap_or(true);
                 let spool_to_file = Self::arg(&args, &["outfile", "spool"], 3)
                     .map(|v| std::path::PathBuf::from(v.as_string()));
-                let dl = layout_document_pages(
-                    host.document(),
-                    &FallbackMetrics,
-                    &LayoutOptions::default(),
-                );
+                let dl = printed_by(host);
                 print_document_layout(
                     &dl,
                     None,
@@ -4768,7 +5329,13 @@ impl Interpreter {
                 )
                 .map_err(|e| MacroError::RuntimeError(format!("Print: {e}")))?;
             }
+            _ if lower.ends_with("dlg") && host.open_dialog(&lower) => {}
             _ => {
+                match crate::macro_more::run(&lower, &args, host) {
+                    crate::macro_more::Done::Yes => return Ok(()),
+                    crate::macro_more::Done::NotFound => return self.not_found(name),
+                    crate::macro_more::Done::No => {}
+                }
                 // A command this engine does not have is skipped, and the run says so: the
                 // document may now differ from what WP 8.1 would have made of the macro.
                 if !self.unknown_commands.iter().any(|known| known.eq_ignore_ascii_case(name)) {
@@ -4779,6 +5346,14 @@ impl Interpreter {
         }
         Ok(())
     }
+}
+
+/// The document of `host` as it is printed with its own fonts, or with rough widths if it has none.
+fn printed_by(host: &dyn MacroHost) -> crate::layout::DocumentLayout {
+    host.laid_out_for_print().unwrap_or_else(|| {
+        let options = LayoutOptions { device: crate::OutputDevice::PostScriptPrinter, ..LayoutOptions::default() };
+        layout_document_pages(host.document(), &FallbackMetrics, &options)
+    })
 }
 
 fn file_error(command: &str, path: &str, err: impl std::fmt::Display) -> MacroError {
@@ -5408,7 +5983,8 @@ EndIf
         let mut shost = HeadlessMacroHost::new(&mut sdoc);
         execute_macro(sel_src, &mut shost, DEFAULT_MAX_MACRO_STEPS).expect("sel clear");
         assert_eq!(shost.selection_anchor(), None);
-        assert_eq!(sdoc.plain_text(), " qux baz foo");
+        // With a whole word at the start WP cuts the space behind it too.
+        assert_eq!(sdoc.plain_text(), "qux baz foo");
     }
 
     #[test]

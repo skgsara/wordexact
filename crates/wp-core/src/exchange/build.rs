@@ -376,6 +376,7 @@ impl Builder {
                 border_color: None,
                 fill: fill.and_then(|_| FillStyle::by_name("100% Fill")),
                 fill_colors: fill.map(|[r, g, b]| [[r, g, b, 100], [255, 255, 255, 100]]),
+                spacing: Default::default(),
             };
             if choice.border.is_some() || choice.fill.is_some() {
                 let on = choice.code(&mut self.doc, 0xD3, ParagraphBorderCode::On);

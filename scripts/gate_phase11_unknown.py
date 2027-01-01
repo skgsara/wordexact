@@ -469,11 +469,120 @@ def imported(ext):
     return family
 
 
+def definitions(s):
+    """Lists and tables with styles, page number formats, captions and a concordance (docs/re/40)."""
+    s.text("Words of the text here")
+    s.enter()
+    for spec in (
+          {"kind": "list", "name": "Pictures", "formats": ["follows_entry_parens"], "captions": "figure",
+           "page_format": "p. [Pg #]", "styles": ["Index1"]},
+          {"kind": "authorities", "name": "Cases", "formats": ["flush_right"], "underlining_allowed": False,
+           "combine": False, "page_format": "[Chp #]-[Pg #]"},
+          {"kind": "index", "formats": ["follows_entry"], "styles": ["List", "Index2"], "concordance": "/batch/in/words.wpd",
+           "page_format": "[Vol #]/[Pg #]"},
+          {"kind": "contents", "levels": 3, "formats": ["none", "follows_entry", "flush_right_dot_leader"],
+           "wrap_last_level": True, "styles": ["TableOfCont2"], "page_format": "[Pg #] of [Tot Pages #]"}):
+        s.send(cmd="insert_definition", **spec)
+        s.enter()
+
+
+def own_outlines(s):
+    """Outline definitions of the user, with styles for the levels and with numbers only."""
+    s.send(cmd="store_outline", name="Mine", description="My numbers", levels=["I-", "I.a)", "(1)", "1.", "a.", "i.", "0", "1"],
+           with_styles=True)
+    s.send(cmd="store_outline", name="Plain", levels=["1)", "a)", "i)", "1", "a", "i", "A", "I"])
+    s.send(cmd="begin_outline", name="Mine")
+    s.send(cmd="insert_outline_item", level=1)
+    s.text("one")
+    s.enter()
+    s.text("two")
+    s.enter()
+    s.send(cmd="demote_outline")
+    s.text("below")
+    s.enter()
+    s.send(cmd="insert_text", text="plain")
+    s.enter()
+    s.send(cmd="begin_outline", name="Plain")
+    s.send(cmd="insert_outline_item", level=1)
+    s.text("numbers only")
+
+
+def wp_outlines(s):
+    """WP's own outlines with the styles of their levels, and contents whose last level wraps."""
+    down = "".join(f'HardReturn ()\nOutlineParagraphDemote ()\nType ("level {n}")\n' for n in range(2, 9))
+    for name in ("Legal_2OutlnStyle", "HeadingsOutlnStyle", "BulletsOutlnStyle", "NumbersOutlnStyle"):
+        s.send(cmd="play_macro", source=f'OutlineBeginNew ({name}!)\nType ("level 1")\n{down}PosDocBottom ()\n')
+    s.send(cmd="play_macro", source="""HardReturn ()
+ToCDefine (Yes!; ; {ToC1Style!; DefNone!; ToC2Style!; DefLeader!})
+GenerateDoc (DontSave!; NoUndo!)""")
+
+
+def note_styles(s):
+    """The number of a note in the text and in the note, as the Styles Editor changes them."""
+    s.text("Text")
+    s.send(cmd="insert_footnote", text="first")
+    s.send(cmd="set_note_number_style", endnote=False, in_note=False, before="(", after=")")
+    s.send(cmd="set_note_number_style", endnote=False, in_note=True, before="", after="] ")
+    s.text(" more")
+    s.send(cmd="insert_footnote", text="second")
+    s.send(cmd="insert_endnote", text="end")
+    s.send(cmd="set_note_number_style", endnote=True, in_note=True, before="", after=". ")
+
+
+def language(s):
+    """Tools > Language: the language of a part of the text, and writing tools switched off."""
+    s.text("One ")
+    s.send(cmd="set_language", code="DE")
+    s.text("zwei ")
+    s.send(cmd="set_language", code="US", tools_off=True)
+    s.text("three ")
+    s.send(cmd="set_language", tools_off=False)
+    s.text("four")
+
+
+def greek_map(s):
+    """Tools > Language > Character Mapping, with text in a note, which the map holds for too."""
+    s.text("Καλημέρα κόσμε, word 123. ")
+    s.send(cmd="insert_footnote", text="αβγ note")
+    s.send(cmd="set_character_map", name="Greek")
+    s.text("Ωραία")
+
+
+def cyrillic_map(s):
+    """The same with Cyrillic letters, set before the text is typed."""
+    s.send(cmd="set_character_map", name="Cyrillic")
+    s.text("Привет, мир! Hello 42. Їжак")
+
+
+def macro_parts(s):
+    """What macros write: a border with its own spacing, a note and a header typed from a macro, a style."""
+    s.text("one")
+    s.send(cmd="play_macro", source="""TextBorderCreate (SingleBorder!; Fill10!; ParagraphBorder!)
+BorderSetSpacing (No!)
+BorderInsideSpacing (0.1"; 0.1"; 0.1"; 0.1")
+BorderOutsideSpacing (0.2"; 0.2"; 0.1"; 0.1")
+TextBorderEnd (Save!)
+FootnoteCreate ()
+Type ("a note")
+SubstructureExit ()
+HeaderA (Create!)
+Type ("a header")
+SubstructureExit ()
+HardReturn ()
+StyleCreate ("Mine"; ParagraphStyle!; CreateFromCurrent!; CurrentDoc!)
+StyleEditBegin ("Mine"; CurrentDoc!)
+AttributeAppearanceOn (Italics!)
+StyleEditEnd (Save!)
+StyleOn ("Mine")
+Type ("two")""")
+
+
 FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
     subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps,
-    format_menu, note_options, sheetlink, sheetmerge, template_forms, template_invoice, template_report,
+    format_menu, note_options, definitions, own_outlines, wp_outlines, note_styles, language, greek_map, cyrillic_map, macro_parts,
+    sheetlink, sheetmerge, template_forms, template_invoice, template_report,
     template_resume, *map(imported, ("doc", "docx", "rtf", "html")))}
 
 

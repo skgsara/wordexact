@@ -4,14 +4,15 @@
 //! Strictly deterministic integer logic with zero GUI, FreeType, or OS dependencies.
 
 use crate::codes::{
-    Attribute, CrossRefKind, PageNumberMethod, RawVariableFunction, TocPageFormat, Token,
+    Attribute, CrossRefKind, RawVariableFunction, TocPageFormat, Token,
 };
 use crate::document::Document;
 use crate::layout::{
-    collect_layout_index, FontMetricsProvider, LayoutIndexData, LayoutOptions, ListIndexEntry,
+    layout_index_of, FontMetricsProvider, LayoutIndexData, LayoutOptions, ListIndexEntry, MarkPlace,
 };
-use crate::refs::{generated_entry, RefCode, RefDefinition};
-use crate::wpd::{StyleDefinition, WpdError, WpdPrefix};
+use crate::reference_tools as tools;
+use crate::refs::{generated_entry, DefinitionOptions, RefCode, RefDefinition};
+use crate::wpd::{StyleDefinition, WpdError, WpdPrefix, FORMAT_PARTS, FORMAT_TOTAL_PAGES};
 use serde::{Deserialize, Serialize};
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::fs;
@@ -84,33 +85,56 @@ fn file_key(path: &Path) -> PathBuf {
 /// Collapse sorted distinct page numbers as WP does: only three or more in a row become a range
 /// (`{1,2,3,5,8,9}` -> `"1-3, 5, 8, 9"`).
 pub fn collapse_page_ranges(pages: &BTreeSet<u32>) -> String {
-    let pages = pages.iter().map(|&p| (p, PageNumberMethod::Arabic)).collect();
-    page_list(&pages, true)
+    let pages = pages.iter().map(|&page| MarkPlace { page, ..MarkPlace::default() }).collect();
+    page_list(&pages, true, None)
 }
 
-/// Pages of an entry in document order, with the way each page writes its number.
-type Pages = Vec<(u32, PageNumberMethod)>;
+/// Pages of an entry in document order, as the marks found them.
+type Pages = Vec<MarkPlace>;
 
-fn add_page(pages: &mut Pages, page: u32, method: PageNumberMethod) {
-    if !pages.contains(&(page, method)) {
-        pages.push((page, method));
+fn add_page(pages: &mut Pages, place: &MarkPlace) {
+    if !pages.iter().any(|p| (p.page, p.method) == (place.page, place.method)) {
+        pages.push(place.clone());
     }
 }
 
-fn page_list(pages: &Pages, combine: bool) -> String {
+/// The page number of `place` in the format of the definition or, without one, of the document.
+/// The second part starts with the first number: WP leaves the text before it out at the end of a
+/// range (`Page 1-3`).
+fn page_text(place: &MarkPlace, format: Option<&str>) -> (String, String) {
+    let format = format.or(place.format.as_deref()).filter(|f| !f.is_empty()).unwrap_or("\u{F920}");
+    let (mut out, mut first) = (String::new(), None);
+    for c in format.chars() {
+        let part = FORMAT_PARTS.iter().position(|p| *p == c);
+        let number = match (c, part) {
+            ('\u{F920}', _) => place.method.format_number(place.page),
+            (_, Some(n)) => place.parts[n].clone(),
+            _ if FORMAT_TOTAL_PAGES.contains(&c) => place.total.clone(),
+            _ => {
+                out.push(if c == '-' { crate::refs::FORMAT_HYPHEN } else { c });
+                continue;
+            }
+        };
+        first.get_or_insert(out.len());
+        out.push_str(&number);
+    }
+    let rest = out[first.unwrap_or(0)..].to_string();
+    (out, rest)
+}
+
+fn page_list(pages: &Pages, combine: bool, format: Option<&str>) -> String {
     let mut parts = Vec::new();
     let mut rest = &pages[..];
-    while let Some(&(first, method)) = rest.first() {
-        let run = rest
-            .iter()
-            .enumerate()
-            .take_while(|&(i, p)| *p == (first.saturating_add(i as u32), method))
-            .count();
+    while let Some(first) = rest.first() {
+        let follows = |&(i, p): &(usize, &MarkPlace)| {
+            (p.page, p.method) == (first.page.saturating_add(i as u32), first.method)
+        };
+        let run = rest.iter().enumerate().take_while(follows).count();
         let take = if combine && run >= 3 { run } else { 1 };
-        let number = |p: &(u32, PageNumberMethod)| p.1.format_number(p.0);
+        let start = page_text(&rest[0], format).0;
         parts.push(match take {
-            1 => number(&rest[0]),
-            _ => format!("{}-{}", number(&rest[0]), number(&rest[take - 1])),
+            1 => start,
+            _ => format!("{start}-{}", page_text(&rest[take - 1], format).1),
         });
         rest = &rest[take..];
     }
@@ -270,28 +294,38 @@ fn plain(tokens: &[Token]) -> String {
 /// definition's packet, one for each level.
 fn build_definition(
     def: &RefDefinition,
+    options: &DefinitionOptions,
     styles: &[Option<StyleDefinition>],
     index: &LayoutIndexData,
+    concordance: &[tools::ConcordanceEntry],
 ) -> (Vec<Token>, usize) {
+    let own_format = options.page_format.as_deref();
     let style = |level: usize| styles.get(level).and_then(Option::as_ref);
     let mut out = Vec::new();
     let mut count = 0usize;
     let mut push = |level: usize, text: Vec<Token>, format: TocPageFormat, pages: &str| {
-        out.extend(generated_entry(style(level), text, format, pages));
+        let contents = matches!(def, RefDefinition::Toc(_));
+        let wrapped = matches!(def, RefDefinition::Toc(d) if d.wrap_last_level && level + 1 == usize::from(d.num_levels));
+        out.extend(generated_entry(style(level), text, format, pages, [contents, wrapped]));
         count += 1;
     };
     match def {
         RefDefinition::Toc(def) => {
             for entry in index.toc_entries.iter().filter(|e| e.level <= def.num_levels) {
                 let level = usize::from(entry.level.clamp(1, 5)) - 1;
-                let page = entry.page_method.format_number(entry.page_number);
+                let page = page_text(&entry.place, own_format).0;
                 push(level, entry_text(&entry.text), def.formats[level], &page);
             }
         }
         RefDefinition::List(def) => {
             let same = |e: &&ListIndexEntry| e.list.eq_ignore_ascii_case(&def.name);
+            // Captions of boxes come first, then the marks.
+            for entry in index.captions.iter().filter(|c| options.captions == Some(c.counter) && !c.text.is_empty()) {
+                let page = page_text(&entry.place, own_format).0;
+                push(0, entry_text(&entry.text), def.format, &page);
+            }
             for entry in index.list_entries.iter().filter(same) {
-                let page = entry.page_method.format_number(entry.page_number);
+                let page = page_text(&entry.place, own_format).0;
                 push(0, entry_text(&entry.text), def.format, &page);
             }
         }
@@ -299,8 +333,15 @@ fn build_definition(
             type Entry = (String, Pages);
             type Heading = (String, Pages, BTreeMap<Vec<SortWeight>, Entry>);
             let mut headings: BTreeMap<Vec<SortWeight>, Heading> = BTreeMap::new();
+            let mut forms: BTreeMap<Vec<SortWeight>, &str> = BTreeMap::new();
+            for c in concordance {
+                forms.entry(index_key(&c.text)).or_insert(&c.text);
+            }
+            let form_of = |text: &str| forms.get(&index_key(text)).copied().unwrap_or(text).to_string();
             for e in index.index_entries.iter().filter(|e| !e.heading.trim().is_empty()) {
-                let (heading, sub) = (e.heading.trim(), e.subheading.trim());
+                // A word found by the concordance is listed as the concordance writes it.
+                let heading = if e.automatic { form_of(e.heading.trim()) } else { e.heading.trim().to_string() };
+                let (heading, sub) = (heading.as_str(), e.subheading.trim());
                 let new = || (heading.to_string(), Pages::new(), BTreeMap::new());
                 let slot = headings.entry(index_key(heading)).or_insert_with(new);
                 let pages = if sub.is_empty() {
@@ -312,12 +353,12 @@ fn build_definition(
                     let new = || (sub.to_string(), Pages::new());
                     &mut slot.2.entry(index_key(sub)).or_insert_with(new).1
                 };
-                add_page(pages, e.page_number, e.page_method);
+                add_page(pages, &e.place);
             }
             for (heading, pages, subs) in headings.into_values() {
-                push(0, text_tokens(&heading), *format, &page_list(&pages, *combine));
+                push(0, text_tokens(&heading), *format, &page_list(&pages, *combine, own_format));
                 for (sub, pages) in subs.into_values() {
-                    push(1, text_tokens(&sub), *format, &page_list(&pages, *combine));
+                    push(1, text_tokens(&sub), *format, &page_list(&pages, *combine, own_format));
                 }
             }
         }
@@ -338,7 +379,7 @@ fn build_definition(
                 if let (None, Some(section)) = (&entry.1, &e.section) {
                     entry.1 = Some((section, toa_text(&e.full_text, def.underlining_allowed)));
                 }
-                add_page(&mut entry.2, e.page_number, e.page_method);
+                add_page(&mut entry.2, &e.place);
             }
             let mut listed: Vec<(Vec<Token>, Pages)> = entries
                 .into_iter()
@@ -352,7 +393,7 @@ fn build_definition(
                 .collect();
             listed.sort_by_cached_key(|(text, _)| sort_key(&plain(text)));
             for (text, pages) in listed {
-                push(0, text, def.format, &page_list(&pages, def.combine));
+                push(0, text, def.format, &page_list(&pages, def.combine, own_format));
             }
         }
     }
@@ -398,32 +439,101 @@ fn resolve_xref_value(kind: &CrossRefKind, target: &str, index: &LayoutIndexData
 
 /// Regenerate all TOC, Index, Table of Authorities, and Cross-Reference fields in `doc`
 /// using a fixed-point loop (up to 4 passes) until pagination and token stream stabilize.
+///
+/// The concordance of an index is read from the path the document names. [`generate_document_in`]
+/// also looks beside the document and tells which files were not found.
 pub fn generate_document(
     doc: &mut Document,
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
 ) -> GenerateReport {
-    let mut report = GenerateReport::default();
-    doc.ensure_wpd_prefix_mut();
+    generate_document_in(doc, metrics, options, None).0
+}
 
-    let changes_text = |t: &Token| match t {
-        Token::RawVariable(rv) => {
-            rv.is_gen_txt_begin()
-                || rv.is_gen_txt_end()
-                || matches!(doc.ref_code(rv), Some(RefCode::CrossRef(..) | RefCode::Define(_)))
+/// The concordances the definitions of `doc` name, and the files that could not be read.
+fn read_concordances(doc: &Document, base_dir: Option<&Path>) -> (Option<Vec<tools::ConcordanceEntry>>, Vec<String>) {
+    let (mut entries, mut missing) = (None, Vec::new());
+    for at in 0..doc.tokens().len() {
+        let Some(path) = doc.definition_at(at).map(|d| d.options.concordance).filter(|p| !p.is_empty()) else { continue };
+        let file = tools::concordance_file(&path, base_dir);
+        let read = file.and_then(|f| fs::read(f).ok()).and_then(|bytes| Document::from_wpd_bytes(&bytes).ok());
+        match read {
+            Some(found) => entries.get_or_insert_with(Vec::new).extend(tools::concordance_entries(&found)),
+            None => missing.push(path),
         }
-        _ => false,
-    };
-    if !doc.tokens().iter().any(changes_text) {
-        // Nothing to generate: no need to lay out a long document.
-        report.passes = 1;
-        return report;
+    }
+    (entries, missing)
+}
+
+/// [`generate_document`] for a document in the directory `base_dir`. Also returns the concordance
+/// files that could not be read; the words an earlier run marked then stay.
+pub fn generate_document_in(
+    doc: &mut Document,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+    base_dir: Option<&Path>,
+) -> (GenerateReport, Vec<String>) {
+    let mut work = Generator::start(doc, base_dir);
+    while work.pass(doc, |doc| std::sync::Arc::new(crate::layout::layout_document_pages(doc, metrics, options))) {}
+    (work.report, work.missing)
+}
+
+/// Generate in steps, for a caller that lays the document out itself.
+pub struct Generator {
+    pub report: GenerateReport,
+    /// Concordance files that could not be read.
+    pub missing: Vec<String>,
+    concordance: Vec<tools::ConcordanceEntry>,
+    done: bool,
+}
+
+impl Generator {
+    pub fn start(doc: &mut Document, base_dir: Option<&Path>) -> Self {
+        doc.ensure_wpd_prefix_mut();
+        let changes_text = |t: &Token| match t {
+            Token::RawVariable(rv) => {
+                rv.is_gen_txt_begin()
+                    || rv.is_gen_txt_end()
+                    || matches!(doc.ref_code(rv), Some(RefCode::CrossRef(..) | RefCode::Define(_)))
+            }
+            _ => false,
+        };
+        let mut work = Self { report: GenerateReport::default(), missing: Vec::new(), concordance: Vec::new(), done: false };
+        if !doc.tokens().iter().any(changes_text) {
+            // Nothing to generate: no need to lay out a long document.
+            work.report.passes = 1;
+            work.done = true;
+            return work;
+        }
+        let (concordance, missing) = read_concordances(doc, base_dir);
+        work.missing = missing;
+        if let Some(entries) = concordance {
+            let body: Vec<Token> = doc.tokens().iter_range(doc.min_cursor()..doc.tokens().len()).cloned().collect();
+            let marked = tools::mark_concordance(&body, &entries);
+            if marked != body {
+                doc.replace_body_tokens_preserving_prefix(marked);
+            }
+            work.concordance = entries;
+        }
+        work
     }
 
-    for pass in 1..=MAX_GENERATE_PASSES {
+    /// Whether another [`Self::pass`] would do nothing.
+    pub fn is_done(&self) -> bool {
+        self.done || self.report.passes >= MAX_GENERATE_PASSES
+    }
+
+    /// Write the text once with the pages of the layout `lay_out` makes; `true` if another pass is
+    /// needed because the new text may have moved pages.
+    pub fn pass(&mut self, doc: &mut Document, lay_out: impl FnOnce(&Document) -> std::sync::Arc<crate::layout::DocumentLayout>) -> bool {
+        if self.is_done() {
+            return false;
+        }
+        let concordance = &self.concordance;
+        let pass = self.report.passes + 1;
         let min = doc.min_cursor();
         let prev_body: Vec<Token> = doc.tokens().iter_range(min..doc.tokens().len()).cloned().collect();
-        let index = collect_layout_index(doc, metrics, options);
+        let index = layout_index_of(doc, &lay_out(doc));
 
         let mut next_body = Vec::with_capacity(prev_body.len());
         let mut gen_depth = 0usize;
@@ -462,11 +572,6 @@ pub fn generate_document(
                     if gen_depth == 0 {
                         next_body.extend(std::mem::take(&mut old_text).0);
                     }
-                    // WP leaves an empty line after the generated text.
-                    let next = prev_body.get(i);
-                    if gen_depth == 0 && generated.is_some() && next.is_some_and(|t| !t.is_line_break()) {
-                        next_body.push(Token::HardReturn);
-                    }
                     generated = None;
                     continue;
                 }
@@ -491,7 +596,15 @@ pub fn generate_document(
                             .filter(|n| ref_code(&prev_body[i + n]) == Some(rv.subgroup + 1));
                         next_body.push(tok.clone());
                         let old = &prev_body[i + 1..i + end.unwrap_or(1).max(1)];
+                        let box_number = match kind {
+                            CrossRefKind::Box(_) => index.targets.get(&target).map(|t| &t.box_number).filter(|b| !b.is_empty()),
+                            _ => None,
+                        };
                         match resolve_xref_value(&kind, &target, &index).filter(|v| v != "?") {
+                            _ if box_number.is_some() => {
+                                xrefs_ok += 1;
+                                next_body.extend(box_number.into_iter().flatten().cloned());
+                            }
                             Some(v) => {
                                 xrefs_ok += 1;
                                 next_body.extend(text_tokens(&v));
@@ -516,7 +629,8 @@ pub fn generate_document(
                     Some(RefCode::Define(def)) => {
                         let prefix = doc.wpd_prefix().expect("ensured above");
                         let styles = crate::refs::definition_styles(prefix, rv);
-                        let (text, n) = build_definition(&def, &styles, &index);
+                        let options = rv.prefix_ids().first().and_then(|&pid| crate::refs::definition_options(prefix, pid));
+                        let (text, n) = build_definition(&def, &options.unwrap_or_default(), &styles, &index, concordance);
                         *match def {
                             RefDefinition::Toc(_) => &mut toc_total,
                             RefDefinition::List(_) => &mut list_total,
@@ -543,7 +657,7 @@ pub fn generate_document(
             i += 1;
         }
 
-        report = GenerateReport {
+        self.report = GenerateReport {
             passes: pass,
             toc_entries: toc_total,
             index_entries: index_total,
@@ -553,13 +667,12 @@ pub fn generate_document(
             xrefs_unresolved: xrefs_missing,
         };
 
-        if next_body == prev_body {
-            break;
+        self.done = next_body == prev_body;
+        if !self.done {
+            doc.replace_body_tokens_preserving_prefix(next_body);
         }
-        doc.replace_body_tokens_preserving_prefix(next_body);
+        !self.done
     }
-
-    report
 }
 
 /// Attribute codes of a text whose other half is outside it, without those of links.
@@ -590,6 +703,7 @@ fn expand_tokens_recursive(
     depth: usize,
     report: &mut MasterDocReport,
     digests: &mut SubdocDigests,
+    only: Option<&[String]>,
 ) -> Result<Vec<Token>, WpdError> {
     let mut out = Vec::with_capacity(input.len());
     let mut deleted_until = 0;
@@ -605,6 +719,10 @@ fn expand_tokens_recursive(
             out.push(tok.clone());
             continue;
         };
+        if only.is_some_and(|only| !only.contains(&rel_str)) {
+            out.push(tok.clone());
+            continue;
+        }
         if depth >= MAX_SUBDOC_DEPTH {
             report.missing_paths.push(rel_str.clone());
             out.push(tok.clone());
@@ -652,7 +770,7 @@ fn expand_tokens_recursive(
         }
         let child_base = canon.parent().unwrap_or(base_dir);
         let expanded_child = expand_tokens_recursive(
-            prefix, &child_body, child_base, visited, depth + 1, report, digests,
+            prefix, &child_body, child_base, visited, depth + 1, report, digests, None,
         )?;
         visited.remove(&canon);
 
@@ -673,6 +791,15 @@ pub fn expand_master_document(
     doc: &mut Document,
     base_dir: &Path,
 ) -> Result<MasterDocReport, WpdError> {
+    expand_subdocuments(doc, base_dir, None)
+}
+
+/// [`expand_master_document`] for the links whose path is in `only`.
+pub fn expand_subdocuments(
+    doc: &mut Document,
+    base_dir: &Path,
+    only: Option<&[String]>,
+) -> Result<MasterDocReport, WpdError> {
     let min = doc.min_cursor();
     let body: Vec<Token> = doc.tokens().iter_range(min..doc.tokens().len()).cloned().collect();
     let has_links = body.iter().any(|t| {
@@ -689,7 +816,7 @@ pub fn expand_master_document(
     let mut visited = BTreeSet::new();
     let mut read = SubdocDigests::new();
     let new_body = expand_tokens_recursive(
-        &mut prefix, &body, base_dir, &mut visited, 0, &mut report, &mut read,
+        &mut prefix, &body, base_dir, &mut visited, 0, &mut report, &mut read, only,
     )?;
     if report.subdocs_processed > 0 {
         // What is known about copies that were expanded before still holds for them.
@@ -774,6 +901,7 @@ fn file_holds_same_text(doc: &Document, inner: &[Token], path: &str, base_dir: &
         0,
         &mut report,
         &mut SubdocDigests::new(),
+        None,
     );
     // Saving the master completed codes and calculated tables, so save and load both.
     let saved = |prefix: &WpdPrefix, inner: &[Token]| {
@@ -869,6 +997,8 @@ pub struct CondenseOptions {
     pub overwrite_changed: bool,
     /// Without `save_subdocs`: give up text that is not in the files.
     pub discard_unsaved: bool,
+    /// Only write the files; the text stays expanded.
+    pub keep_expanded: bool,
 }
 
 /// `condense_master_document` with a decision about files and text that differ.
@@ -877,7 +1007,35 @@ pub fn condense_master_document_with(
     base_dir: &Path,
     options: CondenseOptions,
 ) -> Result<MasterDocReport, WpdError> {
-    let CondenseOptions { save_subdocs, overwrite_changed, discard_unsaved } = options;
+    condense_subdocuments(doc, base_dir, options, None)
+}
+
+/// Paths of the subdocuments of `doc` in order, each once: those that are links, and those whose
+/// text is expanded.
+pub fn subdocument_paths(doc: &Document) -> [Vec<String>; 2] {
+    let mut out = [Vec::new(), Vec::new()];
+    for tok in doc.tokens().iter() {
+        let Token::RawVariable(rv) = tok else { continue };
+        let (list, path) = match doc.ref_code(rv) {
+            Some(RefCode::Subdoc(path)) => (&mut out[0], path),
+            Some(RefCode::SubdocBegin(path)) => (&mut out[1], path),
+            _ => continue,
+        };
+        if !list.contains(&path) {
+            list.push(path);
+        }
+    }
+    out
+}
+
+/// [`condense_master_document_with`] for the subdocuments whose path is in `only`.
+pub fn condense_subdocuments(
+    doc: &mut Document,
+    base_dir: &Path,
+    options: CondenseOptions,
+    only: Option<&[String]>,
+) -> Result<MasterDocReport, WpdError> {
+    let CondenseOptions { save_subdocs, overwrite_changed, discard_unsaved, keep_expanded } = options;
     struct Block {
         range: std::ops::Range<usize>,
         path: String,
@@ -902,7 +1060,9 @@ pub fn condense_master_document_with(
         }
         if let Token::RawVariable(rv) = &body[i] {
             if let Some((true, path)) = subdocument_edge(doc, rv) {
-                if let Some(&end) = ends.get(&i) {
+                if only.is_some_and(|only| !only.contains(&path)) {
+                    // Stays as it is.
+                } else if let Some(&end) = ends.get(&i) {
                     blocks.push(Block { range: i..end + 1, path });
                     i = end;
                 } else {
@@ -1003,6 +1163,10 @@ pub fn condense_master_document_with(
                 out.extend_from_slice(&body[b.range.clone()]);
                 continue;
             }
+        }
+        if keep_expanded {
+            out.extend_from_slice(&body[b.range.clone()]);
+            continue;
         }
         report.subdocs_processed += 1;
         out.extend(crate::refs::packet_of(&body[b.range.start]).map(crate::refs::subdoc_link));

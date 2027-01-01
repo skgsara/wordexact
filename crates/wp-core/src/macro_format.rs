@@ -16,26 +16,26 @@ use crate::macro_engine::{MacroHost, MacroValue};
 use crate::units::Wpu;
 
 /// Parameters of a command: by name as WP records them, or by place.
-struct Args<'a>(&'a [(Option<String>, MacroValue)]);
+pub(crate) struct Args<'a>(pub(crate) &'a [(Option<String>, MacroValue)]);
 
 impl Args<'_> {
-    fn get(&self, name: &str, at: usize) -> Option<&MacroValue> {
+    pub(crate) fn get(&self, name: &str, at: usize) -> Option<&MacroValue> {
         let named = self.0.iter().find(|(k, _)| k.as_deref() == Some(name)).map(|(_, v)| v);
         let by_place = || self.0.get(at).filter(|(k, _)| k.is_none()).map(|(_, v)| v);
         named.or_else(by_place).filter(|v| !matches!(v, MacroValue::Empty))
     }
 
-    fn text(&self, name: &str, at: usize) -> Option<String> {
+    pub(crate) fn text(&self, name: &str, at: usize) -> Option<String> {
         self.get(name, at).map(MacroValue::as_string)
     }
 
-    fn int(&self, name: &str, at: usize) -> Option<i64> {
+    pub(crate) fn int(&self, name: &str, at: usize) -> Option<i64> {
         self.get(name, at).map(MacroValue::as_i64)
     }
 
     /// A measurement. The interpreter gives one with a unit as whole WP units; a whole number below
     /// 12 is taken for inches without a unit, as decimals are.
-    fn wpu(&self, name: &str, at: usize) -> Option<i32> {
+    pub(crate) fn wpu(&self, name: &str, at: usize) -> Option<i32> {
         self.get(name, at).map(|v| match v {
             MacroValue::Int(n) if !(-11..=11).contains(n) => (*n).clamp(-MOST_WPU, MOST_WPU) as i32,
             v => Wpu::from_inches(v.as_f64().clamp(-1000.0, 1000.0)).0,
@@ -44,7 +44,7 @@ impl Args<'_> {
 
     /// One of WP's enumerated values: its number, or the name in `names`, which are in the order
     /// of the numbers.
-    fn choice(&self, name: &str, at: usize, names: &[&str]) -> Option<usize> {
+    pub(crate) fn choice(&self, name: &str, at: usize, names: &[&str]) -> Option<usize> {
         let value = self.get(name, at)?;
         if let MacroValue::Int(n) = value {
             return usize::try_from(*n).ok();
@@ -54,7 +54,7 @@ impl Args<'_> {
     }
 
     /// Whether the second of two enumerated values was given.
-    fn flag(&self, name: &str, at: usize, names: [&str; 2]) -> Option<bool> {
+    pub(crate) fn flag(&self, name: &str, at: usize, names: [&str; 2]) -> Option<bool> {
         let on = self.choice(name, at, &names);
         on.map(|n| n != 0).or_else(|| self.get(name, at).map(MacroValue::as_bool))
     }
@@ -137,6 +137,19 @@ fn run_draft(
             let given = [shaded("fore", 0).unwrap_or(own[0]), shaded("back", 5).unwrap_or(own[1])];
             choice.fill_colors = Some(given).filter(|c| *c != own);
         }
+        (Draft::Border(_, choice), "bordersetspacing") => {
+            // With Automatic Spacing WP forgets what was set before.
+            let automatic = args.flag("state", 0, ["no", "yes"]).unwrap_or(true);
+            choice.spacing = if automatic { Default::default() } else { crate::border_styles::BorderSpacing { automatic: Some(false), ..choice.spacing } };
+        }
+        (Draft::Border(_, choice), "borderinsidespacing" | "borderoutsidespacing") => {
+            let inside = command == "borderinsidespacing";
+            // WP puts the four values into its places for left, right, top and bottom as they come,
+            // although it calls those of the inside bottom, left, right and top.
+            let names = if inside { ["bottom", "left", "right", "top"] } else { ["left", "right", "top", "bottom"] };
+            let values = [0, 1, 2, 3].map(|i| args.wpu(names[i], i).unwrap_or(0).clamp(0, 0xFFFF) as u16);
+            *(if inside { &mut choice.spacing.inside } else { &mut choice.spacing.outside }) = Some(values);
+        }
         (Draft::Border(_, choice), "textborderstyle") => choice.border = border_style(args, "style", 0),
         (Draft::Border(_, choice), "textborderfillstyle") => choice.fill = fill_style(args, "fillname", 0),
         (Draft::Border(..), "textborderend") => {
@@ -146,13 +159,17 @@ fn run_draft(
             }
             // With a selection WP frames the paragraphs in it alone, as its dialog does. A page
             // border goes on from this page also then.
-            let only = host.selection_anchor().is_some();
+            let anchor = host.selection_anchor();
             let doc = host.document_mut();
             if kind == 0 {
                 let start = doc.hard_page_start();
                 doc.set_page_border(&choice, start, false);
+            } else if let Some(anchor) = anchor.filter(|a| *a != doc.cursor() && (choice.border.is_some() || choice.fill.is_some())) {
+                let lo = anchor.min(doc.cursor());
+                let lo = doc.set_border_of_block(&choice, lo, anchor.max(doc.cursor()));
+                host.set_selection_anchor(Some(lo));
             } else {
-                doc.set_paragraph_border(&choice, only);
+                doc.set_paragraph_border(&choice, anchor.is_some());
             }
         }
         (Draft::DropCap(cap, font, looks), command) => match command {

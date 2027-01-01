@@ -834,6 +834,11 @@ pub fn choose_file(dir: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
+/// A name under which another dialog saves something.
+pub fn choose_target(suggested: Option<&Path>) -> Option<PathBuf> {
+    save_as(suggested, "", &mut |_| ()).map(|t| t.path)
+}
+
 /// WP's Save As dialog (F3), opened on the directory and name of `suggested`.
 pub fn save_as(suggested: Option<&Path>, quick: &str, keep: KeepList) -> Option<SaveTarget> {
     let dir = suggested.and_then(Path::parent).filter(|d| d.is_dir()).map(Path::to_path_buf).unwrap_or_else(here);

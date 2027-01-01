@@ -12,21 +12,20 @@ use fltk::group::{Group, Scroll, Tabs};
 use fltk::input::{FloatInput, Input, IntInput, MultilineInput};
 use fltk::menu::Choice;
 use fltk::prelude::*;
-use fltk::text::{TextBuffer, TextEditor};
 use fltk::window::Window;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wp_core::sheet::LabelForm;
 use wp_core::{
-    parse_macro, wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode, AdvanceKind,
+    wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode, AdvanceKind,
     Attribute, CenterPageMode, ColorScheme, ColumnType, CompareGranularity, CompareOptions,
-    CounterAction, CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, DefaultViewPref,
+    CounterAction, CounterPacketDef, DefaultViewPref,
     DefaultZoomPref, DocumentSummary, FindOptions,
     HyperlinkDef, InlineNumberKind, Justification, KeyboardProfile, MeasureUnit, PartNumber, PartNumberOp,
     OutlinePreset, PageNumberMethod, PageNumberPosition, Preferences, RawVariableFunction,
     RedlineMethod, SaveWorkspacePref, StyleDefinition, StyleKind, TabAlign, TabSetDef, TabStop,
-    TocPageFormat, Token, Wpu, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B,
+    Token, Wpu, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B,
     SUPPRESS_HEADER_A, SUPPRESS_HEADER_B, SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER,
     SUPPRESS_WATERMARK_A, SUPPRESS_WATERMARK_B, WP_CHARSET_COUNT,
 };
@@ -672,6 +671,8 @@ pub enum ColumnsDialogResult {
 pub enum StylesDialogResult {
     ApplyHeading(u8),
     ApplyExisting(u16),
+    /// Open the contents of a style.
+    Edit(Box<StylesDialogResult>),
     CreateAndApply {
         name: String,
         kind: StyleKind,
@@ -836,6 +837,7 @@ pub fn show_styles_dialog(existing: &[StyleDefinition]) -> Option<StylesDialogRe
     choice.set_value(0);
 
     let mut create_btn = Button::new(14, 160, 100, 26, "Create...");
+    let mut edit_btn = Button::new(120, 160, 78, 26, "Edit...");
     let mut apply_btn = ReturnButton::new(208, 160, 78, 26, "Apply");
     let mut close_btn = Button::new(298, 160, 78, 26, "Close");
 
@@ -858,6 +860,15 @@ pub fn show_styles_dialog(existing: &[StyleDefinition]) -> Option<StylesDialogRe
             let idx = ch.value().max(0) as usize;
             if let Some((_, action)) = ent.get(idx) {
                 *res.borrow_mut() = Some(action.clone());
+            }
+            w.hide();
+        });
+    }
+    {
+        let (res, mut w, ch) = (Rc::clone(&result), win.clone(), choice.clone());
+        edit_btn.set_callback(move |_| {
+            if let Some((_, action)) = entries.get(ch.value().max(0) as usize) {
+                *res.borrow_mut() = Some(StylesDialogResult::Edit(Box::new(action.clone())));
             }
             w.hide();
         });
@@ -1819,25 +1830,6 @@ pub fn show_document_summary_dialog(current: &DocumentSummary) -> Option<Documen
     out
 }
 
-pub fn show_macro_record_dialog(default_dir: &str) -> Option<PathBuf> {
-    let mut dlg = FileDialog::new(FileDialogType::BrowseSaveFile);
-    dlg.set_title("Record Macro");
-    dlg.set_option(FileDialogOptions::SaveAsConfirm);
-    dlg.set_filter("WordPerfect Macros\t*.wcm\nAll Files\t*");
-    if !default_dir.is_empty() {
-        let dir = PathBuf::from(default_dir);
-        let _ = dlg.set_directory(&dir);
-    }
-    dlg.set_preset_file("recorded.wcm");
-    dlg.show();
-    let p = dlg.filename();
-    if p.as_os_str().is_empty() {
-        None
-    } else {
-        Some(p)
-    }
-}
-
 /// Ask what to do with a recording that could not be written; `None` throws it away.
 pub fn show_unsaved_recording_dialog(reason: &str) -> Option<PathBuf> {
     let msg = format!("{reason}\nThe recorded macro has not been saved.");
@@ -1860,165 +1852,6 @@ pub fn show_unsaved_recording_dialog(reason: &str) -> Option<PathBuf> {
             }
         }
     }
-}
-
-pub fn show_macro_play_dialog(default_dir: &str) -> Option<PathBuf> {
-    let mut dlg = FileDialog::new(FileDialogType::BrowseFile);
-    dlg.set_title("Play Macro");
-    dlg.set_filter("WordPerfect Macros\t*.{wcm,WCM}\nPerfectScript Text\t*.txt\nAll Files\t*");
-    if !default_dir.is_empty() {
-        let dir = PathBuf::from(default_dir);
-        let _ = dlg.set_directory(&dir);
-    }
-    dlg.show();
-    let p = dlg.filename();
-    if p.as_os_str().is_empty() {
-        None
-    } else {
-        Some(p)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum MacroEditorAction {
-    Play(String),
-    Saved { path: PathBuf, bytes: usize },
-}
-
-/// Edit a macro. `loaded` is the content of the file at `default_path` when `initial_source`
-/// came from it: only a file that still has this content is replaced without a question.
-pub fn show_macro_editor_dialog(
-    initial_source: &str,
-    default_path: Option<&Path>,
-    loaded: Option<Vec<u8>>,
-) -> Option<MacroEditorAction> {
-    let result: Rc<RefCell<Option<MacroEditorAction>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default()
-        .with_size(560, 420)
-        .with_label("Macro Editor");
-    win.make_modal(true);
-
-    let mut path_in = Input::new(82, 12, 464, 24, "Macro File:");
-    if let Some(p) = default_path {
-        path_in.set_value(&p.display().to_string());
-    }
-
-    let mut buf = TextBuffer::default();
-    buf.set_text(initial_source);
-    let mut ed = TextEditor::new(14, 44, 532, 326, "");
-    ed.set_buffer(buf.clone());
-    ed.set_text_font(fltk::enums::Font::Courier);
-    ed.set_text_size(12);
-
-    let mut btn_val = Button::new(14, 380, 90, 26, "Validate");
-    let mut btn_save = Button::new(266, 380, 92, 26, "Save .wcm");
-    let mut btn_play = ReturnButton::new(366, 380, 88, 26, "Play Now");
-    let mut btn_close = Button::new(462, 380, 84, 26, "Close");
-
-    let may_discard = {
-        let b = buf.clone();
-        let original = initial_source.to_string();
-        move || {
-            let msg = "The changes to this macro are not saved. Discard them?";
-            b.text() == original || button_dialog("Macro Editor", msg, ["&Cancel", "&Discard"]) == Some(1)
-        }
-    };
-    {
-        let b = buf.clone();
-        btn_val.set_callback(move |_| match parse_macro(&b.text()) {
-            Ok(prog) => dialog::message_default(&format!(
-                "Macro syntax OK ({} top-level statement(s)).",
-                prog.statements.len()
-            )),
-            Err(e) => show_error_dialog(&format!("Syntax error: {e}")),
-        });
-    }
-    {
-        let b = buf.clone();
-        let pi = path_in.clone();
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        btn_save.set_callback(move |_| {
-            let src = b.text();
-            if let Err(e) = parse_macro(&src) {
-                show_error_dialog(&format!("Cannot save invalid macro: {e}"));
-                return;
-            }
-            let target = if pi.value().trim().is_empty() {
-                let mut dlg = FileDialog::new(FileDialogType::BrowseSaveFile);
-                dlg.set_title("Save Macro (.wcm)");
-                dlg.set_filter("WordPerfect Macros\t*.wcm\nAll Files\t*");
-                dlg.set_preset_file("macro.wcm");
-                dlg.show();
-                let p = dlg.filename();
-                if p.as_os_str().is_empty() {
-                    return;
-                }
-                p
-            } else {
-                PathBuf::from(pi.value().trim())
-            };
-            if target.is_file() && std::fs::read(&target).ok() != loaded {
-                let msg = format!("{} already exists. Replace it?", target.display());
-                if button_dialog("Macro Editor", &msg, ["&Cancel", "&Replace"]) != Some(1) {
-                    return;
-                }
-            }
-            // Close only once the text is safely in the file.
-            match crate::state::write_macro_file(&target, &src) {
-                Ok(bytes) => {
-                    *res.borrow_mut() = Some(MacroEditorAction::Saved {
-                        path: target,
-                        bytes,
-                    });
-                    w.hide();
-                }
-                Err(e) => show_error_dialog(&e),
-            }
-        });
-    }
-    {
-        let b = buf.clone();
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        let may_discard = may_discard.clone();
-        btn_play.set_callback(move |_| {
-            let src = b.text();
-            if let Err(e) = parse_macro(&src) {
-                show_error_dialog(&format!("Macro syntax error: {e}"));
-                return;
-            }
-            // The editor closes to play the macro.
-            if !may_discard() {
-                return;
-            }
-            *res.borrow_mut() = Some(MacroEditorAction::Play(src));
-            w.hide();
-        });
-    }
-    {
-        let close = {
-            let mut w = win.clone();
-            move || {
-                if may_discard() {
-                    w.hide();
-                }
-            }
-        };
-        let mut on_button = close.clone();
-        btn_close.set_callback(move |_| on_button());
-        // Escape and the window manager.
-        let mut on_window = close;
-        win.set_callback(move |_| on_window());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
 }
 
 /// 10-icon Motif Preferences Hub modeled on WordPerfect 8.1.
@@ -3754,199 +3587,6 @@ pub fn show_counter_dialog() -> Option<CounterDialogResult> {
     out
 }
 
-/// Result returned from `show_mark_text_dialog`.
-#[derive(Debug, Clone)]
-pub enum MarkTextDialogResult {
-    MarkToc { level: u8 },
-    MarkIndex { heading: String, subheading: String },
-    MarkToaFull { section: String, short_form: String, full_text: String },
-    MarkToaShort { short_form: String },
-    MarkList { name: String },
-    DefList(DefList),
-    CrossRefTarget(String),
-    CrossRef { kind: CrossRefKind, target: String },
-    DefToc(DefToc),
-    DefIndex(TocPageFormat),
-    DefToa(DefToa),
-}
-
-/// Tools -> Reference / Mark Text dialog (TOC, Index, TOA, Cross-References & Definitions).
-pub fn show_mark_text_dialog() -> Option<MarkTextDialogResult> {
-    let result: Rc<RefCell<Option<MarkTextDialogResult>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default()
-        .with_size(400, 270)
-        .with_label("Reference / Mark Text");
-    win.make_modal(true);
-
-    let mut kind_ch = Choice::new(130, 16, 250, 24, "Action:");
-    kind_ch.add_choice(
-        "Mark TOC (Selection)|Mark Index Entry|Mark TOA Full Form|Mark TOA Short Form|Cross-Ref Target|Insert Cross-Ref|Define Table of Contents|Define Index|Define Table of Authorities|Mark List (Selection)|Define List",
-    );
-    kind_ch.set_value(0);
-
-    let f1 = Input::new(130, 54, 250, 24, "Text / Target:");
-    let f2 = Input::new(130, 86, 250, 24, "Sub / Full Form:");
-    let mut num_in = IntInput::new(130, 118, 90, 24, "Level:");
-    num_in.set_value("1");
-
-    let mut fmt_ch = Choice::new(130, 150, 250, 24, "Page Format:");
-    fmt_ch.add_choice("Flush Right ... #|Flush Right #|Follows Entry|Follows ( # )|None");
-    fmt_ch.set_value(0);
-
-    let mut sec_in = Input::new(130, 182, 250, 24, "Section / List:");
-    sec_in.set_value(&DefToa::section_name(1));
-
-    let mut ok = ReturnButton::new(222, 224, 76, 26, "OK");
-    let mut cancel = Button::new(308, 224, 76, 26, "Cancel");
-
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        ok.set_callback(move |_| {
-            let fmt = match fmt_ch.value() {
-                1 => TocPageFormat::FlushRight,
-                2 => TocPageFormat::FollowsEntry,
-                3 => TocPageFormat::FollowsEntryParens,
-                4 => TocPageFormat::None,
-                _ => TocPageFormat::FlushRightDotLeader,
-            };
-            let lvl = num_in.value().trim().parse::<u8>().unwrap_or(1).clamp(1, 5);
-            let s1 = f1.value().trim().to_string();
-            let s2 = f2.value().trim().to_string();
-            let section = sec_in.value().trim().to_string();
-            let picked = match kind_ch.value() {
-                0 => Some(MarkTextDialogResult::MarkToc { level: lvl }),
-                1 if !s1.is_empty() => Some(MarkTextDialogResult::MarkIndex {
-                    heading: s1,
-                    subheading: s2,
-                }),
-                2 if !s1.is_empty() => Some(MarkTextDialogResult::MarkToaFull {
-                    section,
-                    short_form: s1,
-                    full_text: s2,
-                }),
-                3 if !s1.is_empty() => Some(MarkTextDialogResult::MarkToaShort { short_form: s1 }),
-                4 if !s1.is_empty() => Some(MarkTextDialogResult::CrossRefTarget(s1)),
-                5 if !s1.is_empty() => Some(MarkTextDialogResult::CrossRef {
-                    kind: CrossRefKind::Page,
-                    target: s1,
-                }),
-                6 => Some(MarkTextDialogResult::DefToc(DefToc {
-                    num_levels: lvl,
-                    formats: [fmt; 5],
-                    wrap_last_level: false,
-                })),
-                7 => Some(MarkTextDialogResult::DefIndex(fmt)),
-                8 => Some(MarkTextDialogResult::DefToa(DefToa {
-                    section,
-                    format: fmt,
-                    ..DefToa::default()
-                })),
-                9 if !section.is_empty() => Some(MarkTextDialogResult::MarkList { name: section }),
-                10 if !section.is_empty() => Some(MarkTextDialogResult::DefList(DefList {
-                    name: section,
-                    format: fmt,
-                })),
-                _ => None,
-            };
-            if let Some(p) = picked {
-                *res.borrow_mut() = Some(p);
-                w.hide();
-            }
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
-
-/// Result returned from `show_master_doc_dialog`.
-#[derive(Debug, Clone)]
-pub enum MasterDocDialogResult {
-    InsertLink(String),
-    Expand,
-    Condense { save_subdocs: bool },
-}
-
-/// Tools -> Master Document dialog.
-pub fn show_master_doc_dialog() -> Option<MasterDocDialogResult> {
-    let result: Rc<RefCell<Option<MasterDocDialogResult>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default()
-        .with_size(400, 195)
-        .with_label("Master Document");
-    win.make_modal(true);
-
-    let path_in = Input::new(110, 20, 202, 24, "Subdoc path:");
-    let mut browse = Button::new(318, 20, 68, 24, "Browse");
-    let save_chk = CheckButton::new(110, 56, 250, 22, "Save subdocuments when condensing");
-    // On by default, as in WP 8.1.
-    save_chk.set_checked(true);
-
-    let mut ins_btn = Button::new(14, 102, 118, 26, "Insert Subdoc");
-    let mut exp_btn = Button::new(140, 102, 118, 26, "Expand Master");
-    let mut cond_btn = Button::new(266, 102, 120, 26, "Condense Master");
-    let mut cancel = Button::new(310, 150, 76, 26, "Close");
-
-    {
-        let mut pi = path_in.clone();
-        browse.set_callback(move |_| {
-            if let Some(p) = open_file_dialog() {
-                pi.set_value(&p.to_string_lossy());
-            }
-        });
-    }
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        ins_btn.set_callback(move |_| {
-            let p = path_in.value().trim().to_string();
-            if !p.is_empty() {
-                *res.borrow_mut() = Some(MasterDocDialogResult::InsertLink(p));
-                w.hide();
-            }
-        });
-    }
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        exp_btn.set_callback(move |_| {
-            *res.borrow_mut() = Some(MasterDocDialogResult::Expand);
-            w.hide();
-        });
-    }
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        cond_btn.set_callback(move |_| {
-            *res.borrow_mut() = Some(MasterDocDialogResult::Condense {
-                save_subdocs: save_chk.is_checked(),
-            });
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
-
 /// Result returned from `show_document_compare_dialog`.
 #[derive(Debug, Clone)]
 pub struct CompareDialogResult {
@@ -5481,156 +5121,6 @@ pub fn show_thesaurus_dialog(
     out
 }
 
-/// Action returned from the Merge dialog.
-#[derive(Debug, Clone)]
-pub enum MailMergeDialogResult {
-    /// Insert a merge command with the parameters typed for it.
-    InsertCommand { command: u8, params: String },
-    Display(wp_core::merge_codes::MergeDisplay),
-    RunMerge {
-        data_path: PathBuf,
-        remove_blank_lines: bool,
-    },
-}
-
-/// Merge dialog: insert merge codes, choose how they show, or run a merge into a new document.
-pub fn show_mail_merge_dialog(display: wp_core::merge_codes::MergeDisplay) -> Option<MailMergeDialogResult> {
-    use wp_core::merge_codes::{cmd, merge_command_by_name, merge_command_names};
-    type Answer = Rc<RefCell<Option<MailMergeDialogResult>>>;
-    let result: Answer = Rc::new(RefCell::new(None));
-    let mut win = Window::default().with_size(470, 330).with_label("Merge");
-    win.make_modal(true);
-
-    let names = merge_command_names();
-    let mut command_ch = Choice::new(110, 18, 200, 24, "Merge Code:");
-    for name in &names {
-        command_ch.add_choice(name);
-    }
-    command_ch.set_value(names.iter().position(|n| *n == "FIELD").unwrap_or(0) as i32);
-    let params_in = Input::new(110, 50, 200, 24, "Parameters:");
-    let mut btn_insert = Button::new(322, 34, 130, 24, "Insert Code");
-
-    let mut btn_endf = Button::new(16, 88, 140, 24, "End Field");
-    let mut btn_endr = Button::new(164, 88, 140, 24, "End Record");
-    let mut btn_names = Button::new(312, 88, 140, 24, "Field Names...");
-
-    let mut display_ch = Choice::new(110, 126, 200, 24, "Display:");
-    display_ch.add_choice("Show Codes|Show Codes as Markers|Hide Codes");
-    display_ch.set_value(match display {
-        wp_core::merge_codes::MergeDisplay::Show => 0,
-        wp_core::merge_codes::MergeDisplay::Marker => 1,
-        wp_core::merge_codes::MergeDisplay::Hide => 2,
-    });
-
-    let data_in = Input::new(110, 180, 240, 24, "Data File:");
-    let mut btn_browse = Button::new(360, 180, 92, 24, "Browse...");
-    let chk_blank = CheckButton::new(110, 212, 320, 22, "Remove blank lines for empty fields");
-    chk_blank.set_checked(true);
-
-    let mut btn_run = ReturnButton::new(252, 280, 100, 28, "Merge");
-    let mut btn_cancel = Button::new(360, 280, 92, 28, "Cancel");
-
-    let finish = |win: &Window| {
-        let (res, mut win) = (Rc::clone(&result), win.clone());
-        move |answer: MailMergeDialogResult| {
-            *res.borrow_mut() = Some(answer);
-            win.hide();
-        }
-    };
-    {
-        let mut di = data_in.clone();
-        btn_browse.set_callback(move |_| {
-            let mut fd = FileDialog::new(FileDialogType::BrowseFile);
-            fd.set_title("Select Merge Data File");
-            fd.set_filter("Merge Data\t*.{wpd,dat,csv,tsv,txt}\nAll Files\t*");
-            fd.show();
-            let p = fd.filename();
-            if !p.as_os_str().is_empty() {
-                di.set_value(&p.display().to_string());
-            }
-        });
-    }
-    {
-        let mut done = finish(&win);
-        let (choice, params) = (command_ch.clone(), params_in.clone());
-        btn_insert.set_callback(move |_| {
-            if let Some(command) = choice.choice().and_then(|n| merge_command_by_name(&n)) {
-                let params = params.value();
-                done(MailMergeDialogResult::InsertCommand { command, params });
-            }
-        });
-    }
-    for (btn, command) in [(&mut btn_endf, cmd::ENDFIELD), (&mut btn_endr, cmd::ENDRECORD)] {
-        let mut done = finish(&win);
-        btn.set_callback(move |_| {
-            done(MailMergeDialogResult::InsertCommand { command, params: String::new() });
-        });
-    }
-    {
-        let mut done = finish(&win);
-        btn_names.set_callback(move |_| {
-            let names = fltk::dialog::input_default("Field names, separated by semicolons:", "");
-            if let Some(params) = names.filter(|n| !n.trim().is_empty()) {
-                done(MailMergeDialogResult::InsertCommand { command: cmd::FIELDNAMES, params });
-            }
-        });
-    }
-    {
-        let mut done = finish(&win);
-        display_ch.set_callback(move |choice| {
-            done(MailMergeDialogResult::Display(match choice.value() {
-                1 => wp_core::merge_codes::MergeDisplay::Marker,
-                2 => wp_core::merge_codes::MergeDisplay::Hide,
-                _ => wp_core::merge_codes::MergeDisplay::Show,
-            }));
-        });
-    }
-    {
-        let mut done = finish(&win);
-        btn_run.set_callback(move |_| {
-            let p = data_in.value().trim().to_string();
-            if p.is_empty() {
-                show_error_dialog("Please choose a merge data file.");
-                return;
-            }
-            done(MailMergeDialogResult::RunMerge {
-                data_path: PathBuf::from(p),
-                remove_blank_lines: chk_blank.is_checked(),
-            });
-        });
-    }
-    {
-        let mut w = win.clone();
-        btn_cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
-
-/// What a merge asks the person: `KEYBOARD` and `GETSTRING`. Files come from `folder`.
-pub struct DialogMergeHost(pub wp_core::merge_engine::FolderMergeHost);
-
-impl wp_core::merge_engine::MergeHost for DialogMergeHost {
-    fn read_document(&mut self, name: &str) -> Option<wp_core::Document> {
-        self.0.read_document(name)
-    }
-
-    fn keyboard(&mut self, prompt: &str) -> Option<String> {
-        self.get_string(prompt, "")
-    }
-
-    fn get_string(&mut self, prompt: &str, _title: &str) -> Option<String> {
-        let prompt = if prompt.trim().is_empty() { "Enter text for the merge:" } else { prompt };
-        fltk::dialog::input_default(&prompt.replace('@', "@@"), "")
-    }
-}
-
 /// Result returned from the Envelope modal dialog.
 #[derive(Debug, Clone)]
 pub struct EnvelopeDialogResult {
@@ -5654,6 +5144,8 @@ pub fn show_envelope_dialog(detected_mailing: Option<&str>) -> Option<EnvelopeDi
     if let Some(addr) = detected_mailing {
         mail_in.set_value(addr);
     }
+    crate::address_forms::address_button(8, 95, 108, &ret_in, false);
+    crate::address_forms::address_button(8, 181, 108, &mail_in, false);
     let chk_postnet = CheckButton::new(120, 218, 240, 22, "Include POSTNET barcode");
     chk_postnet.set_checked(true);
     let chk_append = CheckButton::new(120, 242, 240, 22, "Append to current document");
@@ -5728,6 +5220,7 @@ pub fn show_labels_dialog() -> Option<LabelsDialogResult> {
 
     let mut entries_in = MultilineInput::new(115, 52, 294, 196, "Labels (blank line\nseparates):");
     entries_in.set_value("Alice Smith\n123 Main St\nAnytown, CA 90210\n\nBob Jones\n456 Oak Ave\nPortland, OR 97201");
+    crate::address_forms::address_button(8, 174, 102, &entries_in, true);
 
     let mut here = Button::new(16, 264, 120, 28, "Use in Document");
     let mut off = Button::new(144, 264, 80, 28, "Off");

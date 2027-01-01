@@ -5,23 +5,27 @@
 //! delta undo (`UndoLog`), page-at-a-time layout (`PagedLayout`), and
 //! dirty-rect caret blinking.
 
+mod tools;
+
 use crate::backup::{self, BackupSlot, BackupStore, LeftoverBackup};
 use crate::file_lock::FileLock;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use wp_core::dates::DateTime;
+#[cfg(test)]
+use wp_core::DefToc;
 use wp_core::{
-    compare_documents, condense_master_document_with, CondenseOptions, decode_wcm_source, encode_wcm_bytes,
-    execute_macro, expand_master_document, generate_document, remove_compare_markings, AdvanceKind,
+    compare_documents, decode_wcm_source, encode_wcm_bytes,
+    execute_macro, remove_compare_markings, AdvanceKind,
     Attribute, CaseMode, CenterPageMode, ColumnType, CompareOptions, CompareSummary, CounterAction,
-    CopiedText, CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, Document, DocumentSummary, ExportOptions,
+    CopiedText, CounterPacketDef, CrossRefKind, Document, DocumentSummary, ExportOptions,
     FindOptions, FontEmbedMode, GenerateReport, HeaderFooterKind,
     HeaderFooterOccurrence, HyperlinkDef, PagedLayout, InlineNumberKind, Justification,
-    LayoutOptions, MacroHost, MacroRecorder, MacroRunResult, MasterDocReport,
+    LayoutOptions, MacroHost, MacroRecorder, MacroRunResult,
     OutlinePreset, PageNumberMethod, PageNumberPosition, Preferences,
     RawVariableFunction, RecordedAction, RemoveMarkingsMode, StyleKind, TabAction, TabSetDef,
-    TocPageFormat, Token, UndoLog, WatermarkKind, WpdPrefix, Wpu, DEFAULT_MAX_MACRO_STEPS,
+    Token, UndoLog, WatermarkKind, WpdPrefix, Wpu, DEFAULT_MAX_MACRO_STEPS,
 };
 use wp_render::{
     CanvasHit, DirtyRect, PageRenderer, PixelBuffer, RenderConfig, RenderedView, ViewMode,
@@ -136,6 +140,8 @@ pub struct DocumentSession {
     page_index: Option<usize>,
     /// Set for an editing window of a header, a note or another part of a document.
     part: Option<PartLink>,
+    /// The text is the source of a macro, kept in this file.
+    macro_window: Option<Option<PathBuf>>,
 }
 
 impl DocumentSession {
@@ -166,6 +172,7 @@ impl DocumentSession {
             scroll_y_px: cfg.scroll_y_px,
             page_index: cfg.page_index,
             part: None,
+            macro_window: None,
         }
     }
 
@@ -173,8 +180,10 @@ impl DocumentSession {
         if let Some(part) = &self.part {
             return part.title.clone();
         }
+        let macro_file = self.macro_window.as_ref().and_then(|m| m.as_deref());
         self.file_path
             .as_deref()
+            .or(macro_file)
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .map(|s| s.to_string())
@@ -244,6 +253,8 @@ struct PartLink {
     pid: u16,
     at: usize,
     caption: bool,
+    /// The window shows the contents of this style and not a part of the text.
+    style: Option<wp_core::style_contents::EditedStyle>,
     /// As WP names the window: "Document1 - Header A".
     title: String,
     /// Revision of the window's document that the parent holds.
@@ -324,6 +335,10 @@ pub struct AppState {
     pub highlight_color: ([u8; 3], u8),
     /// File given with `--prefs`, used instead of the usual one.
     pub prefs_path: Option<PathBuf>,
+    /// A person sits at the window: macros can show their dialogs.
+    pub interactive: bool,
+    /// Dialogs of the program that the last macro asked for; they open when it has ended.
+    pub after_macro: Vec<crate::canvas::UiAction>,
     /// The graphics box with handles: document, its revision, and the token of the box.
     pub(crate) selected_box: Option<(u64, u64, usize)>,
     macro_recorder: MacroRecorder,
@@ -351,6 +366,7 @@ pub struct AppState {
     /// Typing only marks the view stale; the window draws it once per frame.
     pub defer: bool,
     pending: bool,
+    tools: tools::ToolsState,
 }
 
 impl AppState {
@@ -394,6 +410,8 @@ impl AppState {
             preferences,
             highlight_color: wp_core::DEFAULT_HIGHLIGHT,
             prefs_path: None,
+            interactive: false,
+            after_macro: Vec::new(),
             selected_box: None,
             macro_recorder: MacroRecorder::new(),
             quick_format: None,
@@ -413,6 +431,7 @@ impl AppState {
             save_warning: None,
             defer: false,
             pending: false,
+            tools: tools::ToolsState::default(),
         }
     }
 
@@ -687,6 +706,7 @@ impl AppState {
             K::Comment => "Comment".to_string(),
             K::BoxText => "Text Box Editor".to_string(),
             K::Caption => "Caption".to_string(),
+            K::FullForm => "Table of Authorities".to_string(),
         };
         let title = format!("{} - {what}", self.sessions[parent_index].display_name());
         doc.refresh_dates(&DateTime::now());
@@ -695,7 +715,7 @@ impl AppState {
         base_cfg.scroll_y_px = 0;
         base_cfg.page_index = None;
         let mut session = DocumentSession::new(1, doc, &base_cfg);
-        session.part = Some(PartLink { parent, pid, at, caption, title, stored_rev: session.document.revision() });
+        session.part = Some(PartLink { parent, pid, at, caption, style: None, title, stored_rev: session.document.revision() });
         self.sessions.push(session);
         self.active_session = self.sessions.len() - 1;
         if let Some(ref mut rv) = self.rendered_opt {
@@ -726,17 +746,32 @@ impl AppState {
                 continue;
             }
             let parent = self.sessions.iter().position(|s| s.document.doc_id() == link.parent);
-            let place = parent.and_then(|p| Some((p, self.sessions[p].document.part_code_of(link.pid, link.at)?)));
+            let place = parent.and_then(|p| match link.style {
+                Some(_) => Some((p, 0)),
+                None => Some((p, self.sessions[p].document.part_code_of(link.pid, link.at)?)),
+            });
             let Some((parent, at)) = place else {
                 problem = Some(format!("{}: the document no longer holds this part.", link.title));
                 continue;
             };
             let edited = self.sessions[i].document.clone();
             self.active_session = parent;
+            let mut kept = true;
             self.apply_m1_edit("Changed text", |doc, sel| {
                 *sel = None;
-                doc.set_part_document(at, link.caption, &edited);
+                kept = match link.style {
+                    Some(style) => doc.set_style_document(style, &edited),
+                    None => {
+                        doc.set_part_document(at, link.caption, &edited);
+                        true
+                    }
+                };
             });
+            if !kept {
+                self.active_session = back;
+                problem = Some("This style needs the number of the note. Put it back with Undo, or choose Cancel.".into());
+                continue;
+            }
             let now = self.sessions[parent].document.part_at(at, link.caption).map_or(link.pid, |p| p.1);
             self.active_session = back;
             let s = &mut self.sessions[i];
@@ -1190,14 +1225,18 @@ impl AppState {
         let bytes = fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
         let (other, _) = wp_core::import_document(&bytes, None, Some(path), None)
             .map_err(|e| format!("Failed to open {}: {e}", path.display()))?;
+        Ok(self.insert_document(&other, "Insert File"))
+    }
+
+    /// Put the text and codes of `other` at the cursor. Returns how many there were.
+    pub(crate) fn insert_document(&mut self, other: &Document, title: &str) -> usize {
         let from = other.min_cursor();
         let tokens: Vec<Token> = other.tokens().iter_range(from..other.tokens().len()).cloned().collect();
-        let count = tokens.len();
-        self.apply_m1_edit("Insert File", |doc, sel| {
+        self.apply_m1_edit(title, |doc, sel| {
             Self::delete_active_selection_in(doc, sel);
             doc.insert_tokens_from(other.wpd_prefix(), &tokens);
         });
-        Ok(count)
+        tokens.len()
     }
 
     /// Format > Line > Height: `0` automatic, else fixed in WPU (WP's `0xD3 0x00`).
@@ -1455,6 +1494,7 @@ impl AppState {
             Self::delete_active_selection_in(doc, sel);
             match tab {
                 Some(place) => doc.press_tab_key(place),
+                None if token == Token::HardReturn => doc.press_enter_key(),
                 None => doc.insert_token(token),
             }
             if let (true, Some(ch)) = (qc_on, boundary_ch) {
@@ -2633,54 +2673,12 @@ impl AppState {
         });
     }
 
-    pub fn mark_toc_selection(&mut self, level: u8) -> bool {
-        let Some((lo, hi)) = self.normalized_selection() else {
-            self.set_status_message("Select text before marking a Table of Contents entry");
-            return false;
-        };
-        self.apply_m1_edit(format!("Marked TOC Level {level}"), move |doc, sel| {
-            doc.mark_toc_range(level, lo, hi);
-            *sel = None;
-        });
-        true
-    }
-
-    pub fn mark_list_selection(&mut self, name: &str) -> bool {
-        let Some((lo, hi)) = self.normalized_selection() else {
-            self.set_status_message("Select text before marking a List entry");
-            return false;
-        };
-        let name = name.to_string();
-        self.apply_m1_edit(format!("Marked for List: {name}"), move |doc, sel| {
-            doc.mark_list_range(&name, lo, hi);
-            *sel = None;
-        });
-        true
-    }
-
-    pub fn insert_def_list(&mut self, def: &DefList) {
-        let def = def.clone();
-        self.apply_m1_edit(format!("Inserted List Definition: {}", def.name), move |doc, sel| {
-            *sel = None;
-            doc.insert_def_list(&def);
-        });
-    }
-
     pub fn insert_index_mark(&mut self, heading: &str, subheading: &str) {
         let h = heading.to_string();
         let s = subheading.to_string();
         self.apply_m1_edit(format!("Marked Index: {h}"), move |doc, sel| {
             *sel = None;
             doc.insert_index_mark(&h, &s);
-        });
-    }
-
-    pub fn insert_toa_full(&mut self, section: &str, short_form: &str, full_text: &str) {
-        let (section, sf) = (section.to_string(), short_form.to_string());
-        let toks = wp_core::text_with_numbers(full_text);
-        self.apply_m1_edit(format!("Marked TOA Full: {sf}"), move |doc, sel| {
-            *sel = None;
-            doc.insert_toa_full(&section, &sf, &toks);
         });
     }
 
@@ -2709,6 +2707,7 @@ impl AppState {
         });
     }
 
+    #[cfg(test)]
     pub fn insert_def_toc(&mut self, def: &DefToc) {
         let def = def.clone();
         self.apply_m1_edit("Inserted TOC Definition", move |doc, sel| {
@@ -2717,57 +2716,9 @@ impl AppState {
         });
     }
 
-    pub fn insert_def_index(&mut self, format: TocPageFormat) {
-        self.apply_m1_edit("Inserted Index Definition", move |doc, sel| {
-            *sel = None;
-            doc.insert_def_index(format);
-        });
-    }
-
-    pub fn insert_def_toa(&mut self, def: &DefToa) {
-        let def = def.clone();
-        self.apply_m1_edit(format!("Inserted TOA Definition: {}", def.section), move |doc, sel| {
-            *sel = None;
-            doc.insert_def_toa(&def);
-        });
-    }
-
+    #[cfg(test)]
     pub fn generate_all(&mut self) -> GenerateReport {
-        let layout_opts = LayoutOptions {
-            enable_kerning: self.config.enable_kerning,
-            size_ratios: self.config.size_ratios,
-            ..LayoutOptions::default()
-        };
-        let idx = self.active_session;
-        let report = {
-            let s = &mut self.sessions[idx];
-            let catalog = self.renderer.catalog();
-            let sel_before = s.selection_anchor;
-            s.document.begin_undo_capture();
-            s.selection_anchor = None;
-            let rep = generate_document(&mut s.document, catalog, &layout_opts);
-            if let Some(entry) = s.document.finish_undo_capture(sel_before, None) {
-                s.undo_log.push(entry);
-            }
-            rep
-        };
-        let s = self.active_mut();
-        s.dirty = true;
-        s.preferred_x_wpu = None;
-        s.layout_cache.invalidate();
-        self.note_activity();
-        self.set_status_message(format!(
-            "Generated ({} pass): TOC={} List={} Idx={} TOA={} XRef={}/{}",
-            report.passes,
-            report.toc_entries,
-            report.list_entries,
-            report.index_entries,
-            report.toa_entries,
-            report.xrefs_resolved,
-            report.xrefs_resolved + report.xrefs_unresolved
-        ));
-        self.re_render_at_caret();
-        report
+        self.generate_document_now().0
     }
 
     pub fn insert_subdoc_link(&mut self, path: &str) {
@@ -2776,68 +2727,6 @@ impl AppState {
             *sel = None;
             doc.insert_subdoc_link(&path);
         });
-    }
-
-    pub fn expand_master(&mut self) -> Result<MasterDocReport, String> {
-        let base_dir = self
-            .file_path()
-            .and_then(|p| p.parent())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
-        let (res, _) = self.edit_with_undo(|doc, sel| {
-            *sel = None;
-            expand_master_document(doc, &base_dir)
-        });
-        match res {
-            Ok(rep) => {
-                let s = self.active_mut();
-                s.dirty = true;
-                s.preferred_x_wpu = None;
-                s.layout_cache.invalidate();
-                self.note_activity();
-                self.set_status_message(format!(
-                    "Expanded {} subdocument(s) ({} missing)",
-                    rep.subdocs_processed,
-                    rep.missing_paths.len()
-                ));
-                self.re_render_at_caret();
-                Ok(rep)
-            }
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
-    /// Subdocuments that had to stay expanded are listed in the report.
-    pub fn condense_master(
-        &mut self,
-        options: CondenseOptions,
-    ) -> Result<MasterDocReport, String> {
-        let base_dir = self
-            .file_path()
-            .and_then(|p| p.parent())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
-        let (res, _) = self.edit_with_undo(|doc, sel| {
-            *sel = None;
-            condense_master_document_with(doc, &base_dir, options)
-        });
-        match res {
-            Ok(rep) => {
-                let s = self.active_mut();
-                s.dirty = true;
-                s.preferred_x_wpu = None;
-                s.layout_cache.invalidate();
-                self.note_activity();
-                self.set_status_message(format!(
-                    "Condensed {} subdocument(s) ({} saved)",
-                    rep.subdocs_processed,
-                    rep.saved_paths.len()
-                ));
-                self.re_render_at_caret();
-                Ok(rep)
-            }
-            Err(e) => Err(e.to_string()),
-        }
     }
 
     pub fn compare_with_file(
@@ -4819,10 +4708,6 @@ impl AppState {
         &self.last_replace
     }
 
-    pub fn last_macro_path(&self) -> Option<&Path> {
-        self.last_macro_path.as_deref()
-    }
-
     pub fn start_macro_recording(&mut self, target_path: Option<PathBuf>) {
         self.last_macro_path = target_path;
         self.macro_recorder.start();
@@ -4886,6 +4771,7 @@ impl AppState {
             .map(|p| p.to_string_lossy().into_owned());
         let password = self.active().password.clone();
         let mut save_warning = None;
+        let after_macro;
         let mut reveal_flag = self.active().show_reveal_codes;
         let prefs = &self.preferences;
         let thesaurus = &self.thesaurus;
@@ -4893,7 +4779,10 @@ impl AppState {
         // The dictionary leaves the renderer, which lays out lines meanwhile.
         let mut spell_dict = std::mem::take(self.renderer.spell_dictionary_mut());
         let (renderer, kerning) = (&self.renderer, self.config.enable_kerning);
-        let lay_out = |doc: &Document| renderer.layout_document(doc, kerning);
+        let lay_out = |doc: &Document, device| {
+            let options = LayoutOptions { enable_kerning: kerning, device, ..LayoutOptions::default() };
+            renderer.layout_document_with_options(doc, &options)
+        };
         let mut spell_ayg = self.config.show_spell_as_you_go;
         let s = &mut self.sessions[self.active_session];
         let sel_before = s.selection_anchor;
@@ -4922,10 +4811,14 @@ impl AppState {
                 messages: &mut messages,
                 save_warning: &mut save_warning,
                 layout: wp_core::MacroLayout::new(&lay_out),
+                interactive: self.interactive,
+                wanted: Vec::new(),
             };
             let res = execute_macro(source, &mut host, DEFAULT_MAX_MACRO_STEPS);
+            after_macro = host.wanted;
             (res, host.file, host.displaced)
         };
+        self.after_macro = after_macro;
         *self.renderer.spell_dictionary_mut() = spell_dict;
         self.config.show_spell_as_you_go = spell_ayg;
         s.show_reveal_codes = reveal_flag;
@@ -5647,11 +5540,35 @@ struct GuiMacroHost<'a> {
     messages: &'a mut Vec<String>,
     save_warning: &'a mut Option<String>,
     layout: wp_core::MacroLayout<'a>,
+    interactive: bool,
+    wanted: Vec<crate::canvas::UiAction>,
 }
 
 impl MacroHost for GuiMacroHost<'_> {
+    fn show_dialog(&mut self, dialog: &mut wp_core::macro_dialogs::MacroDialog) -> Option<String> {
+        // Tests and captures have no window to show it in.
+        if !self.interactive {
+            return None;
+        }
+        crate::macro_forms::show_dialog(dialog)
+    }
+    fn get_string(&mut self, prompt: &str, title: &str) -> Option<String> {
+        if !self.interactive {
+            return None;
+        }
+        crate::reference_forms::ask_name(if title.is_empty() { "Macro" } else { title }, prompt, "")
+    }
+    fn open_dialog(&mut self, name: &str) -> bool {
+        let action = crate::tools_actions::dialog_for_command(name);
+        let known = action.is_some();
+        self.wanted.extend(action);
+        known
+    }
     fn laid_out(&self) -> Option<std::sync::Arc<wp_core::DocumentLayout>> {
         Some(self.layout.of(self.doc))
+    }
+    fn laid_out_for_print(&self) -> Option<wp_core::DocumentLayout> {
+        Some(self.layout.printed(self.doc))
     }
     fn document(&self) -> &Document {
         self.doc

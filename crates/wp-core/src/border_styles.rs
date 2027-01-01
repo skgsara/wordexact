@@ -300,6 +300,49 @@ pub struct BorderFill {
     pub fill: Option<&'static FillStyle>,
     /// Foreground and background, each a colour and a shade in percent.
     pub fill_colors: Option<[[u8; 4]; 2]>,
+    /// Spacing that takes the place of that in the style.
+    pub spacing: BorderSpacing,
+}
+
+/// Space inside and outside of a border: left, right, top and bottom, in WPU. Read from codes of live
+/// WP 8.1 (docs/re/40-tools-menu.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BorderSpacing {
+    /// WP's Automatic Spacing, if the code says something about it.
+    pub automatic: Option<bool>,
+    pub inside: Option<[u16; 4]>,
+    pub outside: Option<[u16; 4]>,
+}
+
+const OWN_AUTOMATIC: u16 = 0x4000;
+const OWN_INSIDE: u16 = 0x1000;
+const OWN_OUTSIDE: u16 = 0x0800;
+
+/// The spacing a border code has itself.
+pub(crate) fn own_spacing(rv: &RawVariableFunction) -> BorderSpacing {
+    let mut out = BorderSpacing::default();
+    let Some(data) = rv.non_deletable_and_deletable().and_then(|d| d.0.get(BEFORE_CHANGES + 2..)) else { return out };
+    let word = |at: usize| data.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    if word(0).unwrap_or(0) & OWN_BORDER == 0 {
+        return out;
+    }
+    let flags = word(4).unwrap_or(0);
+    // The parts stand in this order; others may follow, which are not read.
+    let mut at = 6;
+    if flags & OWN_AUTOMATIC != 0 {
+        out.automatic = word(at).map(|w| w & 0x0200 != 0);
+        at += 2;
+    }
+    let mut four = |flag: u16| {
+        (flags & flag != 0).then(|| {
+            let values = [0, 1, 2, 3].map(|i| word(at + 2 * i).unwrap_or(0));
+            at += 8;
+            values
+        })
+    };
+    out.inside = four(OWN_INSIDE);
+    out.outside = four(OWN_OUTSIDE);
+    out
 }
 
 /// Colours of a Paragraph or Page Border code that take the place of those in its styles.
@@ -322,8 +365,11 @@ pub(crate) fn own_colors(rv: &RawVariableFunction) -> Option<OwnColors> {
     let changed = word(0);
     let (mut at, mut border, mut fill) = (2, None, None);
     if changed & OWN_BORDER != 0 {
-        if word(at + 2) == OWN_BORDER_COLOR {
-            border = data.get(at + 4..).and_then(|d| d.first_chunk()).copied();
+        let own = word(at + 2);
+        // The colour stands behind the spacing.
+        let before = [(OWN_AUTOMATIC, 2), (OWN_INSIDE, 8), (OWN_OUTSIDE, 8)].iter().filter(|p| own & p.0 != 0).map(|p| p.1).sum::<usize>();
+        if own & !(OWN_AUTOMATIC | OWN_INSIDE | OWN_OUTSIDE) == OWN_BORDER_COLOR {
+            border = data.get(at + 4 + before..).and_then(|d| d.first_chunk()).copied();
         }
         at += 2 + usize::from(word(at));
     }
@@ -342,11 +388,28 @@ impl BorderFill {
     /// The changes to the styles, with their size in front.
     fn changes(&self) -> Vec<u8> {
         let (mut flags, mut data) = (0u16, Vec::new());
-        if let Some(color) = self.border_color.filter(|_| self.border.is_some()) {
-            flags |= OWN_BORDER;
-            data.extend(6u16.to_le_bytes());
-            data.extend(OWN_BORDER_COLOR.to_le_bytes());
-            data.extend(color);
+        if self.border.is_some() {
+            let (mut parts, mut own) = (Vec::new(), 0);
+            if let Some(automatic) = self.spacing.automatic {
+                own |= OWN_AUTOMATIC;
+                parts.extend([2, if automatic { 2 } else { 0 }]);
+            }
+            for (values, flag) in [(self.spacing.inside, OWN_INSIDE), (self.spacing.outside, OWN_OUTSIDE)] {
+                if let Some(values) = values {
+                    own |= flag;
+                    parts.extend(values.iter().flat_map(|v| v.to_le_bytes()));
+                }
+            }
+            if let Some(color) = self.border_color {
+                own |= OWN_BORDER_COLOR;
+                parts.extend(color);
+            }
+            if own != 0 {
+                flags |= OWN_BORDER;
+                data.extend((parts.len() as u16 + 2).to_le_bytes());
+                data.extend(own.to_le_bytes());
+                data.extend(parts);
+            }
         }
         if let Some(colors) = self.fill_colors.filter(|c| self.fill.is_some_and(|f| f.colors() != *c)) {
             flags |= OWN_FILL;
@@ -386,6 +449,7 @@ impl BorderFill {
             border_color,
             fill: prefix.and_then(|p| FillStyle::of_packet(p, pids[1])),
             fill_colors,
+            spacing: own.map(own_spacing).unwrap_or_default(),
         }
     }
 }
@@ -565,6 +629,7 @@ mod tests {
             border_color: Some([255, 0, 0, 100]),
             fill: FillStyle::by_name("20% Fill"),
             fill_colors: Some([[0, 0, 255, 100], [0, 255, 0, 40]]),
+            ..BorderFill::default()
         };
         let code = choice.code(&mut doc, 0xD3, ParagraphBorderCode::On);
         assert_eq!(code.body.len() + 7, 0x49);

@@ -682,6 +682,18 @@ pub struct LayoutHyperlink {
     pub bookmark: String,
 }
 
+/// The page of a mark, with all that a generated list can write about it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MarkPlace {
+    pub page: u32,
+    pub method: PageNumberMethod,
+    /// The secondary page, chapter and volume number, as written.
+    pub parts: [String; 3],
+    pub total: String,
+    /// The page number format of the document at this place (`U+F920` stands for the number).
+    pub format: Option<String>,
+}
+
 /// Collected TOC mark emitted during `collect_layout_index()`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TocIndexEntry {
@@ -690,6 +702,8 @@ pub struct TocIndexEntry {
     pub text: Vec<Token>,
     pub page_number: u32,
     pub page_method: PageNumberMethod,
+    #[serde(skip)]
+    pub place: MarkPlace,
 }
 
 /// Collected mark for a named list.
@@ -699,6 +713,8 @@ pub struct ListIndexEntry {
     pub text: Vec<Token>,
     pub page_number: u32,
     pub page_method: PageNumberMethod,
+    #[serde(skip)]
+    pub place: MarkPlace,
 }
 
 /// Collected Index mark emitted during `collect_layout_index()`.
@@ -708,6 +724,11 @@ pub struct IndexMarkEntry {
     pub subheading: String,
     pub page_number: u32,
     pub page_method: PageNumberMethod,
+    /// A word that the concordance found.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic: bool,
+    #[serde(skip)]
+    pub place: MarkPlace,
 }
 
 /// Collected Table of Authorities mark emitted during `collect_layout_index()`.
@@ -719,6 +740,20 @@ pub struct ToaMarkEntry {
     pub full_text: Vec<Token>,
     pub page_number: u32,
     pub page_method: PageNumberMethod,
+    #[serde(skip)]
+    pub place: MarkPlace,
+}
+
+/// The caption of a graphics box, for a list that takes its entries from captions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptionEntry {
+    /// `0x81` figure, `0x82` table, `0x83` text, `0x84` user, `0x85` equation box.
+    pub counter: u8,
+    pub text: Vec<Token>,
+    pub page_number: u32,
+    pub page_method: PageNumberMethod,
+    #[serde(skip)]
+    pub place: MarkPlace,
 }
 
 /// Resolved snapshot captured at a `[Target: name]` (`0xD4 0x08`) token.
@@ -733,6 +768,9 @@ pub struct CrossRefTargetValue {
     pub endnote_number: u32,
     pub paragraph_number: String,
     pub counter_values: BTreeMap<String, String>,
+    /// The number of the last box before the target as its caption writes it ("Figure 2").
+    #[serde(skip)]
+    pub box_number: Vec<Token>,
 }
 
 /// Aggregate index data collected during `collect_layout_index()`.
@@ -742,6 +780,8 @@ pub struct LayoutIndexData {
     pub list_entries: Vec<ListIndexEntry>,
     pub index_entries: Vec<IndexMarkEntry>,
     pub toa_entries: Vec<ToaMarkEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub captions: Vec<CaptionEntry>,
     pub targets: BTreeMap<String, CrossRefTargetValue>,
 }
 
@@ -10852,8 +10892,12 @@ pub fn collect_layout_index(
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
 ) -> LayoutIndexData {
+    layout_index_of(doc, &layout_document_pages(doc, metrics, options))
+}
+
+/// [`collect_layout_index`] for a document that is laid out already.
+pub fn layout_index_of(doc: &Document, layout: &DocumentLayout) -> LayoutIndexData {
     use crate::refs::RefCode;
-    let layout = layout_document_pages(doc, metrics, options);
     let tokens = doc.tokens();
     let tok_len = tokens.len();
 
@@ -10894,8 +10938,11 @@ pub fn collect_layout_index(
     let mut counters = crate::outline::CounterState::new();
     let mut part_numbers = PartNumbers::default();
     let mut page_starts = layout.pages.iter().skip(1).map(|p| p.lines.first().map_or(0, |l| l.start_token)).peekable();
-    let mut active_toc: Option<(u8, Vec<Token>, (u32, PageNumberMethod))> = None;
-    let mut active_list: Option<(String, Vec<Token>, (u32, PageNumberMethod))> = None;
+    let mut active_toc: Option<(u8, Vec<Token>, MarkPlace)> = None;
+    let mut active_list: Option<(String, Vec<Token>, MarkPlace)> = None;
+    let mut page_format: Option<String> = None;
+    let mut boxes = [0u32; 5];
+    let mut box_number: Vec<Token> = Vec::new();
     let mut gen_depth = 0usize;
     let mut deleted_depth = 0usize;
     let mut hidden_text = MergeView::new(doc.wpd_prefix());
@@ -10955,24 +11002,57 @@ pub fn collect_layout_index(
                     counters.apply(&def, &op);
                 }
             }
+            if let Some(pid) = rv.page_number_format_pid() {
+                page_format = doc.page_num_format_by_pid(pid);
+            }
+            let place = || MarkPlace {
+                page: page_for_tok[idx].0,
+                method: page_for_tok[idx].1,
+                parts: PartNumber::ALL.map(|p| part_numbers.text(p)),
+                total: part_numbers.total_pages_text(layout.pages.len()),
+                format: page_format.clone(),
+            };
+            if let Some((counter, caption)) = doc.wpd_prefix().and_then(|p| crate::native_graphics::numbered_caption(p, rv)) {
+                boxes[usize::from(counter - 0x81)] += 1;
+                box_number = crate::native_graphics::caption_number(&caption);
+                if box_number.is_empty() {
+                    box_number = crate::native_graphics::standard_number(counter, boxes[usize::from(counter - 0x81)]);
+                }
+                let (page_number, page_method) = page_for_tok[idx];
+                data.captions.push(CaptionEntry { counter, text: caption, page_number, page_method, place: place() });
+            }
+            if let Some((heading, subheading)) = crate::reference_tools::read_concordance_mark(rv) {
+                let (page_number, page_method) = page_for_tok[idx];
+                data.index_entries.push(IndexMarkEntry {
+                    heading,
+                    subheading,
+                    automatic: true,
+                    page_number,
+                    page_method,
+                    place: place(),
+                });
+                continue;
+            }
             match doc.ref_code(rv) {
                 Some(RefCode::TocMark(level)) => {
-                    active_toc = Some((level, Vec::new(), page_for_tok[idx]));
+                    active_toc = Some((level, Vec::new(), place()));
                     continue;
                 }
                 Some(RefCode::ListMark(name)) => {
-                    active_list = Some((name, Vec::new(), page_for_tok[idx]));
+                    active_list = Some((name, Vec::new(), place()));
                     continue;
                 }
                 Some(RefCode::TocMarkEnd) => {
-                    if let Some((level, text, (page_number, page_method))) = active_toc.take() {
-                        data.toc_entries.push(TocIndexEntry { level, text, page_number, page_method });
+                    if let Some((level, text, place)) = active_toc.take() {
+                        let (page_number, page_method) = (place.page, place.method);
+                        data.toc_entries.push(TocIndexEntry { level, text, page_number, page_method, place });
                     }
                     continue;
                 }
                 Some(RefCode::ListMarkEnd) => {
-                    if let Some((list, text, (page_number, page_method))) = active_list.take() {
-                        data.list_entries.push(ListIndexEntry { list, text, page_number, page_method });
+                    if let Some((list, text, place)) = active_list.take() {
+                        let (page_number, page_method) = (place.page, place.method);
+                        data.list_entries.push(ListIndexEntry { list, text, page_number, page_method, place });
                     }
                     continue;
                 }
@@ -10981,8 +11061,10 @@ pub fn collect_layout_index(
                     data.index_entries.push(IndexMarkEntry {
                         heading,
                         subheading,
+                        automatic: false,
                         page_number,
                         page_method,
+                        place: place(),
                     });
                     continue;
                 }
@@ -10994,6 +11076,7 @@ pub fn collect_layout_index(
                         full_text: doc.subdocument_tokens(text_pid).unwrap_or_default(),
                         page_number,
                         page_method,
+                        place: place(),
                     });
                     continue;
                 }
@@ -11005,6 +11088,7 @@ pub fn collect_layout_index(
                         full_text: Vec::new(),
                         page_number,
                         page_method,
+                        place: place(),
                     });
                     continue;
                 }
@@ -11025,6 +11109,10 @@ pub fn collect_layout_index(
                     for (cname, cval) in &counters.entries {
                         counter_values.insert(cname.clone(), cval.format_level(1));
                     }
+                    for (n, count) in boxes.iter().enumerate() {
+                        // WP's counter holds the number of the next box.
+                        counter_values.insert(format!("System Counter {}", n + 1), (count + 1).to_string());
+                    }
                     data.targets.insert(
                         name,
                         CrossRefTargetValue {
@@ -11035,6 +11123,7 @@ pub fn collect_layout_index(
                             endnote_number: en_num,
                             paragraph_number: last_outline_marker.clone(),
                             counter_values,
+                            box_number: box_number.clone(),
                         },
                     );
                     continue;

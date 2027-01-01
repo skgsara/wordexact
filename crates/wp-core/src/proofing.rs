@@ -9,7 +9,9 @@ use crate::lexicon;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 
 /// Classification of a spelling or grammar-lite issue found by `SpellDictionary`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +70,10 @@ pub struct SpellDictionary {
     user_words: BTreeSet<String>,
     skip_all: BTreeSet<String>,
     replace_all_map: BTreeMap<String, String>,
+    /// Lists for other languages than English, by their code. `None`: there is none.
+    foreign: RefCell<BTreeMap<[u8; 2], Option<Rc<SpellDictionary>>>>,
+    /// Folders with hunspell lists for other languages; none are looked for without them.
+    pub list_folders: Vec<std::path::PathBuf>,
     pub options: SpellCheckOptions,
 }
 
@@ -94,6 +100,8 @@ impl SpellDictionary {
             user_words: BTreeSet::new(),
             skip_all: BTreeSet::new(),
             replace_all_map: BTreeMap::new(),
+            foreign: RefCell::default(),
+            list_folders: Vec::new(),
             options: SpellCheckOptions::default(),
         }
     }
@@ -283,6 +291,33 @@ impl SpellDictionary {
             }
         }
         0
+    }
+
+    /// The word list for `language`, read when it is first needed. English has none here.
+    pub fn foreign_list(&self, language: [u8; 2]) -> Option<Rc<SpellDictionary>> {
+        if let Some(known) = self.foreign.borrow().get(&language) {
+            return known.clone();
+        }
+        let names = crate::language::LANGUAGES.iter().find(|l| l.code == language).map_or(&[][..], |l| l.lists);
+        let files = names.iter().flat_map(|n| self.list_folders.iter().map(move |f| f.join(format!("{n}.dic"))));
+        let found = files.filter(|f| f.is_file()).find_map(|f| {
+            let mut list = SpellDictionary::empty();
+            list.options = self.options.clone();
+            (list.load_from_path(&f).ok()? > 0).then(|| Rc::new(list))
+        });
+        self.foreign.borrow_mut().insert(language, found.clone());
+        found
+    }
+
+    /// The word list for the text at a place: this one, another, or none, where nothing is checked.
+    fn list_for(&self, writing: crate::language::Writing) -> Option<Option<Rc<SpellDictionary>>> {
+        if writing.tools_off {
+            return None;
+        }
+        if crate::language::is_english(writing.language) {
+            return Some(None);
+        }
+        self.foreign_list(writing.language).map(Some)
     }
 
     #[inline]
@@ -643,15 +678,30 @@ impl SpellDictionary {
         let mut prev_word: Option<(usize, String)> = None;
         // Unknown words usually repeat, and a suggestion search walks the whole list.
         let mut suggested: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut read = words.first().map_or(0, |w| w.0);
+        let mut writing = doc.writing_at(read);
+        let mut list = self.list_for(writing);
 
         for (start_tok, end_tok, word) in words {
             if issues.len() >= max_issues {
                 break;
             }
+            let before = writing;
+            for tok in doc.tokens().iter_range(read..start_tok) {
+                writing.pass(tok);
+            }
+            read = start_tok;
+            if writing != before {
+                list = self.list_for(writing);
+            }
             if end_tok <= from_tok {
                 prev_word = Some((end_tok, word));
                 continue;
             }
+            let Some(other) = &list else {
+                prev_word = None;
+                continue;
+            };
             if self.options.check_duplicate_words {
                 if let Some((prev_end, ref prev)) = prev_word {
                     if prev.eq_ignore_ascii_case(&word)
@@ -670,7 +720,7 @@ impl SpellDictionary {
                     }
                 }
             }
-            if self.options.check_irregular_caps && has_irregular_two_caps(&word) {
+            if other.is_none() && self.options.check_irregular_caps && has_irregular_two_caps(&word) {
                 let fixed = fix_two_caps(&word);
                 let known = self.contains_exact_lower(&normalize_key(&word));
                 if !known && self.check_word(&fixed) {
@@ -685,11 +735,16 @@ impl SpellDictionary {
                     continue;
                 }
             }
-            if !self.check_word(&word) {
+            // Words the person has added hold for every language.
+            let known = match other {
+                Some(other) => other.check_word(&word) || self.contains_exact_lower(&normalize_key(&word)),
+                None => self.check_word(&word),
+            };
+            if !known {
                 let suggestions = if with_suggestions {
                     suggested
                         .entry(word.clone())
-                        .or_insert_with(|| self.suggest(&word, 8))
+                        .or_insert_with(|| other.as_deref().unwrap_or(self).suggest(&word, 8))
                         .clone()
                 } else {
                     Vec::new()

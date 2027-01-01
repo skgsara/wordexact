@@ -15,7 +15,7 @@ Press Alt+F10 and choose the file to play it. Ctrl+Z takes back what it did.
 ## Write a macro
 <!-- index: macro language; variables; loops; conditions -->
 
-Choose Tools > Macro > Edit..., type the commands, and press Validate. An example:
+Choose Tools > Macro > Edit..., give a name, type the commands, and press Save & Compile. That tells you about mistakes. An example:
 
 ```
 Application (WordPerfect; "WordPerfect"; Default!; "US")
