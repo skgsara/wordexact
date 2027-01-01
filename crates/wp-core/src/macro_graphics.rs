@@ -36,6 +36,8 @@ pub(crate) struct BoxDraft {
     new_looks: bool,
     /// Width and height were both set.
     sized: (bool, bool),
+    /// Face, size and color of an equation, if the macro set one of them.
+    equation: Option<(Option<String>, Option<u16>, Option<[u8; 4]>)>,
     image: Vec<u8>,
     content: Vec<Token>,
     caption: Vec<Token>,
@@ -502,6 +504,10 @@ impl BoxDraft {
             doc.looks_into(&mut spec, &self.looks);
         }
         doc.insert_box_spec(spec, content, &self.caption);
+        if let Some((face, size, color)) = self.equation {
+            let at = (0..doc.cursor()).rev().find(|&i| doc.box_at(i).is_some());
+            at.map(|at| doc.set_equation_font(at, face.as_deref(), size, color));
+        }
     }
 
     /// Put the settings into the box at `at`.
@@ -521,6 +527,9 @@ impl BoxDraft {
             let text: String = self.caption.iter().filter_map(Token::to_plain_text).collect();
             doc.set_box_caption(at, &text);
         }
+        if let Some((face, size, color)) = self.equation {
+            doc.set_equation_font(at, face.as_deref(), size, color);
+        }
         let new = self.spec;
         doc.change_box(at, |b| {
             *b = BoxSpec {
@@ -539,6 +548,9 @@ impl BoxDraft {
                 fill_colors: b.fill_colors,
                 fill_pattern: b.fill_pattern,
                 shape: b.shape.clone(),
+                equation_font: b.equation_font,
+                equation_size: b.equation_size,
+                equation_color: b.equation_color,
                 ..new
             };
         });
@@ -707,6 +719,20 @@ impl BoxDraft {
                     "userboxcounter" | "4" => 0x84,
                     "equationcounter" | "5" => 0x85,
                     _ => 0,
+                }
+            }
+            "boxequationfont" | "boxequationfontsize" | "boxequationcolor" => {
+                let now = (doc.equation_face(s), Some(s.equation_size).filter(|n| *n > 0), s.equation_color);
+                let font = self.equation.get_or_insert(now);
+                match name {
+                    "boxequationfont" => font.0 = args.first().map(|a| a.1.as_string()).filter(|n| !n.is_empty()),
+                    "boxequationfontsize" => {
+                        let points = args.first().map_or(0.0, |a| a.1.as_f64());
+                        // A measure with its unit is in WP units here.
+                        let size = if points > 200.0 { points * 3.0 } else { points * 50.0 };
+                        font.1 = Some(size.clamp(0.0, 36_000.0) as u16).filter(|n| *n > 0);
+                    }
+                    _ => font.2 = Some(color(args, 0)),
                 }
             }
             "boxcaptionrotation" => s.caption_turns = turns(&first),

@@ -12,7 +12,7 @@ use crate::codes::{
     CaptionPosition, GraphicsBoxDef, GraphicsBoxKind, RawVariableFunction, Token,
 };
 use crate::wpd::prefix::{
-    PrefixPacket, StyleKind, WpdPrefix, PACKET_COUNTERS_DATA, PACKET_GRAPHICS_BOX_STYLE,
+    PrefixPacket, StyleKind, WpdPrefix, PACKET_COUNTERS_DATA, PACKET_DESIRED_FONT, PACKET_GRAPHICS_BOX_STYLE,
     PACKET_GRAPHICS_DATA, PACKET_STYLE_DATA, PACKET_SUBDOCUMENT,
 };
 
@@ -230,6 +230,10 @@ pub struct BoxSpec {
     pub image_rest: (u16, Vec<u8>),
     /// Quarter turns of the caption, counterclockwise.
     pub caption_turns: u8,
+    /// Font packet, size in fiftieths of a point (0: that of the document) and color of an equation.
+    pub equation_font: u16,
+    pub equation_size: u16,
+    pub equation_color: Option<[u8; 4]>,
 }
 
 impl Default for BoxSpec {
@@ -449,6 +453,9 @@ impl BoxSpec {
             threshold: DEFAULT_THRESHOLD,
             image_rest: (0, Vec::new()),
             caption_turns: 0,
+            equation_font: 0,
+            equation_size: 0,
+            equation_color: None,
         };
         // What the styles of WP 8 have in common.
         if (STYLE_IMAGE..=STYLE_STICKY_NOTE).contains(&style) {
@@ -645,6 +652,7 @@ impl BoxSpec {
                     match prefix.packet_by_id(pid).map(|p| p.packet_type) {
                         Some(PACKET_SUBDOCUMENT) => self.text_pid = pid,
                         Some(PACKET_EQUATION_CACHE) => self.equation_pid = pid,
+                        Some(PACKET_DESIRED_FONT) => self.equation_font = pid,
                         _ => self.image_pid = pid,
                     }
                 }
@@ -653,7 +661,14 @@ impl BoxSpec {
                 if let Some(d) = r.take(0x4000, 2) {
                     self.text_turns = d[1] >> 2 & 3;
                 }
-            } else if self.content != CONTENT_EQUATION {
+            } else if self.content == CONTENT_EQUATION {
+                if let Some(d) = r.take(0x2000, 2) {
+                    self.equation_size = u16_at(d, 0)?;
+                }
+                if let Some(d) = r.take(0x1000, 4) {
+                    self.equation_color = d.try_into().ok();
+                }
+            } else {
                 if let Some(d) = r.take(0x4000, 4) {
                     self.native_size = (u16_at(d, 0)?, u16_at(d, 2)?);
                 }
@@ -1347,8 +1362,18 @@ impl BoxSpec {
             });
         } else if self.content == CONTENT_EQUATION && self.text_pid != 0 {
             pids.push(self.text_pid);
-            pids.extend((self.equation_pid != 0).then_some(self.equation_pid));
-            rendering = Some(with(0x8000, vec![3, 1 | u8::from(self.equation_pid != 0) << 1]));
+            pids.extend([self.equation_font, self.equation_pid].into_iter().filter(|pid| *pid != 0));
+            let used = 1 | u8::from(self.equation_pid != 0) << 1 | u8::from(self.equation_font != 0) << 2;
+            let (mut flags, mut d) = (0x8000, vec![3 | used, used]);
+            if self.equation_size != 0 {
+                flags |= 0x2000;
+                d.extend(self.equation_size.to_le_bytes());
+            }
+            if let Some(color) = self.equation_color {
+                flags |= 0x1000;
+                d.extend(color);
+            }
+            rendering = Some(with(flags, d));
         } else if self.image_pid != 0 {
             pids.push(self.image_pid);
             let mut f = 0xC000;
@@ -1811,7 +1836,8 @@ pub(crate) fn change_box(
     }
     let content = |s: &BoxSpec| {
         let pids = (s.image_pid, s.text_pid, s.equation_pid);
-        (pids, s.content, s.content_align, s.native_size, s.image_flags, s.scale, s.shift, s.text_turns, s.picture_change(), s.image_rest.clone())
+        let equation = (s.equation_font, s.equation_size, s.equation_color);
+        (pids, equation, s.content, s.content_align, s.native_size, s.image_flags, s.scale, s.shift, s.text_turns, s.picture_change(), s.image_rest.clone())
     };
     if content(&new) != content(&old) {
         let base = BoxSpec::from_style(prefix, style).unwrap_or_else(|| BoxSpec::system(new.style));
@@ -2041,6 +2067,24 @@ impl crate::document::Document {
             new.text_pid = add_text(prefix, text, None, false, 0);
         }
         self.change_box(at, |b| *b = new)
+    }
+
+    /// The font, size in fiftieths of a point and color of the equation at `at`; `None` is that of the
+    /// document.
+    pub fn set_equation_font(&mut self, at: usize, face: Option<&str>, size: Option<u16>, color: Option<[u8; 4]>) -> bool {
+        if self.box_at(at).is_none_or(|b| b.content != CONTENT_EQUATION) {
+            return false;
+        }
+        self.forget_formula(at);
+        let font = face.map_or(0, |name| self.wpd_prefix_for_edit().add_desired_font_packet(name));
+        self.change_box(at, |b| {
+            (b.equation_font, b.equation_size, b.equation_color) = (font, size.unwrap_or(0), color);
+        })
+    }
+
+    /// Name of the font of an equation box, if it is not that of the document.
+    pub fn equation_face(&self, b: &BoxSpec) -> Option<String> {
+        self.wpd_prefix()?.packet_by_id(b.equation_font)?.desired_font_name()
     }
 
     /// Give the equation box at `at` a packet `64` without a formula.

@@ -652,13 +652,16 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
     let mut ascent = None;
     let turns = if text { s.text_turns & 3 } else { 0 };
     let mut content = if s.content == CONTENT_EQUATION {
-        let (source, style) = (equation_source(at.doc, s), equation_style(at));
+        let (source, style) = (equation_source(at.doc, s), equation_style(at, s));
         // WP keeps the formula it has set, and so its places are used where there is one.
         let kept = at.doc.formula(s);
-        let eq = match kept {
+        let mut eq = match kept {
             Some(items) => crate::equation::layout_formula_wpu(&source, &items, &style, at.metrics),
             None => crate::equation::layout_equation_wpu(&source, &style, at.metrics),
         };
+        if let Some([r, g, b, shade]) = s.equation_color {
+            eq.set_color(crate::native_graphics::tint([r, g, b], shade));
+        }
         w = if auto_w || inline { eq.width_wpu + pad_w } else { w };
         h = if auto_h || inline { eq.height_wpu + pad_h } else { h };
         ascent = Some(eq.baseline_y_wpu + pad[2]);
@@ -1000,10 +1003,12 @@ fn frame_box(border: &crate::native_graphics::Border, area: &LayoutRect, s: &Box
 }
 
 /// Equations have the document's initial font, whatever font is in use where they stand.
-fn equation_style(at: &Place) -> FontStyle {
+fn equation_style(at: &Place, b: &BoxSpec) -> FontStyle {
     let (family, size) = at.doc.wpd_prefix().and_then(|p| p.initial_layout_face()).unwrap_or_else(|| {
         (at.options.default_font_family.as_str().into(), at.options.default_size_50pt)
     });
+    let family = at.doc.equation_face(b).map_or(family, |face| face.as_str().into());
+    let size = if b.equation_size > 0 { b.equation_size.into() } else { size };
     FontStyle { family, size_50pt: size.max(50), bold: false, italic: false }
 }
 

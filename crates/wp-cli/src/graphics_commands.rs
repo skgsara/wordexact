@@ -184,9 +184,24 @@ pub struct BoxLook {
     invert: Option<bool>,
     caption_side: Option<String>,
     caption_turns: Option<u8>,
+    /// Of an equation: face, size in fiftieths of a point, color and shade.
+    equation_face: Option<String>,
+    equation_size_50pt: Option<u16>,
+    equation_rgb: Option<[u8; 4]>,
 }
 
 impl BoxLook {
+    /// The font of an equation, which is set again with it.
+    fn apply_equation(&self, doc: &mut Document, at: usize) {
+        if self.equation_face.is_none() && self.equation_size_50pt.is_none() && self.equation_rgb.is_none() {
+            return;
+        }
+        let Some(now) = doc.box_at(at) else { return };
+        let face = self.equation_face.clone().or_else(|| doc.equation_face(&now));
+        let size = self.equation_size_50pt.or((now.equation_size > 0).then_some(now.equation_size));
+        doc.set_equation_font(at, face.as_deref(), size, self.equation_rgb.or(now.equation_color));
+    }
+
     fn apply(&self, b: &mut BoxSpec) -> Result<(), String> {
         if let Some(anchor) = &self.anchor {
             let kind = match anchor.as_str() {
@@ -517,6 +532,7 @@ impl GraphicsCommand {
                 let mut result = Ok(());
                 doc.change_box(at, |b| result = look.apply(b));
                 result?;
+                look.apply_equation(doc, at);
                 place(at)
             }
             Self::EditBox { token_index, style, looks, caption, look } => {
@@ -538,6 +554,7 @@ impl GraphicsCommand {
                 }
                 let mut result = Ok(());
                 let ok = doc.change_box(token_index, |b| result = look.apply(b));
+                look.apply_equation(doc, token_index);
                 change(ok, result)
             }
             Self::SaveGraphicsStyle { sort, name, look } => {

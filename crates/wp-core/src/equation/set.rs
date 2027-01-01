@@ -1,8 +1,8 @@
 //! Setting an equation: where WP 8.1 puts every character, measured from the formulas it keeps in packets
 //! `64` and from its PostScript (`docs/re/38-graphics.md`).
 //!
-//! All numbers here are for 12-point text (an em of 200 WPU); other sizes are scaled at the end. Heights
-//! count up from the baseline.
+//! The numbers here are for 12-point text (an em of 200 WPU) and grow with the size, except for 11 that WP
+//! takes away below every line of text. Heights count up from the baseline.
 
 use super::parse::{Align, Cell, Delimiter, EqChar, EqNode, GridKind};
 use super::EqItem;
@@ -39,6 +39,8 @@ impl Set {
 /// What holds for the text being set.
 #[derive(Debug, Clone, Copy)]
 struct Look {
+    /// Font size of the equation in fiftieths of a point.
+    base: i32,
     /// How many scripts it is inside.
     depth: u8,
     bold: bool,
@@ -49,9 +51,9 @@ impl Look {
     /// Scripts have two thirds of the size, scripts of scripts a half.
     fn size(self) -> i32 {
         match self.depth {
-            0 => SIZE,
-            1 => 400,
-            _ => 300,
+            0 => self.base,
+            1 => scale(self.base, 2, 3),
+            _ => scale(self.base, 1, 2),
         }
     }
 
@@ -64,14 +66,19 @@ impl Look {
         scale(wpu, self.size(), SIZE)
     }
 
-    /// The small gap that only full-size text has.
+    /// A measure that is the same inside scripts.
+    fn whole(self, wpu: i32) -> i32 {
+        wpu * self.base / SIZE
+    }
+
+    /// Between lines: with what is added to their heights, the same part of the size everywhere.
     fn gap(self) -> i32 {
-        if self.depth == 0 { 11 } else { 0 }
+        scale(self.size(), 1, 18) - self.whole(22)
     }
 
     fn text_height(self) -> (i32, i32) {
         let em = self.size();
-        (scale(em, 220, 1000) + 22, scale(em, 90, 1000) - 11)
+        (scale(em, 220, 1000) + self.whole(22), scale(em, 90, 1000) - 11)
     }
 }
 
@@ -195,8 +202,7 @@ pub(super) fn char_width(
 
 impl<'a> Setter<'a> {
     pub fn new(metrics: &'a dyn FontMetricsProvider, style: &FontStyle) -> Self {
-        let style = FontStyle { size_50pt: SIZE as u32, ..style.clone() };
-        Self { metrics, style, last: SIZE }
+        Self { metrics, style: style.clone(), last: style.size_50pt as i32 }
     }
 
     fn char_width(&self, c: EqChar, size: i32, bold: bool, italic: bool) -> i32 {
@@ -233,7 +239,7 @@ impl<'a> Setter<'a> {
     /// The bar of a fraction or over something, from `x` on, with its top at `y`.
     fn bar(x: i32, y: i32, width: i32, look: Look) -> EqItem {
         let size_x = width * SIZE / 111;
-        EqItem { x, y, size_x, depth: look.depth, ..EqItem::new(vec![EqChar::Wp(7, 3)], SIZE) }
+        EqItem { x, y, size_x, depth: look.depth, ..EqItem::new(vec![EqChar::Wp(7, 3)], look.base) }
     }
 
     /// Room behind a large sign, which comes after its scripts and limits.
@@ -277,7 +283,7 @@ impl<'a> Setter<'a> {
     }
 
     pub fn whole(&mut self, node: &EqNode) -> Set {
-        self.node(node, Look { depth: 0, bold: false, italic: None })
+        self.node(node, Look { base: self.style.size_50pt as i32, depth: 0, bold: false, italic: None })
     }
 
     fn node(&mut self, node: &EqNode, look: Look) -> Set {
@@ -347,6 +353,7 @@ impl<'a> Setter<'a> {
             EqNode::LongDivision { square, body } => {
                 let body = self.node(body, look);
                 let size_y = scale(body.height() * 12 + look.gap() * 11, 60, 158);
+                let room = look.whole(36);
                 let (bottom, width) = (-body.descent, body.width);
                 let sign = |n, x, size_x| EqItem {
                     x,
@@ -356,10 +363,10 @@ impl<'a> Setter<'a> {
                     ..EqItem::new(vec![EqChar::Wp(7, n)], size_y)
                 };
                 let (ascent, descent) = (body.ascent + look.part(49), body.descent);
-                let mut out = Set { width: width + 36, ascent, descent, items: Vec::new() };
-                out.items.push(sign(5, 36, width * SIZE / 140));
-                out.items.push(sign(if *square { 223 } else { 224 }, 0, SIZE));
-                out.put(body, 36, 0);
+                let mut out = Set { width: width + room, ascent, descent, items: Vec::new() };
+                out.items.push(sign(5, room, width * SIZE / 140));
+                out.items.push(sign(if *square { 223 } else { 224 }, 0, look.base));
+                out.put(body, room, 0);
                 out
             }
         }
@@ -416,9 +423,9 @@ impl<'a> Setter<'a> {
         // The baselines of both: the upper one stands on a line over the baseline, or hangs near the top of
         // something high.
         let mut up = above.as_ref().map_or(0, |s| {
-            (look.part(44) + s.descent).max(body.ascent - above_large - ascent + look.part(35) + script_descent)
+            (look.part(44) + s.descent).max(body.ascent - above_large - ascent + look.part(35) + script_descent + 11 - look.whole(11))
         });
-        let fall = [59, 36, 30][usize::from(look.depth)];
+        let fall = if look.depth < 2 { scale(look.size(), 115, 1000) - 10 } else { look.whole(30) };
         let mut down = below.as_ref().map_or(0, |s| {
             body.descent - descent + fall.max(s.ascent - scale(ascent, if look.depth < 2 { 6 } else { 10 }, 10))
         });
@@ -489,14 +496,14 @@ impl<'a> Setter<'a> {
         let inside = if small { look.deeper() } else { look };
         let mut inner = |n: &EqNode| {
             let mut set = self.node(n, inside);
-            set.items.iter_mut().for_each(|i| i.x += loose_shift(n));
+            set.items.iter_mut().for_each(|i| i.x += look.whole(loose_shift(n)));
             set.width += Self::room_after(n, inside);
             set
         };
         let (num, den) = (inner(num), inner(den));
         // From the denominator to the bar, and from there to the numerator.
-        let (to_bar, from_bar) = [(42, 16), (22, 11), (10, 8)][usize::from(look.depth.min(2))];
-        let (pad, shift) = if small { (11, 5) } else { (16, 8) };
+        let (to_bar, from_bar) = (scale(look.size(), 110, 1000) - look.whole(22) - if look.depth == 0 { 2 } else { 0 }, look.part(16));
+        let (pad, shift) = if small { (look.whole(11), look.whole(5)) } else { (look.whole(16), look.whole(8)) };
         let widest = num.width.max(den.width);
         let bar_width = widest + look.part(32);
         let axis = look.part(44);
@@ -520,10 +527,10 @@ impl<'a> Setter<'a> {
         body.width += room;
         let (h, bottom) = (body.height(), -body.descent);
         // Signs for 237, 316 and 395 (158 in scripts), stretched down; else one from pieces.
-        let need = h * 10 + look.gap() * 10 + [6, 0, -60][usize::from(look.depth)];
+        let need = h + look.gap();
         let one = [(158, 5u8, 78u8), (237, 225, 79), (316, 226, 80), (395, 227, 81)].into_iter();
-        let one = one.skip(usize::from(look.depth == 0)).find(|s| need <= s.0 * 10);
-        let (lead, mut out) = (111, Set { descent: body.descent, ..Set::default() });
+        let one = one.skip(usize::from(look.depth == 0)).find(|s| need <= look.whole(s.0));
+        let (lead, mut out) = (look.whole(111), Set { descent: body.descent, ..Set::default() });
         let item = |n, x, y, size_x, size_y| EqItem {
             x,
             y,
@@ -532,18 +539,21 @@ impl<'a> Setter<'a> {
             ..EqItem::new(vec![EqChar::Wp(7, n)], size_y)
         };
         let body_x = if let Some((height, bar, sign)) = one {
-            let size_y = scale(need, SIZE, height * 10);
-            out.items = vec![item(bar, lead, bottom, body.width * SIZE / 140, size_y), item(sign, 0, bottom, SIZE, size_y)];
+            let size_y = scale(need, SIZE, height);
+            out.items = vec![item(bar, lead, bottom, body.width * SIZE / 140, size_y), item(sign, 0, bottom, look.base, size_y)];
             out.ascent = body.ascent + look.part(49);
             lead
         } else {
-            let pieces = (h + 37 - 356 + 65).div_euclid(66).max(0);
-            let top = bottom + 198 + 66 * pieces;
-            out.items = vec![item(228, 178, top, body.width * SIZE / 140, SIZE), item(84, 0, top, SIZE, SIZE)];
-            out.items.extend((0..pieces).rev().map(|i| item(83, 0, bottom + 198 + 66 * i, SIZE, SIZE)));
-            out.items.push(item(82, 0, bottom, SIZE, SIZE));
-            out.ascent = top + 158 + 12;
-            178
+            let size = look.base;
+            let pieces = (scale(h, SIZE, size) + 37 - 356 + 65).div_euclid(66).max(0);
+            let up = |v: i32| bottom + look.whole(198 + 66 * v);
+            let top = up(pieces);
+            let lead = look.whole(178);
+            out.items = vec![item(228, lead, top, body.width * SIZE / 140, size), item(84, 0, top, size, size)];
+            out.items.extend((0..pieces).rev().map(|i| item(83, 0, up(i), size, size)));
+            out.items.push(item(82, 0, bottom, size, size));
+            out.ascent = top + look.whole(158 + 12);
+            lead
         };
         out.width = body_x + body.width;
         out.put(body, body_x, 0);
@@ -551,10 +561,10 @@ impl<'a> Setter<'a> {
             // An index in italics reaches less far over the sign.
             let slanted = matches!(unaccented(node), EqNode::Word { italic: true, .. });
             let behind = if look.depth > 0 { 37 } else if slanted { 40 } else { 49 };
-            let dx = (index.width - behind).max(0);
+            let dx = (index.width - look.whole(behind)).max(0);
             out.items.iter_mut().for_each(|i| i.x += dx);
             out.width += dx;
-            let y = scale(out.ascent, 6, 10) - 14 + index.descent;
+            let y = scale(out.ascent, 6, 10) - look.whole(12) - 2 + index.descent;
             out.ascent = out.ascent.max(y + index.ascent);
             out.put(index, 0, y);
         }
@@ -564,23 +574,23 @@ impl<'a> Setter<'a> {
     fn delimited(&mut self, left: Option<Delimiter>, body: &EqNode, right: Option<Delimiter>, look: Look) -> Set {
         let body = self.node(body, look);
         // Delimiters around scripts are narrower.
-        let last = self.last.min(SIZE);
+        let last = self.last.min(look.base);
         let bottom = -body.descent;
-        let need = (body.height() - 22).max(1);
-        let class = [132, 198, 264, 330].iter().position(|h| need < *h).unwrap_or(4);
+        let need = (body.height() - look.whole(22)).max(1);
+        let class = [132, 198, 264, 330].iter().position(|h| need < look.whole(*h)).unwrap_or(4);
         let mut out = Set { ascent: body.ascent, descent: body.descent, ..Set::default() };
-        let room = |w: i32| if class == 4 { w } else { scale(w, last, SIZE) };
+        let room = |w: i32| if class == 4 { look.whole(w) } else { scale(w, last, SIZE) };
         if let Some(d) = left {
             let s = sides(d);
             out.width = room(s.left_width[class]);
-            out.ascent = out.ascent.max(delimiter(&mut out.items, d, s.left, 0, bottom, need));
+            out.ascent = out.ascent.max(delimiter(&mut out.items, d, s.left, (0, bottom), need, look.base));
         }
         let x = out.width;
         out.width += body.width;
         out.put(body, x, 0);
         if let Some(d) = right {
             let (s, x) = (sides(d), out.width);
-            out.ascent = out.ascent.max(delimiter(&mut out.items, d, s.right, x, bottom, need));
+            out.ascent = out.ascent.max(delimiter(&mut out.items, d, s.right, (x, bottom), need, look.base));
             out.width += room(s.right_width[class]) + look.part(8);
         }
         out
@@ -613,6 +623,7 @@ impl<'a> Setter<'a> {
                     EqNode::Row(items) => items.iter().map(loose_shift).sum(),
                     other => loose_shift(other),
                 };
+                let shift = look.whole(shift);
                 set.items.iter_mut().for_each(|i| i.x += shift);
                 cells.push(set);
             }
@@ -677,64 +688,73 @@ fn loose_shift(node: &EqNode) -> i32 {
 
 /// Put one side into `items`, as the sign of the right height or from pieces. Returns how far up it
 /// reaches.
-fn delimiter(items: &mut Vec<EqItem>, d: Delimiter, number: u8, x: i32, bottom: i32, need: i32) -> i32 {
+fn delimiter(
+    items: &mut Vec<EqItem>,
+    d: Delimiter,
+    number: u8,
+    (x, bottom): (i32, i32),
+    need: i32,
+    base: i32,
+) -> i32 {
+    let real = |v: i32| scale(v, base, SIZE);
     let mut put = |n: u8, up: i32, size_y: i32| {
-        items.push(EqItem { x, y: bottom + up, size_x: SIZE, ..EqItem::new(vec![EqChar::Wp(7, n)], size_y) })
+        items.push(EqItem { x, y: bottom + real(up), size_x: base, ..EqItem::new(vec![EqChar::Wp(7, n)], size_y) })
     };
     if d == Delimiter::Backslash {
         put(number, 0, need * SIZE / 132);
         return 0;
     }
     let heights = [132, 198, 264, 330];
-    if let Some(i) = heights.iter().position(|h| need < *h) {
+    if let Some(i) = heights.iter().position(|h| need < real(*h)) {
         // WP puts the tallest single and double line together from one piece.
         if !(i == 3 && matches!(d, Delimiter::Line | Delimiter::DoubleLine)) {
             put(number + i as u8, 0, need * SIZE / heights[i]);
             return 0;
         }
     }
+    let need = scale(need, SIZE, base);
     let pieces = (need - 396 + 65).div_euclid(66).max(0);
     let whole = |base: i32| (need - base + 65).div_euclid(66).max(0);
     let total = match d {
         Delimiter::Paren | Delimiter::Bracket | Delimiter::DoubleBracket => {
-            put(number + 4, 198 + 66 * pieces, SIZE);
-            (0..pieces).rev().for_each(|i| put(number + 6, 198 + 66 * i, SIZE));
-            put(number + 5, 0, SIZE);
+            put(number + 4, 198 + 66 * pieces, base);
+            (0..pieces).rev().for_each(|i| put(number + 6, 198 + 66 * i, base));
+            put(number + 5, 0, base);
             396 + 66 * pieces
         }
         Delimiter::Brace => {
-            put(number + 4, 297 + 66 * pieces, SIZE);
-            (0..pieces).rev().for_each(|i| put(number + 7, 297 + 33 * (i + pieces), SIZE));
-            put(number + 5, 99 + 33 * pieces, SIZE);
-            (0..pieces).rev().for_each(|i| put(number + 7, 99 + 33 * i, SIZE));
-            put(number + 6, 0, SIZE);
+            put(number + 4, 297 + 66 * pieces, base);
+            (0..pieces).rev().for_each(|i| put(number + 7, 297 + 33 * (i + pieces), base));
+            put(number + 5, 99 + 33 * pieces, base);
+            (0..pieces).rev().for_each(|i| put(number + 7, 99 + 33 * i, base));
+            put(number + 6, 0, base);
             396 + 66 * pieces
         }
         Delimiter::Line | Delimiter::DoubleLine => {
             let more = whole(330);
-            put(number + 3, 66 * more, SIZE);
-            (0..more).rev().for_each(|i| put(number + 4, 66 * i, SIZE));
-            put(255, 0, 2 * SIZE);
+            put(number + 3, 66 * more, base);
+            (0..more).rev().for_each(|i| put(number + 4, 66 * i, base));
+            put(255, 0, 2 * base);
             330 + 66 * more
         }
         Delimiter::Floor => {
             let more = whole(264);
-            put(255, 264 + 66 * more, 2 * SIZE);
-            (0..more).rev().for_each(|i| put(number + 5, 264 + 66 * i, SIZE));
-            put(number + 4, 0, SIZE);
+            put(255, 264 + 66 * more, 2 * base);
+            (0..more).rev().for_each(|i| put(number + 5, 264 + 66 * i, base));
+            put(number + 4, 0, base);
             264 + 66 * more
         }
         Delimiter::Ceiling => {
             let more = whole(264);
-            put(number + 4, 66 * more, SIZE);
-            (0..more).rev().for_each(|i| put(number + 5, 66 * i, SIZE));
-            put(255, 0, 2 * SIZE);
+            put(number + 4, 66 * more, base);
+            (0..more).rev().for_each(|i| put(number + 5, 66 * i, base));
+            put(255, 0, 2 * base);
             264 + 66 * more
         }
         Delimiter::Angle | Delimiter::Slash | Delimiter::Backslash => {
-            put(number + 3, 0, need * SIZE / 330);
+            put(number + 3, 0, need * base / 330);
             return 0;
         }
     };
-    bottom + total + 22
+    bottom + real(total + 22)
 }

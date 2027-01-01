@@ -36,6 +36,15 @@ pub struct LaidOutEquation {
     pub segments: Vec<EqLineSegment>,
 }
 
+impl LaidOutEquation {
+    /// Draw everything in this color.
+    pub fn set_color(&mut self, rgb: [u8; 3]) {
+        self.glyphs.iter_mut().for_each(|g| g.color_rgb = rgb);
+        self.rules.iter_mut().for_each(|r| r.rgb = rgb);
+        self.segments.iter_mut().for_each(|s| s.rgb = rgb);
+    }
+}
+
 /// A word or sign in its place, as WP keeps it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EqItem {
@@ -78,19 +87,18 @@ pub fn set_equation(
     metrics: &dyn FontMetricsProvider,
 ) -> Result<SetEquation, EqError> {
     let node = parse_equation(source)?;
-    let set = set::Setter::new(metrics, style).whole(&node);
-    let size = style.size_50pt.clamp(50, 36_000) as i32;
-    let real = |v: i32| set::scale(v, size, set::SIZE);
+    let size = style.size_50pt.clamp(50, 36_000);
+    let set = set::Setter::new(metrics, &FontStyle { size_50pt: size, ..style.clone() }).whole(&node);
+    let margin = set::MARGIN * size as i32 / set::SIZE;
     let mut items = set.items;
     for i in &mut items {
-        i.x = real(i.x + set::MARGIN);
-        i.y = real(i.y + set.descent + set::MARGIN);
-        (i.size_x, i.size_y) = (real(i.size_x), real(i.size_y));
+        i.x += margin;
+        i.y += set.descent + margin;
     }
     Ok(SetEquation {
-        width: real(set.width + 2 * set::MARGIN),
-        height: real(set.ascent + set.descent + 2 * set::MARGIN),
-        baseline: real(set.descent + set::MARGIN),
+        width: set.width + 2 * margin,
+        height: set.ascent + set.descent + 2 * margin,
+        baseline: set.descent + margin,
         items,
     })
 }

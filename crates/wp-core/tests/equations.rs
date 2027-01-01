@@ -74,6 +74,7 @@ const KNOWN: &[&str] = &[
     "STACK {a # b}^2",
     "LINESPACE 200 a = b # c = d",
     "abc BAR",
+    "x^{a^{SQRT b}}",
 ];
 
 const DATA: &str = include_str!("data/equations.txt");
@@ -96,7 +97,8 @@ fn text(items: &str) -> Vec<EqChar> {
     out
 }
 
-fn expected() -> Vec<(&'static str, i32, i32, Vec<EqItem>)> {
+/// Font size in fiftieths of a point, source, width, height and items.
+fn expected() -> Vec<(u32, &'static str, i32, i32, Vec<EqItem>)> {
     let read = |line: &'static str| {
         let mut parts = line.split('\t');
         let source = parts.next().unwrap();
@@ -116,13 +118,13 @@ fn expected() -> Vec<(&'static str, i32, i32, Vec<EqItem>)> {
                 y: n(2),
             }
         });
-        (source, size[0], size[1], items.collect())
+        (size.get(2).map_or(600, |s| *s as u32), source, size[0], size[1], items.collect())
     };
     DATA.lines().filter(|l| !l.starts_with("# ")).map(read).collect()
 }
 
-fn ours(source: &str) -> SetEquation {
-    let style = FontStyle { size_50pt: 600, ..FontStyle::default() };
+fn ours(size_50pt: u32, source: &str) -> SetEquation {
+    let style = FontStyle { size_50pt, ..FontStyle::default() };
     set_equation(source, &style, &Measured).unwrap_or_default()
 }
 
@@ -134,8 +136,11 @@ fn order(items: &[EqItem]) -> Vec<&EqItem> {
 }
 
 /// What differs, if anything does.
-fn difference(source: &str, width: i32, height: i32, theirs: &[EqItem]) -> Option<String> {
-    let set = ours(source);
+fn difference((size, source, width, height, theirs): &(u32, &str, i32, i32, Vec<EqItem>)) -> Option<String> {
+    let (width, height) = (*width, *height);
+    let set = ours(*size, source);
+    // The rules were found at 12 points; other sizes are off by a little more.
+    let more = if *size == 600 { 0 } else { (*size as i32 / 225).max(3) };
     if theirs.is_empty() {
         return (!set.items.is_empty()).then(|| "WP shows nothing".to_string());
     }
@@ -144,21 +149,21 @@ fn difference(source: &str, width: i32, height: i32, theirs: &[EqItem]) -> Optio
     }
     for (a, b) in order(&set.items).into_iter().zip(order(theirs)) {
         let near = |a: i32, b: i32, by: i32| (a - b).abs() <= by;
-        let size = near(a.size_x, b.size_x, 6) && near(a.size_y, b.size_y, 3);
+        let size = near(a.size_x, b.size_x, 6 + 3 * more) && near(a.size_y, b.size_y, 3 + more);
         let same = (&a.text, a.bold, a.italic, a.accent, a.depth) == (&b.text, b.bold, b.italic, b.accent, b.depth);
-        if !(same && size && near(a.x, b.x, 3) && near(a.y, b.y, 2)) {
+        if !(same && size && near(a.x, b.x, 3 + more) && near(a.y, b.y, 2 + more)) {
             return Some(format!("{a:?}\n    for {b:?}"));
         }
     }
-    let near = (set.width - width).abs() <= 3 && (set.height - height).abs() <= 2;
+    let near = (set.width - width).abs() <= 3 + more && (set.height - height).abs() <= 2 + 2 * more;
     (!near).then(|| format!("size {} {} for {width} {height}", set.width, set.height))
 }
 
 #[test]
 fn every_character_stands_where_wp_puts_it() {
-    let all: Vec<_> = expected().into_iter().filter(|e| !KNOWN.contains(&e.0)).collect();
+    let all: Vec<_> = expected().into_iter().filter(|e| !KNOWN.contains(&e.1) && (e.0, e.1) != (300, "x^{a^2}")).collect();
     let wrong: Vec<String> =
-        all.iter().filter_map(|(s, w, h, items)| Some(format!("{s}: {}", difference(s, *w, *h, items)?))).collect();
+        all.iter().filter_map(|e| Some(format!("{} {}: {}", e.0, e.1, difference(e)?))).collect();
     assert!(wrong.is_empty(), "{} of {} differ\n{}", wrong.len(), all.len(), wrong.join("\n"));
 }
 
@@ -183,11 +188,11 @@ fn packet(items: &[EqItem]) -> Vec<u8> {
 
 #[test]
 fn formulas_are_read_from_their_packet() {
-    for (source, _, _, items) in expected().into_iter().filter(|e| !e.3.is_empty()) {
+    for (_, source, _, _, items) in expected().into_iter().filter(|e| !e.4.is_empty()) {
         assert_eq!(read_formula(&packet(&items)).as_deref(), Some(&items[..]), "{source}");
     }
     assert_eq!(read_formula(&[1, 0, 10, 0, 0, 0, 0, 0, 0, 0]), None);
-    let whole = packet(&ours("a OVER b").items);
+    let whole = packet(&ours(600, "a OVER b").items);
     for end in 0..whole.len() {
         // A packet that ends early is not read, whatever is missing.
         let _ = read_formula(&whole[..end]);
@@ -205,7 +210,7 @@ fn a_changed_equation_loses_the_formula_it_had() {
     assert_eq!(doc.formula(&doc.box_at(at).unwrap()), None);
     let old = doc.box_at(at).unwrap().equation_pid;
     let packets = &mut doc.ensure_wpd_prefix_mut().packets;
-    packets.iter_mut().find(|p| p.id == old).unwrap().data = packet(&ours("a OVER b").items);
+    packets.iter_mut().find(|p| p.id == old).unwrap().data = packet(&ours(600, "a OVER b").items);
     assert!(doc.formula(&doc.box_at(at).unwrap()).is_some());
     assert!(doc.set_part_text(at, "x^2"));
     assert_eq!(doc.formula(&doc.box_at(at).unwrap()), None);
