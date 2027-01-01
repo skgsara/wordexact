@@ -2558,6 +2558,8 @@ struct TabMeta {
     dot_step_wpu: i32,
     /// A space of the font, which in a proportional one is a ninth of the size.
     dot_space_wpu: i32,
+    /// The left margin, from which the places of the dots count in print.
+    dot_zero_wpu: i32,
     dot_style: FontStyle,
     dot_dec: Decorations,
     dot_lm: FontLineMetrics,
@@ -3100,7 +3102,7 @@ fn finalize_line_core(
                     let mut dx = gx + (tm.dot_step_wpu - gx.rem_euclid(tm.dot_step_wpu)) % tm.dot_step_wpu;
                     let (mut dot_step, mut dot_room) = (tm.dot_step_wpu, tm.dot_adv_wpu);
                     if in_print.is_some() {
-                        // In print the grid starts at the left margin, and there is a space before the
+                        // In print the grid starts at the left margin, and there is a space between text and the
                         // first dot and room for one more behind the last.
                         let natural = i64::from(tm.dot_space_wpu).max(1);
                         let gaps = div_round_i64(i64::from(tm.dot_step_wpu - tm.dot_adv_wpu), natural);
@@ -3108,7 +3110,8 @@ fn finalize_line_core(
                         dot_step = (dot + gaps * space).max(1) as i32;
                         // A dot can reach into the one in which the text begins.
                         dot_room = 2 * dot as i32 - 3;
-                        dx = ml + (gx + space as i32 - ml + dot_step - 1).div_euclid(dot_step) * dot_step;
+                        let (zero, gap) = (tm.dot_zero_wpu, if i == 0 { 0 } else { space as i32 });
+                        dx = zero + (gx + gap - zero + dot_step - 1).div_euclid(dot_step) * dot_step;
                     }
                     while dx + dot_room <= end_gx {
                         glyphs.push(PositionedGlyph {
@@ -3508,6 +3511,7 @@ fn build_tab_meta(
         dot_adv_wpu,
         dot_step_wpu,
         dot_space_wpu: sp_wpu as i32,
+        dot_zero_wpu: state.margin_left_wpu,
         dot_style,
         dot_dec,
         dot_lm,
@@ -10761,7 +10765,9 @@ fn layout_single_page(
             let box_bottom = active_exclusions.iter().map(|e| e.y1_wpu).max().filter(|_| graphics_boxes.iter().any(moves));
             let last_bottom = last_bottom.max(box_bottom.unwrap_or(0));
             let content_h = (last_bottom - chrome.body_top_wpu).max(0);
-            let avail_h = (chrome.body_bottom_wpu - chrome.body_top_wpu).max(0);
+            // The footnotes of the page take their part of the height.
+            let notes_h = footnote_block_height_wpu(&page_footnotes, NoteSpace::of(&state.footnote_options, doc));
+            let avail_h = (chrome.body_bottom_wpu - chrome.body_top_wpu - notes_h).max(0);
             let shift_y = ((avail_h - content_h).max(0)) / 2;
             if shift_y > 0 {
                 for l in &mut lines {

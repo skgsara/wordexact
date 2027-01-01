@@ -364,6 +364,11 @@ pub(super) fn overflows(
 /// The text before it stays on the line, also if it ends right at the margin.
 pub(super) fn tab_starts_line(item: &PendingItem, line: &mut PendingLine, avail_sub: i64) -> bool {
     use crate::codes::TabAlign;
+    let at_margins = |m: &TabMeta| matches!(m.target, TabTarget::MarginRight | TabTarget::MarginCenter { .. });
+    if item.tab_meta.as_deref().is_some_and(at_margins) && !line.is_empty() {
+        // Text set at the margins begins a line if the one before it is full.
+        return line.end_sub(None, avail_sub) >= avail_sub;
+    }
     if !matches!(item.kind, PendingKind::Tab | PendingKind::Gap) || line.is_empty() || line.end_sub(None, avail_sub) > avail_sub {
         return false;
     }

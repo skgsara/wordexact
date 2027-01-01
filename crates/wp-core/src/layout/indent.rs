@@ -147,6 +147,12 @@ pub(super) fn apply(
         // Text set at the margins goes by those of the page, also in a paragraph that a double indent
         // moved in from the right.
         let (left, right) = state.line_margins();
+        let avail_sub = max_sub_of(state.page_width_wpu, *margins.left, *margins.right);
+        if !line.is_empty() && line.end_sub(None, avail_sub) >= avail_sub {
+            // The text fills the line: the code begins the next one, which ends at the margin.
+            state.indents.right = 0;
+            return false;
+        }
         if *margins.right == right {
             *margins.right -= state.indents.right;
         }
