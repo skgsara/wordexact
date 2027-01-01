@@ -789,7 +789,10 @@ pub(crate) fn caret_from_lines(
     if before.iter().any(|l| l.end_token > cur) || after.iter().any(|l| l.start_token <= cur) {
         return None;
     }
-    if line.line_index != index || !line.boxes.is_empty() {
+    // The last line of text beside a box grows down to the foot of the box after the caret was
+    // placed (`boxes::Boxes::finish`), so its height is not the caret's. Finished lines no longer
+    // say which boxes stand at them; a page with any box is left to the layout.
+    if line.line_index != index || !page.graphics_boxes.is_empty() {
         return None;
     }
     let ordered = line
@@ -938,6 +941,46 @@ mod tests {
         println!("{read} of {tried} carets read from the lines");
         assert!(bad.is_empty(), "{} carets differ:\n{}", bad.len(), bad.join("\n"));
         assert!(read * 2 > tried, "{read} of {tried}");
+    }
+
+    /// The last line beside a box is made as high as the box after the caret got its height.
+    #[test]
+    fn a_caret_beside_a_box_has_the_height_of_its_text() {
+        let mut doc = Document::new();
+        doc.insert_str("Some text before the columns.\n");
+        doc.insert_columns_define(crate::codes::ColumnType::Newspaper, 2, 300, None, 65_536);
+        doc.insert_str("Some text before the box.\n");
+        let def = crate::codes::GraphicsBoxDef {
+            width_wpu: 2400,
+            height_wpu: 3000,
+            ..Default::default()
+        };
+        let text: Vec<Token> = "Text in a box".chars().map(Token::Char).collect();
+        doc.insert_text_box(&text, def, None);
+        doc.insert_str("The last line of the text stands beside the box.");
+        let opts = LayoutOptions::default();
+        let mut tried = 0;
+        for tok in doc.min_cursor()..=doc.tokens().len() {
+            doc.set_cursor(tok);
+            let mut paged = PagedLayout::new();
+            // A view without the caret's token gives the page its lines; the next places it.
+            paged.view(&doc, &FallbackMetrics, &opts, 0..1);
+            let before = paged.view(&doc, &FallbackMetrics, &opts, 0..1).cursor;
+            let full = layout_document_pages(&doc, &FallbackMetrics, &opts);
+            assert_eq!(before, full.cursor, "token {tok}");
+            // And a caret moved onto a page that has its lines already.
+            for other in [doc.min_cursor(), doc.tokens().len()] {
+                doc.set_cursor(other);
+                paged.view(&doc, &FallbackMetrics, &opts, 0..1);
+                doc.set_cursor(tok);
+                let moved = paged.view(&doc, &FallbackMetrics, &opts, 0..1).cursor;
+                assert_eq!(moved, full.cursor, "token {tok} from {other}");
+                tried += 1;
+            }
+        }
+        let last = layout_document_pages(&doc, &FallbackMetrics, &opts);
+        let grown = last.pages[0].lines.iter().any(|l| l.line_height_wpu > 1000);
+        assert!(tried > 100 && grown, "{tried} carets, no line as high as the box");
     }
 
     /// Steps of the caret on a page that has its lines must not lay the page out again.
