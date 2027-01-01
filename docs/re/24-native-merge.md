@@ -117,6 +117,12 @@ once for each record (`repeated_row` in `merge_engine.rs`); both results equal W
 and WP opens and saves wordexact's result with all rows. REPEATROW outside a table row is skipped
 with a warning; that case was not tried in WP.
 
+The second review merged three more forms with three records. REPEATROW in the first cell of a
+table of one row, and a form with a header row, the repeated row and a last row that holds
+`FIELD(Who)` (WP fills it from the last record), equal WP's result code for code. A form with
+REPEATROW in two rows does not: WP repeats the first of them and writes the second once with its
+field empty, wordexact repeats the first and fills the second from the last record.
+
 **Checked:** Corel's `form.ltr` merged with its address data file gives 8 records whose 187 lines of
 text equal WP's own merge. Before this change wordexact found 3 records and filled no field. WP in turn
 merges a form and a data file made by wordexact and fills every field.
