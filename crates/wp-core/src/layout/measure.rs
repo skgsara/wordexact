@@ -173,6 +173,8 @@ pub(super) struct CachedMetrics<'a> {
     inner: &'a dyn FontMetricsProvider,
     /// Widths of ASCII characters in the two styles asked for last; `i32::MIN` is "not yet".
     widths: RefCell<[Option<(FontStyle, [i32; 128])>; 2]>,
+    /// The same of the widths in the window, where they are others (`i32::MAX`: they are not).
+    drawn: RefCell<Option<(FontStyle, [i32; 128])>>,
     lines: Cell<[Option<(FontStyle, FontLineMetrics)>; 2]>,
     fixed: Cell<[Option<(FontStyle, bool)>; 2]>,
 }
@@ -182,6 +184,7 @@ impl<'a> CachedMetrics<'a> {
         Self {
             inner,
             widths: RefCell::new([None; 2]),
+            drawn: RefCell::new(None),
             lines: Cell::new([None; 2]),
             fixed: Cell::new([None; 2]),
         }
@@ -212,7 +215,19 @@ impl FontMetricsProvider for CachedMetrics<'_> {
     }
 
     fn drawn_width_em(&self, style: &FontStyle, ch: char) -> Option<i32> {
-        self.inner.drawn_width_em(style, ch)
+        let at = ch as usize;
+        if at >= 128 {
+            return self.inner.drawn_width_em(style, ch);
+        }
+        let mut drawn = self.drawn.borrow_mut();
+        let (_, table) = match &mut *drawn {
+            Some(kept) if kept.0 == *style => kept,
+            other => other.insert((*style, [i32::MIN; 128])),
+        };
+        if table[at] == i32::MIN {
+            table[at] = self.inner.drawn_width_em(style, ch).unwrap_or(i32::MAX);
+        }
+        Some(table[at]).filter(|&em| em != i32::MAX)
     }
 
     fn char_width_em(&self, style: &FontStyle, ch: char) -> i32 {

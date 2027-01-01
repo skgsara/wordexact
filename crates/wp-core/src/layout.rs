@@ -587,7 +587,7 @@ pub struct LayoutLine {
     pub(crate) grown_wpu: i32,
     /// Places by the widths of the layout where the window draws with others (`drawn.rs`).
     #[serde(skip)]
-    pub(crate) measured: Option<std::sync::Arc<drawn::Measured>>,
+    pub(crate) measured: Vec<i32>,
 }
 
 impl LayoutLine {
@@ -2565,16 +2565,19 @@ fn finalize_line_core(
     cursor_pos: &mut Option<LayoutCursor>,
     mut hyperlinks_out: Option<(&mut Vec<LayoutHyperlink>, &[crate::codes::HyperlinkDef])>,
 ) {
-    let mut measured = None;
+    let mut plain = None;
+    let mut measured = Vec::new();
     if !printed::active() && drawn::differs(&items) {
-        let mut plain = Vec::new();
-        let (widths, drawn) = drawn::split(&items);
-        finalize_line_core(
-            &mut plain, &mut y_top_wpu.clone(), page_width_wpu, widths, start_tok, end_tok, ml, mr, just, spacing_fp16,
-            ended_by, fallback_metrics, None, &mut None, None,
-        );
-        measured = plain.pop();
-        items = drawn;
+        measured = drawn::places(&items, ml, (page_width_wpu - ml - mr).max(0), just, ended_by);
+        if measured.is_empty() {
+            let mut lines = Vec::new();
+            finalize_line_core(
+                &mut lines, &mut y_top_wpu.clone(), page_width_wpu, drawn::by_layout(&items), start_tok, end_tok, ml, mr,
+                just, spacing_fp16, ended_by, fallback_metrics, None, &mut None, None,
+            );
+            plain = lines.pop();
+        }
+        drawn::swap_widths(items.items_mut());
     }
     let hard_end = matches!(ended_by, LineBreakKind::HardReturn);
     let (line_height_wpu, baseline_rel_wpu, plain_height_wpu) =
@@ -2925,12 +2928,18 @@ fn finalize_line_core(
         boxes: Vec::new(),
         end_x_wpu: ml + div_round_i64(run_sub, SUB_WPU_PER_WPU) as i32,
         grown_wpu: 0,
-        measured: None,
+        measured: Vec::new(),
     });
 
-    if let (Some(plain), Some(line)) = (measured, lines.last_mut()) {
-        line.tab_ends = plain.tab_ends.clone();
-        line.measured = drawn::Measured::of(&plain, line);
+    if let Some(line) = lines.last_mut() {
+        if let Some(plain) = plain {
+            // The dots of a leader fill the room that is left: there can be one more or less.
+            if plain.glyphs.len() == line.glyphs.len() {
+                measured = plain.glyphs.iter().map(|g| g.x_wpu).chain([plain.end_x_wpu]).collect();
+            }
+            line.tab_ends = plain.tab_ends;
+        }
+        line.measured = measured;
     }
     *y_top_wpu += line_height_wpu;
 }
@@ -9248,7 +9257,7 @@ fn layout_single_page(
                             boxes: Vec::new(),
                             end_x_wpu: line_margin_left,
                             grown_wpu: 0,
-            measured: None,
+            measured: Vec::new(),
                         });
                         y_top_wpu += l.height_wpu;
                         sparse = true;

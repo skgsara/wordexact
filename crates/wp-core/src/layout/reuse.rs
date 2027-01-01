@@ -116,6 +116,11 @@ impl PendingLine {
         }
     }
 
+    /// The items of a line that is complete: changes are not taken into its measures.
+    pub(super) fn items_mut(&mut self) -> &mut [PendingItem] {
+        &mut self.items
+    }
+
     pub(super) fn push(&mut self, item: PendingItem) {
         self.end.add(&item);
         // Room for a line of text at once: every line starts as an empty list, and growing it
