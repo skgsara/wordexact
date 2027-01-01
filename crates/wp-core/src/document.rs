@@ -1132,7 +1132,9 @@ impl Document {
                 self.insert_token_raw(pos, end_mark);
                 return pos + 1;
             }
-        } else if marked && !token.is_line_break() {
+        } else if marked && !token.is_line_break() && self.in_aligned_text(pos - 1) {
+            // Only behind text that an alignment code of this line governs: the mark also
+            // stands alone in table cells, and what WP does with text typed there is not known.
             self.remove_token_raw(pos - 1);
             return pos - 1;
         }

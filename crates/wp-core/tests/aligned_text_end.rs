@@ -134,3 +134,18 @@ fn wp_files_keep_their_marks_when_saved_unchanged() {
     assert_eq!(shown(&again), shown(&doc));
     assert!(!again.reveal_codes_string().contains("0x88"));
 }
+
+/// In WP's own files the mark also stands alone in a table cell (`mileage.wpt`): text typed
+/// behind it and taken away again leaves the file as it was.
+#[test]
+fn a_mark_without_an_alignment_code_stays_when_text_is_typed_behind_it() {
+    let mut doc = Document::new();
+    doc.insert_tokens(&[Token::Char('a'), Token::HardReturn, Token::RawSingleByte(0x88), Token::HardReturn, Token::Char('b')]);
+    let before = doc.to_wpd_bytes();
+    let mark = doc.tokens().iter().position(|t| *t == Token::RawSingleByte(0x88)).unwrap();
+    doc.set_cursor(mark + 1);
+    doc.insert_char('x');
+    assert_eq!(doc.tokens()[mark], Token::RawSingleByte(0x88));
+    doc.delete_backward();
+    assert_eq!(doc.to_wpd_bytes(), before);
+}
