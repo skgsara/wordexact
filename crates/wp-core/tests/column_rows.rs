@@ -261,17 +261,22 @@ fn long_notes_in_block_protected_columns_end() {
 
 /// WP 8.1 opens WP 5.1 files with indents within columns by putting its last hard column code
 /// (`D0 1A`) in front of each: a break like any other when text follows. That text was not laid
-/// out at all. The places are those of a picture of live WP 8.1.
+/// out at all. Newspaper columns are as in a picture of live WP 8.1.
 #[test]
 fn text_behind_the_last_hard_column_code_is_laid_out() {
     for kind in [ColumnType::Newspaper, ColumnType::BalancedNewspaper, ColumnType::Parallel] {
-        let mut doc = columns(kind, 2, 0x1_0000, 1, &[("a", 1)]);
+        let mut doc = Document::new();
+        doc.insert_str("x0\n");
+        doc.insert_columns_define(kind, 2, 600, None, 0x1_0000);
+        doc.insert_str("a0");
         for word in ["b", "c"] {
             for _ in 0..2 {
                 doc.insert_token(Token::RawVariable(RawVariableFunction::terminating_hard_column()));
             }
             doc.insert_str(word);
         }
-        at(&doc, &[("a0", 1, 0, 1), ("b", 1, 0, 3), ("c", 1, 0, 5)]);
+        // In balanced columns each of the two codes ends a row.
+        let lines = if kind == ColumnType::BalancedNewspaper { [5, 9] } else { [3, 5] };
+        at(&doc, &[("a0", 1, 0, 1), ("b", 1, 0, lines[0]), ("c", 1, 0, lines[1])]);
     }
 }
