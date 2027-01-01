@@ -78,9 +78,11 @@ makes WP wait for a key after every step; here it is skipped with a warning.
 A form is a file that may come from anybody. So the window asks once before it plays the macros of a form, and
 once before it prints. Macros, like all files a form names, come only from the folder of the form.
 
-**Select Records** (`MergeCondition`, `MergeSelect`, `MergeMark`), 17 cases equal: a record must meet all
-conditions of one row; `a;b` is a list, `a-b` a range, `!` in front means all but these, `*` and `?` stand for
-letters, capitals do not matter. Numbers are compared as numbers. What these commands and `MergeRepeat`,
+**Select Records** (`MergeCondition`, `MergeSelect`, `MergeMark`), 76 cases equal: a record must meet all
+conditions of one row; `a;b` is a list, `!` in front means all but these, `*` and `?` stand for letters, capitals do
+not matter. `a-b` is a range, also in a name: `Smith-Jones` does not find Smith-Jones. An end that is left out is open.
+Two ends of a range are compared as whole numbers if both begin with one, where WP reads up to the first sign that is
+no digit (`1.5` and `1,200` are 1), else as text. What these commands and `MergeRepeat`,
 `MergePageBreak` and `MergeBlankField` set holds for all later merges of the macro. Without page breaks WP
 puts nothing between the records.
 

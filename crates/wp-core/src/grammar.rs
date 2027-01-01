@@ -520,6 +520,10 @@ impl Finder<'_> {
             }
             return;
         };
+        if word == "not" && any(before(i), &["did", "does", "do"]) {
+            self.report(p, s, C::IncorrectVerbForm, i + 1..i + 2, &[plain], &format!("After \"{} not\" the verb has its plain form, \"{plain}\".", before(i)));
+            return;
+        }
         let have = any(word, &["have", "has", "had", "haven't", "hasn't", "hadn't", "having", "i've", "we've", "they've", "you've"]);
         // "All the money they had went to him": another verb stands there already.
         let relative = word == "had" && any(before(i), &["he", "she", "it", "we", "they", "i", "you", "who", "that"]) && i > 1;
@@ -551,7 +555,7 @@ impl Finder<'_> {
             "there" if any(next, &["own", "selves"]) => {
                 self.report(p, s, C::Homonym, i..i + 1, &["their"], "\"There\" is a place. Who owns something is shown by \"their\".");
             }
-            "your" if opens && (any(next, &["welcome", "not", "the", "a", "an", "going", "very"])) && !(next == "going" && second == "") => {
+            "your" if opens && (any(next, &["welcome", "not", "the", "a", "an", "very"]) || (next == "going" && second == "to")) => {
                 self.report(p, s, C::Homonym, i..i + 1, &["you're"], "\"Your\" shows who owns something. \"You are\" is shortened to \"you're\".");
             }
             "its" if opens && any(next, &["the", "a", "an", "not", "been", "too", "very"]) => {
@@ -568,6 +572,11 @@ impl Finder<'_> {
                 if !any(before(i), &["better", "worse", "longer", "shorter"]) || any(next, &["i", "he", "she", "you", "ever"]) {
                     self.report(p, s, C::Homonym, i..i + 1, &["than"], "\"Then\" is a time. A comparison has \"than\".");
                 }
+            }
+            "then" if any(before(i), &["taller", "bigger", "smarter", "stronger", "larger", "smaller", "older", "younger", "faster", "better", "worse"])
+                && any(next, &["me", "him", "them", "us"]) =>
+            {
+                self.report(p, s, C::Homonym, i..i + 1, &["than"], "\"Then\" is a time. A comparison has \"than\".");
             }
             "affect" if any(before(i), &["an", "any", "no", "the"]) && next == "on" => {
                 self.report(p, s, C::Homonym, i..i + 1, &["effect"], "The noun is \"effect\"; \"affect\" is a verb.");
@@ -682,7 +691,7 @@ impl Finder<'_> {
             && any(after(0), &["do", "does", "did", "is", "are", "can", "could", "will", "would", "should"])
             && any(after(1), &["you", "he", "she", "it", "they", "we", "i"])
             && !(low(0) == "what" && any(after(0), &["is", "are"]))
-            && !w[1..].iter().any(|x| x.gap.contains([',', ';', ':']))
+            && !w[1..].iter().any(|x| x.gap.contains([',', ';', ':', '?', '!', '.']))
         {
             let at = w[w.len() - 1].at.end;
             self.report_chars(p, C::QuestionMark, at..at + 1, vec!["?".into()], "This reads as a question, which ends with a question mark.", s);
@@ -916,6 +925,8 @@ mod tests {
             ("This is the end. then it began again.", C::Capitalization, "then", "Then"),
             ("We meet on monday at the office.", C::Capitalization, "monday", "Monday"),
             ("It was big , and it was red.", C::Punctuation, " ,", ","),
+            ("She is taller then me.", C::Homonym, "then", "than"),
+            ("He did not went there.", C::IncorrectVerbForm, "went", "go"),
             ("How do you know that.", C::QuestionMark, ".", "?"),
             ("The list (with all of the names is here.", C::Unbalanced, "(", ""),
             ("We met in order to talk to them.", C::Wordy, "in order to", "to"),
@@ -943,6 +954,8 @@ mod tests {
             "To whom it may concern: the more the better, and more older people came.",
             "Der Hund ist in die Stadt gegangen und a alte Frau war da.",
             "What I do is my business. What does it have to do with you?",
+            "Your going there was a mistake. \"Who did it?\" they have asked.",
+            "He got better then and told me. They did not go.",
         ] {
             let all = found(text, &GrammarOptions { off: C::ALL.into_iter().filter(|c| c.group() == RuleGroup::Style).collect(), ..Default::default() });
             assert!(all.is_empty(), "{text}: {all:?}");

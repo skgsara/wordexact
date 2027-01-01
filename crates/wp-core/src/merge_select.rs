@@ -3,6 +3,7 @@
 
 use crate::merge::{MergeDataSource, MergeRecord};
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 
 /// Conditions and numbers of records.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,7 +49,7 @@ pub(crate) fn value(data: &MergeDataSource, record: &MergeRecord, name: &str) ->
 /// Whether `value` meets a condition: a value, a list `a;b`, a range `a-b`, all but these `!..`,
 /// with `*` for any letters and `?` for one. Capitals do not matter.
 fn meets(condition: &str, value: &str) -> bool {
-    let condition = condition.trim().to_lowercase();
+    let condition = condition.trim_start().to_lowercase();
     let value = value.to_lowercase();
     match condition.strip_prefix('!') {
         Some(rest) => !one_of(rest, &value),
@@ -57,21 +58,34 @@ fn meets(condition: &str, value: &str) -> bool {
 }
 
 fn one_of(list: &str, value: &str) -> bool {
-    list.split(';').map(str::trim).filter(|c| !c.is_empty()).any(|c| {
-        if like(c, value) {
-            return true;
+    list.split(';').map(str::trim_start).filter(|c| !c.is_empty()).any(|c| match c.split_once('-') {
+        // A hyphen is always a range, also in a name. An end that is left out is open.
+        Some((low, high)) => {
+            let (low, high) = (low.trim(), high.trim());
+            (low.is_empty() || compare(low, value).is_le()) && (high.is_empty() || compare(value, high).is_le())
         }
-        let Some((low, high)) = c.split_once('-').map(|(a, b)| (a.trim(), b.trim())) else { return false };
-        if low.is_empty() || high.is_empty() || value.is_empty() {
-            return false;
-        }
-        let number = |t: &str| t.replace(',', "").parse::<f64>().ok().filter(|n| n.is_finite());
-        match (number(low), number(high), number(value)) {
-            (Some(a), Some(b), Some(v)) => a <= v && v <= b,
-            (Some(_), Some(_), None) => false,
-            _ => low <= value && value <= high,
-        }
+        None => like(c, value),
     })
+}
+
+/// Two numbers as numbers, all else as text.
+fn compare(a: &str, b: &str) -> Ordering {
+    match (number(a), number(b)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        _ => a.cmp(b),
+    }
+}
+
+/// The whole number a text begins with. WP stops at the first sign that is no digit: both `1,200`
+/// and `1.5` count as 1.
+fn number(text: &str) -> Option<i64> {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
+    let size = digits[..end].parse::<i64>().or_else(|e| match e.kind() {
+        std::num::IntErrorKind::PosOverflow => Ok(i64::MAX),
+        _ => Err(e),
+    });
+    size.ok().map(|n| if digits.len() < text.len() { -n } else { n })
 }
 
 /// `*` and `?` as in file names.
@@ -137,6 +151,24 @@ mod tests {
         assert_eq!(pick(["Tier", ""], &[["5-20", ""]]), [0, 1, 4]);
         assert_eq!(pick(["Name", "Tier"], &[["B*", "9"]]), [1]);
         assert_eq!(pick(["Name", "Tier"], &[["Al", ""], ["", "2"]]), [3, 5]);
+        // A second set of fields, with all that is odd in them.
+        let rows = [
+            ("Smith-Jones", "1.5"), ("smith", "10"), ("Smythe", "-2"), ("Jones", "1,200"), ("", "7"), ("Ana Maria", "007"),
+            ("ana", "abc"), ("O'Neil", "10.0"), ("Zoe;X", "20"), ("\u{C9}lan", "5-6"),
+        ];
+        let odd = MergeDataSource { records: rows.iter().map(|(a, b)| MergeRecord { fields: vec![text(a), text(b)] }).collect(), ..data.clone() };
+        let pick = |field: &str, condition: &str| {
+            let fields = [field.into(), String::new(), String::new()];
+            RecordSelection { fields, conditions: vec![[condition.into(), String::new(), String::new()]], ..Default::default() }.select(&odd)
+        };
+        for (field, condition, want) in [
+            ("Name", "Smith-Jones", &[][..]), ("Name", " smith ", &[]), ("Name", " jones", &[3]), ("Name", "Jones; smith", &[1, 3]),
+            ("Name", "-Jones", &[3, 4, 5, 6]), ("Tier", "1-10", &[0, 1, 3, 4, 5, 7, 9]), ("Tier", "1.5-7", &[0, 3, 4, 5, 9]),
+            ("Tier", "-2", &[0, 2, 3]), ("Tier", "10-", &[1, 6, 7, 8]), ("Tier", "-", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+            ("Tier", "2-a", &[1, 4, 5, 7, 8, 9]), ("Tier", "1000-2000", &[]), ("Tier", "!1-10", &[2, 6, 8]), ("Tier", "0-5;20", &[0, 3, 8, 9]),
+        ] {
+            assert_eq!(pick(field, condition), want, "{field} {condition}");
+        }
         let some = RecordSelection { range: Some((3, 7)), fields: ["Name".into(), String::new(), String::new()], conditions: vec![["B*".into(), String::new(), String::new()]], ..Default::default() };
         assert_eq!(some.select(&data), [2]);
         let marked = RecordSelection { marked: Some(vec![2, 4]), ..Default::default() };
