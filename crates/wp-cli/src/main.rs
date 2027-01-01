@@ -532,7 +532,7 @@ fn run_json_stream<R: BufRead>(
         if trimmed.is_empty() {
             continue;
         }
-        let response = match serde_json::from_str::<Command>(trimmed) {
+        let response = match Command::parse(trimmed) {
             Ok(cmd) => match session.execute(cmd) {
                 Ok(resp) => resp,
                 Err(err) => {
@@ -1841,13 +1841,25 @@ mod tests {
         assert!(named_format("--from", Some("docx")).is_err());
     }
 
+    #[test]
+    fn a_wrong_command_says_what_is_wrong_with_it() {
+        let error = |json: &str| Command::parse(json).unwrap_err().to_string();
+        assert!(error(r#"{"cmd":"insert_text"}"#).contains("missing field `text`"));
+        assert!(error(r#"{"cmd":"set_drop_cap"}"#).contains("missing field `lines`"));
+        assert!(error(r#"{"cmd":"nonsense"}"#).contains("unknown variant `nonsense`"));
+        for chars in ["chars", "text"] {
+            let json = format!(r#"{{"cmd":"insert_overstrike","{chars}":"a/"}}"#);
+            assert!(matches!(Command::parse(&json), Ok(Command::InsertOverstrike { .. })));
+        }
+    }
+
     /// Right after `insert_table` the cursor is behind the table; the answer was a bare
     /// `{"ok": false}`.
     #[test]
     fn a_table_command_outside_a_table_says_why() {
         let mut session = test_session();
         let run = |session: &mut JsonSession, json: &str| {
-            session.execute(serde_json::from_str::<Command>(json).unwrap()).unwrap()
+            session.execute(Command::parse(json).unwrap()).unwrap()
         };
         run(&mut session, r#"{"cmd":"insert_text","text":"Before"}"#);
         run(&mut session, r#"{"cmd":"press_key","key":"enter"}"#);

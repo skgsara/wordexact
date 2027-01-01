@@ -4704,9 +4704,9 @@ impl Document {
     /// Insert Footnote Options (`0xD1 0x0E` / `0x07` / `0x0B`) at the cursor.
     pub fn set_footnote_options(&mut self, opts: crate::codes::FootnoteOptions) {
         let line = self.ensure_wpd_prefix_mut().add_default_table_border_packet();
-        self.insert_tokens(
-            &RawVariableFunction::footnote_options_codes(opts, line).map(Token::RawVariable),
-        );
+        // At the start of the page, where WP puts them: in the middle of a line they end it.
+        let codes = RawVariableFunction::footnote_options_codes(opts, line).to_vec();
+        self.put_page_codes(codes, self.hard_page_start());
     }
 
     /// Enumerate all Footnotes/Endnotes in document order as `(token_idx, kind, subdoc_pid, plain_text)`.

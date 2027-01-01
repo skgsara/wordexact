@@ -206,7 +206,7 @@ the subject of the other notes.
 | Keep Text Together... |  | working |  |
 | Typesetting > Advance... |  | working |  |
 | Typesetting > Overstrike... |  | working | see notes 32 and 35 |
-| Typesetting > Printer Command... |  | working | no Pause Printer, see note 35 |
+| Typesetting > Printer Command... |  | working | see note 35 |
 | Typesetting > Word/Letter Spacing... |  | shallow | all but the two Set Pitch choices, see note 35 |
 | Typesetting > Manual Kerning... |  | working | see note 35 |
 | Envelope... |  | working |  |

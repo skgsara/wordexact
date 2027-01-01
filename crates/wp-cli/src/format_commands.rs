@@ -111,7 +111,6 @@ pub enum FormatCommand {
     ToggleHiddenText { from: usize, to: usize },
     /// View > Hidden Text.
     ShowHiddenText { show: bool },
-    InsertOverstrike { text: String },
     /// Format > Typesetting > Printer Command: text, or the name of a file.
     InsertPrinterCommand {
         #[serde(default)]
@@ -253,7 +252,6 @@ impl FormatCommand {
             }
             Self::ToggleHiddenText { from, to } => doc.toggle_hidden_text(from, to),
             Self::ShowHiddenText { show } => doc.show_hidden_text(show),
-            Self::InsertOverstrike { text } => doc.insert_overstrike(&text),
             Self::InsertPrinterCommand { text, file, pause } => doc.insert_printer_command(&match (text, file) {
                 (None, None) if pause => PrinterCommand::Pause,
                 (Some(text), None) if !pause => PrinterCommand::Text(text),
