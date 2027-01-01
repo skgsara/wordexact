@@ -12,11 +12,17 @@ use crate::units::Wpu;
 /// those count as unpaired too. Text that WP keeps for its own undo (between `0xF1 0x00` and
 /// `0xF1 0x01`) is legitimately incomplete.
 pub fn unpaired_expansion_codes<'a>(tokens: impl Iterator<Item = &'a Token>) -> Vec<usize> {
+    unpaired_expansion_codes_at(tokens.enumerate())
+}
+
+/// `unpaired_expansion_codes` for tokens given with their places. Characters may be left out
+/// if the text has no link code (`0xD4 0x34..=0x37`): only an open link looks at them.
+pub(crate) fn unpaired_expansion_codes_at<'a>(tokens: impl Iterator<Item = (usize, &'a Token)>) -> Vec<usize> {
     let mut open = std::collections::BTreeMap::new();
     let mut unpaired = Vec::new();
     let mut links = LinkPairs::default();
     let mut undo_depth = 0usize;
-    tokens.enumerate().for_each(|(i, tok)| {
+    tokens.for_each(|(i, tok)| {
         // Nearly all tokens are text, and only an open link looks at text.
         if matches!(tok, Token::Char(_)) && links.current.is_none() {
             return;
@@ -177,18 +183,30 @@ fn split_paragraph_styles(tokens: Vec<&Token>) -> Vec<&Token> {
 /// Encode `tokens` for a file: without expansion codes that lost their other half through
 /// editing, and with paragraph styles that stay within their paragraph.
 pub fn encode_paired_document_area<'a>(tokens: impl Iterator<Item = &'a Token> + Clone) -> Vec<u8> {
-    let (mut pairs, mut paragraph_styles) = (false, false);
-    tokens.clone().for_each(|t| {
-        if let Token::RawVariable(v) = t {
-            pairs |= v.expansion_pair().is_some();
-            paragraph_styles |= v.group == 0xDD && v.subgroup == 0x04;
-        }
-    });
+    let kinds = crate::document::CodeKinds::of(tokens.clone());
+    encode_paired_document_area_of(tokens, kinds)
+}
+
+/// `encode_paired_document_area` for tokens whose `kinds` are known already.
+pub(crate) fn encode_paired_document_area_of<'a>(
+    tokens: impl Iterator<Item = &'a Token> + Clone,
+    kinds: crate::document::CodeKinds,
+) -> Vec<u8> {
     // Most documents have no such codes at all.
-    if !pairs {
+    if !kinds.pairs {
         return encode_document_area_iter(tokens);
     }
     let unpaired = unpaired_expansion_codes(tokens.clone());
+    encode_without_unpaired(tokens, unpaired, kinds.paragraph_styles)
+}
+
+/// Encode `tokens` without the codes at the places `unpaired`, which `unpaired_expansion_codes`
+/// found for them.
+pub(crate) fn encode_without_unpaired<'a>(
+    tokens: impl Iterator<Item = &'a Token> + Clone,
+    unpaired: Vec<usize>,
+    paragraph_styles: bool,
+) -> Vec<u8> {
     // Only a paragraph style needs the whole list at once.
     if unpaired.is_empty() && !paragraph_styles {
         return encode_document_area_iter(tokens);
@@ -451,16 +469,32 @@ pub fn encode_document_area_iter<'a>(tokens: impl IntoIterator<Item = &'a Token>
     let iter = tokens.into_iter();
     let (_, hint) = iter.size_hint();
     let mut out = Vec::with_capacity(hint.unwrap_or(0));
-    iter.for_each(|token| match token {
+    iter.for_each(|token| encode_token(token, &mut out));
+    crate::merge_codes::complete_merge_codes(&mut out);
+    out
+}
+
+/// `encode_document_area_iter` for `first` followed by the tokens of a document.
+pub(crate) fn encode_document_area_of(first: &[Token], tokens: &crate::token_buffer::TokenBuffer) -> Vec<u8> {
+    let mut out = Vec::with_capacity(first.len() + tokens.len());
+    first.iter().for_each(|token| encode_token(token, &mut out));
+    tokens.encode_text(&mut out, encode_token);
+    crate::merge_codes::complete_merge_codes(&mut out);
+    out
+}
+
+#[inline(always)]
+fn encode_token(token: &Token, out: &mut Vec<u8>) {
+    match token {
         Token::Char(ch @ '!'..='~') => out.push(*ch as u8),
         Token::Char(' ') => out.push(0x80),
-        Token::Char(ch) => encode_char(*ch, &mut out),
+        Token::Char(ch) => encode_char(*ch, out),
         Token::HardReturn => out.push(0xCC),
         Token::SoftReturn => out.push(0xCF),
         Token::HardSpace => out.push(0x81),
         Token::HardPage => out.push(0xC7),
         Token::Tab => {
-            push_variable(&mut out, 0xE0, 0x11, &TAB_BODY);
+            push_variable(out, 0xE0, 0x11, &TAB_BODY);
         }
         Token::AttrOn(attr) => {
             out.extend_from_slice(&[0xF2, attr.to_wpd_code(), 0xF2]);
@@ -468,10 +502,10 @@ pub fn encode_document_area_iter<'a>(tokens: impl IntoIterator<Item = &'a Token>
         Token::AttrOff(attr) => {
             out.extend_from_slice(&[0xF3, attr.to_wpd_code(), 0xF3]);
         }
-        Token::MarginLeft(wpu) => encode_margin(&mut out, 0xD2, 0x00, *wpu),
-        Token::MarginRight(wpu) => encode_margin(&mut out, 0xD2, 0x01, *wpu),
-        Token::MarginTop(wpu) => encode_margin(&mut out, 0xD1, 0x00, *wpu),
-        Token::MarginBottom(wpu) => encode_margin(&mut out, 0xD1, 0x01, *wpu),
+        Token::MarginLeft(wpu) => encode_margin(out, 0xD2, 0x00, *wpu),
+        Token::MarginRight(wpu) => encode_margin(out, 0xD2, 0x01, *wpu),
+        Token::MarginTop(wpu) => encode_margin(out, 0xD1, 0x00, *wpu),
+        Token::MarginBottom(wpu) => encode_margin(out, 0xD1, 0x01, *wpu),
         Token::ExtendedChar { set, char_num } => {
             out.extend_from_slice(&[0xF0, *char_num, *set, 0xF0]);
         }
@@ -487,11 +521,9 @@ pub fn encode_document_area_iter<'a>(tokens: impl IntoIterator<Item = &'a Token>
             out.push(0xD0 - raw.subgroup);
         }
         Token::RawVariable(raw) => {
-            push_variable(&mut out, raw.group, raw.subgroup, &raw.body);
+            push_variable(out, raw.group, raw.subgroup, &raw.body);
         }
-    });
-    crate::merge_codes::complete_merge_codes(&mut out);
-    out
+    }
 }
 
 fn encode_char(ch: char, out: &mut Vec<u8>) {

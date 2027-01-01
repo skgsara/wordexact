@@ -5,7 +5,7 @@ use crate::codes::{
     PageNumberMethod, PageNumberPosition, RawVariableFunction, StyleMarkerKind, TableCellSpan,
     Token,
 };
-use crate::gap_buffer::GapBuffer;
+use crate::token_buffer::TokenBuffer;
 use crate::wpd::SaveLayout;
 use crate::native_table::{
     self, row_format, CellCode, ColumnFormat, FloatingCell, NumberType, RowFormat, TableFormat,
@@ -95,7 +95,7 @@ impl Default for PageGeometry {
 /// Linear token-stream WordPerfect document backed by a gap buffer with a single insertion cursor.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Document {
-    tokens: GapBuffer<Token>,
+    tokens: TokenBuffer,
     cursor: usize,
     /// Page settings at the start of the text: `base_page` changed by the codes before the text.
     page: PageGeometry,
@@ -174,6 +174,60 @@ fn cell_key(code: &RawVariableFunction, text: &str) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     (&code.body, text).hash(&mut h);
     h.finish()
+}
+
+/// Which kinds of codes a text holds, found in one pass, so that saving can leave out the passes
+/// for codes that are not there. Most documents are text with a handful of codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct CodeKinds {
+    /// One bit for each group `0xD0..=0xEF` that a variable-length code has.
+    groups: u32,
+    /// A code that only wordexact writes in this form (`complete::is_short_code`).
+    short: bool,
+    /// A code of a pair that `wpd::stream` may have to complete (`expansion_pair`).
+    pub(crate) pairs: bool,
+    /// The first code of a paragraph style (`0xDD 0x04`).
+    pub(crate) paragraph_styles: bool,
+    /// A code of a link (`0xD4 0x34..=0x37`), the only codes that make the text between them count.
+    links: bool,
+}
+
+impl CodeKinds {
+    /// As if every kind of code were there.
+    const EVERY: Self = Self { groups: u32::MAX, short: true, pairs: true, paragraph_styles: true, links: true };
+
+    pub(crate) fn of<'a>(tokens: impl Iterator<Item = &'a Token>) -> Self {
+        tokens.fold(Self::default(), |mut kinds, tok| {
+            match tok {
+                Token::Char(_) | Token::HardReturn => {}
+                Token::RawVariable(v) => {
+                    kinds.groups |= 1 << (v.group.wrapping_sub(0xD0) & 31);
+                    kinds.pairs |= v.expansion_pair().is_some();
+                    kinds.paragraph_styles |= v.group == 0xDD && v.subgroup == 0x04;
+                    kinds.short |= v.group == 0xD4 && crate::wpd::complete::is_short_code(tok);
+                    kinds.links |= v.group == 0xD4 && matches!(v.subgroup, 0x34..=0x37);
+                }
+                _ => kinds.short |= crate::wpd::complete::is_short_code(tok),
+            }
+            kinds
+        })
+    }
+
+    /// The kinds of two texts together.
+    pub(crate) fn with(self, other: Self) -> Self {
+        Self {
+            groups: self.groups | other.groups,
+            short: self.short || other.short,
+            pairs: self.pairs || other.pairs,
+            paragraph_styles: self.paragraph_styles || other.paragraph_styles,
+            links: self.links || other.links,
+        }
+    }
+
+    /// Whether a variable-length code of `group` was seen.
+    pub(crate) fn has(&self, group: u8) -> bool {
+        (0xD0..=0xEF).contains(&group) && self.groups & (1 << (group - 0xD0)) != 0
+    }
 }
 
 /// The tokens of a document as they are saved: some replaced by a completed form, some followed
@@ -335,7 +389,7 @@ impl Document {
     /// Create an empty document with default US Letter geometry and 1" margins.
     pub fn new() -> Self {
         Self {
-            tokens: GapBuffer::new(),
+            tokens: TokenBuffer::new(),
             cursor: 0,
             page: PageGeometry::default(),
             base_page: PageGeometry::default(),
@@ -369,7 +423,7 @@ impl Document {
         let (page, page_codes_len) = page_settings(PageGeometry::default(), file.tokens.iter());
         let keep_short_codes = file.tokens.iter().any(crate::wpd::complete::is_short_code);
         let mut doc = Self {
-            tokens: GapBuffer::from_vec(file.tokens),
+            tokens: TokenBuffer::from_vec(file.tokens),
             cursor: 0,
             page,
             base_page: PageGeometry::default(),
@@ -428,10 +482,18 @@ impl Document {
     /// count) or when codes were added since the document was loaded.
     pub fn save_needs_layout(&self) -> bool {
         self.wpd_prefix.as_ref().is_none_or(|p| p.new_document)
-            || (!self.keep_short_codes && self.tokens.iter().any(crate::wpd::complete::is_short_code))
+            // Short codes are not characters.
+            || (!self.keep_short_codes
+                && self.tokens.non_chars().fold(false, |found, (_, tok)| found || crate::wpd::complete::is_short_code(tok)))
     }
 
     pub(crate) fn encode_wpd(&self, layout: Option<&SaveLayout>) -> Vec<u8> {
+        self.encode_wpd_with(layout, false)
+    }
+
+    /// `encode_wpd`. With `every_pass`, nothing is left out because the document has no code
+    /// for it: the result must be the same, which tests compare.
+    fn encode_wpd_with(&self, layout: Option<&SaveLayout>, every_pass: bool) -> Vec<u8> {
         let minimal;
         let (prefix, open_style) = match &self.wpd_prefix {
             Some(prefix) => (prefix, &[][..]),
@@ -444,36 +506,78 @@ impl Document {
                 (&minimal.0, if has_open_style { &[][..] } else { &minimal.1[..] })
             }
         };
+        // One look at every token tells which of the passes below have anything to find.
+        // Where the tokens are that are not characters: the passes for codes read only these.
+        let mut codes: Vec<usize> = Vec::new();
+        if !every_pass {
+            self.tokens.non_chars().for_each(|(i, _)| codes.push(i));
+        }
+        let codes_at = || codes.iter().map(|&i| (i, &self.tokens[i]));
+        let kinds = if every_pass { CodeKinds::EVERY } else { CodeKinds::of(codes_at().map(|(_, tok)| tok)) };
+        // With the codes put in front of a document that has no prefix.
+        let all = kinds.with(CodeKinds::of(open_style.iter()));
         let mut completed = match layout {
-            Some(layout) if !self.keep_short_codes => crate::wpd::complete::complete_codes(
+            // Only short codes are completed.
+            Some(layout) if !self.keep_short_codes && kinds.short => crate::wpd::complete::complete_codes(
                 self.tokens.iter(),
                 prefix.initial_font_id_and_size(),
                 layout,
             ),
             _ => Vec::new(),
         };
-        // An unchanged file is written back as it was.
-        if self.revision > 1 && !self.keep_short_codes {
+        // An unchanged file is written back as it was. The numbers are those of table cells,
+        // and a table starts with a code of group `0xD4`.
+        if self.revision > 1 && !self.keep_short_codes && kinds.has(0xD4) {
             completed.extend(self.outdated_cell_numbers().into_iter().map(|(at, tok, _)| (at, tok)));
             completed.sort_by_key(|(at, _)| *at);
         }
         // An edit between the two pairs of start codes of a paragraph style may leave a paragraph
-        // without the second pair.
-        let second_codes: Vec<(usize, Vec<Token>)> =
-            crate::wpd::legacy::incomplete_paragraph_styles(self.tokens.iter())
+        // without the second pair. Style codes have group `0xDD`.
+        let second_codes: Vec<(usize, Vec<Token>)> = if kinds.has(0xDD) {
+            let found = if every_pass {
+                crate::wpd::legacy::incomplete_paragraph_styles(self.tokens.iter())
+            } else {
+                crate::wpd::legacy::incomplete_paragraph_styles_at(codes_at())
+            };
+            found
                 .into_iter()
                 .map(|(at, pid, hash)| (at, RawVariableFunction::para_style_second_codes(pid, hash, &[])))
-                .collect();
-        let body = PatchedTokens::new(self.tokens.iter(), &completed, &second_codes);
-        let body = open_style.iter().chain(body);
-        let mut doc_area = match ByteCharacters::of(prefix) {
-            Some(characters) => {
-                let body: Vec<Token> = body.map(|tok| characters.encode(tok).into_owned()).collect();
-                encode_paired_document_area(body.iter())
-            }
-            None => encode_paired_document_area(body),
+                .collect()
+        } else {
+            Vec::new()
         };
-        if self.wpd_prefix.as_ref().is_none_or(|p| p.new_document) {
+        let characters = ByteCharacters::of(prefix);
+        let mut doc_area = if completed.is_empty() && second_codes.is_empty() && characters.is_none() && !every_pass {
+            // Nothing to replace or to add: the tokens as they stand, in two plain loops.
+            let body = open_style.iter().chain(self.tokens.iter());
+            // Without a link the search for codes that lack their partner reads no character.
+            let first = open_style.len();
+            let sparse = open_style.iter().enumerate().chain(codes_at().map(|(i, tok)| (first + i, tok)));
+            let unpaired = match (all.pairs, all.links) {
+                (false, _) => Vec::new(),
+                (true, false) => crate::wpd::stream::unpaired_expansion_codes_at(sparse),
+                (true, true) => crate::wpd::stream::unpaired_expansion_codes(body.clone()),
+            };
+            if unpaired.is_empty() && !all.paragraph_styles {
+                // Every token as it stands: text goes in as bytes, without a look at each token.
+                crate::wpd::stream::encode_document_area_of(open_style, &self.tokens)
+            } else {
+                crate::wpd::stream::encode_without_unpaired(body, unpaired, all.paragraph_styles)
+            }
+        } else {
+            let body = PatchedTokens::new(self.tokens.iter(), &completed, &second_codes);
+            let body = open_style.iter().chain(body);
+            match characters {
+                Some(characters) => {
+                    let body: Vec<Token> = body.map(|tok| characters.encode(tok).into_owned()).collect();
+                    encode_paired_document_area(body.iter())
+                }
+                None => encode_paired_document_area(body),
+            }
+        };
+        // The offsets belong to codes of groups `0xD3` and `0xD4`; none of the codes added above
+        // is one of them.
+        if self.wpd_prefix.as_ref().is_none_or(|p| p.new_document) && (all.has(0xD3) || all.has(0xD4)) {
             crate::refs::store_begin_offsets(&mut doc_area);
         }
         prefix.serialize_with_page_count(&doc_area, layout.map(|l| l.pages))
@@ -502,7 +606,7 @@ impl Document {
     }
 
     /// Borrow the full linear token stream backed by a `GapBuffer`.
-    pub fn tokens(&self) -> &GapBuffer<Token> {
+    pub fn tokens(&self) -> &TokenBuffer {
         &self.tokens
     }
 
@@ -6045,7 +6149,14 @@ impl Document {
     pub fn refresh_filenames(&mut self, path: &str) -> usize {
         use crate::filename::outdated_filenames;
         let mut changed = 0;
-        for (code_at, range, code, text) in outdated_filenames(self.tokens.iter(), path).into_iter().rev() {
+        // A file name code has group `0xD4`; a text without one is not read a second time.
+        let is_name = |tok: &Token| matches!(tok, Token::RawVariable(rv) if rv.group == 0xD4);
+        let names = if self.tokens.kept_codes().any(is_name) {
+            outdated_filenames(self.tokens.iter(), path)
+        } else {
+            Vec::new()
+        };
+        for (code_at, range, code, text) in names.into_iter().rev() {
             let mut new: Vec<Token> = vec![Token::RawVariable(code)];
             new.extend(text.chars().map(Token::Char));
             let (len, cursor) = (new.len(), self.cursor);
@@ -6091,7 +6202,7 @@ impl Document {
         let min_c = self.min_cursor();
         let open_prefix: Vec<Token> = self.tokens.iter().take(min_c).cloned().collect();
         let mut out = Self {
-            tokens: GapBuffer::from_vec(open_prefix),
+            tokens: TokenBuffer::from_vec(open_prefix),
             cursor: min_c,
             page: self.page,
             base_page: self.page,
@@ -6277,7 +6388,7 @@ pub(crate) struct EditableTable {
 }
 
 impl ScannedTable {
-    fn into_editable(self, tokens: &crate::gap_buffer::GapBuffer<Token>) -> EditableTable {
+    fn into_editable(self, tokens: &crate::token_buffer::TokenBuffer) -> EditableTable {
         let raw = |i: usize| match tokens.get(i) {
             Some(Token::RawVariable(v)) => Some(v.clone()),
             _ => None,
@@ -6518,7 +6629,7 @@ fn shift_table_formulas(t: &mut EditableTable, is_row: bool, at_idx: usize, delt
     }
 }
 
-fn tokens_plain_text_slice(tokens: &crate::gap_buffer::GapBuffer<Token>, start: usize, end: usize) -> String {
+fn tokens_plain_text_slice(tokens: &crate::token_buffer::TokenBuffer, start: usize, end: usize) -> String {
     let mut s = String::new();
     let mut undo = UndoText::default();
     for i in start..end.min(tokens.len()) {
@@ -6532,7 +6643,7 @@ fn tokens_plain_text_slice(tokens: &crate::gap_buffer::GapBuffer<Token>, start: 
     s
 }
 
-fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedTable> {
+fn scan_doc_tables(tokens: &crate::token_buffer::TokenBuffer) -> Vec<ScannedTable> {
     let mut tables = Vec::new();
     // Most documents have no table.
     if !tokens.iter().any(|t| matches!(t, Token::RawVariable(v) if v.is_table_def_on())) {
@@ -6681,7 +6792,7 @@ pub(crate) fn apply_legacy_table_meta(
     metas: &[(usize, crate::codes::TableProMeta)],
     prefix: &mut WpdPrefix,
 ) -> Vec<Token> {
-    let tokens = GapBuffer::from_vec(tokens);
+    let tokens = TokenBuffer::from_vec(tokens);
     let tables = scan_doc_tables(&tokens);
     let mut out = Vec::with_capacity(tokens.len());
     let mut at = 0;
@@ -6799,6 +6910,63 @@ mod patched_tests {
             assert_eq!(folded, fast, "case {i}");
             assert!(least <= fast.len() && fast.len() <= most.unwrap(), "case {i}");
         }
+    }
+
+    /// Saving leaves out the passes for codes that a document does not have. The file must be
+    /// the one that every pass gives, for the fixtures as they are and after edits that add the
+    /// codes those passes look for.
+    #[test]
+    fn saving_leaves_out_only_passes_that_find_nothing() {
+        let same = |doc: &Document, what: &str| {
+            let options = crate::layout::LayoutOptions::default();
+            let pages = crate::layout::layout_document_pages(doc, &crate::layout::FallbackMetrics, &options);
+            let layout: SaveLayout = (&pages).into();
+            for layout in [None, Some(&layout)] {
+                let laid = layout.is_some();
+                assert!(doc.encode_wpd_with(layout, false) == doc.encode_wpd_with(layout, true), "{what}, layout {laid}");
+            }
+            let mut named = doc.clone();
+            let mut thorough = doc.clone();
+            let changed = named.refresh_filenames("/home/somebody/a name.wpd");
+            let found = crate::filename::outdated_filenames(thorough.tokens.iter(), "/home/somebody/a name.wpd").len();
+            thorough.refresh_filenames("/home/somebody/a name.wpd");
+            assert!(changed >= found && named.tokens.to_vec() == thorough.tokens.to_vec(), "{what}: file names");
+        };
+        let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures"));
+        let mut paths: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+        paths.sort();
+        let mut docs = 0;
+        for path in paths {
+            let Ok(mut doc) = Document::from_wpd_bytes(&std::fs::read(&path).unwrap()) else { continue };
+            docs += 1;
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            same(&doc, &name);
+            // An edit makes the numbers of table cells count; then the short codes of wordexact.
+            doc.set_cursor(doc.tokens().len());
+            doc.insert_str("typed 12.5");
+            same(&doc, &format!("{name}, typed"));
+            doc.insert_token(Token::Tab);
+            doc.insert_token(Token::HardPage);
+            doc.insert_margin(Token::MarginLeft(Wpu(1800)));
+            doc.insert_font_size(700);
+            same(&doc, &format!("{name}, short codes"));
+            doc.insert_filename(true, Some("/tmp/old name.wpd"));
+            doc.insert_str(" and a footnote");
+            doc.insert_footnote(&[Token::Char('n')]);
+            doc.insert_merge_field("name");
+            same(&doc, &format!("{name}, more codes"));
+        }
+        assert!(docs >= 10, "{docs} fixtures");
+        // The kinds that decide: text alone has none of them.
+        let mut doc = Document::new();
+        doc.insert_str("Plain text.\nIn two paragraphs.\n");
+        assert_eq!(CodeKinds::of(doc.tokens.iter()), CodeKinds::default());
+        same(&doc, "plain text");
+        doc.insert_token(Token::Tab);
+        assert!(CodeKinds::of(doc.tokens.iter()).short);
+        doc.insert_filename(false, Some("/tmp/a.wpd"));
+        assert!(CodeKinds::of(doc.tokens.iter()).has(0xD4) && !CodeKinds::of(doc.tokens.iter()).has(0xD3));
+        same(&doc, "a tab and a file name");
     }
 
     /// Saving walked every character through four nested iterators, twice.

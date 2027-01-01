@@ -23,6 +23,17 @@ pub const INTER_PAGE_GAP_PX: i32 = 9;
 /// Vertical gap in pixels between consecutive pages in Draft View (hosts soft/hard break rule).
 pub const DRAFT_BREAK_GAP_PX: i32 = 8;
 
+/// How a frame came out of the one before: the rows `0..rows` moved down by `dy` pixels (up
+/// if negative), then the rectangles of `then` were painted. A window that still shows the frame
+/// before can copy the rows on its side and needs only the rectangles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowsMoved {
+    pub rows: u32,
+    pub dy: i32,
+    /// The strip that came into the window first; empty rectangles are unused.
+    pub then: [DirtyRect; 5],
+}
+
 /// Axis-aligned pixel rectangle (`x, y, w, h`) used for incremental dirty-rect blitting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DirtyRect {
@@ -51,6 +62,18 @@ impl DirtyRect {
 
     pub fn is_empty(self) -> bool {
         self.w <= 0 || self.h <= 0
+    }
+
+    /// The part of `self` inside `other`; `EMPTY` if there is none.
+    pub fn intersect(self, other: Self) -> Self {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = self.x.saturating_add(self.w).min(other.x.saturating_add(other.w));
+        let y1 = self.y.saturating_add(self.h).min(other.y.saturating_add(other.h));
+        if self.is_empty() || other.is_empty() || x1 <= x0 || y1 <= y0 {
+            return Self::EMPTY;
+        }
+        Self { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
     }
 
     pub fn union(self, other: Self) -> Self {
@@ -407,6 +430,8 @@ pub struct RenderedView {
     pub(crate) last_spell_dict_rev: u64,
     /// The misspelled text that is underlined.
     spell_spans: Vec<(usize, usize)>,
+    /// Set when the last frame was made by moving the rows of the one before.
+    pub moved: Option<RowsMoved>,
 }
 
 impl RenderedView {
@@ -1025,6 +1050,8 @@ impl PageRenderer {
             });
             let is_cursor_only =
                 rv.last_doc_revision == rev && prev_sel == sel && scrolled_by.is_none();
+            // What a window must paint after it has moved the rows on its side.
+            let mut then = [DirtyRect::EMPTY; 5];
             if let Some(dy) = scrolled_by {
                 // Move the rows that stay in the window and paint the strip that comes into it.
                 // What else has changed on the pages is found below, as without a scroll.
@@ -1035,6 +1062,10 @@ impl PageRenderer {
                 } else {
                     [0, split_y as i32 + dy, w, split_y as i32]
                 };
+                then[0] = DirtyRect { x: strip[0], y: strip[1], w: strip[2] - strip[0], h: strip[3] - strip[1] };
+                // The caret that the window still shows has moved with its rows.
+                let pane = DirtyRect { x: 0, y: 0, w, h: split_y as i32 };
+                then[1] = DirtyRect { y: old_caret_dirty.y.saturating_add(dy), ..old_caret_dirty }.intersect(pane);
                 self.paint_document_pane_region(
                     &mut rv.buffer,
                     doc_layout,
@@ -1096,6 +1127,7 @@ impl PageRenderer {
                         });
                     }
                 }
+                then[2] = doc_dirty;
                 if !doc_dirty.is_empty() {
                     let clip = [0, doc_dirty.y, w, doc_dirty.y + doc_dirty.h];
                     self.paint_document_pane_region(
@@ -1137,12 +1169,8 @@ impl PageRenderer {
                 let (dh, hits) = self.render_reveal_codes_pane(&mut rv.buffer, doc, split_y, config);
                 divider_height_px = dh;
                 reveal_hits = hits;
-                dirty = dirty.union(DirtyRect {
-                    x: 0,
-                    y: split_y as i32,
-                    w,
-                    h: (h - split_y as i32).max(0),
-                });
+                then[3] = DirtyRect { x: 0, y: split_y as i32, w, h: (h - split_y as i32).max(0) };
+                dirty = dirty.union(then[3]);
             }
 
             let new_overlay = if sel.is_none() {
@@ -1162,8 +1190,10 @@ impl PageRenderer {
             if let Some(ref ov) = new_overlay {
                 if ov.visible {
                     dirty = dirty.union(ov.rect);
+                    then[4] = ov.rect;
                 }
             }
+            rv.moved = scrolled_by.map(|dy| RowsMoved { rows: split_y, dy, then });
 
             // Update metadata on the reused view.
             rv.layout = doc_layout.pages[primary_idx].clone();
@@ -1259,6 +1289,7 @@ impl PageRenderer {
             last_doc_revision: rev,
             last_spell_dict_rev: self.spell_dict_rev,
             spell_spans,
+            moved: None,
         });
         DirtyRect::full(config.width_px, config.height_px)
     }
@@ -3928,6 +3959,75 @@ mod tests {
             assert!(dirty.y == 0 && dirty.h >= view.as_ref().unwrap().split_y_px as i32);
         }
         assert!(moved >= 6, "{moved} frames moved rows");
+    }
+
+    /// A window that copies the rows itself needs to be told everything else that changed: the
+    /// strip, the caret that moved with the rows, and what was typed in the same frame.
+    #[test]
+    fn a_window_that_moves_its_rows_shows_the_frame_after_painting_what_it_is_told() {
+        let renderer = PageRenderer::new();
+        let mut doc = Document::new();
+        let sentence = "The quick brown fox jumps over the lazy dog while the comittee reviews. ";
+        for i in 0..40 {
+            doc.insert_str(&format!("Paragraph {i}. {}\n\n", sentence.repeat(6)));
+        }
+        doc.set_cursor(doc.min_cursor() + 700);
+        for reveal in [false, true] {
+            let mut config = RenderConfig {
+                show_spell_as_you_go: true,
+                show_reveal_codes: reveal,
+                show_cursor: true,
+                ..RenderConfig::default()
+            };
+            let (mut paged, mut view) = (PagedLayout::new(), None);
+            renderer.render_with_cache_into(&doc, &config, &mut paged, &mut view);
+            let (w, h) = (config.width_px as usize, config.height_px as usize);
+            let mut window = view.as_ref().unwrap().buffer.as_bytes().to_vec();
+            let mut moved = 0;
+            let steps = [24, 24, 3, -40, 200, 150, -17, 90, 5, -5, 250, 24, -24, -24, 1, 400];
+            for (step, dy) in steps.into_iter().enumerate() {
+                config.scroll_y_px += dy;
+                match step % 5 {
+                    1 => {
+                        doc.set_cursor(doc.cursor() + 90);
+                    }
+                    2 => {
+                        doc.insert_str("typed wrod ");
+                    }
+                    // The caret blinks between two frames.
+                    3 => config.show_cursor = !config.show_cursor,
+                    _ => {}
+                }
+                let dirty = renderer.render_with_cache_into(&doc, &config, &mut paged, &mut view);
+                let rv = view.as_ref().unwrap();
+                let frame = rv.buffer.as_bytes();
+                let paint = |window: &mut [u8], r: DirtyRect| {
+                    let r = r.clamp_to(config.width_px, config.height_px);
+                    for y in r.y..r.y + r.h {
+                        let row = (y as usize * w + r.x as usize) * 4;
+                        window[row..row + r.w as usize * 4].copy_from_slice(&frame[row..row + r.w as usize * 4]);
+                    }
+                };
+                match rv.moved {
+                    Some(m) => {
+                        moved += 1;
+                        let (rows, by) = (m.rows as usize, m.dy.unsigned_abs() as usize * w * 4);
+                        assert!(rows <= h && m.dy != 0 && (m.dy.unsigned_abs() as usize) < rows);
+                        if m.dy > 0 {
+                            window.copy_within(..rows * w * 4 - by, by);
+                        } else {
+                            window.copy_within(by..rows * w * 4, 0);
+                        }
+                        for r in m.then {
+                            paint(&mut window, r);
+                        }
+                    }
+                    None => paint(&mut window, dirty),
+                }
+                assert!(window == frame, "reveal codes {reveal}, step {step}, scrolled by {dy}");
+            }
+            assert!(moved >= 10, "{moved} frames moved rows");
+        }
     }
 
     /// Every frame checked the spelling of the pages in the window again.

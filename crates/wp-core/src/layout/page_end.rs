@@ -2,7 +2,7 @@
 
 use super::LayoutState;
 use crate::codes::{ForcedPage, Token};
-use crate::gap_buffer::GapBuffer;
+use crate::token_buffer::TokenBuffer;
 
 /// WP turns a hard return into this code when it hides it at the top of a page, and back when the
 /// return is no longer there.
@@ -22,7 +22,7 @@ pub(super) fn wake(tok: &Token) -> &Token {
 /// First token to show on a page or in a column that starts at `start`. An empty line that comes
 /// first, right after a hard return, is not shown. Of all codes only WP's own marks (`E2`) may stand
 /// between the two returns; with an attribute or a justification there the line is shown.
-pub(super) fn text_start(tokens: &GapBuffer<Token>, start: usize) -> usize {
+pub(super) fn text_start(tokens: &TokenBuffer, start: usize) -> usize {
     let before = token_before(tokens, start).and_then(|at| tokens.get(at)).map(wake);
     if !before.is_some_and(is_hard_return) {
         return start;
@@ -38,7 +38,7 @@ fn is_mark(tok: &Token) -> bool {
 }
 
 /// The token before `start` that [`text_start`] looks at.
-pub(super) fn token_before(tokens: &GapBuffer<Token>, start: usize) -> Option<usize> {
+pub(super) fn token_before(tokens: &TokenBuffer, start: usize) -> Option<usize> {
     (0..start).rev().find(|&at| tokens.get(at).is_some_and(|t| !is_mark(t)))
 }
 

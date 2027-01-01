@@ -110,8 +110,9 @@ pub struct DocumentSession {
     file_path: Option<PathBuf>,
     /// Format of the file at `file_path` (what "Save" would overwrite).
     disk_format: wp_core::DocumentFormat,
-    /// SHA-256 of the file at `file_path` as this document last read or wrote it.
-    disk_digest: Option<String>,
+    /// Mark (`wp_core::content_mark`) of the file at `file_path` as this document last read or
+    /// wrote it.
+    disk_digest: Option<FileMark>,
     /// Size and time of that file right after it was read or written. While they are the same,
     /// the file need not be read again to know that nobody else has changed it.
     disk_stamp: Option<DiskStamp>,
@@ -262,6 +263,9 @@ pub struct AppState {
     renderer: PageRenderer,
     rendered_opt: Option<RenderedView>,
     last_dirty_rect: Option<DirtyRect>,
+    /// The one frame since the last draw was made by moving the rows of the frame before, so the
+    /// window can move what it shows instead of being sent every row.
+    frame_move: Option<wp_render::RowsMoved>,
     has_focus: bool,
     cursor_blink_on: bool,
     suppress_cursor: bool,
@@ -330,6 +334,7 @@ impl AppState {
             renderer,
             rendered_opt,
             last_dirty_rect: Some(initial_dirty),
+            frame_move: None,
             has_focus: true,
             cursor_blink_on: true,
             suppress_cursor,
@@ -384,6 +389,8 @@ impl AppState {
         if rect.is_empty() {
             return;
         }
+        // Whatever else changed is not part of a move of rows.
+        self.frame_move = None;
         self.last_dirty_rect = Some(match self.last_dirty_rect {
             Some(prev) => prev.union(rect),
             None => rect,
@@ -392,7 +399,19 @@ impl AppState {
 
     /// Consume and return the accumulated pixel `DirtyRect` since the last draw.
     pub fn take_last_dirty_rect(&mut self) -> Option<DirtyRect> {
+        self.frame_move = None;
         self.last_dirty_rect.take()
+    }
+
+    /// If the window shows the frame of the last draw and exactly one frame was made since, by
+    /// moving rows: how to make the new frame out of what the window shows. Consumes the dirty
+    /// rectangle too.
+    pub fn take_frame_move(&mut self) -> Option<wp_render::RowsMoved> {
+        let moved = self.frame_move.take();
+        if moved.is_some() {
+            self.last_dirty_rect = None;
+        }
+        moved
     }
 
     /// Inspect the pending pixel `DirtyRect` without clearing it.
@@ -650,7 +669,7 @@ impl AppState {
         &mut self,
         path: PathBuf,
         format: wp_core::DocumentFormat,
-        digest: String,
+        digest: FileMark,
         stamp: Option<DiskStamp>,
     ) {
         let s = self.active_mut();
@@ -658,6 +677,7 @@ impl AppState {
         s.disk_format = format;
         s.disk_digest = Some(digest);
         s.disk_stamp = stamp;
+        release_freed_memory();
     }
 
     #[cfg(test)]
@@ -3406,7 +3426,11 @@ impl AppState {
         if let Some(msg) = failure {
             self.set_status_message(msg);
         }
+        // Only the first frame after a draw can be a move of what the window shows.
+        let first = self.last_dirty_rect.is_none();
         self.record_dirty(dirty);
+        let moved = self.rendered_opt.as_ref().and_then(|rv| rv.moved);
+        self.frame_move = moved.filter(|_| first && failure.is_none());
     }
 
     #[cfg(test)]
@@ -3417,7 +3441,7 @@ impl AppState {
         let s = self.active_mut();
         s.document = doc;
         s.file_path = Some(path.to_path_buf());
-        s.disk_digest = Some(sha256_hex(&bytes));
+        s.disk_digest = Some(wp_core::content_mark(&bytes));
         s.disk_stamp = disk_stamp(path, bytes.len());
         s.dirty = false;
         s.selection_anchor = None;
@@ -3448,7 +3472,7 @@ impl AppState {
             .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
         let s = self.active_mut();
         s.file_path = Some(path.to_path_buf());
-        s.disk_digest = Some(sha256_hex(&bytes));
+        s.disk_digest = Some(wp_core::content_mark(&bytes));
         s.disk_stamp = disk_stamp(path, bytes.len());
         s.dirty = false;
         let name = path
@@ -3585,7 +3609,7 @@ impl AppState {
             self.next_untitled_num += 1;
             session.file_path = Some(path.to_path_buf());
             session.disk_format = fmt;
-            session.disk_digest = Some(sha256_hex(&bytes));
+            session.disk_digest = Some(wp_core::content_mark(&bytes));
             session.disk_stamp = stamp;
             session.password = file_password;
             self.sessions.push(session);
@@ -3597,7 +3621,7 @@ impl AppState {
             s.document = doc;
             s.file_path = Some(path.to_path_buf());
             s.disk_format = fmt;
-            s.disk_digest = Some(sha256_hex(&bytes));
+            s.disk_digest = Some(wp_core::content_mark(&bytes));
             s.disk_stamp = stamp;
             s.password = file_password;
             s.recovered = None;
@@ -3617,6 +3641,7 @@ impl AppState {
         self.set_status_message(format!("Opened {} ({})", path.display(), fmt.display_name()));
         self.note_activity();
         self.re_render();
+        release_freed_memory();
         Ok(target_idx)
     }
 
@@ -3882,7 +3907,7 @@ impl AppState {
         let s = self.active_mut();
         s.file_path = Some(path.to_path_buf());
         s.disk_format = fmt;
-        s.disk_digest = Some(sha256_hex(&bytes));
+        s.disk_digest = Some(wp_core::content_mark(&bytes));
         s.disk_stamp = disk_stamp(path, bytes.len());
         s.password = if fmt == wp_core::DocumentFormat::WpdEncrypted {
             encrypt_password.map(str::to_string)
@@ -4334,7 +4359,7 @@ impl AppState {
         let password = self.active().password.clone();
         let disk = {
             let s = self.active();
-            s.disk_digest.clone().map(|d| (s.disk_format, d))
+            s.disk_digest.map(|d| (s.disk_format, d))
         };
         let mut save_warning = None;
         let mut reveal_flag = self.active().show_reveal_codes;
@@ -5008,6 +5033,23 @@ pub fn write_macro_file(path: &Path, source: &str) -> Result<usize, String> {
     Ok(bytes.len())
 }
 
+/// Give the memory back to the system that was used for a while and is free again. Reading a
+/// file takes several times the room of the document it becomes (the bytes, a list of 16-byte
+/// tokens, what the converters build), and the C library keeps what was freed for later unless
+/// it is told otherwise. Only glibc has the call; elsewhere nothing is done.
+pub fn release_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim` may be called at any time; it takes the allocator's own locks.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
 /// Size and modification time of a file.
 pub type DiskStamp = (u64, std::time::SystemTime);
 
@@ -5038,22 +5080,27 @@ fn same_stamp(meta: &fs::Metadata, stamp: Option<DiskStamp>) -> bool {
     fine && meta.len() == len && now == time
 }
 
-/// Whether the regular file at `path` has other contents than those with SHA-256 `digest`.
+/// What is kept of a file's contents to see later whether somebody else has changed it: a
+/// 128-bit mark that is not cryptographic. A change that nobody hides gives another mark; a
+/// file made on purpose to have the same mark would be taken for unchanged.
+pub type FileMark = [u64; 2];
+
+/// Whether the regular file at `path` has other contents than those with the mark `digest`.
 /// One that cannot be read counts as different. The file is read only if its size or time are
 /// not those of `stamp`.
-fn differs_on_disk(path: &Path, digest: &str, stamp: Option<DiskStamp>) -> bool {
+fn differs_on_disk(path: &Path, digest: &FileMark, stamp: Option<DiskStamp>) -> bool {
     let Some(meta) = fs::metadata(path).ok().filter(|m| m.is_file()) else {
         return false;
     };
-    !same_stamp(&meta, stamp) && fs::read(path).map_or(true, |bytes| sha256_hex(&bytes) != digest)
+    !same_stamp(&meta, stamp) && fs::read(path).map_or(true, |bytes| wp_core::content_mark(&bytes) != *digest)
 }
 
 /// File a macro's current document belongs to, and the revision that file holds.
 struct MacroFileState {
     path: Option<String>,
     password: Option<String>,
-    /// Format and SHA-256 of that file when the document was last read from it or written to it.
-    disk: Option<(wp_core::DocumentFormat, String)>,
+    /// Format and mark of that file when the document was last read from it or written to it.
+    disk: Option<(wp_core::DocumentFormat, FileMark)>,
     clean_rev: Option<(u64, u64)>,
     /// The macro opened, saved or created the document.
     file_changed: bool,
@@ -5130,7 +5177,7 @@ impl MacroHost for GuiMacroHost<'_> {
             .map(Path::new)
             .filter(|p| p.is_file())
             .and_then(|p| Some((p, fs::read(p).ok()?)))
-            .map(|(p, bytes)| (wp_core::detect_format(&bytes, Some(p)), sha256_hex(&bytes)));
+            .map(|(p, bytes)| (wp_core::detect_format(&bytes, Some(p)), wp_core::content_mark(&bytes)));
         self.file.path = path;
         self.file.file_changed = true;
         self.file.clean_rev = Some((self.doc.doc_id(), self.doc.revision()));
@@ -5709,6 +5756,28 @@ mod tests {
         state.select_all();
         state.last_activity = Instant::now() - Duration::from_millis(500);
         assert!(!state.tick_cursor_blink());
+    }
+
+    /// Memory freed after a file was read stays with the program unless it is given back.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn freed_memory_goes_back_to_the_system() {
+        let resident = || {
+            let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+            statm.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap() * 4096
+        };
+        // Many small pieces, as a list of tokens with codes is; the last one stays, so that the
+        // free room is not at the end of the heap, where it would be given back anyway.
+        let mut pieces: Vec<Vec<u8>> = (0..400_000).map(|i| vec![i as u8; 100]).collect();
+        let last = pieces.pop();
+        let full = resident();
+        drop(pieces);
+        release_freed_memory();
+        let released = resident();
+        drop(last);
+        // Other tests run at the same time, so only a large part of the 40 MiB is asked for.
+        // (With glibc 2.39 freeing alone gave 8 MiB of them back.)
+        assert!(released + 24 * 1024 * 1024 < full, "{} KiB before, {} KiB after", full / 1024, released / 1024);
     }
 
     #[test]

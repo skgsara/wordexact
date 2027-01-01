@@ -303,6 +303,14 @@ fn time_the_steps() {
     });
     step("home", &mut st, &mut |st| home(st));
     step("background", &mut st, &mut |st| background(st));
+    // 600 characters at once move every page break; alone in `PAINT_ONLY` this is the step to profile.
+    step("block_then_end", &mut st, &mut |st| {
+        st.insert_text(&sentence.repeat(5));
+        st.move_doc_end(false);
+        frame(st);
+    });
+    step("home", &mut st, &mut |st| home(st));
+    step("background", &mut st, &mut |st| background(st));
     step("pgdn_10_frame_each", &mut st, &mut |st| {
         for _ in 0..10 {
             st.move_page_down(false);

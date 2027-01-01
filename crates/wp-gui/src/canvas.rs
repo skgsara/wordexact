@@ -280,6 +280,95 @@ pub struct DocumentCanvas {
 
 fltk::widget_extends!(DocumentCanvas, Widget, inner);
 
+// FLTK's own `fl_scroll()`, which `fltk-sys` does not bind: the C++ name as each compiler writes
+// it (`clang++ -target <triple>` gives the three spellings for `void fl_scroll(int, int, int, int,
+// int, int, void (*)(void*, int, int, int, int), void*)`).
+extern "C" {
+    #[cfg_attr(
+        all(target_env = "msvc", target_pointer_width = "64"),
+        link_name = "?fl_scroll@@YAXHHHHHHP6AXPEAXHHHH@Z0@Z"
+    )]
+    #[cfg_attr(
+        all(target_env = "msvc", target_pointer_width = "32"),
+        link_name = "?fl_scroll@@YAXHHHHHHP6AXPAXHHHH@Z0@Z"
+    )]
+    #[cfg_attr(not(target_env = "msvc"), link_name = "_Z9fl_scrolliiiiiiPFvPviiiiES_")]
+    fn fl_scroll(
+        x: std::ffi::c_int,
+        y: std::ffi::c_int,
+        w: std::ffi::c_int,
+        h: std::ffi::c_int,
+        dx: std::ffi::c_int,
+        dy: std::ffi::c_int,
+        draw_area: Option<
+            unsafe extern "C" fn(
+                *mut std::ffi::c_void,
+                std::ffi::c_int,
+                std::ffi::c_int,
+                std::ffi::c_int,
+                std::ffi::c_int,
+            ),
+        >,
+        data: *mut std::ffi::c_void,
+    );
+}
+
+/// Frames for which the window moved its rows instead of being sent all of them.
+pub static FRAMES_MOVED_IN_WINDOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The picture of the canvas and where its top left corner is in the window.
+struct BlitArea<'a> {
+    src: &'a [u8],
+    width: i32,
+    height: i32,
+    x: i32,
+    y: i32,
+    scratch: &'a RefCell<Vec<u8>>,
+}
+
+impl BlitArea<'_> {
+    /// Send the pixels of `r` (in the picture) to the window.
+    fn blit(&self, r: DirtyRect) {
+        let r = r.clamp_to(self.width.max(0) as u32, self.height.max(0) as u32);
+        if r.is_empty() {
+            return;
+        }
+        let stride = (self.width as usize).checked_mul(4).expect("canvas stride overflow");
+        let row_bytes = (r.w as usize).checked_mul(4).expect("dirty row bytes overflow");
+        let x_byte_off = (r.x as usize).checked_mul(4).expect("dirty x byte offset overflow");
+        let mut tmp = self.scratch.borrow_mut();
+        draw::push_clip(self.x + r.x, self.y + r.y, r.w, r.h);
+        let (mut sy, y_end) = (r.y, r.y + r.h);
+        while sy < y_end {
+            let sh = (y_end - sy).min(BLIT_STRIP_ROWS);
+            tmp.clear();
+            for row in sy..(sy + sh) {
+                let start = (row as usize)
+                    .checked_mul(stride)
+                    .and_then(|s| s.checked_add(x_byte_off))
+                    .expect("canvas blit offset overflow");
+                tmp.extend_from_slice(&self.src[start..start + row_bytes]);
+            }
+            let _ = draw::draw_image(&tmp, self.x + r.x, self.y + sy, r.w, sh, ColorDepth::Rgba8);
+            sy += sh;
+        }
+        draw::pop_clip();
+    }
+}
+
+/// What `fl_scroll` calls for the parts of the window that it could not copy.
+unsafe extern "C" fn blit_window_area(
+    data: *mut std::ffi::c_void,
+    x: std::ffi::c_int,
+    y: std::ffi::c_int,
+    w: std::ffi::c_int,
+    h: std::ffi::c_int,
+) {
+    // SAFETY: `data` is the `BlitArea` that the caller of `fl_scroll` passed and still holds.
+    let area = unsafe { &*(data as *const BlitArea) };
+    area.blit(DirtyRect { x: x - area.x, y: y - area.y, w, h });
+}
+
 impl DocumentCanvas {
     pub fn new(
         x: i32,
@@ -321,10 +410,44 @@ impl DocumentCanvas {
                     if resized {
                         st.resize(inner_w as u32, inner_h as u32);
                     }
+                    let moved = st.take_frame_move();
                     let dirty_opt = st.take_last_dirty_rect();
                     let selected = st.selected_box();
                     let old_box = shown_box.replace(selected);
                     if !resized && dmg == Damage::User1 && old_box == selected && selected.is_none() {
+                        if let Some(m) = moved.filter(|m| m.rows as i32 <= inner_h) {
+                            // A scroll: the window moves the rows it shows (`fl_scroll` copies
+                            // them on the side of the display and asks for what it could not
+                            // copy), and gets only what else has changed.
+                            let buf = st.framebuffer();
+                            let area = BlitArea {
+                                src: buf.as_bytes(),
+                                width: buf.width() as i32,
+                                height: buf.height() as i32,
+                                x: wx + CANVAS_BEZEL_PX,
+                                y: wy + CANVAS_BEZEL_PX,
+                                scratch: &scratch,
+                            };
+                            // SAFETY: `area` outlives the call, which uses it only while it runs.
+                            unsafe {
+                                fl_scroll(
+                                    area.x,
+                                    area.y,
+                                    inner_w.min(area.width),
+                                    m.rows as i32,
+                                    0,
+                                    m.dy,
+                                    Some(blit_window_area),
+                                    &area as *const BlitArea as *mut std::ffi::c_void,
+                                );
+                            }
+                            for r in m.then {
+                                area.blit(r);
+                            }
+                            FRAMES_MOVED_IN_WINDOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            counter.set(counter.get().saturating_add(1));
+                            return;
+                        }
                         if let Some(r) = dirty_opt {
                             let clamped = r.clamp_to(inner_w as u32, inner_h as u32);
                             if !clamped.is_empty()
@@ -834,7 +957,7 @@ impl DocumentCanvas {
                             if let Ok(mut st) = ev_state.try_borrow_mut() {
                                 st.scroll_by(0, delta_px);
                             }
-                            wid.redraw();
+                            wid.set_damage_type(Damage::User1);
                             dispatch(UiAction::SyncChrome);
                             return true;
                         }

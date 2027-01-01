@@ -2,6 +2,7 @@
 //!
 //! `PAGED_DOCS` names other directories of documents, `PAGED_ROUNDS` sets the edits per document,
 //! `PAGED_SEEDS` how many random sequences each document gets, and `PAGED_FIRST_SEED` the first.
+//! With `PAGED_PLAIN` set, no lines are kept between layouts (`layout/kept_lines.rs`).
 use std::path::PathBuf;
 use wp_core::*;
 
@@ -164,7 +165,7 @@ fn setting(name: &str, default: usize) -> usize {
 }
 
 /// Where the layout for a window, or the finished one, is not that of `layout_document_pages`.
-fn check(doc: &Document, paged: &mut PagedLayout, r: &mut Rng) -> Result<(), String> {
+fn check(doc: &Document, paged: &mut PagedLayout, plain: &mut PagedLayout, r: &mut Rng) -> Result<(), String> {
     let opts = LayoutOptions::default();
     let full = layout_document_pages(doc, &FallbackMetrics, &opts);
     let want = r.below(full.pages.len());
@@ -209,6 +210,9 @@ fn check(doc: &Document, paged: &mut PagedLayout, r: &mut Rng) -> Result<(), Str
         if done != full {
             return Err("finished layout differs".into());
         }
+        // Pages whose lines were known from before the edits are what measuring every line gives.
+        plain.full(doc, &FallbackMetrics, &opts);
+        paged.same_pages_as(plain).map_err(|why| format!("with kept lines, {why}"))?;
         let saved = doc.to_wpd_bytes_with_layout(paged.save_layout(doc, &FallbackMetrics, &opts));
         if saved != doc.to_wpd_bytes_with_layout(&full) {
             return Err("saved file differs".into());
@@ -221,6 +225,8 @@ fn check(doc: &Document, paged: &mut PagedLayout, r: &mut Rng) -> Result<(), Str
 fn paged_layout_equals_full_layout_after_edits() {
     let rounds = setting("PAGED_ROUNDS", 25);
     let first_seed = setting("PAGED_FIRST_SEED", 0);
+    // To tell whether a difference comes from the lines kept between layouts.
+    let plain_only = std::env::var_os("PAGED_PLAIN").is_some();
     let dirs = std::env::var("PAGED_DOCS").map_or_else(
         |_| vec![fixtures()],
         |d| d.split(':').map(PathBuf::from).collect(),
@@ -231,7 +237,7 @@ fn paged_layout_equals_full_layout_after_edits() {
         .filter(|p| p.is_file())
         .collect();
     paths.sort();
-    let (mut docs, mut checks, mut bad) = (0, 0, Vec::new());
+    let (mut docs, mut checks, mut kept, mut bad) = (0, 0, 0, Vec::new());
     for path in paths {
         let bytes = std::fs::read(&path).unwrap();
         let Ok(original) = Document::from_wpd_bytes(&bytes)
@@ -247,7 +253,8 @@ fn paged_layout_equals_full_layout_after_edits() {
         for seed in first_seed..first_seed + setting("PAGED_SEEDS", 1) {
             let mut doc = original.clone();
             let mut undo = UndoLog::default();
-            let mut paged = PagedLayout::new();
+            let mut paged = if plain_only { PagedLayout::without_kept_lines() } else { PagedLayout::new() };
+            let mut plain = PagedLayout::without_kept_lines();
             let mut r = Rng(0x9E37_79B9_7F4A_7C15 ^ bytes.len() as u64 ^ ((seed as u64) << 32));
             let mut last = "opened";
             for round in 0..rounds {
@@ -258,7 +265,7 @@ fn paged_layout_equals_full_layout_after_edits() {
                     }
                 }
                 checks += 1;
-                if let Err(why) = check(&doc, &mut paged, &mut r) {
+                if let Err(why) = check(&doc, &mut paged, &mut plain, &mut r) {
                     let name = path.file_name().unwrap().to_string_lossy();
                     let at = doc.cursor();
                     bad.push(format!(
@@ -267,9 +274,10 @@ fn paged_layout_equals_full_layout_after_edits() {
                     break;
                 }
             }
+            kept += paged.pages_from_kept_lines();
         }
     }
-    println!("{docs} documents, {checks} checks");
+    println!("{docs} documents, {checks} checks, {kept} pages with lines known from before");
     assert!(docs > 0);
     assert!(
         bad.is_empty(),
@@ -277,6 +285,7 @@ fn paged_layout_equals_full_layout_after_edits() {
         bad.len(),
         bad.join("\n")
     );
+    assert!(kept > 0 || plain_only, "no page was made from kept lines");
 }
 
 /// The older cache left Delay Codes out when it laid pages out again after an edit.
@@ -456,4 +465,169 @@ fn a_character_typed_on_the_first_page_keeps_the_pages_behind_it() {
     assert!(work < 10, "{work} pages laid out");
     let full = paged.full(&doc, &FallbackMetrics, &opts);
     assert!(full == layout_document_pages(&doc, &FallbackMetrics, &opts));
+}
+
+/// Text typed at the top moves every page break. The pages behind it get their lines from the
+/// layout before, and are the pages that measuring every line gives.
+#[test]
+fn pages_behind_an_edit_get_their_lines_from_the_layout_before() {
+    let mut doc = long_text(240);
+    let opts = LayoutOptions::default();
+    let mut paged = PagedLayout::new();
+    doc.set_cursor(doc.min_cursor());
+    paged.view(&doc, &FallbackMetrics, &opts, 0..1);
+    while paged.advance(50, &doc, &FallbackMetrics) {}
+    let pages = paged.exact_pages();
+    assert!(pages > 40 && paged.is_complete(), "{pages} pages");
+    let before = paged.pages_from_kept_lines();
+    for (i, typed) in ["Seven words that move every page break. ", "x", "\n", "Some more. "].into_iter().enumerate() {
+        doc.insert_str(&typed.repeat(3 * i + 1));
+        doc.set_cursor(doc.tokens().len());
+        let shown = paged.view(&doc, &FallbackMetrics, &opts, 0..0);
+        let full = layout_document_pages(&doc, &FallbackMetrics, &opts);
+        assert_eq!(shown.cursor, full.cursor, "edit {i}");
+        assert_eq!(shown.pages.len(), full.pages.len(), "edit {i}");
+        let mut plain = PagedLayout::without_kept_lines();
+        plain.view(&doc, &FallbackMetrics, &opts, 0..0);
+        assert_eq!(plain.pages_from_kept_lines(), 0);
+        paged.same_pages_as(&plain).unwrap_or_else(|why| panic!("edit {i}: {why}"));
+        assert!(paged.full(&doc, &FallbackMetrics, &opts) == full, "edit {i}");
+        doc.set_cursor(doc.min_cursor() + 3 * i);
+        paged.view(&doc, &FallbackMetrics, &opts, 0..1);
+    }
+    // Three of the edits move the breaks, but a later page can end where it ended before, and
+    // the pages behind it are then taken as they are.
+    let kept = paged.pages_from_kept_lines() - before;
+    assert!(kept > pages, "{kept} pages from kept lines, {pages} pages");
+}
+
+/// What a paragraph can depend on besides its text and the formatting in force: the things
+/// below stand between plain paragraphs that an edit above moves down line by line, so that
+/// every paragraph meets them in every place. The pages must be those of a layout from scratch.
+#[test]
+fn kept_lines_give_way_to_what_stands_around_a_paragraph() {
+    let sentence = "Plain words fill the lines of this paragraph until it ends somewhere. ";
+    let para = |doc: &mut Document, n: usize| doc.insert_str(&format!("{}\n", sentence.repeat(n)));
+    let text_box = |doc: &mut Document| {
+        let def = GraphicsBoxDef { width_wpu: 2400, height_wpu: 2100, ..GraphicsBoxDef::default() };
+        doc.insert_text_box(&chars("Text in a box"), def, None);
+    };
+    let things: Vec<(&str, Box<dyn Fn(&mut Document)>)> = vec![
+        ("box", Box::new(text_box)),
+        ("columns", Box::new(|doc| {
+            doc.insert_columns_define(ColumnType::Newspaper, 2, 300, None, 65_536);
+            doc.insert_str(&"text in columns ".repeat(60));
+            doc.insert_columns_off();
+        })),
+        ("columns left on", Box::new(|doc| {
+            doc.insert_columns_define(ColumnType::BalancedNewspaper, 3, 300, None, 65_536);
+        })),
+        ("table", Box::new(|doc| {
+            let cells: Vec<_> = (0..12).map(|i| chars(&"cell ".repeat(i * 7 % 40))).collect();
+            doc.insert_table(3, 4, None, &cells, None);
+        })),
+        ("footnote", Box::new(|doc| {
+            doc.insert_footnote(&chars(&"A note at the foot of the page. ".repeat(6)));
+        })),
+        ("endnote", Box::new(|doc| {
+            doc.insert_endnote(&chars("A note at the end."));
+        })),
+        ("header and footer", Box::new(|doc| {
+            doc.insert_header_footer(codes::HeaderFooterKind::HeaderA, codes::HeaderFooterOccurrence::Odd, &chars("Odd pages\nin two lines"));
+            doc.insert_header_footer(codes::HeaderFooterKind::FooterA, codes::HeaderFooterOccurrence::Every, &chars("Foot"));
+        })),
+        ("widow and orphan", Box::new(|doc| doc.insert_widow_orphan(true))),
+        ("block protect", Box::new(|doc| {
+            doc.insert_block_protect(true);
+            doc.insert_str(&format!("{}\n{}\n", sentence.repeat(4), sentence.repeat(3)));
+            doc.insert_block_protect(false);
+        })),
+        ("conditional end of page", Box::new(|doc| doc.insert_cond_eop(6))),
+        ("hyphenation", Box::new(|doc| doc.insert_hyphenation(true))),
+        ("full justification", Box::new(|doc| doc.insert_justification(Justification::Full))),
+        ("centered", Box::new(|doc| doc.insert_justification(Justification::Center))),
+        ("line spacing", Box::new(|doc| doc.insert_line_spacing(1.5))),
+        ("larger font", Box::new(|doc| doc.insert_font_size(900))),
+        ("bold", Box::new(|doc| {
+            doc.toggle_attribute(Attribute::Bold);
+        })),
+        ("hanging indent", Box::new(|doc| doc.insert_hanging_indent())),
+        ("margins", Box::new(|doc| {
+            doc.insert_margin(Token::MarginLeft(units::Wpu(2400)));
+            doc.insert_margin(Token::MarginRight(units::Wpu(1800)));
+        })),
+        ("hyperlink", Box::new(|doc| {
+            let def = codes::HyperlinkDef { target: "http://example.org".into(), bookmark: String::new() };
+            doc.insert_hyperlink(&def, "a link in the text");
+        })),
+        ("page numbers", Box::new(|doc| doc.insert_page_number_position(codes::PageNumberPosition::BottomCenter))),
+        ("center page", Box::new(|doc| doc.insert_center_page(codes::CenterPageMode::PagesOn))),
+        ("hard page", Box::new(|doc| {
+            doc.insert_token(Token::HardPage);
+        })),
+        ("tabs and spaces", Box::new(|doc| {
+            doc.insert_token(Token::Tab);
+            doc.insert_str(&format!("{}   \n", "wide   gaps  and a verylongwordthatgoesonandon ".repeat(9)));
+        })),
+        ("comment", Box::new(|doc| {
+            doc.insert_comment(&chars("A remark"));
+        })),
+    ];
+    let opts = LayoutOptions::default();
+    let mut kept = 0;
+    for (name, thing) in &things {
+        let mut doc = Document::new();
+        for i in 0..8 {
+            para(&mut doc, 1 + i % 4);
+        }
+        let top = doc.cursor();
+        for i in 0..6 {
+            para(&mut doc, 2 + i % 3);
+        }
+        // In the middle of a line, at its start and between paragraphs.
+        doc.insert_str(&sentence.repeat(2));
+        thing(&mut doc);
+        doc.insert_str(&format!("{}\n", sentence.repeat(2)));
+        thing(&mut doc);
+        for i in 0..40 {
+            para(&mut doc, 1 + i % 5);
+            if i % 13 == 5 {
+                doc.insert_str("\n");
+                thing(&mut doc);
+            }
+        }
+        let mut paged = PagedLayout::new();
+        paged.full(&doc, &FallbackMetrics, &opts);
+        doc.set_cursor(top);
+        for step in 0..26 {
+            match step % 4 {
+                0 | 1 => doc.insert_str("\n"),
+                2 => doc.insert_str("One more line that is short.\n"),
+                _ => doc.insert_str(&sentence.repeat(2)),
+            }
+            // Now and then a change behind the thing as well.
+            if step % 7 == 3 {
+                let at = doc.cursor();
+                doc.set_cursor(doc.tokens().len() - 40 - step);
+                doc.insert_str("word ");
+                doc.set_cursor(at);
+            }
+            let full = layout_document_pages(&doc, &FallbackMetrics, &opts);
+            // The last page first, as Ctrl+End asks for it.
+            let last = full.pages.len() - 1;
+            let shown = paged.view(&doc, &FallbackMetrics, &opts, last..last + 1);
+            assert_eq!(shown.pages.len(), full.pages.len(), "{name}, step {step}");
+            assert!(shown.pages[last] == full.pages[last], "{name}, step {step}: last page");
+            let mut plain = PagedLayout::without_kept_lines();
+            plain.view(&doc, &FallbackMetrics, &opts, last..last + 1);
+            paged.same_pages_as(&plain).unwrap_or_else(|why| panic!("{name}, step {step}: {why}"));
+            let done = paged.full(&doc, &FallbackMetrics, &opts);
+            if let Some(p) = (0..full.pages.len()).find(|&p| done.pages[p] != full.pages[p]) {
+                panic!("{name}, step {step}, page {p}: {}", difference(&done.pages[p], &full.pages[p]));
+            }
+            assert!(done == full, "{name}, step {step}");
+        }
+        kept += paged.pages_from_kept_lines();
+    }
+    assert!(kept > things.len(), "{kept} pages from kept lines");
 }

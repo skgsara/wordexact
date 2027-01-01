@@ -310,7 +310,7 @@ fn box_text(at: &Place, tokens: Vec<Token>, width: i32) -> RegionLayoutOutput {
     let mut state = LayoutState::from_document(at.doc, at.options);
     state.page_width_wpu = at.state.page_width_wpu;
     state.page_height_wpu = at.state.page_height_wpu;
-    let tokens = GapBuffer::from_vec(tokens);
+    let tokens = TokenBuffer::from_vec(tokens);
     layout_region_lines(
         at.doc,
         &tokens,

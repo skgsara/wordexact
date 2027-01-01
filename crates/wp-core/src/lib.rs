@@ -18,6 +18,7 @@ pub mod filename;
 pub mod format_codes;
 pub mod font_choice;
 pub mod gap_buffer;
+pub mod token_buffer;
 pub mod generate;
 pub mod graphics;
 pub mod hash;
@@ -116,6 +117,7 @@ pub use document::{
     DEFAULT_HIGHLIGHT,
 };
 pub use gap_buffer::GapBuffer;
+pub use token_buffer::TokenBuffer;
 pub use undo::{PrefixDelta, TokenPatch, UndoEntry, UndoLog};
 pub use export::{
     base14_font_name, char_to_winansi, export_pdf, export_pdf_document, export_pdf_with_options,
@@ -123,7 +125,7 @@ pub use export::{
     parse_pfb_segments, pfb_to_pfa, winansi_to_unicode, EmbeddedType1Font, ExportError,
     ExportMetadata, ExportOptions, FontEmbedMode, FontEmbedProvider, PageSubset, PfbSegments,
 };
-pub use hash::sha256_hex;
+pub use hash::{content_mark, sha256_hex};
 pub use layout::{
     collect_layout_index, layout_document, layout_document_pages, AfmMetricsProvider, CaretFormat,
     CrossRefTargetValue, DocumentCursor, DocumentLayout, FallbackMetrics, FontLineMetrics,
