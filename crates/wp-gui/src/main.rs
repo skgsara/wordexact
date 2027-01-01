@@ -4003,7 +4003,8 @@ mod frame_tests {
             assert!(cost < 0.06, "{cost} s for a frame that slept");
             assert_eq!(frame_wait(cost, 0.12), 0.0);
         } else {
-            assert!(cost >= 0.12);
+            // A sleep may end a little early by the clock that measures it (Windows).
+            assert!(cost >= 0.1, "{cost} s for a frame that slept 0.12 s");
         }
         // Work counts.
         let clock = WorkClock::now();
