@@ -125,3 +125,20 @@ fn a_tab_into_the_room_of_a_double_indent_does_nothing() {
     let lines = lay(&doc).pages[0].lines.clone();
     assert_eq!((lines.len(), lines[0].text()), (1, "intro2".to_string()));
 }
+
+#[test]
+fn a_formatted_page_number_hides_the_number_cached_in_it() {
+    let on = |k| Token::RawVariable(RawVariableFunction::inline_number_on_code(k));
+    let off = |k| Token::RawVariable(RawVariableFunction::inline_number_off_code(k));
+    let (formatted, page) = (InlineNumberKind::FormattedPage, InlineNumberKind::PageNumber);
+    let number: Vec<Token> =
+        [chars("No "), vec![on(formatted), on(page)], chars("7"), vec![off(page)], chars("x"), vec![off(formatted)], chars("!")].concat();
+    let mut doc = Document::new();
+    doc.insert_header_footer(HeaderFooterKind::FooterA, HeaderFooterOccurrence::Every, &number);
+    doc.insert_table(1, 1, None, std::slice::from_ref(&number), None);
+    doc.set_cursor(doc.tokens().len());
+    number.iter().for_each(|t| doc.insert_token(t.clone()));
+    let page = lay(&doc).pages[0].clone();
+    let texts: Vec<String> = page.lines.iter().chain(&page.footer_lines).map(LayoutLine::text).collect();
+    assert_eq!(texts, ["No 1!"; 3]);
+}

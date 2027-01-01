@@ -4270,6 +4270,9 @@ fn layout_subdocument(
                 }
                 continue;
             }
+            if skip_inline_number == Some(InlineNumberKind::FormattedPage) {
+                continue; // the page number is a code of its own in the cached text
+            }
             if let Some(on_kind) = raw.inline_number_on() {
                 // Guard against unclosed previous tag by overriding cleanly.
                 if current.is_empty() {
@@ -5431,7 +5434,7 @@ fn layout_region_lines(
     let mut stopped_reason = RegionStopReason::EndOfSlice;
     let mut stopped_at_tok = end_tok;
     let mut note_label: Option<String> = None;
-    let mut skip_note_number = false;
+    let mut skip_note_number: Option<InlineNumberKind> = None;
 
     // In a cell with amounts of money `E0 C0` stands behind the currency sign: the sign is at the
     // left of the cell, the amount where it always is.
@@ -5482,15 +5485,15 @@ fn layout_region_lines(
         };
 
         // Note references show their live number instead of the text cached in the file.
-        if skip_note_number {
+        if let Some(kind) = skip_note_number {
             let ends = tok.is_line_break()
                 || matches!(tok, Token::RawVariable(rv)
-                    if rv.note_off().is_some() || rv.inline_number_off().is_some());
+                    if rv.note_off().is_some() || rv.inline_number_off() == Some(kind));
             if !ends {
                 idx += 1;
                 continue;
             }
-            skip_note_number = false;
+            skip_note_number = None;
         }
         if let Token::RawVariable(rv) = tok {
             if rv.note_on().is_some() {
@@ -5523,7 +5526,10 @@ fn layout_region_lines(
             },
             _ => None,
         };
-        skip_note_number = note_text.is_some();
+        skip_note_number = match tok {
+            Token::RawVariable(rv) if note_text.is_some() => rv.inline_number_on(),
+            _ => None,
+        };
 
         if let Token::RawVariable(rv) = tok {
             if let Some(g) = boxes::Graphics::read(rv, doc) {
