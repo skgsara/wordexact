@@ -2,17 +2,15 @@
 //! `docs/re/29-glyph-rasterizer.md`. Integers only: 16.16 fixed point on `i32`/`i64`.
 //!
 //! `rasterize` turns one glyph of a parsed font into a 1-bit bitmap at a whole number of
-//! pixels per em.
+//! pixels per em. `tests/wp_glyphs.rs` compares the result with bitmaps made by WP itself.
 
 pub mod charstring;
-pub mod cleanup;
 pub mod eexec;
+pub mod fill;
 pub mod fixed;
 pub mod flatten;
-pub mod gaps;
 pub mod hints;
 pub mod parse;
-pub mod scan;
 pub mod synth;
 
 use std::collections::BTreeMap;
@@ -63,7 +61,7 @@ impl Bitmap {
         }
     }
 
-    fn from_rows(rows: &BTreeMap<i32, scan::Spans>) -> Bitmap {
+    fn from_rows(rows: &BTreeMap<i32, fill::Spans>) -> Bitmap {
         let mut min_c = i32::MAX;
         let mut max_c = i32::MIN;
         for spans in rows.values() {
@@ -294,13 +292,12 @@ impl<'a> SizedFont<'a> {
         let contours = outline(prog, &self.hints, true)
             .or_else(|| outline(prog, &self.hints, false))
             .unwrap_or_default();
-        let thin = scan::Thin(self.hints.thin.then_some(self.hints.std_width));
-        let scanned = scan::scan(&contours, thin);
-        let mut closed = gaps::close_gaps(&scanned, self.hints.scale.dense);
-        if self.hints.scale.small && self.clean {
-            cleanup::clean(&mut closed);
-        }
-        Bitmap::from_rows(&closed.rows())
+        let mode = fill::Mode {
+            all_vertices: self.hints.scale.dense,
+            thin: self.hints.thin.then_some(self.hints.std_width),
+            clean: self.hints.scale.small && self.clean,
+        };
+        Bitmap::from_rows(&fill::fill(&contours, mode))
     }
 
     /// The hinted outline of a simple glyph as closed polygons in pixels (for study and tests).
@@ -471,7 +468,7 @@ mod tests {
             let bm = sized.rasterize(name).unwrap();
             text.push_str(&format!("slanted {name} {} {} {}\n", bm.left, bm.top, bm.hex_rows().join("/")));
         }
-        assert_eq!(wp_core::sha256_hex(text.as_bytes()), "16d248dc49235c84640aeea841a176fbea5bf7c42e3499f010c7a608cbdcb16d");
+        assert_eq!(wp_core::sha256_hex(text.as_bytes()), "89d65b64cecd6edf25103815e5b95dae3b59210f3a6414e0715f9ecf03c547ab");
     }
 
     #[test]
@@ -490,6 +487,22 @@ mod tests {
         };
         assert_ne!(count(14, true), count(14, false));
         assert_eq!(count(25, true), count(25, false));
+    }
+
+    #[test]
+    fn a_stem_without_width_keeps_no_width() {
+        // Its place is fitted like that of a one-pixel stem, but nothing is drawn wider.
+        let font = bundled(4);
+        for ppem in [14u32, 25, 35] {
+            let scale = Scale::new(ppem, false).unwrap();
+            let fh = FontHints::new(&font.private, scale);
+            let mut h = Hinter::new(&fh, true);
+            let x = fixed::from_int(412);
+            h.add_vstem(x, x);
+            let at = scale.dev(h.map_x(x));
+            let want = floor(scale.dev(x)) + HALF;
+            assert!((at - want).abs() <= 64, "{ppem}: {at} for {want}");
+        }
     }
 
     #[test]

@@ -443,15 +443,23 @@ pub struct FontCatalog {
     /// Bounded `O(1)` packed glyph bitmap LRU cache.
     glyph_cache: RefCell<BoundedGlyphLru>,
     /// Draw monochrome glyphs of Type 1 fonts with `crate::t1` (WP 8.1's rasterizer after
-    /// note 29) in place of FreeType. Off unless `WORDEXACT_RASTERIZER=wp` is set, because the
-    /// small sizes do not match WP exactly yet.
+    /// note 29). On by default; `WORDEXACT_RASTERIZER=freetype` turns it off. FreeType still
+    /// draws what `crate::t1` cannot: other font formats, glyphs a Type 1 font lacks, grey
+    /// glyphs and sizes above 400 pixels per em.
     wp_rasterizer: std::cell::Cell<bool>,
     /// Fonts parsed for `crate::t1`, by slot (`None` = not a readable Type 1 font).
     t1_fonts: RefCell<HashMap<usize, Option<Rc<crate::t1::Font>>>>,
 }
 
-/// Value of the environment variable `WORDEXACT_RASTERIZER` that selects `crate::t1`.
+/// Environment variable that chooses the rasterizer of monochrome Type 1 glyphs: `freetype`
+/// for FreeType, anything else (or unset) for `crate::t1`.
 pub const WP_RASTERIZER_ENV: &str = "WORDEXACT_RASTERIZER";
+
+/// Whether `crate::t1` draws monochrome Type 1 glyphs, given the value of `WP_RASTERIZER_ENV`.
+fn wp_rasterizer_chosen(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| v.trim().eq_ignore_ascii_case("freetype"))
+}
+
 /// Parsed fonts kept for `crate::t1`.
 const MAX_T1_FONTS: usize = 16;
 
@@ -483,9 +491,7 @@ impl FontCatalog {
                 DEFAULT_GLYPH_CACHE_MAX_ENTRIES,
                 DEFAULT_GLYPH_CACHE_MAX_BYTES,
             )),
-            wp_rasterizer: std::cell::Cell::new(
-                std::env::var(WP_RASTERIZER_ENV).is_ok_and(|v| v.eq_ignore_ascii_case("wp")),
-            ),
+            wp_rasterizer: std::cell::Cell::new(wp_rasterizer_chosen(std::env::var(WP_RASTERIZER_ENV).ok().as_deref())),
             t1_fonts: RefCell::new(HashMap::new()),
         }
     }
@@ -1359,6 +1365,18 @@ fn family_candidates(raw_lower: &str) -> Vec<&str> {
 #[cfg(test)]
 mod wp_rasterizer_tests {
     use super::*;
+
+    #[test]
+    fn wordperfects_rasterizer_is_the_default_and_freetype_is_asked_for_by_name() {
+        assert!(wp_rasterizer_chosen(None));
+        assert!(wp_rasterizer_chosen(Some("wp")));
+        assert!(wp_rasterizer_chosen(Some("")));
+        assert!(!wp_rasterizer_chosen(Some("freetype")));
+        assert!(!wp_rasterizer_chosen(Some(" FreeType ")));
+        if std::env::var_os(WP_RASTERIZER_ENV).is_none() {
+            assert!(FontCatalog::from_dirs(&[]).uses_wp_rasterizer());
+        }
+    }
 
     #[test]
     fn the_switch_selects_the_note_29_rasterizer_for_monochrome_type_1_glyphs() {

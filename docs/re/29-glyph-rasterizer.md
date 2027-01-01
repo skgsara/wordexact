@@ -1,6 +1,6 @@
 # WordPerfect 8.1 glyph rasterizer and screen text placement
 
-**Implemented in `crates/wp-render/src/t1/`** (integers only), not yet exact at the small sizes; the figures are in section 0.1 and the rules found while writing it in section 9. `FontCatalog` uses it only when `WORDEXACT_RASTERIZER=wp` is set; FreeType remains the default until the small sizes match.
+**Implemented in `crates/wp-render/src/t1/`** (integers only). Every glyph that could be compared is equal to WP's: the figures are in section 0.1. Sections 4.2 to 4.4 and 9.3 to 9.7 were written from bitmaps and are kept as the record of that study; **section 10 restates the whole fill stage (crossings, thin mode, closing gaps, extrema, clean-up) as the program does it and is what the code follows.** Section 11 says how WP was made to print the free fonts of this repository, whose bitmaps are committed as test data.
 
 Status words: **verified** = the test implementation or a measurement agrees with the running WP 8.1 for all cases listed; **read** = taken from reading the program, exercised by the glyph tests but not isolated in an experiment of its own; **open** = not solved.
 
@@ -33,36 +33,39 @@ Screen: 188 of 188 fully visible text lines are pixel-identical at 60, 70, 75, 1
 
 The table above is from the scratch program of the first study. That program was not kept, so these figures cannot be run again; what can be run is section 0.1.
 
-### 0.1 The implementation in `crates/wp-render/src/t1/` (measured 2026-12-31)
+### 0.1 The implementation in `crates/wp-render/src/t1/` (measured 2027-01-01)
 
 Reference: chart documents printed by live WP 8.1 (`scripts/glyph_reference.py collect`, recipe in [note 9](09-postscript-pdf-export.md), section 1); comparison: `scripts/glyph_reference.py compare` against `wp-cli glyph-dump`. Equal means the same pixels relative to the origin.
 
-Base set, 94 ASCII glyphs, by face and pixels per em:
+Base set, 94 ASCII glyphs, by face and pixels per em (in brackets the figures of 2026-12-31, before section 10):
 
 | face | 12 | 14 | 16 | 25 | 33 | 50 | all |
 |---|---|---|---|---|---|---|---|
-| Roman-WP | 93 | 91 | 91 | 94 | 94 | 94 | 557/564 |
+| Roman-WP | 94 (93) | 94 (91) | 94 (91) | 94 | 94 | 94 | **564/564** (557) |
 | Helve-WP | 94 | 94 | 94 | 94 | 94 | 94 | **564/564** |
-| Courier-WP | 90 | 91 | 93 | 94 | 94 | 94 | 556/564 |
-| Humanist 521 Condensed | 92 | 93 | 94 | 94 | 94 | 94 | 561/564 |
-| Bitstream Arrus | 92 | 94 | 94 | 94 | 94 | 94 | 562/564 |
-| all | 461/470 | 463/470 | 466/470 | **470/470** | **470/470** | **470/470** | 2800/2820 (99.29 %) |
+| Courier-WP | 94 (90) | 94 (91) | 94 (93) | 94 | 94 | 94 | **564/564** (556) |
+| Humanist 521 Condensed | 94 (92) | 94 (93) | 94 | 94 | 94 | 94 | **564/564** (561) |
+| Bitstream Arrus | 94 (92) | 94 | 94 | 94 | 94 | 94 | **564/564** (562) |
+| all | 470/470 (461) | 470/470 (463) | 470/470 (466) | 470/470 | 470/470 | 470/470 | **2820/2820** (2800) |
 
-- From 25 pixels per em on every glyph of the base set is equal. The 20 differences are all in small mode (12 to 16 pixels per em) and come from the clean-up (4.4, 9.8); each is one or two pixels.
-- The differing glyphs: Roman-WP `%` `6` `9` (16), `6` `@` `` ` `` (14), `@` (12); Courier-WP `a` (16), `@` `a` `s` (14), `W` `a` `e` `s` (12); Humanist `*` (14), `V` `v` (12); Arrus `%` `s` (12).
+The same five faces at 35 pixels per em: 470/470.
 
-Installed faces at 3.5, 6 and 8.4 pt (14, 25 and 35 pixels per em): WP printed 279 of the 306 faces under the name the chart asked for (the full name of the metrics file), 261 of them at all three sizes; where WP substituted another face nothing was compared. 10 of the 279 are WP's own character-set faces (phonetic, multinational, Arabic, box drawing, Japanese); their ASCII codes are not the standard Latin glyphs and they were left out. For the other 269:
+Installed faces at 3.5, 6 and 8.4 pt (14, 25 and 35 pixels per em): WP printed 279 of the 306 faces under the full name of the metrics file and 16 more under the name it lists them by (section 11.4); 11 were not printed. 10 of the 295 are WP's own character-set faces (phonetic, multinational, Arabic, box drawing, Japanese); their ASCII codes are not the standard Latin glyphs and they were left out. For the other 285 (in brackets the 269 of 2026-12-31 with the implementation of that day):
 
-| pixels per em | equal |
-|---|---|
-| 14 | 22,175 / 23,654 (93.75 %) |
-| 25 | 25,022 / 25,158 (99.46 %) |
-| 35 | 25,077 / 25,158 (99.68 %) |
-| all | 72,274 / 73,970 (97.71 %), 51 faces complete |
+| pixels per em | equal | 2026-12-31 (269 faces) |
+|---|---|---|
+| 14 | 25,053 / 25,064 | 22,175 / 23,654 |
+| 25 | 26,641 / 26,662 | 25,022 / 25,158 |
+| 35 | 26,641 / 26,662 | 25,077 / 25,158 |
+| all | 78,335 / 78,388, 278 faces complete | 72,274 / 73,970, 51 faces |
 
-The clean-up of small sizes (4.4, 9.7) is what carries the 14-pixel row: with it left out (`glyph_reference.py compare --no-cleanup`) 20,022 of all 24,111 glyphs printed at that size are equal (83.0 %), with it 22,183 (92.0 %; both figures include the character-set faces).
+None of the 53 that are left is a difference of the rasterizer:
+- 41 are characters the face does not have, for which WP prints a glyph of another face and wordexact's dump prints nothing: Bell Centennial Address `%` `[` `\` `]`, Charlesworth Bold `"` `#` `<` `=` `>` `@` `\` `^` `|` `~`, OCR-A `_` `` ` `` `~` (each at every size printed).
+- 12 are code 39 in four of WP's symbol faces (Greek Century, Greek Courier, Hebrew David, Math Extended), where the code does not mean `quoteright`.
 
-At 25 and 35 pixels per em the 217 differences lie in 55 faces, mostly scripts and display faces (Charlesworth Bold 20, Flemish Script 17, Lucian 14, Embassy 10); they were not analysed.
+So every glyph that a face has and that WP printed from it is equal: 78,335 here and 3,290 in the base set.
+
+The free fonts bundled in this repository, printed by WP (section 11): **7,896 of 7,896** (12 faces, 94 glyphs, 12, 14, 16, 25, 33, 35 and 50 pixels per em). These faces were never looked at while the rules were found. Before section 10 the figure was 7,769 (all 127 differences at 12 to 16 pixels per em). The bitmaps are committed and `cargo test` compares them (`crates/wp-render/tests/wp_glyphs.rs`).
 
 First unexplained difference: glyphs above 400 pixels per em (100 pt at 300 dpi) come out about one pixel larger. WP does not use this rasterizer there (section 7).
 
@@ -86,12 +89,14 @@ First unexplained difference: glyphs above 400 pixels per em (100 pt at 300 dpi)
 - BlueScale is limited: let h be the tallest zone. If mul(h, BlueScale) ≥ 1, use `div(1, h) − 1/65536`.
 - **StemSnap arrays: use the first literal array after the key.** Several fonts write a full array followed by PostScript that swaps in a shorter one; WP ignores that PostScript.
 - If StdHW or StdVW is missing, that axis has the value 0. If StemSnap is missing, the standard width is its only entry. (A StrokeWidth value between 20 and 400 is taken as standard width for old fonts: read, no such font installed.)
-- ForceBold has no effect on the bitmaps (8 faces set it).
+- ForceBold has no effect on the bitmaps (8 installed faces set it; a copy of a free font with `ForceBold true` gives WP's bitmaps of the unchanged font, 658 of 658).
 
 ### 2.3 Alignment zones
 - Order: BlueValues pairs, then OtherBlues pairs. The first BlueValues pair and all OtherBlues are bottom zones, the others top zones.
 - Each zone keeps lo, hi and their device values D(lo), D(hi).
-- FamilyBlues (read, no installed font has them): each D is replaced by the nearest D of a family zone of the same type if they differ by less than 1 px.
+- FamilyBlues and FamilyOtherBlues (**verified** on a copy of a free font with family zones 3 to 7 units beside its own, 7 sizes, 658 of 658 glyphs; no installed font has them): the family zones are typed like the font's own (first FamilyBlues pair and all FamilyOtherBlues bottom). For each zone, D(hi) is replaced by the nearest D(hi) among the family zones of its type if that is less than 1 px away, and D(lo) likewise by the nearest D(lo); the two are judged separately.
+- Only when family zones exist, hints are in use and the standard horizontal device width is below 1 px (or there is none): for the top zones in order, up to the first bottom zone, with d = D(hi): if the middle between d and d minus the standard width lies in the same pixel as d, and d is more than 1/8 px from a whole pixel, d becomes floor(d) + 1 px. (Read; the verified copy meets the condition at 12 and 14 pixels per em.)
+- These two steps come before the next one.
 - If there are more than two zones and D(hi) of the first is 0: a bottom zone with 1 < |D(hi)| < 1.5 px is moved to 1.5 px + 1/65536 with the same sign, so it rounds to 2.
 
 ### 2.4 Standard width tables, one per axis
@@ -154,6 +159,8 @@ Seven points: reference r, controls a b, middle m, controls c d, end e, all afte
 - If e equals m in x or in y after this: one straight line to e. Otherwise two curves.
 
 ### 3.8 Accented letters (seac) (verified)
+Checked again with the implementation: 12 accented letters at 14, 25 and 50 pixels per em in 11 faces, 396 of 396 equal; 8 of the faces build them with `seac` (288), the other three have outlines of their own.
+
 The base and the accent are rasterized separately, each with its own hints and side bearing. The accent bitmap is moved by whole pixels: x = round(mul(adx − asb + sbx, M)), y = round(mul(ady, M)). The two are combined by OR.
 
 ## 4. Outline to pixels
@@ -174,6 +181,8 @@ The base and the accent are rasterized separately, each with its own hints and s
 - Span: columns round(left) up to but not including round(right). If empty, the one column floor((left + right)/2).
 
 ### 4.3 Closing gaps
+*Superseded by section 10.3 and 10.4; kept as the record of the first study.*
+
 Needed because spans of neighbouring rows, or thin nearly horizontal parts, may not touch. Work on the closed list of crossings and vertices of each contour. In sizes with em ≥ 34 px a vertex is kept only where the x or y direction changes, and that affects this step, so both forms are needed.
 
 For every crossing note from its neighbours on the contour (skipping vertices): the neighbour that lies in the row below, whether a neighbour lies above, and, for two neighbours in the same row, at the left one the direction to the right one.
@@ -194,6 +203,8 @@ Filling a column c between a first and a last column, moving from the first to t
 Extrema: for each local minimum in x (a value exactly on a pixel centre counts as just right of it) take the further left of the two spans next to it on the contour, and add the columns from there out to round(x min), nearest first, in the row floor of the mean of the two heights where the contour crosses the column centre. Local maxima are the mirror image, out to but not including round(x max). These always insert.
 
 ### 4.4 Clean-up in small mode
+*The table, the normal form, the priorities and the conditions are right; the pairs and the "same stroke" rule are stated exactly in section 10.5 to 10.7.*
+
 Removes corner pixels that make strokes look heavy where two spans touch. It looks at pairs of touching pixels (P in one span, Q in the other, neighbours in the same or the next row).
 
 **Pairs, top row first, spans left to right:** first all spans of a row that touch or overlap their right neighbour and are not joined to it by the contour; then row by row: spans joined along the row against the spans of the adjoining row, and white gaps that close from one row to the next, where the two ends facing the gap are compared. The pair is the last pixel of the left span and the first of the right span; for spans in different rows that overlap, the shared column, but only if it is the end of one of them.
@@ -235,6 +246,8 @@ Removes corner pixels that make strokes look heavy where two spans touch. It loo
 
 ## 5. Synthetic styles (verified on University Roman, which has no bold or italic)
 
+Checked again with the implementation, on copies of free fonts under family names that have no italic or bold face (section 11): the italic attribute gives the slant of 5.1 (a serif and a fixed-pitch face, 7 sizes from 12 to 50 pixels per em: 1,316 of 1,316 glyphs equal, and 658 of 658 on the copy with family zones); the bold attribute gives, in print, the bitmaps of the regular face (658 of 658), as 5.2 says. The smear of 5.2 exists only on the screen and was not checked again.
+
 ### 5.1 Italic
 - Sheared before rasterizing: device x = mul(x, M) + mul(y, C), C = round(ppem · 15.2961) (0.2334 per unit; the factor fits 9 sizes, the exact constant lies in 0.23338 .. 0.23341).
 - All hints stay in use; they are applied in font units before the shear.
@@ -255,10 +268,10 @@ WP does not use the requested zoom exactly.
 - `r = floor(1200/q)` pixels per inch: 109 at 110 %, 133 at 130 %, 171 at 180 %, 70 at 70 %.
 - Vertical positions use q, horizontal text positions and the font size use r. Every zoom is rasterized again at its own ppem = floor((s·r + 600)/3600); bitmaps are never scaled.
 
-### 6.2 Vertical (verified, 72 lines at 75, 100, 200 %, and all lines of section 0)
-Y = top of the line from the top of the page, A = ascent, both in WPU (appendix).
-- Baseline = round(Y/q) + round(2·A/q) − round(A/q). The last two terms are not the same as round(A/q).
-- Rows from round((Y + line height)/q) on are not drawn: descenders are cut there.
+### 6.2 Vertical (verified, 72 lines at 75, 100, 200 %, and all lines of section 0; restated in 9.10; cases at 75 and 150 % where it does not hold in 9.11)
+Y = top of the line from the top of the page, H = its height, A = its ascent, D = H - A its descent, all in WPU (appendix).
+- Baseline row = round(Y/q) + round(H/q) - round(D/q): the line's height and its descent are rounded to pixels on their own. (First written as round(Y/q) + round(2·A/q) - round(A/q), which is the same number for the proportional faces it was fitted on and wrong for a fixed-pitch line, 9.10.)
+- Rows from round((Y + H)/q) on are not drawn: descenders, and the second line of a double underline, are cut there.
 
 ### 6.3 Horizontal (verified)
 - Advances are whole WPU per character ([note 27](27-line-breaking.md), section 1).
@@ -272,17 +285,20 @@ Y = top of the line from the top of the page, A = ascent, both in WPU (appendix)
 ### 6.4 Underline, strikeout (verified for 6 to 72 pt, 100 to 200 %)
 Rows are counted from the baseline, 0 = first row below it. Lines are 1 px thick at every size and zoom tested and run from the start column of the run to the start column of the next run, inclusive.
 - Underline: row 1. Double underline: rows 1 and 3. Rows outside the line (6.2) are not drawn, so at 6 pt and 100 % there is no underline.
-- Strikeout: **open.** One row above the baseline at a height that depends only on ppem and face. For Helve-WP: 8→3, 11..15→4, 16..18→5, 19..21→6, 22..23→7, 24..29→8, 30..31→9, 33→10, 36→11, 39..41→12, 44→13, 50→15, 61→18, 72→21, 83→24, 100→29. round(0.0984·s/q) is right in 50 of 64 cases and never more than 1 px off.
+- Strikeout: its height is **open**; its length is that of the underline. One row above the baseline at a height that depends only on ppem and face. For Helve-WP: 8→3, 11..15→4, 16..18→5, 19..21→6, 22..23→7, 24..29→8, 30..31→9, 33→10, 36→11, 39..41→12, 44→13, 50→15, 61→18, 72→21, 83→24, 100→29. round(0.0984·s/q) is right in 50 of 64 cases and never more than 1 px off. A search for a closed form in the pixels per em (a·p + c rounded, floored or raised; the difference of two rounded products) fits at most 30 of the 33 values listed; the height probably comes from a rasterized glyph. wordexact still uses the strikeout position of the layout.
 
-### 6.5 Table rules (measured on one table, rule width 12 WPU)
+### 6.5 Tables (rules measured on one table, rule width 12 WPU; text on two tables at 100 %)
 - Inner and top rules start at round(y/q), y from the page edge. The bottom and right rules end at the rounded outer edge.
-- Thickness by q: 24 to 9 → 1; 8, 7, 6 → 2; 5 → 3; 4 → 4; 3 → 5. No formula is claimed.
+- Thickness by q: 24 to 9 → 1; 8, 7, 6 → 2; 5 → 3; 4 → 4; 3 → 5. No formula is claimed; in use as a table.
+- **The first line of a cell is counted from the rule above it**: its top row is the row of the rule, plus the rule's thickness in pixels, plus the rounded top margin of the row (at 100 %: rule row + 1 + 8). Measured on 5 table rows of two fixtures (11 cell lines): rule rows 183, 214, 282, 363, 394 and baselines at 207, 238, 306, 387, 418, where round(Y/q) would give one row less in four of the five. "Rule row + round((12 + 100)/q)" fits the same data; the two differ only at other zooms, which were not measured. The second line of a cell is an ordinary line (one case). WP's own `?Line` and the baseline in its print agree with wordexact's Y for these lines, so this is a rule of the screen only.
 - Graphics lines were not tested.
 
 ## 7. Open points
 - More than 400 pixels per em: WP uses another path. Glyphs are about 1 px larger; not studied.
-- Fonts with LanguageGroup 1 use an extra pass that spaces stems evenly; FamilyBlues; font matrices other than 1/1000; rotated text. No installed font or test covers them.
-- One face (infr011n) could not be read by the test's font library and was not compared.
+- **LanguageGroup 1.** WP treats such a font differently: it first collects all stems of a glyph and then places them together (an extra pass; in the program the glyph is read twice). `t1` does not have this pass. On a copy of a free font with `LanguageGroup 1` added WP's bitmaps differ from those of the unchanged font in 16 to 24 of 94 glyphs at every size (524 of 658 equal); the differing glyphs are listed in the committed data (section 11). No installed font and no bundled font sets it.
+- Font matrices other than 1/1000; rotated text. No installed font or test covers them.
+- Flex (3.7) and triple stems (3.4) need no test of their own: among the compared installed faces 88 glyphs in 6 faces use flex and 23 glyphs in 13 faces use triple stems, and all are equal; the bundled fonts have triple stems (1 or 2 glyphs a face) and no flex.
+- One face (infr011n) is not printed by WP under any name tried and was not compared.
 - Outline, shadow, small caps and superscript glyphs were seen but not measured.
 - Strikeout height, scroll offset, 70 % ties, rule thickness formula: see 6.
 
@@ -330,13 +346,8 @@ Each rule was found by comparing with WP's bitmaps (section 0.1); "holds for" na
 - The two heights are the first passages of the column centre going back and going forward along the list from the vertex.
 - The spans are taken as the gap pass and earlier extrema left them (9.5), and the vertices of a contour are taken against the direction of the contour. With the other direction Courier-WP `2` at 33 pixels per em gets a pixel too many.
 
-### 9.7 Clean-up as implemented (to 4.4)
-The table, the normal form, the priorities and the conditions for removing and moving are those of 4.4. What 4.4 leaves open was filled in as follows; this part is **not exact** (section 0.1).
-- Pairs: first, row by row from the top, neighbouring spans of a row that touch or overlap and are not joined by the outline. Then, row by row from the top, every span against every span of the row below that it touches: at a corner the two corner pixels; with shared columns the first shared column and, if different, the last.
-- Stroke of a span: the spans joined to it along its row (repeatedly), and the spans of the rows above and below joined to any of these.
-- Two touching spans of neighbouring rows also count as joined when the point where they meet (the shared corner, or the middle of the shared edge) lies inside the outline. Without this the top of a stem under a bar, or an arch running into a stem, is taken for a stroke end and loses a pixel (`T`, `m`, `a`, `d`, `K`).
-- The rule of 4.4 that nothing is done when a stroke cannot be followed is not implemented.
-- Known open case: Roman-WP `6` at 16 pixels per em. WP moves the pixel right of the bowl's top down by one; this needs the stroke of that pixel not to contain the span above the bowl, although the rule above puts it there. Limiting the stroke to the spans joined to the span itself repairs this glyph and others of Roman-WP but breaks more elsewhere: 1,386 instead of 1,390 of the 1,410 small glyphs of the base set.
+### 9.7 Clean-up (to 4.4)
+The first implementation guessed the pairs and the stroke of a span and was not exact (20 of 1,410 small glyphs of the base set differed). Both are now stated in section 10.5 to 10.7 and the implementation follows them; the guesses (a stroke as "spans joined by the outline", joining by a point-in-outline test) are gone.
 
 ### 9.8 Screen placement (to section 6), checked on the window captures of the 14 fixtures at 100 %
 Coinciding ink pixels with WP's window, of 95,994 (Corel fonts):
@@ -347,14 +358,202 @@ Coinciding ink pixels with WP's window, of 95,994 (Corel fonts):
 | run rule of 6.3 | 62,294 | 69,407 |
 | run rule and underline rows of 6.4 | 63,346 (66.0 %) | 70,458 (73.4 %) |
 
-The `t1` column was measured before the clean-up of 9.7 existed; with it the last figure is 70,449. With the bundled free fonts and without Corel's files (what users get) the last row reads 61,184 (63.7 %) and 64,394 (67.1 %). WP's text cursor (20 pixels) is part of every capture and can never coincide.
+The `t1` column was measured before the clean-up of 9.7 existed; with it the last figure is 70,449. With the bundled free fonts and without Corel's files (what users get) the last row read 61,184 (63.7 %) and 64,394 (67.1 %). WP's text cursor (20 pixels) is part of every capture and can never coincide.
+
+**Since 2027-01-01 `t1` is the default** for monochrome glyphs of Type 1 fonts (`WORDEXACT_RASTERIZER=freetype` gives FreeType; FreeType still draws other font formats, glyphs a font lacks, grey glyphs and sizes above 400 pixels per em). Measured on the same captures with the layout of that day, FreeType against the default:
+
+| fonts | FreeType | `t1` (default) | ink drawn by wordexact, FreeType / `t1` |
+|---|---|---|---|
+| Corel's installed | 64,855 (67.6 %) | 72,109 (75.1 %) | 123,473 / 100,663 |
+| bundled only | 64,165 (66.8 %) | 67,562 (70.4 %) | |
+
+WP's captures hold 95,994 ink pixels; with `t1` wordexact draws 100,663 where FreeType's heavier glyphs gave 123,473. What still differs is mostly where the letters stand (advance widths, line tops, the baseline row) and what is drawn besides text, not the shape of the letters.
 
 - The run rule and the underline rows are in use for all text. A jump in a line (tab, indent) starts a run rounded from the page edge; that case is not in 6.3 and was not measured separately.
 - With both and `t1`, the first line of `minimal_hello` (bold, regular and italic Roman-WP, 12 pt) is equal to WP's window pixel for pixel: 428 of 428. In the second line 182 of 204 coincide: two letters stand one pixel further left than in WP, which comes from the advance widths of the layout, not from the rule.
-- The baseline formula of 6.2 was tried with the ascent of wordexact's layout: 269 pixels fewer in total (`phase2_gate` +443, two fixtures with tables and several fonts -710). It is not in use; the line tops and ascents of the layout have to agree with the appendix first.
+- (Superseded by 9.10.) The baseline formula of 6.2 was tried with the ascent of wordexact's layout: 269 pixels fewer in total (`phase2_gate` +443, two fixtures with tables and several fonts -710). It is not in use; the line tops and ascents of the layout have to agree with the appendix first.
 - Cutting rows at the bottom of the line (6.2) changed -28 pixels and the opaque copy (6.3) -5; neither is in use, and neither could be confirmed or refuted on these captures.
 - Review check with a document of its own (Roman-WP at 36, 12 and 20 pt, 100 %, live window): underline rows and their first and last columns equal WP's at all three sizes, and the 12 pt line with bold, italic and underlined runs coincides in 1,374 of WP's 1,393 ink pixels. The cut of 6.2 is real there: in a 12 pt line WP leaves the row of the second line of a double underline (row 3) empty and ends the descenders of `g`, `j`, `q`, `y` one row earlier, while wordexact draws both. At 36 and 20 pt wordexact's baseline is one row off WP's (above at 36 pt, below at 20 pt), the underline with it. Glyphs at sizes not used while writing (21, 29, 37, 41, 58, 100, 200, 375 pixels per em; eight faces): 5,827 of 5,828 equal; at 10 pixels per em 719 of 752.
-- Not done: zoom steps (6.1), strikeout (6.4), bold smear (5.2; `t1::synth::smear_bold` exists, no face of the fixtures needs it), table rules (6.5).
+- Not done in that round: zoom steps (6.1), strikeout (6.4), bold smear (5.2; `t1::synth::smear_bold` exists, no face of the fixtures needs it), table rules (6.5). See 9.10 for what followed; the bold smear and the strikeout height are still open.
+
+### 9.9 A stem without width (to 3.1, 3.3)
+A vertical stem whose two edges are the same value keeps the width 0: its place is found by 3.1 as for a one-pixel stem (floor + 1/2), but 3.3 is not applied, so nothing is drawn 7/8 px wide there. Holds for the one glyph that has such a stem among the installed faces (Amelia `$`, 14, 25 and 35 pixels per em); with 3.3 applied its right side is a pixel too wide in four rows. Horizontal stems without width: no face has one, not known.
+
+### 9.10 Screen rows and columns, second round (to section 6), 2027-01-01
+Checked on the window captures of the 14 fixtures at 100 %, now that the letters themselves are WP's. Method: for each of the 152 text lines that lie fully in a capture, the vertical shift (-3 to 3 rows) at which wordexact's pixels of that line coincide best with WP's.
+
+| drawing | lines at shift 0 | -1 | +1 | coinciding ink (of 95,994) |
+|---|---|---|---|---|
+| baseline rounded as one position | 141 | 5 | 5 | 72,109 |
+| 6.2 as first written (2·A, A) | 140 | 0 | 11 | 71,830 |
+| 6.2 with H and D | 141 | 0 | 10 | 72,383 |
+| the same, cut at the line bottom, cell lines from their rule (6.5) | **151** | 0 | 0 | 73,514 |
+| the same with zoom steps and strikeout length (no effect at 100 %) | 151 | 0 | 0 | 73,520 |
+
+- The one line left (shift -3) is in `phase9_m3_old_boxes`, where the layout puts a line elsewhere.
+- The five lines the first row has too low are ordinary lines (14 pt at the top of a page, lines in columns); the first form of 6.2 repairs them but puts a fixed-pitch 10 pt line (H 166, A 114 at Y 2172) in row 190 where WP has 191; with H and D it is 191.
+- The ten lines then still one row high are exactly the first lines of table cells: see 6.5.
+- The cut: drawing only rows above round((Y + H)/q) removes 493 of wordexact's ink pixels in these captures, of which 480 are not ink in WP. Cutting at round(Y/q) + round(H/q) instead removes nothing, so that form is not WP's.
+- With the bundled fonts only the last row reads 68,341 before the zoom change (67,562 with the first row's drawing).
+- In use since this round: the rows above; the caret at the column of the letter behind it (6.3) instead of the rounded page position; spelling marks at the columns and rows of their letters; strikeout as long as the underline; zoom steps of 6.1 (`ScaleRatio::from_percent`; text columns and glyph sizes use r, page geometry q); the thickness table of 6.5. Zoom steps, thickness and the caret were not compared with a live window in this round: the zoom figures are those of 6.1, and WP's own caret was not measured.
+- What the layout would have to change for the rows: nothing was found. The line tops and ascents of these fixtures are WP's (`?Line` of the live program equals wordexact's Y on the two table fixtures line for line, and the ascents are the appendix's). What still differs inside a line is horizontal: with the best shift per line 74,446 of wordexact's 97,225 ink pixels in these lines coincide, 72,547 without a shift, so about 23 % of the ink stands in other columns than WP's (advance widths and justified spaces, bold and italic faces, text beside boxes).
+- One number for the layout: WP's print puts the baseline of the fixed-pitch 10 pt line 117 WPU below its top; wordexact has 114 (the screen row is the same).
+
+### 9.11 Second reading of 9.9 to 11, 2027-01-01 (reviewer's own cases on live WP)
+Glyphs, all against new prints by WP:
+- The 12 bundled faces at 10, 11, 13, 18, 21, 29, 41, 58, 75, 100, 150 and 300 pixels per em (2.4 to 72 pt), sizes that are not in the committed file: 13,536 of 13,536 equal. The eight Heros and Termes faces also at 375, Termes regular at thirteen sizes from 308 to 400 and Heros italic from 308 to 391 pixels per em: all equal, 400 included.
+- The seven committed sizes printed again: 11,186 bitmaps, all the same as the stored ones; `export` writes the committed files byte for byte.
+- Six of the faces of 11.4 at 11, 21 and 37 pixels per em: 1,692 of 1,692.
+- **The slant of 5.1 is not WP's at very large sizes**: the Termes copy with the italic attribute is equal up to 366 pixels per em (88 pt at 300 dpi) and differs in every glyph at 375, 391 and 396 (WP's bitmaps are wider and a row higher there). Not studied; on the screen this is 66 pt and more at 400 %.
+- `LanguageGroup 1` at the other sizes: 69 to 81 of 94 equal, as in section 7.
+
+Screen, two new documents (12 pt lines, a blank line, double underline, strikeout, a fixed-pitch 10 pt line, a 14 pt and two 9 pt lines, a table of three rows with a cell of three lines; attributes inside a line and over bold), WP's window against `wp-cli render` and against the renderer at other zooms:
+- **100 %**: every line and table row stands in WP's rows; 8,793 of WP's 8,952 and 3,991 of 4,011 ink pixels coincide (the rest: WP's caret, single columns in four lines). Strikeout and both underlines have WP's length inside a line, at the start of a line and across a bold run in the second document; at the end of two lines of the first WP's double underline ends one column later and its strikeout one column earlier than wordexact's.
+- **WP leaves the pixel column at the left margin empty** for text, underlines and strikeout (14 pixels in the two captures: the serif of `F`, the first pixel of each rule); table rules do use that column. wordexact draws it. Open.
+- WP's caret at the start of a 12 pt line is 20 rows high (the rows of the line and the first row of the next); wordexact draws 19.
+- **Other zooms** (one document at 75, 130, 150 and 200 %): letters and columns are WP's. On the lines that stand in the right row every ink pixel of WP coincides (75 %: 443/443, 420/420, 341/341, 411/411; 150 %: 791/791, 1,671/1,671; 200 %: 2,636/2,636, 1,046/1,046, 2,586/2,586), so the zoom steps, the glyph sizes from r and the run rule hold there. The single table rule is 2 pixels at 150 %. The fixed-pitch line at 130 % is the exception: 612 of 657.
+- **The baseline row of 6.2 is not WP's at every zoom.** Rows from the top row of the line to the baseline, lines without spelling marks:
+
+| line | 75 % (q 16) | 100 % | 130 % | 150 % (q 8) | 200 % |
+|---|---|---|---|---|---|
+| Roman-WP 12 pt (H 224, A 181), WP | 12 | 15 | 20 | 22 | 30 |
+| the same, 6.2 with H and D (in use) | **11** | 15 | 20 | **23** | 30 |
+| the same, 6.2 as first written | 12 | 15 | 20 | 22 | 30 |
+| Courier-WP 10 pt (H 166, A 114), WP | 7 | 10 | 12 | 13 | 19 |
+| the same, H and D | 7 | 10 | 12 | **14** | 19 |
+| the same, first form | 7 | **9** | 12 | **15** | 19 |
+| Roman-WP 14 pt (H 257, A 205), WP | 13 | 17 | 23 | 24 | 34 |
+| the same, H and D | 13 | 17 | 23 | **25** | 34 |
+| the same, first form | 13 | 17 | 23 | **25** | 34 |
+
+  So the form in use is right at 100, 130 and 200 %, one row low for all three at 150 % and one row high for the 12 pt line at 75 %; the first form is right for the 12 pt line everywhere and wrong for the fixed-pitch line. Rounding the baseline as one position (the drawing before 9.10) gives the same rows as the form in use in fourteen of these fifteen cases (35 for the 14 pt line at 200 %), so nothing here got worse with 9.10. No form that fits all fifteen was found.
+- At 130, 150 and 200 % the lines under which WP had drawn spelling marks (and both 9 pt lines, which had marks) stood one to three rows higher than their neighbours of the same kind; at 75 and 100 % they did not. Whether that is the second drawing of such a line or the face was not separated.
+
+## 10. The fill stage as the program does it
+
+Found by reading the reference binary after the bitmap study had left 20 glyphs open; checked by the tables of section 0.1. Rules and numbers only. It replaces 4.2 (in part), 4.3, 4.4, 9.4 to 9.7.
+
+### 10.1 The list of points
+- Each contour is one closed list of **points** in the order of the outline: **crossings** (where a line passes the centre of a pixel row) and **vertices** (corners of the outline). Below 34 pixels per em every start point of a line is a vertex; from 34 on a vertex is kept only where the direction in x (left, right, neither) or in y (up, down, level) differs from that of the line before; the start point of a contour is always a vertex.
+- A contour given by fewer than 3 points is dropped. If its last point is not its first, the first is added at the end.
+- A point whose y is exactly a row centre is raised by 1/65536 before anything else.
+- Crossings of a line: k = div(dx, dy). The first row centre on the way is the nearest one at or beyond the start in the direction of the line; x there is x0 + mul(k, centre - y0); each further row adds or subtracts k.
+- Each crossing carries its **joins**, taken from the crossing before and the crossing after it on the contour (vertices skipped): *down* (that neighbour is in the row below; remembered with the direction, forwards or backwards), *up* (a neighbour is in the row above), *along the row* (the neighbour is in the same row; remembered only at the left one of the two, with the direction; on equal x the one made first counts as left).
+- While the list is built, a crossing whose two neighbours are both below remembers only the later one; when joins are worked out again (first and last crossing of a contour, and around put-in points, 10.3) both are remembered.
+- **Turns in x.** A vertex is noted as a *minimum* when the outline changes there from going left to going right or straight up/down, or from straight to right; as a *maximum* when it changes from right to left or straight, or from straight to left. (Straight after left gives a minimum; straight after right a maximum; left after anything a maximum; right after anything a minimum.) The first vertex of a contour is judged at the end, from the last direction and the x of the point after it. Turns are taken latest first, contours latest first. Contours without any crossing give none.
+
+### 10.2 Rows and spans, thin mode
+- The crossings of a row are sorted by x; equal ones stay in the order they were made. They are paired from the left: a *left end* and a *right end*.
+- Thin mode (2.5) moves the left end right and the right end left by the amount of its slope class: |k| < 8629: 4096; < 85408: 19195; < 158218: 23988; < 497795: 28454; else 32768 (1/65536 px). If S > 1 px each amount is multiplied by 2·S - 1 and limited to 1 px. If the ends meet or cross, the left goes to floor of the mean of the two unmoved positions and the right 1/65536 further. **The crossing itself is moved**; all later steps see the moved x.
+- Columns: a = floor(left + 1/2), b = floor(right + 1/2); if equal, the one column floor((left + right)/2). The span is a..b-1.
+
+### 10.3 Putting in a pixel
+Used by 10.4. Given a column c and two *passages* (places where an outline piece passes the column centre x = c + 1/2: a height, the point before it, and the direction of walking):
+- Row r = floor((y_a + y_b) / 2).
+- **Attach:** if the crossing at the end of passage a's piece lies in row r and its span starts at c + 1 or ends at c - 1, the span takes the column. Otherwise the same is tried with the crossing at the start of the piece. If attaching is not allowed to fail (see 10.4) the same is tried for passage b.
+- **Otherwise a pixel of its own is put in.** Passage a is used if its height is nearer to the centre of row r from the side it lies on (if y_a is below the centre: the higher of the two passages; else the lower), else b. Nothing is put in when the line of that passage is vertical, or when the span of the crossing before or after the line already covers (c, r).
+- The pixel is a small closed detour in the contour, between the two points of the line: a vertex, a crossing, a vertex, a crossing, a vertex (the outer vertices only beside a crossing). The two crossings stand at x ∓ 1/65536 in row r (the one further from the line's first point second), the middle vertex 1/65536 above or below the row centre (towards the side of the line's points). If the place is taken in the row's list (a crossing within 1/65536 of x), x moves to 2/65536 behind the first crossing from there on that has more than 4/65536 free behind it.
+- The new pair becomes a span of column c; if the place lies inside an existing span it becomes an empty span (it only carries the joins). The joins of the crossings from the one before the detour to the one after it are worked out again.
+- Put-in points are marked: walking along "the outline" in 10.4 skips them.
+
+### 10.4 Closing gaps
+Rows from the top, spans from the left; L and R the ends of a span, L', R' the crossings they are joined to in the row below (if any).
+1. L has no join down: if R has, test R with R'.
+2. Else, if L' is not a left end or R' is not the right end of L': test L with L'; then, if R (still) has a join down, test R with R'. Else (the span simply goes on below): if the two spans neither overlap nor touch at a corner (R'.col < L.col or R.col < L'.col), fill between them along the piece from L.
+3. Then, for L and then R: if it has a join along the row (10.1), handle it (below).
+
+**Test of two joined crossings:** if the columns of their two spans do not overlap and do not follow each other directly, the columns between are filled along the piece that joins them.
+
+**Filling columns c0..c1 along a piece, with a side.** The side says where the ink of the piece lies: *above* it or *below* it. For a test it is above when the crossing the walk starts at is the left end of its span and that span is the left one of the two, or when neither holds; below in the two mixed cases. For a join along the row it is above when the joining outline runs above the row centre.
+- Columns are taken from c0 upwards as long as each pixel can be **attached**; at the first that cannot, the remaining columns are taken from c1 downwards, and those may be put in (10.3).
+- Passage a of a column: walk from the crossing along the piece to the next crossing; of all passages of the column centre take the highest (ink above) or the lowest (ink below); remember the second as a reserve.
+- Passage b: look at the other pieces between the same two rows: every crossing of the upper row that has a join down (walk down), or a join along the row that does not run above the row; every crossing of the lower row with a join along the row that does not run below it. (A crossing put in by 10.3 is replaced by its neighbour outside the detour, walking the other way; if that is put in too, it is left out.) Ink above: the lowest of all their passages; ink below: the highest. If there is none, the reserve. If there is neither, nothing is done for the column.
+
+**A join along the row** from crossing N to the crossing O further right, unless N is a left end and O a right end (one span): if the span of N ends before the span of O starts, the columns between are filled along the joining piece, except those already covered in the row beside the outline (above when the piece runs above): the spans reached by the join up/down of the left end of N's span and of the right end of O's span, each if it has ink, left one first; the columns before, between and after them are filled as separate ranges.
+
+**Extrema**, after all rows, minima first then maxima (order of 10.1): a vertex with x exactly on a column centre counts 1/65536 right (minimum) or left (maximum). Take the spans of the crossing before and after the vertex. Minimum: from one column left of the further left start down to round(x). Maximum: from the further right end up to round(x) - 1. For each column the first two passages met walking forwards from the crossing before the vertex give the pixel (10.3, may be put in).
+
+### 10.5 Clean-up: when, and which pixels are compared
+Only when hints are in use and 6.5 < em < 17.5 px. Spans are named by their left end; *touch* includes touching at a corner.
+1. Rows from the top: every span and its right neighbour, if the neighbour starts at or before the first one's end and the first one's right end has no join along the row.
+2. Rows from the top, spans from the left; for the span S, its right end R, the next span's left end L2:
+   - if the left end of S has a join along the row to a **right** end: S against every span of the row on the side where the joining outline runs (above or below) that touches S, from the left;
+   - the white gap between R and L2 against what is below it: with Q the crossing R is joined to below and Q2 the one L2 is joined to below:
+     - Q is a left end and Q2 its right end: compared (as a gap, below) if that span and the gap neither overlap nor touch; nothing else is looked at for this gap;
+     - Q is a right end and the white after it touches or overlaps the gap: compared with Q;
+     - Q2 is a left end and not the first of its row, and the white before it touches or overlaps the gap: compared with the right end before Q2.
+   - **Comparing a gap** (white R..L2 and white or span P..next below): only if both are not empty and one starts exactly where the other ends; then the span that holds the later one's start is compared with the span after the earlier one.
+
+**Two spans A, B** (A the one that starts further left; both not empty):
+- B starts where A ends (same row or the next): last pixel of A, first pixel of B.
+- Else, only in different rows: if B starts in A's last column, that column in both; else if A is one pixel, its column in both; else if B is one pixel, its column in both. Other overlaps are not looked at.
+
+### 10.6 Clean-up: the neighbours of a pixel that belong to its stroke
+For the pixel P in column c of span S (left end N, right end X); nothing is done with P if N and X have the same x.
+- **Arcs over the span.** For every crossing M of the row up to N that has a join along the row to a crossing T right of N's x: if M and T are both left ends or both right ends, nothing is done. Otherwise the arc closes the side it runs on (above or below): no neighbours are looked for there.
+- **Below (if not closed):** among the crossings of the row up to N with a join down, take the one whose partner below lies furthest right (first on ties): A. Among the crossings after A with a join down, the one whose partner below lies furthest left: B. Their partners must be a left end and a right end, in this order in x; else nothing is done. The neighbours below are looked for in the spans from A's partner to B's partner. If the side is closed, N and X must have no join down, else nothing is done.
+- **Above:** the same with joins up. If closed, N and X must have no join up.
+- **Own row:** the spans from the leftmost of the two A's to the rightmost of the two B's (one side closed: those of the other; both closed: the whole row). The first must be a left end and the last a right end.
+- **In a range of spans**, for each span from the left: its columns relative to c, limited to -1..1, give the neighbour positions of that row. A span end cut by the clean-up counts as not cut when "removed pixels count". If the span's right end has **no join along the row**: a span ending exactly at c - 1 is remembered and, in P's own row, not counted; a span ending exactly at c stops the search after it, in P's own row always and in the other rows if a span ending at c - 1 was seen.
+- The result is the 8-bit pattern of 4.4. If it normalises to 1 or 2 and the same search without removed pixels gives no neighbour at all, there are no actions; if that second search cannot be made, the actions of the pattern stay.
+- **Normal form:** of the three further quarter turns take the smallest value among those whose turn carried a set bit round the end; the direction to the other pixel turns with it.
+
+### 10.7 Clean-up: choosing and doing
+- Both pixels get their action list (4.4 table). Repeat: if the two first priorities are equal and not 0, add 1 to **all remaining** priorities of the favoured pixel (the lower one, in one row the right one), each time this happens; then try the first action of the list with the higher first priority; if it cannot be done drop it. Stop at the first success or when both lists are empty.
+- Remove: P is the first pixel of its span and that end was not cut before, or the last and that end was not cut. (For a one-pixel span only the left end is asked.)
+- Move left/right: P is the whole span, not in the outermost column of the glyph on that side; the target and the three pixels beyond it (rows r-1, r, r+1) are white. Both ends move; nothing counts as cut.
+- Move up/down: not in the outermost row; the three pixels two rows away (columns c-1, c, c+1) and the target are white; P is removable; and the pattern has a neighbour diagonally on that side whose span can take column c: the left one (a span ending at c-1, or an empty span whose cut right end stands there, which is reopened), else the right one (a span starting at c+1, or an empty span with a cut left end at c+2). Then P is removed.
+- A move in a diagonal direction (not in the table) would count as done without doing anything.
+
+### 10.8 The result
+The ink of a row is the union of its spans that are not empty.
+
+## 11. WP with the free fonts, and the committed test data
+
+### 11.1 How WP learns a Type 1 face
+- WP 8.1 for Linux reads `.pfb` with `.afm` from one directory, `/usr/X11R6/lib/X11/fonts/Type1`, and knows only the faces listed in `shlib10/wp.drs`. That file is written by `shbin10/wpfi`, run without arguments: it lists every pair it finds in the directory (the Font Installer `xwpfi` is the window for the same job; it was not needed).
+- `wpfi` names a face by its family with the weight words after it. For the bundled TeX Gyre faces it wrote `TeXGyreTermes-` (regular), `TeXGyreTermes- Bold`, `TeXGyreTermes- Italic`, `TeXGyreTermes- Bold Italic`, and the same for `TeXGyreHeros-` and `TeXGyreCursor-`. A font code in a document must carry this name; with the `FullName` of the metrics file (`TeXGyreTermes-Regular`) WP falls back to Roman-WP.
+- In the PostScript the face is called by its own font name (`TeXGyreTermes-Regular6002`), which is how the script checks that WP really used it.
+- The fonts' encoding is `FontSpecific`; the characters 33 to 126 still print as the glyphs of 9.1.
+
+### 11.2 The lab and the data
+- `scripts/glyph_reference.py free-setup` copies WP's font directory and `shlib10` to the gitignored `reference/free_fonts/`, adds the 12 bundled faces and has `wpfi` write `wp.drs` there (12 of 12 listed). `collect --free` prints the charts with these two directories mounted in place of the originals (`wp_print_reference.print_files(type1_dir=, shlib_dir=)`), `compare --free` compares, `export` writes `crates/wp-render/tests/data/wp_glyphs_texgyre.txt`.
+- The file holds 7,896 bitmaps: 12 faces x 94 characters x the sizes 3, 3.5, 4, 6, 8, 8.4 and 12 pt at 300 dpi (12, 14, 16, 25, 33, 35, 50 pixels per em). Format: `face <file> <font name>`, `size <1/50 pt> <pixels per em>`, then per glyph `code left top width height rows` with hexadecimal rows, top first.
+- `crates/wp-render/tests/wp_glyphs.rs` rasterizes every one and compares the pixels (and those of 11.3). Known differences would be listed there by (face, size, code); the list is empty and the test fails if a listed glyph becomes equal, so it can only shrink.
+- Nothing of Corel or Bitstream is in the file: outlines TeX Gyre (GUST Font License), bitmaps made by WP from them (approved by the owner on 2027-01-01).
+
+### 11.3 Variants of the free fonts
+For what the bundled faces do not show, `free-setup` also writes copies of them under family names of their own (so that WP has neither a bold nor an italic face for them), some with more entries in the Private dictionary:
+
+| copy | of | change | chart | equal |
+|---|---|---|---|---|
+| WXFamBlues | Heros | `FamilyBlues [-20 0 518 538 693 716 735 755]` | plain | 658 / 658 |
+| WXLangOne | Heros | `LanguageGroup 1` | plain | 524 / 658 (section 7) |
+| WXPlainT | Termes | none | italic attribute | 658 / 658 |
+| WXPlainC | Cursor | none | italic attribute | 658 / 658 |
+| WXPlainT | Termes | none | bold attribute | 658 / 658 (regular bitmaps) |
+
+WP's bitmaps of these are in `crates/wp-render/tests/data/wp_glyphs_texgyre_variants.txt`; the test makes the same change to the parsed font. A family name must not contain a weight word: `wpfi` listed a copy called "WXForceBold" as family "WXForce", weight "Bold".
+
+### 11.4 The names of installed faces
+`wpfi` does not keep the full name of the metrics file; it writes family, then width, then weight. 27 installed faces therefore were not found under their full name. 16 were found under the rearranged name and are equal to WP in all 4,418 glyphs printed (94 at 14, 25 and 35 pixels per em; one face at two sizes):
+
+| full name in the metrics file | WP's name |
+|---|---|
+| Swiss 721 Black Extended | Swiss 721 Extended Black |
+| Bernhard Bold Condensed | Bernhard Condensed Bold |
+| Bitstream Cooper Black Headline | Bitstream Cooper Headline Black |
+| Dutch 801 Semi-Bold Italic | Dutch 801 Semi- Bold Italic |
+| Futura Bold Condensed, Futura Medium Condensed | Futura Condensed Bold, Futura Condensed Medium |
+| Geometric Slabserif 703 Bold / Medium Condensed | Geometric Slabserif 703 Condensed Bold / Medium |
+| Humanist 521 Bold Condensed | Humanist 521 Condensed Bold |
+| ITC Fenice Regular, ITC Korinna Regular | ITC Fenice, ITC Korinna |
+| ITC Korinna Kursiv Bold | ITC Korinna Bold Kursiv |
+| LithographLight | Lithograph Light |
+| CooperBlack-WP | Cooper-WP Black |
+| Zurich Bold Condensed (Italic) | Zurich Condensed Bold (Italic) |
+
+11 are still not printed under any name tried (their own full name is in WP's list for 8 of them, yet WP prints Roman-WP or Helve-WP): ITC Avant Garde Gothic Book, Blackletter 686, Caslon Bold, Bitstream Cooper Medium and Medium Italic, Futura MdCn BT Italic, ITC Korinna Bold, ITC Korinna Kursiv Regular, Pipeline Normal, Zurich Italic, Zurich Black Extended. Probably the weight in the font code decides; not studied.
 
 ## Appendix: line height and baseline
 

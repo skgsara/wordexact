@@ -4600,8 +4600,9 @@ impl AppState {
             let target_y = if is_fit {
                 0
             } else {
+                // The same steps as the canvas: a whole number of WPU per pixel.
                 let zoom_scale = if s.zoom_percent != 100 {
-                    (s.zoom_percent.clamp(25, 400) as f32) / 100.0
+                    12.0 / (wp_render::ScaleRatio::wpu_per_pixel(s.zoom_percent) as f32)
                 } else {
                     1.0
                 };

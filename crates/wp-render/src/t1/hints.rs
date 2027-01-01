@@ -258,6 +258,56 @@ impl FontHints {
             .into_iter()
             .map(|(lo, hi, bottom)| Zone { lo, hi, d_lo: scale.dev(lo), d_hi: scale.dev(hi), bottom })
             .collect();
+        let std_hw = p.std_hw.or(p.stroke_width.filter(|w| p.std_hw.is_none() && p.std_vw.is_none() && *w >= 20 * ONE && *w <= 400 * ONE));
+        let std_vw = p.std_vw.or(p.stroke_width.filter(|w| p.std_hw.is_none() && p.std_vw.is_none() && *w >= 20 * ONE && *w <= 400 * ONE));
+        let (table_h, dh) = WidthTable::build(std_hw, &p.stem_snap_h, &scale);
+        let (table_v, dv) = WidthTable::build(std_vw, &p.stem_snap_v, &scale);
+        // Family zones (note 29, section 2.3): each device value of a zone gives way to the
+        // nearest value of the same kind among the family zones of its type, if that is less
+        // than a pixel away.
+        let mut family: Vec<(Fx, Fx, bool)> = Vec::new();
+        for (k, pair) in p.family_blues.chunks_exact(2).enumerate() {
+            family.push((scale.dev(pair[0].min(pair[1])), scale.dev(pair[0].max(pair[1])), k == 0));
+        }
+        for pair in p.family_other_blues.chunks_exact(2) {
+            family.push((scale.dev(pair[0].min(pair[1])), scale.dev(pair[0].max(pair[1])), true));
+        }
+        if !family.is_empty() {
+            for z in zones.iter_mut() {
+                let (lo, hi) = (z.d_lo, z.d_hi);
+                let (mut best_lo, mut best_hi) = (1000 * ONE, 1000 * ONE);
+                for f in family.iter().filter(|f| f.2 == z.bottom) {
+                    if (f.1 - hi).abs() < best_hi {
+                        best_hi = (f.1 - hi).abs();
+                        if best_hi < ONE {
+                            z.d_hi = f.1;
+                        }
+                    }
+                    if (f.0 - lo).abs() < best_lo {
+                        best_lo = (f.0 - lo).abs();
+                        if best_lo < ONE {
+                            z.d_lo = f.0;
+                        }
+                    }
+                }
+            }
+            // With a standard horizontal stem below one pixel the upper value of the top zones
+            // that come before the first bottom zone goes up to a whole pixel, unless it is
+            // within 1/8 px of one or the stem would reach into the pixel below.
+            if dh < ONE && scale.use_hints {
+                for z in zones.iter_mut().skip(1) {
+                    if z.bottom {
+                        break;
+                    }
+                    let d = z.d_hi;
+                    let w = if z.d_lo < d { -dh } else { dh };
+                    let mid = (d.wrapping_add(w) >> 1).wrapping_add(d >> 1);
+                    if mid >> 16 == d >> 16 && (d - round(d)).abs() > 0x2000 {
+                        z.d_hi = floor(d) + ONE;
+                    }
+                }
+            }
+        }
         if zones.len() > 2 && zones[0].d_hi == 0 {
             for z in zones.iter_mut().filter(|z| z.bottom) {
                 let a = z.d_hi.abs();
@@ -266,10 +316,6 @@ impl FontHints {
                 }
             }
         }
-        let std_hw = p.std_hw.or(p.stroke_width.filter(|w| p.std_hw.is_none() && p.std_vw.is_none() && *w >= 20 * ONE && *w <= 400 * ONE));
-        let std_vw = p.std_vw.or(p.stroke_width.filter(|w| p.std_hw.is_none() && p.std_vw.is_none() && *w >= 20 * ONE && *w <= 400 * ONE));
-        let (table_h, dh) = WidthTable::build(std_hw, &p.stem_snap_h, &scale);
-        let (table_v, dv) = WidthTable::build(std_vw, &p.stem_snap_v, &scale);
         let whole = |d: Fx| round(d).max(ONE);
         let (s, s_whole) = match (std_hw.is_some(), std_vw.is_some()) {
             (true, true) => (((dh as i64 + dv as i64) >> 1) as Fx, ((whole(dh) as i64 + whole(dv) as i64) >> 1) as Fx),
@@ -416,7 +462,12 @@ impl<'a> Hinter<'a> {
         if !self.enabled() {
             return;
         }
-        let stem = self.free_stem(lo, hi, &self.fh.table_v);
+        let mut stem = self.free_stem(lo, hi, &self.fh.table_v);
+        if lo == hi {
+            // A stem without width stays without width: only its place is fitted (note 29,
+            // section 9.9; seen on one glyph of one face at three sizes).
+            stem.nhalf = 0;
+        }
         insert(&mut self.v, stem);
     }
 
