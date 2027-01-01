@@ -15,6 +15,7 @@ mod menus;
 mod ruler;
 #[cfg(test)]
 mod paint_fuzz;
+mod part_dialogs;
 mod state;
 mod table_dialogs;
 
@@ -1523,6 +1524,26 @@ fn main() {
             }
             let mut need_redraw = false;
             let mut need_full_redraw = false;
+            // What editing windows hold goes into their documents before those are saved,
+            // printed, left or closed.
+            if matches!(
+                action,
+                UiAction::SaveDoc
+                    | UiAction::SaveDocAs
+                    | UiAction::SaveAll
+                    | UiAction::SaveDocEncrypted
+                    | UiAction::ExitApp
+                    | UiAction::CloseAll
+                    | UiAction::SwitchDocument(_)
+                    | UiAction::NextDocument
+                    | UiAction::PrevDocument
+                    | UiAction::ShowPrintExportDialog
+            ) {
+                let problem = st_rc.borrow_mut().store_part_views();
+                if let Some(problem) = problem {
+                    dialogs::show_error_dialog(&problem);
+                }
+            }
             match action {
                 UiAction::NewDoc => {
                     st_rc.borrow_mut().new_document_tab();
@@ -1631,6 +1652,19 @@ fn main() {
                         handles.apply_bar_visibility(&st_rc);
                     }
                     return;
+                }
+                UiAction::SaveDoc | UiAction::SaveDocAs if st_rc.borrow().in_part_view() => {
+                    // Save in an editing window saves the document it belongs to, as in WP.
+                    let (back, parent) = {
+                        let st = st_rc.borrow();
+                        (st.active_document_index(), st.part_parent_index(st.active_document_index()))
+                    };
+                    if let Some(parent) = parent {
+                        st_rc.borrow_mut().switch_document(parent);
+                        let _ = try_save_current(&st_rc, matches!(action, UiAction::SaveDocAs));
+                        st_rc.borrow_mut().switch_document(back);
+                    }
+                    need_full_redraw = true;
                 }
                 UiAction::SaveDoc => {
                     let _ = try_save_current(&st_rc, false);
@@ -2006,37 +2040,59 @@ fn main() {
                         need_redraw = true;
                     }
                 }
-                UiAction::ShowFootnoteDialog => {
-                    let res = dialogs::show_footnote_endnote_dialog(wp_core::NoteKind::Footnote);
+                UiAction::ShowFootnoteDialog | UiAction::ShowEndnoteDialog => {
+                    // As in WP: the note is made empty and its text typed in the editing window.
+                    let mut st = st_rc.borrow_mut();
+                    if matches!(action, UiAction::ShowFootnoteDialog) {
+                        st.insert_footnote("");
+                    } else {
+                        st.insert_endnote("");
+                    }
+                    st.open_part_before_cursor();
+                    need_full_redraw = true;
+                }
+                UiAction::EditNoteDialog(kind) => {
+                    let (count, next) = {
+                        let st = st_rc.borrow();
+                        let notes = st.document().list_notes(Some(kind));
+                        let next = notes.iter().position(|n| n.0 >= st.document().cursor());
+                        (notes.len(), next.unwrap_or(notes.len().saturating_sub(1)) + 1)
+                    };
+                    if let Some(number) = part_dialogs::show_edit_note_dialog(kind, next as u16) {
+                        let at = {
+                            let st = st_rc.borrow();
+                            let notes = st.document().list_notes(Some(kind));
+                            usize::from(number).checked_sub(1).and_then(|i| notes.get(i).map(|n| n.0))
+                        };
+                        match at {
+                            Some(at) => {
+                                st_rc.borrow_mut().open_part_view(at, false);
+                                need_full_redraw = true;
+                            }
+                            None => dialogs::show_error_dialog(&format!(
+                                "Note {number} does not exist. The document has {count}."
+                            )),
+                        }
+                    }
+                }
+                UiAction::NoteNumberDialog(kind) => {
+                    if let Some(value) = part_dialogs::show_note_number_dialog(kind) {
+                        st_rc.borrow_mut().set_note_number(kind, value);
+                        need_redraw = true;
+                    }
+                }
+                UiAction::NoteOptionsDialog(kind) => {
+                    let res = dialogs::show_footnote_endnote_dialog(kind);
                     if let Some(res) = created(&st_rc, res, &mut need_redraw) {
                         let mut st = st_rc.borrow_mut();
                         if let Some(opts) = res.footnote_options {
                             st.set_footnote_options(opts);
                         }
                         if let Some(method) = res.method {
-                            st.set_note_method(wp_core::NoteKind::Footnote, method);
+                            st.set_note_method(kind, method);
                         }
                         if let Some(val) = res.set_number {
-                            st.set_note_number(wp_core::NoteKind::Footnote, val);
-                        }
-                        if let Some(body) = res.body_text {
-                            st.insert_footnote(&body);
-                        }
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowEndnoteDialog => {
-                    let res = dialogs::show_footnote_endnote_dialog(wp_core::NoteKind::Endnote);
-                    if let Some(res) = created(&st_rc, res, &mut need_redraw) {
-                        let mut st = st_rc.borrow_mut();
-                        if let Some(method) = res.method {
-                            st.set_note_method(wp_core::NoteKind::Endnote, method);
-                        }
-                        if let Some(val) = res.set_number {
-                            st.set_note_number(wp_core::NoteKind::Endnote, val);
-                        }
-                        if let Some(body) = res.body_text {
-                            st.insert_endnote(&body);
+                            st.set_note_number(kind, val);
                         }
                         need_redraw = true;
                     }
@@ -2046,49 +2102,57 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::ShowWatermarkDialog => {
-                    let res = dialogs::show_watermark_dialog();
-                    if let Some(res) = created(&st_rc, res, &mut need_redraw) {
-                        let mut st = st_rc.borrow_mut();
-                        if res.occurrence == wp_core::HeaderFooterOccurrence::Discontinue {
-                            st.discontinue_watermark(res.kind);
-                        } else {
-                            st.insert_watermark(
-                                res.kind,
-                                res.occurrence,
-                                &res.text,
-                                Some(res.shading_pct),
-                            );
+                    let names = ["Watermark A", "Watermark B"];
+                    if let Some(ans) = part_dialogs::show_select_part_dialog("Watermark", &names, true) {
+                        let kind = match ans.which {
+                            1 => wp_core::WatermarkKind::WatermarkB,
+                            _ => wp_core::WatermarkKind::WatermarkA,
+                        };
+                        match ans.choice {
+                            part_dialogs::PartChoice::Create => {
+                                let mut st = st_rc.borrow_mut();
+                                st.insert_watermark(kind, ans.occurrence, "", Some(ans.shading_pct));
+                                st.open_part_before_cursor();
+                            }
+                            part_dialogs::PartChoice::Edit => {
+                                box_edit::edit_part(&st_rc, box_edit::EditPart::Header(4 + ans.which as u8));
+                            }
+                            part_dialogs::PartChoice::Discontinue => {
+                                st_rc.borrow_mut().discontinue_watermark(kind);
+                            }
                         }
-                        need_redraw = true;
+                        need_full_redraw = true;
                     }
                 }
                 UiAction::ShowCommentDialog => {
-                    if let Some(dialogs::CommentDialogResult::Save(txt)) =
-                        dialogs::show_comment_dialog(None)
-                    {
-                        st_rc.borrow_mut().insert_comment(&txt);
-                        need_redraw = true;
-                    }
+                    // As in WP: an empty comment, typed in its own window.
+                    let mut st = st_rc.borrow_mut();
+                    st.insert_comment("");
+                    st.open_part_before_cursor();
+                    need_full_redraw = true;
                 }
                 UiAction::EditCommentAt(tok_idx) => {
-                    let info = {
+                    if st_rc.borrow_mut().open_part_view(tok_idx, false) {
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::EditCommentNear | UiAction::ConvertCommentNear => {
+                    let found = {
                         let st = st_rc.borrow();
-                        st.document()
-                            .comments()
-                            .into_iter()
-                            .find(|(idx, _, _)| *idx == tok_idx)
+                        let cursor = st.document().cursor();
+                        let all = st.document().comments();
+                        let before = all.iter().rev().find(|c| c.0 < cursor).map(|c| c.0);
+                        before.or(all.first().map(|c| c.0))
                     };
-                    if let Some((idx, pid, text)) = info {
-                        match dialogs::show_comment_dialog(Some(&text)) {
-                            Some(dialogs::CommentDialogResult::Save(new_txt)) => {
-                                st_rc.borrow_mut().edit_comment(pid, &new_txt);
-                                need_redraw = true;
-                            }
-                            Some(dialogs::CommentDialogResult::ConvertToText) => {
-                                st_rc.borrow_mut().convert_comment_to_text(idx);
-                                need_redraw = true;
-                            }
-                            None => {}
+                    match found {
+                        None => dialogs::show_error_dialog("The document has no comment."),
+                        Some(at) if matches!(action, UiAction::EditCommentNear) => {
+                            st_rc.borrow_mut().open_part_view(at, false);
+                            need_full_redraw = true;
+                        }
+                        Some(at) => {
+                            st_rc.borrow_mut().convert_comment_to_text(at);
+                            need_redraw = true;
                         }
                     }
                 }
@@ -2913,16 +2977,28 @@ fn main() {
                     }
                 }
                 UiAction::ShowHeaderFooterDialog => {
-                    let res = dialogs::show_header_footer_dialog();
-                    if let Some(res) = created(&st_rc, res, &mut need_redraw) {
-                        if res.occurrence == wp_core::HeaderFooterOccurrence::Discontinue {
-                            st_rc.borrow_mut().discontinue_header_footer(res.kind);
-                        } else {
-                            st_rc
-                                .borrow_mut()
-                                .insert_header_footer(res.kind, res.occurrence, &res.text);
+                    let names = ["Header A", "Header B", "Footer A", "Footer B"];
+                    if let Some(ans) = part_dialogs::show_select_part_dialog("Headers/Footers", &names, false) {
+                        let kind = match ans.which {
+                            1 => wp_core::HeaderFooterKind::HeaderB,
+                            2 => wp_core::HeaderFooterKind::FooterA,
+                            3 => wp_core::HeaderFooterKind::FooterB,
+                            _ => wp_core::HeaderFooterKind::HeaderA,
+                        };
+                        match ans.choice {
+                            part_dialogs::PartChoice::Create => {
+                                let mut st = st_rc.borrow_mut();
+                                st.insert_header_footer(kind, ans.occurrence, "");
+                                st.open_part_before_cursor();
+                            }
+                            part_dialogs::PartChoice::Edit => {
+                                box_edit::edit_part(&st_rc, box_edit::EditPart::Header(ans.which as u8));
+                            }
+                            part_dialogs::PartChoice::Discontinue => {
+                                st_rc.borrow_mut().discontinue_header_footer(kind);
+                            }
                         }
-                        need_redraw = true;
+                        need_full_redraw = true;
                     }
                 }
                 UiAction::ShowPageNumberingDialog => {

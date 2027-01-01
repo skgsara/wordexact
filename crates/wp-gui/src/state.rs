@@ -136,6 +136,8 @@ pub struct DocumentSession {
     scroll_x_px: i32,
     scroll_y_px: i32,
     page_index: Option<usize>,
+    /// Set for an editing window of a header, a note or another part of a document.
+    part: Option<PartLink>,
 }
 
 impl DocumentSession {
@@ -166,10 +168,14 @@ impl DocumentSession {
             scroll_x_px: cfg.scroll_x_px,
             scroll_y_px: cfg.scroll_y_px,
             page_index: cfg.page_index,
+            part: None,
         }
     }
 
     fn display_name(&self) -> String {
+        if let Some(part) = &self.part {
+            return part.title.clone();
+        }
         self.file_path
             .as_deref()
             .and_then(|p| p.file_name())
@@ -204,6 +210,21 @@ impl DocumentSession {
         cfg.scroll_y_px = self.scroll_y_px;
         cfg.page_index = self.page_index;
     }
+}
+
+/// What an editing window of a part belongs to.
+#[derive(Debug, Clone)]
+struct PartLink {
+    /// `Document::doc_id` of the document the part belongs to.
+    parent: u64,
+    /// Packet of the part, and where its code stood when the window opened.
+    pid: u16,
+    at: usize,
+    caption: bool,
+    /// As WP names the window: "Document1 - Header A".
+    title: String,
+    /// Revision of the window's document that the parent holds.
+    stored_rev: u64,
 }
 
 /// Shown on the canvas and status bar when a document cannot be drawn.
@@ -459,7 +480,7 @@ impl AppState {
         self.sessions
             .iter()
             .enumerate()
-            .filter_map(|(i, s)| if s.dirty { Some(i) } else { None })
+            .filter_map(|(i, s)| if s.dirty && s.part.is_none() { Some(i) } else { None })
             .collect()
     }
 
@@ -555,6 +576,131 @@ impl AppState {
         Ok(self.active_session)
     }
 
+    // ---- Editing windows of headers, footers, watermarks, notes and comments ----
+
+    /// Whether the active window edits a part of another document.
+    pub fn in_part_view(&self) -> bool {
+        self.active().part.is_some()
+    }
+
+    /// Index of the document that the part edited in window `index` belongs to.
+    pub fn part_parent_index(&self, index: usize) -> Option<usize> {
+        let parent = self.sessions.get(index)?.part.as_ref()?.parent;
+        self.sessions.iter().position(|s| s.document.doc_id() == parent)
+    }
+
+    /// Open the part whose code is at `at` of the active document in an editing window of its
+    /// own, as WP does for a comment and a watermark ("Document1 - Comment"). The window of a
+    /// part that is open already comes to the front.
+    pub fn open_part_view(&mut self, at: usize, caption: bool) -> bool {
+        use wp_core::part_text::PartKind as K;
+        let parent_index = self.active_session;
+        let parent = self.document().doc_id();
+        let Some((kind, pid, mut doc)) = self.document().part_document(at, caption) else { return false };
+        if let Some(open) = self.sessions.iter().position(|s| s.part.as_ref().is_some_and(|p| p.parent == parent && p.pid == pid)) {
+            self.switch_document(open);
+            return true;
+        }
+        let subgroup = match self.document().tokens().get(at) {
+            Some(Token::RawVariable(v)) => v.subgroup,
+            _ => 0,
+        };
+        let letter = if subgroup % 2 == 0 { "A" } else { "B" };
+        let what = match kind {
+            K::Header => format!("Header {letter}"),
+            K::Footer => format!("Footer {letter}"),
+            K::Watermark => format!("Watermark {letter}"),
+            K::Footnote => "Footnote".to_string(),
+            K::Endnote => "Endnote".to_string(),
+            K::Comment => "Comment".to_string(),
+            K::BoxText => "Text Box Editor".to_string(),
+            K::Caption => "Caption".to_string(),
+        };
+        let title = format!("{} - {what}", self.sessions[parent_index].display_name());
+        doc.refresh_dates(&DateTime::now());
+        let mut base_cfg = self.config;
+        base_cfg.scroll_x_px = 0;
+        base_cfg.scroll_y_px = 0;
+        base_cfg.page_index = None;
+        let mut session = DocumentSession::new(1, doc, &base_cfg);
+        session.part = Some(PartLink { parent, pid, at, caption, title, stored_rev: session.document.revision() });
+        self.sessions.push(session);
+        self.active_session = self.sessions.len() - 1;
+        if let Some(ref mut rv) = self.rendered_opt {
+            rv.invalidate_pixel_cache();
+        }
+        self.note_activity();
+        self.set_status_message(format!("Editing {what}: File > Close puts it back"));
+        self.re_render();
+        true
+    }
+
+    /// Open the editing window of the part whose code was just inserted in front of the cursor.
+    pub fn open_part_before_cursor(&mut self) -> bool {
+        let cursor = self.document().cursor();
+        let found = (cursor.saturating_sub(64)..cursor).rev().find(|&i| self.document().part_at(i, false).is_some());
+        found.is_some_and(|at| self.open_part_view(at, false))
+    }
+
+    /// Put the text of every editing window into the document it belongs to. Called before a
+    /// document is saved, closed, printed or left. Returns what could not be stored.
+    pub fn store_part_views(&mut self) -> Option<String> {
+        let mut problem = None;
+        let mut stored = false;
+        let back = self.active_session;
+        for i in 0..self.sessions.len() {
+            let Some(link) = self.sessions[i].part.clone() else { continue };
+            if self.sessions[i].document.revision() == link.stored_rev {
+                continue;
+            }
+            let parent = self.sessions.iter().position(|s| s.document.doc_id() == link.parent);
+            let place = parent.and_then(|p| Some((p, self.sessions[p].document.part_code_of(link.pid, link.at)?)));
+            let Some((parent, at)) = place else {
+                problem = Some(format!("{}: the document no longer holds this part.", link.title));
+                continue;
+            };
+            let edited = self.sessions[i].document.clone();
+            self.active_session = parent;
+            self.apply_m1_edit("Changed text", |doc, sel| {
+                *sel = None;
+                doc.set_part_document(at, link.caption, &edited);
+            });
+            let now = self.sessions[parent].document.part_at(at, link.caption).map_or(link.pid, |p| p.1);
+            self.active_session = back;
+            let s = &mut self.sessions[i];
+            s.dirty = false;
+            let rev = s.document.revision();
+            if let Some(part) = s.part.as_mut() {
+                part.pid = now;
+                part.at = at;
+                part.stored_rev = rev;
+            }
+            stored = true;
+        }
+        if stored {
+            if let Some(ref mut rv) = self.rendered_opt {
+                rv.invalidate_pixel_cache();
+            }
+            self.re_render();
+        }
+        problem
+    }
+
+    /// Close the editing windows that belong to the document in window `index`.
+    fn close_part_views_of(&mut self, index: usize) {
+        let Some(id) = self.sessions.get(index).map(|s| s.document.doc_id()) else { return };
+        let mut i = self.sessions.len();
+        while i > 0 {
+            i -= 1;
+            if i != index && self.sessions[i].part.as_ref().is_some_and(|p| p.parent == id) {
+                self.sessions.remove(i);
+                if self.active_session > i {
+                    self.active_session -= 1;
+                }
+            }
+        }
+    }
+
     /// Switch the active MDI tab, reusing the single shared `PixelBuffer`.
     pub fn switch_document(&mut self, index: usize) -> bool {
         if index >= self.sessions.len() || index == self.active_session {
@@ -590,6 +736,28 @@ impl AppState {
         if index >= self.sessions.len() {
             return false;
         }
+        if let Some(problem) = self.store_part_views() {
+            self.set_status_message(problem);
+        }
+        if self.sessions[index].part.is_some() && self.sessions.len() > 1 {
+            // An editing window: its text is in the document now, which comes to the front.
+            let parent = self.part_parent_index(index);
+            self.sessions.remove(index);
+            self.active_session = match parent {
+                Some(p) if p > index => p - 1,
+                Some(p) => p,
+                None => self.active_session.min(self.sessions.len() - 1),
+            };
+            if let Some(ref mut rv) = self.rendered_opt {
+                rv.invalidate_pixel_cache();
+            }
+            self.note_activity();
+            self.re_render();
+            return true;
+        }
+        let id = self.sessions[index].document.doc_id();
+        self.close_part_views_of(index);
+        let Some(index) = self.sessions.iter().position(|s| s.document.doc_id() == id) else { return false };
         self.drop_backup(index);
         if self.sessions.len() == 1 {
             let mut base_cfg = self.config;
@@ -2047,19 +2215,6 @@ impl AppState {
             *sel = None;
             doc.insert_comment(&toks);
         });
-    }
-
-    pub fn edit_comment(&mut self, comment_pid: u16, text: &str) -> bool {
-        let toks = wp_core::text_with_numbers(text);
-        let (ok, _) = self.edit_with_undo(|doc, _| doc.edit_comment(comment_pid, &toks));
-        if ok {
-            self.active_mut().dirty = true;
-            self.active_mut().preferred_x_wpu = None;
-            self.note_activity();
-            self.set_status_message("Updated Comment");
-            self.re_render();
-        }
-        ok
     }
 
     pub fn convert_comment_to_text(&mut self, tok_idx: usize) -> bool {
@@ -3749,7 +3904,7 @@ impl AppState {
         let mut message = None;
         for s in &mut self.sessions {
             let rev = (s.document.doc_id(), s.document.revision());
-            if !s.dirty || s.backed_up_rev == Some(rev) {
+            if !s.dirty || s.part.is_some() || s.backed_up_rev == Some(rev) {
                 continue;
             }
             // Never put the text of a password-protected document on disk in the clear.
@@ -6105,6 +6260,44 @@ mod tests {
         assert_eq!(state.window_title(), "wordexact — Document1");
         assert!(state.is_single_empty_untitled());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A header is typed in an editing window named as WP names it. Closing the window puts
+    /// the text into the document as one step that Undo takes back; the window never asks to
+    /// be saved, and it goes when its document is closed.
+    #[test]
+    fn parts_are_edited_in_windows_of_their_own_and_put_back() {
+        let mut state = test_state("Body", false);
+        state.insert_header_footer(HeaderFooterKind::HeaderA, HeaderFooterOccurrence::Every, "");
+        assert!(state.open_part_before_cursor());
+        assert_eq!(state.document_count(), 2);
+        assert!(state.in_part_view());
+        assert_eq!(state.document_display_name(1), "Document1 - Header A");
+        assert_eq!(state.part_parent_index(1), Some(0));
+        state.insert_text("Head");
+        assert_eq!(state.dirty_document_indices(), vec![0]);
+        // The same part is not opened twice.
+        state.switch_document(0);
+        let at = state.document().header_code_near(0, 0).unwrap();
+        assert!(state.open_part_view(at, false));
+        assert_eq!((state.document_count(), state.active_document_index()), (2, 1));
+
+        assert!(state.close_document_at(1));
+        assert_eq!((state.document_count(), state.active_document_index()), (1, 0));
+        assert_eq!(state.document().part_text(at).unwrap().1, "Head");
+        assert!(state.undo());
+        assert_eq!(state.document().part_text(at).unwrap().1, "");
+
+        // Text that is still in a window goes into the document before it is saved.
+        assert!(state.open_part_view(at, false));
+        state.insert_text("Again");
+        assert_eq!(state.store_part_views(), None);
+        state.switch_document(0);
+        assert_eq!(state.document().part_text(at).unwrap().1, "Again");
+        // Closing the document closes its window.
+        assert!(state.close_document_at(0));
+        assert_eq!(state.document_count(), 1);
+        assert!(!state.in_part_view());
     }
 
     #[test]

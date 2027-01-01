@@ -23,22 +23,14 @@ use wp_core::{
     parse_macro, wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode, AdvanceKind,
     Attribute, CenterPageMode, ColorScheme, ColumnType, CompareGranularity, CompareOptions,
     CounterAction, CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, DefaultViewPref,
-    DefaultZoomPref, DocumentSummary, FindOptions, FootnoteOptions, HeaderFooterKind,
-    HeaderFooterOccurrence, HyperlinkDef, InlineNumberKind, Justification, KeyboardProfile, MeasureUnit, NoteKind, PartNumber, PartNumberOp,
+    DefaultZoomPref, DocumentSummary, FindOptions, FootnoteOptions,
+    HyperlinkDef, InlineNumberKind, Justification, KeyboardProfile, MeasureUnit, NoteKind, PartNumber, PartNumberOp,
     OutlinePreset, PageNumberMethod, PageNumberPosition, Preferences, RawVariableFunction,
     RedlineMethod, SaveWorkspacePref, StyleDefinition, StyleKind, TabAlign, TabSetDef, TabStop,
-    TocPageFormat, Token, WatermarkKind, Wpu, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B,
+    TocPageFormat, Token, Wpu, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B,
     SUPPRESS_HEADER_A, SUPPRESS_HEADER_B, SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER,
     SUPPRESS_WATERMARK_A, SUPPRESS_WATERMARK_B, WP_CHARSET_COUNT,
 };
-
-/// Result returned from the Header/Footer modal dialog.
-#[derive(Debug, Clone)]
-pub struct HeaderFooterDialogResult {
-    pub kind: HeaderFooterKind,
-    pub occurrence: HeaderFooterOccurrence,
-    pub text: String,
-}
 
 /// Result returned from the Page Numbering modal dialog.
 #[derive(Debug, Clone)]
@@ -479,83 +471,6 @@ pub fn show_margins_dialog(
         app::wait();
     }
     let out = *result.borrow();
-    out
-}
-
-/// Show Motif Header/Footer dialog supporting creation and discontinuation.
-pub fn show_header_footer_dialog() -> Option<Created<HeaderFooterDialogResult>> {
-    let result: Rc<RefCell<Option<Created<HeaderFooterDialogResult>>>> = Rc::new(RefCell::new(None));
-
-    let mut win = Window::default()
-        .with_size(400, 220)
-        .with_label("Headers/Footers");
-    win.make_modal(true);
-
-    let mut kind_choice = Choice::new(115, 18, 260, 24, "Header/Footer:");
-    kind_choice.add_choice("Header A|Header B|Footer A|Footer B");
-    kind_choice.set_value(0);
-
-    let mut occ_choice = Choice::new(115, 52, 260, 24, "Placement:");
-    occ_choice.add_choice("Every Page|Odd Pages|Even Pages|Discontinue");
-    occ_choice.set_value(0);
-
-    let mut hint = Frame::new(14, 84, 372, 20, "Text (supports [Pg #] and [Total Pgs]):");
-    hint.set_align(Align::Left | Align::Inside);
-
-    let mut text_input = Input::new(14, 108, 372, 26, "");
-    text_input.set_value("Page [Pg #] of [Total Pgs]");
-
-    let mut edit = Button::new(14, 174, 110, 26, "Edit Existing...");
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        let kc = kind_choice.clone();
-        edit.set_callback(move |_| {
-            *res.borrow_mut() = Some(Created::Edit(EditPart::Header(kc.value().clamp(0, 3) as u8)));
-            w.hide();
-        });
-    }
-    let mut ok = ReturnButton::new(220, 174, 78, 26, "OK");
-    let mut cancel = Button::new(308, 174, 78, 26, "Cancel");
-
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        let kc = kind_choice.clone();
-        let oc = occ_choice.clone();
-        let ti = text_input.clone();
-        ok.set_callback(move |_| {
-            let kind = match kc.value() {
-                1 => HeaderFooterKind::HeaderB,
-                2 => HeaderFooterKind::FooterA,
-                3 => HeaderFooterKind::FooterB,
-                _ => HeaderFooterKind::HeaderA,
-            };
-            let occurrence = match oc.value() {
-                1 => HeaderFooterOccurrence::Odd,
-                2 => HeaderFooterOccurrence::Even,
-                3 => HeaderFooterOccurrence::Discontinue,
-                _ => HeaderFooterOccurrence::Every,
-            };
-            *res.borrow_mut() = Some(Created::New(HeaderFooterDialogResult {
-                kind,
-                occurrence,
-                text: ti.value(),
-            }));
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
     out
 }
 
@@ -3940,7 +3855,6 @@ pub fn show_delay_codes_dialog() -> Option<DelayCodesDialogResult> {
 /// Result returned from `show_footnote_endnote_dialog`.
 #[derive(Debug, Clone)]
 pub struct NoteDialogResult {
-    pub body_text: Option<String>,
     pub set_number: Option<u16>,
     pub method: Option<wp_core::NoteNumbering>,
     pub footnote_options: Option<FootnoteOptions>,
@@ -3949,16 +3863,16 @@ pub struct NoteDialogResult {
 /// Insert -> Footnote / Endnote modal dialog.
 pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<Created<NoteDialogResult>> {
     let title = match kind {
-        NoteKind::Footnote => "Footnote",
-        NoteKind::Endnote => "Endnote",
+        NoteKind::Footnote => "Footnote Options",
+        NoteKind::Endnote => "Endnote Options",
     };
     let result: Rc<RefCell<Option<Created<NoteDialogResult>>>> = Rc::new(RefCell::new(None));
     let mut win = Window::default().with_size(400, 315).with_label(title);
     win.make_modal(true);
 
-    let mut lbl = Frame::new(14, 10, 370, 20, "Note text (supports [Pg #] and [Total Pgs]):");
+    // The text of a note is typed in its editing window (Create and Edit of the menu).
+    let mut lbl = Frame::new(14, 10, 370, 20, "Numbering and placing of the notes from the cursor on:");
     lbl.set_align(Align::Left | Align::Inside);
-    let text_in = MultilineInput::new(14, 32, 372, 92, "");
 
     let num_in = IntInput::new(165, 134, 80, 24, "Set number (opt):");
     let mut method_ch = Choice::new(165, 166, 200, 24, "Numbering method:");
@@ -3980,6 +3894,7 @@ pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<Created<NoteDialog
 
     let mut edit = Button::new(14, 270, 110, 26, "Edit Existing...");
     edit.set_tooltip("Edit the note after the cursor");
+    edit.hide();
     {
         let res = Rc::clone(&result);
         let mut w = win.clone();
@@ -3995,8 +3910,6 @@ pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<Created<NoteDialog
         let res = Rc::clone(&result);
         let mut w = win.clone();
         ok.set_callback(move |_| {
-            let txt = text_in.value();
-            let body_text = if txt.is_empty() { None } else { Some(txt) };
             let set_number = num_in.value().trim().parse::<u16>().ok().filter(|&v| v > 0);
             let method = match method_ch.value() {
                 1 => Some(PageNumberMethod::Arabic.into()),
@@ -4033,152 +3946,10 @@ pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<Created<NoteDialog
                 None
             };
             *res.borrow_mut() = Some(Created::New(NoteDialogResult {
-                body_text,
                 set_number,
                 method,
                 footnote_options,
             }));
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
-
-/// Result returned from `show_watermark_dialog`.
-#[derive(Debug, Clone)]
-pub struct WatermarkDialogResult {
-    pub kind: WatermarkKind,
-    pub occurrence: HeaderFooterOccurrence,
-    pub text: String,
-    pub shading_pct: u8,
-}
-
-/// Insert -> Watermark dialog (Watermark A/B, occurrence, shading %).
-pub fn show_watermark_dialog() -> Option<Created<WatermarkDialogResult>> {
-    let result: Rc<RefCell<Option<Created<WatermarkDialogResult>>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default().with_size(360, 235).with_label("Watermark");
-    win.make_modal(true);
-
-    let mut slot_ch = Choice::new(135, 16, 200, 24, "Watermark:");
-    slot_ch.add_choice("Watermark A|Watermark B");
-    slot_ch.set_value(0);
-
-    let mut occ_ch = Choice::new(135, 48, 200, 24, "Placement:");
-    occ_ch.add_choice("Every Page|Odd Pages|Even Pages|Discontinue");
-    occ_ch.set_value(0);
-
-    let mut shade_in = IntInput::new(135, 80, 70, 24, "Text shading (%):");
-    shade_in.set_value("25");
-
-    let mut text_in = Input::new(135, 114, 200, 24, "Watermark text:");
-    text_in.set_value("DRAFT");
-
-    let mut edit = Button::new(16, 182, 110, 26, "Edit Existing...");
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        let slot = slot_ch.clone();
-        edit.set_callback(move |_| {
-            *res.borrow_mut() = Some(Created::Edit(EditPart::Header(4 + slot.value().clamp(0, 1) as u8)));
-            w.hide();
-        });
-    }
-    let mut ok = ReturnButton::new(182, 182, 76, 26, "OK");
-    let mut cancel = Button::new(268, 182, 76, 26, "Cancel");
-
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        ok.set_callback(move |_| {
-            let kind = if slot_ch.value() == 1 {
-                WatermarkKind::WatermarkB
-            } else {
-                WatermarkKind::WatermarkA
-            };
-            let occurrence = match occ_ch.value() {
-                1 => HeaderFooterOccurrence::Odd,
-                2 => HeaderFooterOccurrence::Even,
-                3 => HeaderFooterOccurrence::Discontinue,
-                _ => HeaderFooterOccurrence::Every,
-            };
-            let shading_pct = shade_in.value().trim().parse::<u8>().unwrap_or(25).clamp(1, 100);
-            *res.borrow_mut() = Some(Created::New(WatermarkDialogResult {
-                kind,
-                occurrence,
-                text: text_in.value(),
-                shading_pct,
-            }));
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
-
-/// Result returned from `show_comment_dialog`.
-#[derive(Debug, Clone)]
-pub enum CommentDialogResult {
-    Save(String),
-    ConvertToText,
-}
-
-/// Insert/Edit non-printing Comment dialog.
-pub fn show_comment_dialog(existing_text: Option<&str>) -> Option<CommentDialogResult> {
-    let is_edit = existing_text.is_some();
-    let result: Rc<RefCell<Option<CommentDialogResult>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default()
-        .with_size(380, 210)
-        .with_label(if is_edit { "Edit Comment" } else { "Insert Comment" });
-    win.make_modal(true);
-
-    let mut lbl = Frame::new(14, 10, 350, 20, "Comment text (non-printing):");
-    lbl.set_align(Align::Left | Align::Inside);
-    let mut text_in = MultilineInput::new(14, 32, 352, 118, "");
-    if let Some(txt) = existing_text {
-        text_in.set_value(txt);
-    }
-
-    let mut conv_btn = Button::new(14, 166, 130, 26, "Convert to Text");
-    if !is_edit {
-        conv_btn.deactivate();
-    }
-    let mut ok = ReturnButton::new(204, 166, 76, 26, "OK");
-    let mut cancel = Button::new(290, 166, 76, 26, "Cancel");
-
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        conv_btn.set_callback(move |_| {
-            *res.borrow_mut() = Some(CommentDialogResult::ConvertToText);
-            w.hide();
-        });
-    }
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        ok.set_callback(move |_| {
-            *res.borrow_mut() = Some(CommentDialogResult::Save(text_in.value()));
             w.hide();
         });
     }

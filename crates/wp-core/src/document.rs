@@ -401,6 +401,18 @@ impl Document {
         Ok(doc)
     }
 
+    /// A document of `tokens` that refer to the packets of `prefix`: the text of a header, a note
+    /// or another part of a document, opened for editing (`part_text`).
+    pub(crate) fn of_part(prefix: Option<WpdPrefix>, tokens: Vec<Token>, page: PageGeometry) -> Self {
+        let mut doc = Self::new();
+        doc.tokens = GapBuffer::from_vec(tokens);
+        doc.page = page;
+        doc.base_page = page;
+        doc.wpd_prefix = prefix;
+        doc.cursor = doc.tokens.len();
+        doc
+    }
+
     /// Serialize this document as a valid WP 6/7/8 `.wpd` byte buffer.
     ///
     /// Preserves the loaded `WpdPrefix` when present; otherwise generates a minimal

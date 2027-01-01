@@ -464,7 +464,64 @@ class Phase14(Suite):
         return f"OK ({before}->{on}->{off} black pixels: 3 squares and 2 pilcrows)"
 
 
-CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows", "format", "bars", "symbols")
+    def title(self, g: Gui) -> str:
+        time.sleep(0.4)
+        return g.name(g.main)
+
+    def parts(self) -> str:
+        """Headers, notes, watermarks and comments are made and changed in editing windows."""
+        doc = self.make("parts.wpd", {"cmd": "insert_text", "text": "Body text."})
+        g = self.start("--no-reveal-codes", doc)
+        g.key("ctrl+End")
+        seen = []
+
+        def window(what: str, text: str) -> None:
+            assert what in self.title(g), f"no editing window for {what}: {self.title(g)!r}"
+            seen.append(what)
+            g.type(text)
+            g.key("ctrl+F4")
+            assert what not in self.title(g) and "parts.wpd" in self.title(g), self.title(g)
+
+        # Insert > Header/Footer...: WP's dialog; Create opens the editing window.
+        self.menu(g, "i", "h")
+        g.dialog("Headers/Footers", 5.0)
+        g.shot("headers_footers")
+        g.key("Return")
+        window("Header A", "My header")
+        self.menu(g, "i", "f", sub=0)
+        window("Footnote", "Note one")
+        self.menu(g, "i", "m", sub=0)
+        window("Comment", "A remark")
+        self.menu(g, "i", "w")
+        g.dialog("Watermark", 5.0)
+        g.key("Return")
+        window("Watermark A", "DRAFT")
+        # Edit: the header again, through the dialog's Edit button; the note by its number.
+        self.menu(g, "i", "h")
+        wid = g.dialog("Headers/Footers", 5.0)
+        v = dict(line.split("=") for line in g.run("getwindowgeometry", "--shell", wid).split())
+        g.run("mousemove", int(v["X"]) + 146 + 48, int(v["Y"]) + 46 + 12)
+        g.run("click", 1)
+        window("Header A", " changed")
+        self.menu(g, "i", "f", sub=1)
+        g.dialog("Edit Footnote", 5.0)
+        g.key("Return")
+        assert "Footnote" in self.title(g), self.title(g)
+        g.type(" and more")
+        # Save in the editing window saves the document.
+        g.key("ctrl+s")
+        time.sleep(0.6)
+        out = subprocess.check_output([str(self.cli), "inspect", "--wpd", str(doc), "--parts"], env=self.env)
+        parts = json.loads(out)["parts"]
+        want = {"Header": "My header changed", "Footnote": "Note one and more", "Comment": "A remark",
+                "Watermark": "DRAFT"}
+        got = {p["kind"]: p["text"] for p in parts}
+        assert got == want, got
+        return f"OK ({len(seen)} editing windows; the file holds {', '.join(sorted(got))})"
+
+
+CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows", "format", "bars", "symbols",
+          "parts")
 
 
 def main() -> int:

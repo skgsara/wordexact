@@ -68,8 +68,9 @@ Total window size for the default `850×568` canvas is `870×696` with the Ruler
   - **Reveal Codes QuickMenu:** `Delete Forward`, `Delete Backward`, `Select All`, `Hide Reveal Codes`, `Preferences...`.
 - **10-Icon Preferences Hub ([`crates/wp-gui/src/dialogs.rs`](../../crates/wp-gui/src/dialogs.rs)):**
   - `540×305` modal window displaying a `5×2` grid of `96×80` raised Motif buttons (`Align::Inside`), each paired with a `24×24` `IconId::Pref*` icon and tooltip (`Display`, `Environment`, `Files`, `Summary`, `Font`, `Convert`, `App Bar`, `Keyboard`, `Colors`, `Print`), plus `Load INI...`, `Save INI...`, `Reset Defaults`, `OK`, and `Cancel` at `y = 256`.
-- **Editing what is there:** boxes, headers, footers, notes and watermarks can be opened again for
-  editing, and boxes moved and resized with the mouse (see [23](23-native-graphics.md)).
+- **Editing what is there:** headers, footers, watermarks, notes and comments are edited in
+  windows of their own ([33](33-editing-parts.md)); boxes in the Edit Box dialog, and moved and
+  resized with the mouse (see [23](23-native-graphics.md)).
 - As in WP, OK in Preferences saves at once. The Macro Editor asks before Close, Escape or Play drops
   changed text. A closed dialog gives the keyboard back to the document.
 - **View Bar Toggles & Reset:** `View` menu toggles Toolbar, Property Bar, Ruler Bar (`Alt+Shift+F3`, checked before `Alt+F3`), and Application Bar; `Window -> Reset Layout` (`UiAction::ResetView`) restores `(true, true, false, true)` and `zoom_percent = 100`.

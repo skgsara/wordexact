@@ -6,7 +6,7 @@ use crate::canvas::UiAction;
 use fltk::enums::{Key, Shortcut};
 use fltk::menu::MenuFlag;
 use wp_core::{
-    CaseMode, InlineNumberKind, Justification, PartNumber, RemoveMarkingsMode,
+    CaseMode, InlineNumberKind, Justification, NoteKind, PartNumber, RemoveMarkingsMode,
     TabAction,
 };
 
@@ -169,7 +169,13 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Insert/Floating Cell...", none, div, A::ShowFloatingCellDialog);
     add("&Insert/&Header\\/Footer...", none, normal, A::ShowHeaderFooterDialog);
     add("&Insert/&Footnote/&Create", none, normal, A::ShowFootnoteDialog);
+    add("&Insert/&Footnote/&Edit...", none, normal, A::EditNoteDialog(NoteKind::Footnote));
+    add("&Insert/&Footnote/&New Number...", none, normal, A::NoteNumberDialog(NoteKind::Footnote));
+    add("&Insert/&Footnote/&Options...", none, normal, A::NoteOptionsDialog(NoteKind::Footnote));
     add("&Insert/&Endnote/&Create", none, normal, A::ShowEndnoteDialog);
+    add("&Insert/&Endnote/&Edit...", none, normal, A::EditNoteDialog(NoteKind::Endnote));
+    add("&Insert/&Endnote/&New Number...", none, normal, A::NoteNumberDialog(NoteKind::Endnote));
+    add("&Insert/&Endnote/&Options...", none, normal, A::NoteOptionsDialog(NoteKind::Endnote));
     add("&Insert/&Endnote/&Placement...", none, normal, A::InsertEndnotePlacement);
     add("&Insert/&Watermark...", none, div, A::ShowWatermarkDialog);
     add("&Insert/&Graphics/&From File...", none, normal, A::ShowInsertImageBoxDialog);
@@ -179,6 +185,8 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Insert/Sha&pe/&Vertical Line", none, normal, A::InsertGraphicsLine(true));
     add("&Insert/Te&xt Box", none, div, A::ShowTextBoxDialog);
     add("&Insert/Co&mment/&Create", none, normal, A::ShowCommentDialog);
+    add("&Insert/Co&mment/&Edit", none, normal, A::EditCommentNear);
+    add("&Insert/Co&mment/Convert &to Text", none, normal, A::ConvertCommentNear);
     add("&Insert/E&quation...", none, div, A::ShowEquationDialog);
     add("&Insert/&Other/&Filename", none, normal, A::InsertFilename(false));
     add("&Insert/&Other/&Path and Filename", none, normal, A::InsertFilename(true));

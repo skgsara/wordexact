@@ -163,6 +163,13 @@ pub enum UiAction {
     InsertEndnotePlacement,
     ShowWatermarkDialog,
     ShowCommentDialog,
+    /// Insert > Footnote (Endnote) > Edit..., New Number... and Options...
+    EditNoteDialog(wp_core::NoteKind),
+    NoteNumberDialog(wp_core::NoteKind),
+    NoteOptionsDialog(wp_core::NoteKind),
+    /// Insert > Comment > Edit and Convert to Text, for the comment at or before the cursor.
+    EditCommentNear,
+    ConvertCommentNear,
     EditCommentAt(usize),
     ShowBookmarkDialog,
     SetQuickMark,

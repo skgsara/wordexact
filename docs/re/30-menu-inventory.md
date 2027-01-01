@@ -116,17 +116,17 @@ the subject of the other notes.
 | Date/Time... |  | working | Ctrl+D inserts the date text in WP |
 | Bullets & Numbering... |  | working |  |
 | Table... | F12 | working |  |
-| Header/Footer... |  | shallow | create only; existing ones cannot be edited |
-| Footnote > Create |  | working |  |
-| Footnote > Edit... |  | missing |  |
-| Footnote > New Number... |  | missing |  |
-| Footnote > Options... |  | missing |  |
-| Endnote > Create |  | working |  |
-| Endnote > Edit... |  | missing |  |
-| Endnote > New Number... |  | missing |  |
-| Endnote > Options... |  | missing |  |
+| Header/Footer... |  | working | WP's dialog; the text is typed in a window of its own, not on the page ([note 33](33-editing-parts.md)) |
+| Footnote > Create |  | working | an empty note in an editing window, see note 33 |
+| Footnote > Edit... |  | working | WP's dialog, then the editing window |
+| Footnote > New Number... |  | shallow | New Number only; Increase and Decrease are grey (WP's code for them not read) |
+| Footnote > Options... |  | shallow | method, characters, restart, separator, spacing; not WP's dialog |
+| Endnote > Create |  | working | as Footnote |
+| Endnote > Edit... |  | working | as Footnote |
+| Endnote > New Number... |  | shallow | as Footnote |
+| Endnote > Options... |  | shallow | numbering method only |
 | Endnote > Placement... |  | working |  |
-| Watermark... |  | shallow | create only |
+| Watermark... |  | working | WP's dialog and an editing window of its own, as in WP; an image as watermark is not offered |
 | Graphics > From File... | F11 | working |  |
 | Graphics > Draw Picture |  | shallow | own vector format |
 | Graphics > Chart... |  | shallow | own chart format |
@@ -143,9 +143,9 @@ the subject of the other notes.
 | Shape > Ellipse |  | missing |  |
 | Shape > Arrow |  | missing |  |
 | Text Box |  | working | Alt+F11 and Shift+Ctrl+F11 in WP |
-| Comment > Create |  | working |  |
-| Comment > Edit |  | working | double click on the comment mark |
-| Comment > Convert to Text |  | shallow |  |
+| Comment > Create |  | working | a window of its own, as in WP |
+| Comment > Edit |  | working | the comment before the cursor; also a double click on the comment mark |
+| Comment > Convert to Text |  | working | the comment before the cursor |
 | Equation... |  | shallow | own equation format |
 | Spreadsheet/Database > Import... |  | missing |  |
 | Spreadsheet/Database > Create Link... |  | missing |  |
@@ -293,13 +293,13 @@ the subject of the other notes.
 | File | 32 | 13 | 6 | 13 |
 | Edit | 23 | 17 | 2 | 4 |
 | View | 13 | 6 | 3 | 4 |
-| Insert | 46 | 18 | 7 | 21 |
+| Insert | 46 | 23 | 8 | 15 |
 | Format | 51 | 37 | 4 | 10 |
 | Tools | 32 | 15 | 9 | 8 |
 | Window | 5 | 3 | 2 | 0 |
 | Help | 6 | 1 | 1 | 4 |
 | Program (control window) | 8 | 3 | 2 | 3 |
-| **All** | 216 | 113 | 36 | 67 |
+| **All** | 216 | 118 | 37 | 61 |
 
 Format > Page > Page Setup repeats the four commands of File > Page Setup; they are counted in both
 places, because both are in WP's menus.

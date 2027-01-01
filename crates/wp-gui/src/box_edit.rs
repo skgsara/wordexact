@@ -5,8 +5,7 @@ use crate::dialogs::{border_choice, choice_to_border_style, parse_rgb_hex, run_m
 use crate::state::AppState;
 use fltk::button::{Button, ReturnButton};
 use fltk::draw;
-use fltk::enums::{Align, Color, Cursor};
-use fltk::frame::Frame;
+use fltk::enums::{Color, Cursor};
 use fltk::input::{FloatInput, Input, MultilineInput};
 use fltk::menu::Choice;
 use fltk::prelude::*;
@@ -14,7 +13,6 @@ use fltk::window::Window;
 use std::cell::RefCell;
 use std::rc::Rc;
 use wp_core::native_graphics::BoxSpec;
-use wp_core::part_text::PartKind;
 use wp_core::{BoxAnchor, NoteKind, Wpu};
 use wp_render::{CanvasHit, DirtyRect};
 
@@ -262,12 +260,6 @@ impl AppState {
         }
     }
 
-    pub fn set_part_text(&mut self, at: usize, text: &str) {
-        self.apply_m1_edit("Changed text", |doc, sel| {
-            *sel = None;
-            doc.set_part_text(at, text);
-        });
-    }
 }
 
 /// What the Edit button of the header, watermark and note dialogs asks for.
@@ -278,42 +270,18 @@ pub enum EditPart {
     Note(NoteKind),
 }
 
-/// Ask for the new text of the part at `at` and set it. Returns `false` if nothing changed.
+/// Open the editing window of the part that `part` names. Returns `false` if there is none.
 pub fn edit_part(st: &Rc<RefCell<AppState>>, part: EditPart) -> bool {
     let found = {
         let st = st.borrow();
         st.part_to_edit(part).and_then(|at| Some((at, st.document().part_text(at)?)))
     };
     let Some((at, (kind, text))) = found else {
-        crate::dialogs::show_error_dialog("The document has none of these at the cursor. Use OK to create one.");
+        crate::dialogs::show_error_dialog("The document has none of these at the cursor. Use Create to make one.");
         return false;
     };
-    let name = match kind {
-        PartKind::Header => "Header",
-        PartKind::Footer => "Footer",
-        PartKind::Watermark => "Watermark",
-        PartKind::Endnote => "Endnote",
-        _ => "Footnote",
-    };
-    let Some(new) = show_text_dialog(&format!("Edit {name}"), &text) else { return false };
-    if new == text {
-        return false;
-    }
-    st.borrow_mut().set_part_text(at, &new);
-    true
-}
-
-fn show_text_dialog(title: &str, text: &str) -> Option<String> {
-    let mut win = Window::default().with_size(440, 230).with_label(title);
-    win.make_modal(true);
-    let mut hint = Frame::new(14, 8, 412, 20, "Codes and formatting between unchanged text are kept.");
-    hint.set_align(Align::Left | Align::Inside);
-    let mut input = MultilineInput::new(14, 32, 412, 146, "");
-    input.set_value(text);
-    let ok = ReturnButton::new(262, 190, 78, 28, "OK");
-    let cancel = Button::new(348, 190, 78, 28, "Cancel");
-    let _ = input.take_focus();
-    run_modal(win, ok, cancel).then(|| input.value())
+    let _ = (kind, text);
+    st.borrow_mut().open_part_view(at, false)
 }
 
 /// What the Edit Box dialog returns.

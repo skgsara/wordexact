@@ -62,6 +62,9 @@ enum Subcommands {
     Inspect {
         #[arg(long)]
         wpd: PathBuf,
+        /// Also list the text of headers, footers, watermarks, notes, comments and text boxes.
+        #[arg(long)]
+        parts: bool,
     },
     /// Lay out a .wpd document in WPU coordinates and emit JSON line breaks and metrics.
     Layout {
@@ -644,16 +647,23 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             }
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
-        Subcommands::Inspect { wpd } => {
+        Subcommands::Inspect { wpd, parts } => {
             let bytes = fs::read(&wpd)?;
             let doc = Document::from_wpd_bytes(&bytes)?;
             let packet_count = doc.wpd_prefix().map(|p| p.packets.len()).unwrap_or(0);
-            let out = serde_json::json!({
+            let mut out = serde_json::json!({
                 "plain_text": doc.plain_text(),
                 "reveal_codes": doc.reveal_codes_string(),
                 "token_count": doc.tokens().len(),
                 "packet_count": packet_count,
             });
+            if parts {
+                let list: Vec<_> = (0..doc.tokens().len())
+                    .filter_map(|at| doc.part_text(at).map(|(kind, text)| (at, kind, text)))
+                    .map(|(at, kind, text)| serde_json::json!({"token": at, "kind": format!("{kind:?}"), "text": text}))
+                    .collect();
+                out["parts"] = serde_json::Value::Array(list);
+            }
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         Subcommands::Layout {
