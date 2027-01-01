@@ -421,6 +421,11 @@ fn wp42_codes(s: &[u8], prefix: &mut WpdPrefix, part: Option<Option<NoteKind>>, 
                     put_note(prefix, kind, pid, out);
                 }
             }
+            // Date: a format of 30 bytes, filled up with zeros, in the digits of WP 5.
+            (0xEB, body) => {
+                let end = body.iter().position(|&c| c == 0).unwrap_or(body.len());
+                put_date(&body[..end], prefix, out);
+            }
             (0xC3, &[_, pos, old]) => put_tab(out, 0x40, col(pos), col(old)),
             (0xC4, &[_, pos, old]) => put_tab(out, 0xD0, col(pos), col(old)),
             // A letter: WP 8.1 writes Latin 1 and the signs of the PC below it.
@@ -493,6 +498,19 @@ fn wp42_part(s: &[u8], prefix: &mut WpdPrefix, note: Option<NoteKind>) -> Option
     let mut inner = Vec::new();
     wp42_codes(s, prefix, Some(note), &mut inner);
     Some(prefix.append_packet(0x02, 0x08, 1, crate::wpd::prefix::PrefixPacket::make_subdocument_data(&inner)))
+}
+
+/// A Date Code with the text it shows today.
+fn put_date(format: &[u8], prefix: &mut WpdPrefix, out: &mut Vec<u8>) {
+    if prefix.packets.len() >= MAX_PACKETS {
+        return;
+    }
+    let pid = prefix.append_packet(0, 0x65, 1, vec![0]);
+    put_pid(out, 0xD4, 0x20, 0x83, pid, &[]);
+    for b in date_text(format, today()).bytes() {
+        plain_text(b, out);
+    }
+    put_var(out, 0xD4, 0x21, &[3, 0, 0]);
 }
 
 /// The codes of a note whose text is packet `pid`.
@@ -1060,15 +1078,7 @@ impl Translator<'_> {
 
     /// Date Code: a format string whose digits stand for the parts of today's date.
     fn date(&mut self, format: &[u8], out: &mut Vec<u8>) {
-        let text = date_text(format, today());
-        let Some(pid) = self.packet(0, 0x65, vec![0]) else {
-            return;
-        };
-        put_pid(out, 0xD4, 0x20, 0x83, pid, &[]);
-        for b in text.bytes() {
-            plain_text(b, out);
-        }
-        put_var(out, 0xD4, 0x21, &[3, 0, 0]);
+        put_date(format, &mut self.prefix, out);
     }
 
     /// The numbered reference WP writes for a footnote or endnote.

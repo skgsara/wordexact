@@ -264,3 +264,16 @@ fn greek_letters_with_accents_are_kept_in_files_of_wordperfect() {
     let again = Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap().plain_text();
     assert!(again.starts_with("Ελλάδα Ώρα ϊ"), "{again}");
 }
+
+/// WP 8.1 writes a date into a WP 4.2 file as a format of 30 bytes between two bytes EB.
+#[test]
+fn dates_of_wp42_are_read() {
+    let mut file = b"\xCB\x0A\x01\xF1\x01\xCBDate: \xEB3 1, 4".to_vec();
+    file.resize(file.len() + 24, 0);
+    file.extend(b"\xEB end\n");
+    let doc = read(&file, DocumentFormat::Wp42);
+    let text = doc.plain_text();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    assert!(words.len() == 5 && words[1].starts_with(char::is_uppercase) && words[3].parse::<u32>().is_ok_and(|y| y > 2000), "{text:?}");
+    assert!(codes(&doc).contains("[Date"), "{}", codes(&doc));
+}

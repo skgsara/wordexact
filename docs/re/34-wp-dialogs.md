@@ -13,16 +13,16 @@ gives the reason below.
 | Font Style list (Regular, Bold, Bold Italic, Italic) with Search/Selection | works: sets Bold and Italic |
 | Font Size field and list | works; sizes as typed, down to 0.02 pt |
 | Appearance: Bold, Underline, Double Underline, Italic, Outline, Shadow, Small Cap, Redline, Strikeout | work |
-| Appearance: Hidden | grey (it is grey in WP's capture too): no hidden text |
+| Appearance: Hidden | works ([note 37](37-format-commands.md)) |
 | Position: Normal, Superscript, Subscript | works |
 | Relative Size: Fine, Small, Normal, Large, Very Large, Extra Large | works |
-| Underline Options: Spaces, Tabs | grey: spaces are underlined and tabs are not, WP's default |
+| Underline Options: Spaces, Tabs | work: `D4 02` and `D4 03`, from the cursor on or around the selected text |
 | Color Options: Color, Palette... | work: both open the colour chooser |
 | Color Options: Shading | works: lightens the colour towards white |
 | sample line "The Quick Brown Fox Jumps Over" | shows style and size in a system face, not the chosen face |
 | Resulting Font | works |
 | Font Map..., Install Fonts... | grey: no printer font mapping, fonts are found at start |
-| Initial Font... | grey: the document's initial font cannot be set yet (File > Document > Default Font is missing) |
+| Initial Font... | works: the same as File > Document > Default Font, set with OK |
 | OK, Cancel | work |
 | Help | opens the page about the dialog ([note 35](35-help.md)) |
 

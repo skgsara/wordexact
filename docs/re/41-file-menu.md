@@ -38,7 +38,10 @@ space in front of a paragraph, Paragraph Spacing behind it, a relative Tab Set f
 Not written: pictures, lines, comments, links and borders of paragraphs in WP 5.1, 5.0 and 4.2;
 tables in 5.0 and 4.2 (text with tabs); columns in 4.2. WP 8.1 writes letters of Latin 1 as `E1 xx E1`
 in 4.2 files. WordPerfect 4.2 for DOS would take `xx` for a letter of the PC's set. wordexact does as
-WP 8.1 does, and reads it the same way.
+WP 8.1 does, and reads it the same way: a letter is always three bytes, also where `xx` is `E1`
+itself (`á`), `E2` in a note or `D1` in a header. A date is `EB`, the format in 30 bytes, `EB`.
+
+Delimited text holds all of a document, as in WP: a record for each paragraph and each row of a table.
 
 Not built, and why:
 
@@ -67,6 +70,13 @@ and sets its codes beside ours. Two things had to be helped:
 | `rich.rtf` | 236 / 231 | 3 / 4 | 2 / 2 | 1 / 3 | WP cuts the table in three and drops headers |
 | `rich.html` | 243 / 411 | 4 / 2 | 2 / 0 | 1 / 1 | WP shows the style sheet as text |
 
+A second set of files, made with python-docx and LibreOffice, and a file of the corpus went to WP in
+the other direction: WP read our RTF, 5.1, 5.0 and 4.2 files with all words in place (3137 of 3137 in
+the corpus file) and the same attributes. Its page counts were 7 for RTF and 4.2, as here, and 8 for
+5.1 and 5.0, where wordexact has 6. The cause: paragraphs with indents within columns. WP turns their margins into
+breaks (`D0 1A`) when it opens such a file, and does the same with its own 5.1 files. 24 more files
+of the corpus were opened in LibreOffice as `.docx` and RTF: no word was missing.
+
 Out and in again: `.doc` to WP codes to `.docx` or RTF and back gives the same 270 codes
 (`crates/wp-core/tests/exchange.rs`). Our 5.1, 5.0 and 4.2 files were read back with WP's `cvt`: "File
 converted without problems", with the text, attributes, fonts, notes, headers, columns and (5.1) the
@@ -81,8 +91,10 @@ files gain the numbers of their lists, which are codes in WP and text elsewhere.
 more pages there, as it has no font like those of the files and takes a wider one.
 
 Damaged files: `mutated_word_files_and_others_never_panic` changes bytes in files of each kind 150
-times and writes the result in eight formats. Sizes are bounded: 40 million letters for a document,
-and a fixed total for what a zip file may unpack to.
+times and writes the result in eight formats. A longer run outside the tests changed 46,000 files. Sizes
+are bounded: 40 million letters for a document (a paragraph counts as 20), a million table cells, five
+million elements of XML, and a fixed total for what a zip file may unpack to. An XML part or a spreadsheet above its
+limit is refused, not cut. The worst small files found take up to 2.3 GB of memory (RTF of 27 MB).
 
 ## Internet Publisher, HTML and mail
 
@@ -115,6 +127,10 @@ agenda, fax, invoice, two letters, memo, phone message, press release, report, r
 WP 8.1 opens them as merge forms. Corel's are not included; they work when they are put into the
 user's directory. No macro is run: wordexact finds `*BEGIN*` itself.
 
+Six of them were put in the place of WP's own and run from WP's ExpressDocs dialog: it listed their
+descriptions, and the letter asked its five questions, filled in the Personal Info and left the cursor at the mark. File Info
+(WP: file name and description) changes the Descriptive Name of a template of the user.
+
 ## Version Control
 
 Dialogs in WP: Version Control Save Current (the first time: Make first version permanent, Save file
@@ -136,11 +152,13 @@ the files, whole
 ```
 
 Checked both ways: wordexact reads WP's files (the layout comes from them), and WP listed and retrieved
-versions from a file wordexact wrote. WP shows the year counted from 1980, and writes wrong dates in
+versions from a file wordexact wrote, showed user and comment, and added a version of its own, which wordexact
+listed with the others. WP shows the year counted from 1980, and writes wrong dates in
 2027 itself (month 13). When there are more temporary versions than the limit, the oldest goes, as in WP.
 
-Different from WP, so that nothing is lost: before a version replaces the document, the state of the
-file becomes a permanent version if it was none. Two documents can have the same name of a version
+Different from WP, so that nothing is lost: before a version replaces the document, changes in the window
+can be saved, and then the state of the file becomes a permanent version if it was none. A new version
+file has the access rights of the document. Two documents can have the same name of a version
 file (`/a/b.c` and `/a.b/c`); wordexact puts a checksum of the path into the bytes WP does not read and
 refuses a file that belongs to another document.
 
@@ -180,7 +198,8 @@ same link.
 
 A linked path is not followed silently: links are read only on Update, on Edit, or on opening if the
 user has set Update on Retrieve. Network shares, addresses with a scheme, `/dev`, `/proc`, `/sys`,
-directories and files above 64 MiB are refused (`sheet_link::link_file`).
+`gvfs` directories, directories and files above 64 MiB are refused (`sheet_link::link_file`). An update
+that fails leaves the link and its cells as they are.
 
 ## The control window
 

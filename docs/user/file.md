@@ -11,7 +11,7 @@
 ## ExpressDocs
 <!-- index: ExpressDocs; templates; Personal Info; ExpressDocs Directory; letter, from a template; memo; fax; resume; invoice -->
 
-**ExpressDocs...** makes a document from a template. Choose one in the list and press **Select**. It asks for what it needs, such as the name of the recipient, and puts your own name and address in.
+**ExpressDocs...** makes a document from a template. Choose one in the list and press **Select**. It asks for what it needs, such as the name of the recipient, and puts your own name and address in. **File Info** changes the description of a template in your own directory.
 
 - **User Info** holds your name, title, company, address, phone and fax. You are asked for them the first time. Leave out what you do not want in your documents.
 - **Folder...** names the directory of your own templates. It is `.wprc/templates` in your home directory if you choose none.
