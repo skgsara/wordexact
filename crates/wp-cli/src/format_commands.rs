@@ -118,6 +118,9 @@ pub enum FormatCommand {
         text: Option<String>,
         #[serde(default)]
         file: Option<String>,
+        /// Pause Printer.
+        #[serde(default)]
+        pause: bool,
     },
     /// What Format > Typesetting > Word/Letter Spacing sets besides the spacing.
     SetTypesetting {
@@ -251,10 +254,11 @@ impl FormatCommand {
             Self::ToggleHiddenText { from, to } => doc.toggle_hidden_text(from, to),
             Self::ShowHiddenText { show } => doc.show_hidden_text(show),
             Self::InsertOverstrike { text } => doc.insert_overstrike(&text),
-            Self::InsertPrinterCommand { text, file } => doc.insert_printer_command(&match (text, file) {
-                (Some(text), None) => PrinterCommand::Text(text),
-                (None, Some(name)) => PrinterCommand::File(name),
-                _ => return Err("either text or file".into()),
+            Self::InsertPrinterCommand { text, file, pause } => doc.insert_printer_command(&match (text, file) {
+                (None, None) if pause => PrinterCommand::Pause,
+                (Some(text), None) if !pause => PrinterCommand::Text(text),
+                (None, Some(name)) if !pause => PrinterCommand::File(name),
+                _ => return Err("either text, file or pause".into()),
             }),
             Self::SetTypesetting { leading_wpu, kerning, justification_limits, baseline_placement } => {
                 leading_wpu.into_iter().for_each(|w| doc.set_leading(w));

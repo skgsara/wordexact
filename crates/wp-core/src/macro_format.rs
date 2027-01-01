@@ -379,6 +379,7 @@ pub(crate) fn run(
                 doc.insert_printer_command(&command);
             }
         }
+        "printerpause" => doc.insert_printer_command(&PrinterCommand::Pause),
         "kerning" => doc.set_kerning(args.is_on()),
         "kerningspacing" => {
             let wpu = args.wpu("kerningspacingvalue", 0).unwrap_or(0);

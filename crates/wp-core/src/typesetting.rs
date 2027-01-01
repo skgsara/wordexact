@@ -25,6 +25,8 @@ pub const DEFAULT_LIMITS: (u16, u16) = (60, 400);
 pub enum PrinterCommand {
     Text(String),
     File(String),
+    /// Pause Printer (`0xD4 0x28`), a code without data: the printer waits here.
+    Pause,
 }
 
 impl PrinterCommand {
@@ -32,6 +34,7 @@ impl PrinterCommand {
     /// document, so only an ordinary file is opened, and no more of it read than a command can be.
     pub fn bytes(&self) -> Option<Vec<u8>> {
         match self {
+            Self::Pause => None,
             Self::Text(text) => Some(command_bytes(text)),
             Self::File(name) => {
                 let mut out = Vec::new();
@@ -184,6 +187,9 @@ impl Document {
     /// Format > Typesetting > Printer Command.
     pub fn insert_printer_command(&mut self, command: &PrinterCommand) {
         let (data, kind) = match command {
+            PrinterCommand::Pause => {
+                return self.insert_token(Token::RawVariable(RawVariableFunction::new(0xD4, 0x28, vec![0; 3])));
+            }
             PrinterCommand::Text(text) => (text.chars().map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?')).collect(), 1),
             PrinterCommand::File(name) => {
                 (name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<u8>>(), 0)

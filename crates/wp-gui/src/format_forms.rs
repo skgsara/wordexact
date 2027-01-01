@@ -324,17 +324,20 @@ pub fn overstrike(shown: Option<&str>) -> Option<OverstrikeAnswer> {
     Some(field.value()).filter(|t| !t.trim().is_empty()).map(OverstrikeAnswer::Characters)
 }
 
-/// WP's Printer Command dialog, without Pause Printer, whose code has not been read.
+/// WP's Printer Command dialog.
 pub fn printer_command() -> Option<PrinterCommand> {
     let form = Form::new("Printer Command", 330, 130);
     form.frame(8, 18, 314, 62, "Sent to Printer");
-    let kind = form.radios(&[(14, 24, "Command"), (110, 24, "Filename")], 0);
+    let kind = form.radios(&[(14, 24, "Command"), (110, 24, "Filename"), (200, 24, "Pause Printer")], 0);
     let mut field = form.text(14, 50, 300, "", "");
     let _ = field.take_focus();
-    if !form.run(92) || field.value().is_empty() {
+    if !form.run(92) {
         return None;
     }
-    let text = field.value();
+    if kind.chosen() == 2 {
+        return Some(PrinterCommand::Pause);
+    }
+    let text = Some(field.value()).filter(|t| !t.is_empty())?;
     Some(if kind.chosen() == 0 { PrinterCommand::Text(text) } else { PrinterCommand::File(text) })
 }
 

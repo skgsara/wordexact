@@ -235,13 +235,8 @@ impl AppState {
                 let (mut lo, mut hi) = (lo, hi);
                 let other = (old_family.as_str(), old_size) != (format.family.as_str(), format.size_50pt);
                 if other {
-                    doc.set_cursor(hi);
-                    doc.insert_font_face(&old_family, Some(old_size));
-                    doc.set_cursor(lo);
-                    let middle = doc.tokens().len();
-                    doc.insert_font_face(&format.family, Some(format.size_50pt));
-                    let front = doc.tokens().len() - middle;
-                    (lo, hi) = (lo + front, hi + front);
+                    let new = (Some(format.family.as_str()), Some(format.size_50pt));
+                    (lo, hi) = crate::block_format::set_font(doc, new, &(old_family, old_size), lo, hi);
                 }
                 for a in LOOKS {
                     if now(doc, a) != format.attributes.contains(&a) {
@@ -570,6 +565,7 @@ pub fn run(action: FormatAction, state: &Rc<RefCell<AppState>>) -> bool {
             let Some(command) = forms::printer_command() else { return false };
             let text = match &command {
                 PrinterCommand::Text(t) => format!("PrinterCommand (Flag: Command!; Command: {})", quoted(t)),
+                PrinterCommand::Pause => "PrinterPause ()".to_string(),
                 PrinterCommand::File(f) => format!("PrinterCommand (Flag: File!; Command: {})", quoted(f)),
             };
             state.borrow_mut().format_edit("Printer Command", text, |doc, _| doc.insert_printer_command(&command));

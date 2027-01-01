@@ -1045,8 +1045,12 @@ impl AppState {
 
     /// Formatting at the caret; costs the tokens of one page at most.
     pub fn caret_format(&self) -> Option<wp_core::CaretFormat> {
+        self.format_at(self.active().document.cursor())
+    }
+
+    pub(crate) fn format_at(&self, at: usize) -> Option<wp_core::CaretFormat> {
         let s = self.active();
-        s.layout_cache.format_at(s.document.cursor(), &s.document)
+        s.layout_cache.format_at(at, &s.document)
     }
 
     /// Return `(family, size_50pt, justification, line_spacing)` active at the current cursor.
@@ -5099,10 +5103,7 @@ impl AppState {
     }
 
     pub fn set_font_face_only(&mut self, family: &str) {
-        self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
-            doc.insert_font_face(family, None);
-        });
+        self.change_font(Some(family), None);
         self.macro_recorder.record(RecordedAction::FontFace {
             family: family.to_string(),
             size_pt: None,
@@ -5116,10 +5117,7 @@ impl AppState {
     pub fn set_font_size_only(&mut self, size_pt: f64) {
         let clamped_pt = size_pt.clamp(4.0, 144.0);
         let size_50pt = (clamped_pt * 50.0).round() as u32;
-        self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
-            doc.insert_font_size(size_50pt);
-        });
+        self.change_font(None, Some(size_50pt));
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
         self.note_activity();
@@ -5127,10 +5125,7 @@ impl AppState {
     }
 
     pub fn insert_justification(&mut self, just: Justification) {
-        self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
-            doc.insert_justification(just);
-        });
+        self.change_justification(just);
         self.macro_recorder
             .record(RecordedAction::Justification(just));
         self.active_mut().dirty = true;
@@ -5141,10 +5136,7 @@ impl AppState {
 
     pub fn insert_line_spacing(&mut self, spacing: f64) {
         let sp = spacing.clamp(0.5, 8.0);
-        self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
-            doc.insert_line_spacing(sp);
-        });
+        self.change_line_spacing(sp);
         self.macro_recorder.record(RecordedAction::LineSpacing(sp));
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
@@ -5163,20 +5155,34 @@ impl AppState {
         let size_50pt = (clamped_pt * 50.0).round() as u32;
         let cur_sel = self.normalized_selection();
         let mut toggled_attrs = Vec::new();
+        // Only what the dialog changed gets codes.
+        let at = cur_sel.map_or(self.document().cursor(), |s| s.0 + 1);
+        let now = self.format_at(at).map(|f| (f.family().to_string(), f.size_50pt()));
+        let now = now.unwrap_or_else(|| self.initial_font());
+        let face = Some(family).filter(|f| cur_sel.is_some() || *f != now.0);
+        let size = Some(size_50pt).filter(|s| cur_sel.is_some() || *s != now.1);
+        let behind = cur_sel.map(|(_, hi)| {
+            let after = self.format_at(hi).map(|f| (f.family().to_string(), f.size_50pt()));
+            (after.unwrap_or_else(|| self.initial_font()), crate::block_format::color_at(self.document(), hi))
+        });
         self.edit_with_undo(|doc, sel| {
-            if let Some((lo, hi)) = cur_sel {
-                doc.set_cursor(lo);
-                doc.insert_font_face(family, Some(size_50pt));
-                if let Some([r, g, b]) = color_rgb {
-                    doc.insert_text_color(r, g, b);
+            if let (Some((lo, hi)), Some((font, color))) = (cur_sel, &behind) {
+                let (mut lo, mut hi) = crate::block_format::set_font(doc, (face, size), font, lo, hi);
+                if let Some(rgb) = color_rgb {
+                    (lo, hi) = crate::block_format::set_color(doc, rgb, *color, lo, hi);
                 }
-                let shift = doc.cursor().saturating_sub(lo);
                 for &attr in attrs {
-                    doc.apply_attribute_to_range(attr, lo + shift, hi + shift);
+                    doc.apply_attribute_to_range(attr, lo, hi);
                 }
                 *sel = None;
             } else {
-                doc.insert_font_face(family, Some(size_50pt));
+                match (face, size) {
+                    (Some(face), _) => {
+                        doc.insert_font_face(face, size);
+                    }
+                    (None, Some(size)) => doc.insert_font_size(size),
+                    (None, None) => {}
+                }
                 if let Some([r, g, b]) = color_rgb {
                     doc.insert_text_color(r, g, b);
                 }

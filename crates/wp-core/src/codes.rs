@@ -1155,6 +1155,7 @@ impl RawVariableFunction {
             (0xD4, 0x15) => "Ptr Cmnd",
             (0xD4, 0x16) => "Kern",
             (0xD4, 0x24) => "Just Lim",
+            (0xD4, 0x28) => "Pause Ptr",
             (0xD4, 0x29) => "Ovrstk",
             (0xE0, 0x18) => "Hd Tbl Tab",
             (0xE0, 0x48) => "Hd Center on Pos",

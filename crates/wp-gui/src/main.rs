@@ -6,6 +6,7 @@
 //! via `fltk::draw::draw_image()`.
 
 mod backup;
+mod block_format;
 mod border_forms;
 mod box_edit;
 mod canvas;

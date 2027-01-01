@@ -262,6 +262,10 @@ impl Document {
     /// at the start of the page, where WP puts it. In the middle of a line these codes end it.
     pub fn set_note_options(&mut self, kind: NoteKind, new: &NoteOptions, page_start: usize) {
         use FootnoteOption::{BelowText, ContinuedMessage, KeepTogether, RestartEachPage, SpaceBetween};
+        // The first packet of a new document brings its initial style with it.
+        let first = self.min_cursor();
+        self.wpd_prefix_for_edit();
+        let page_start = page_start + self.min_cursor() - first;
         let old = self.note_options_at_cursor(kind);
         let mut codes = Vec::new();
         let mut add = |changed: bool, option: FootnoteOption| {

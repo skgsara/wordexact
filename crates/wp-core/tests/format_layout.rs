@@ -283,3 +283,16 @@ fn a_centered_page_takes_its_fills_along() {
     let fill = page.graphics_boxes.iter().find(|b| b.fill_pattern.is_some()).unwrap();
     assert_eq!(fill.y_wpu, page.lines[0].y_top_wpu - FRAME);
 }
+
+#[test]
+fn options_of_notes_go_to_the_page_also_in_a_document_never_saved() {
+    let mut doc = Document::new();
+    doc.insert_str("one");
+    doc.insert_token(Token::HardPage);
+    doc.insert_str("two");
+    let mut options = doc.note_options_at_cursor(NoteKind::Footnote);
+    options.separator.style = Some("Double");
+    let start = doc.hard_page_start();
+    doc.set_note_options(NoteKind::Footnote, &options, start);
+    assert!(doc.reveal_codes_string().ends_with("one[HPg][Footnote Sep Ln]two"), "{}", doc.reveal_codes_string());
+}
