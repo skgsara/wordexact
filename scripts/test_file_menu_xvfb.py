@@ -321,6 +321,85 @@ class FileMenu(Phase14):
         assert len(kept) == 3 and kept[2]["permanent"] and kept[2]["bytes"] == len(three), kept
         return "OK (two versions, version 1 back in place, the state before it kept)"
 
+    def versions_dirty(self) -> str:
+        """Retrieve Current with changes in the window: saved on the way, they become a version too."""
+        doc = self.text_doc("dirty.wpd", "State one\n")
+        g = self.start("--no-reveal-codes", doc)
+        self.item(g, "File/Version Control/Save Current...")
+        g.dialog("Version Control Save Current", 5.0)
+        g.key("Return")
+        self.quiet(g)
+        one = doc.read_bytes()
+        g.type("unsaved ")
+        self.item(g, "File/Version Control/Retrieve Current...")
+        wid = g.dialog("Version Control Retrieve", 5.0)
+        self.click_in(g, wid, 100, 34)
+        self.click_in(g, wid, 46, 226)
+        g.dialog("Version Control", 5.0)
+        g.key("alt+y")
+        g.dialog("WordPerfect", 5.0)
+        g.shot("version_unsaved")
+        g.key("Return")  # Save
+        time.sleep(0.8)
+        self.quiet(g)
+        assert doc.read_bytes() == one, "the file must be version 1 again"
+        files = [f for f in (self.home / ".wprc" / "versions").iterdir() if "dirty" in f.name]
+        script = json.dumps({"cmd": "retrieve_version", "file": str(files[0]), "number": 2}) + '\n{"cmd": "dump_reveal_codes"}'
+        out = subprocess.run([str(self.cli), "json"], input=script, capture_output=True, text=True, env=self.env).stdout
+        assert "Unsaved" in out, out  # QuickCorrect makes the capital
+        return "OK (the text saved on the way is a version)"
+
+    def font_options(self) -> str:
+        """Underline Options and Initial Font in the Font dialog, and File Info of ExpressDocs."""
+        doc = self.text_doc("under.wpd", "One two three\n")
+        g = self.start("--no-reveal-codes", doc)
+        g.key("ctrl+Home", "shift+End")
+        g.key("F9")
+        wid = g.dialog("Font", 5.0)
+        self.click_in(g, wid, 262, 227)  # Spaces off
+        self.click_in(g, wid, 366, 227)  # Tabs on
+        self.click_in(g, wid, 396, 335)  # Initial Font...
+        time.sleep(0.5)
+        inner = next(w for w in g.windows() if w != wid and g.name(w) == "Font")
+        self.field(g, inner, 218, 33, "20")
+        g.shot("font_initial")
+        self.click_in(g, inner, 36, 414)
+        time.sleep(0.3)
+        g.shot("font_options")
+        self.click_in(g, wid, 36, 414)
+        self.quiet(g)
+        codes, _ = self.saved(g, doc)
+        text = codes.index("One two three")
+        assert codes.count("[Undrln Space") == 2 and codes.count("[Undrln Tab") == 2, codes
+        assert codes.index("[Undrln Space") < text < codes.rindex("[Undrln Space"), codes
+        layout = subprocess.run([str(self.cli), "layout", "--wpd", str(doc)], capture_output=True, text=True, env=self.env).stdout
+        line = json.loads(layout)["lines"][0]
+        assert line["line_height_wpu"] > 340, line
+        g.stop()
+        # File Info changes the description of a template of the user.
+        mine = self.home / ".wprc" / "templates"
+        mine.mkdir(parents=True, exist_ok=True)
+        script = json.dumps({"cmd": "open_template", "file": "memo.wpt"}) + "\n" + json.dumps({"cmd": "save_wpd", "path": str(mine / "aa.wpt")})
+        subprocess.run([str(self.cli), "json"], input=script, capture_output=True, text=True, env=self.env, check=True)
+        g = self.start("--no-reveal-codes")
+        self.item(g, "File/ExpressDocs...")
+        g.dialog("Personal Info", 5.0)
+        g.key("Escape")
+        wid = g.dialog("ExpressDocs", 5.0)
+        g.key("End")
+        for _ in range(12):
+            g.run("key", "Up")
+        g.run("key", "Down", "Down", "Down", "Down", "Down", "Down")
+        g.shot("express_file_info")
+        self.click_in(g, wid, 429, 37)
+        g.dialog("File Info", 5.0)
+        g.shot("file_info")
+        g.key("Escape")
+        g.dialog("ExpressDocs", 5.0)
+        g.key("Escape")
+        self.quiet(g)
+        return "OK (codes around the selection, a new initial font, File Info)"
+
     def sheets(self) -> str:
         """Insert > Spreadsheet/Database: import, link, edit, update, options."""
         doc = self.text_doc("sheets.wpd", "Before\n")
@@ -532,7 +611,7 @@ class FileMenu(Phase14):
         self.quiet(g)
 
 
-CHECKS = ("formats", "manager", "express", "versions", "sheets", "web", "mail", "remote_files", "printing", "dialogs_seen")
+CHECKS = ("formats", "manager", "express", "versions", "versions_dirty", "font_options", "sheets", "web", "mail", "remote_files", "printing", "dialogs_seen")
 
 
 def main() -> int:

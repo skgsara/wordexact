@@ -238,3 +238,29 @@ fn page_numbers_beside_headers_of_left_pages() {
     });
     assert!(format!("{even:?}").contains("PageNumber"), "{even:?}");
 }
+
+/// A section with a first page of its own and no header for it has that of the section before.
+#[test]
+fn docx_sections_go_on_with_the_first_header() {
+    let header = |t: &str| format!("<hdr><p><r><t>{t}</t></r></p></hdr>");
+    let mut w = wp_core::exchange::zip::Writer::default();
+    w.add("word/document.xml", b"<document><body><p><pPr><sectPr><headerReference type='default' id='r1'/><headerReference type='first' id='r2'/><titlePg/></sectPr></pPr><r><t>one</t></r></p><p><r><t>two</t></r></p><sectPr><titlePg/></sectPr></body></document>");
+    w.add("word/_rels/document.xml.rels", b"<Relationships><Relationship Id='r1' Target='h1.xml'/><Relationship Id='r2' Target='h2.xml'/></Relationships>");
+    w.add("word/h1.xml", header("usual").as_bytes());
+    w.add("word/h2.xml", header("first").as_bytes());
+    let flow = wp_core::exchange::docx_in::read(&w.finish()).unwrap();
+    let firsts: Vec<String> = flow.blocks.iter().filter_map(|b| match b {
+        wp_core::exchange::Block::Section(s) => Some(wp_core::exchange::Block::plain_text(s.headers.first.as_ref()?)),
+        _ => None,
+    }).collect();
+    assert_eq!(firsts, ["first\n", "first\n"]);
+}
+
+/// Letters of modern Greek were saved as question marks.
+#[test]
+fn greek_letters_with_accents_are_kept_in_files_of_wordperfect() {
+    let mut doc = Document::new();
+    doc.insert_str("Ελλάδα Ώρα ϊ ΰ");
+    let again = Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap().plain_text();
+    assert!(again.starts_with("Ελλάδα Ώρα ϊ"), "{again}");
+}

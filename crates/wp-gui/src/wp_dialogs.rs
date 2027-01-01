@@ -95,13 +95,22 @@ pub fn show_font_dialog(
     show_font_dialog_with(faces, family, size_50pt, active, None)
 }
 
-/// The Font dialog with the Hidden box as given, `None` where hidden text makes no sense.
+/// What the Font dialog shows besides font and attributes when it is for the text.
+pub struct FontOfText {
+    pub hidden: bool,
+    /// Underline Options: spaces, tabs.
+    pub underlined: [bool; 2],
+    /// The document's initial font and its size in 1/50 pt.
+    pub initial: (String, u32),
+}
+
+/// The Font dialog; `text` is `None` where only a font is chosen.
 pub fn show_font_dialog_with(
     faces: &[String],
     family: &str,
     size_50pt: u32,
     active: &[Attribute],
-    hidden_now: Option<bool>,
+    text: Option<&FontOfText>,
 ) -> Option<FontDialogResult> {
     let mut win = Window::default().with_size(440, 438).with_label("Font");
     win.make_modal(true);
@@ -174,8 +183,8 @@ pub fn show_font_dialog_with(
         checks.push((c, *attr));
     }
     let mut hidden = CheckButton::new(360, 118, 70, 22, "Hidden");
-    match hidden_now {
-        Some(on) => hidden.set_value(on),
+    match text {
+        Some(t) => hidden.set_value(t.hidden),
         None => grey(&mut hidden, "Text can be hidden with Format > Font only"),
     }
     appearance.end();
@@ -204,8 +213,11 @@ pub fn show_font_dialog_with(
     let mut spaces = CheckButton::new(254, 216, 80, 22, "Spaces");
     spaces.set_value(true);
     let mut tabs = CheckButton::new(358, 216, 60, 22, "Tabs");
-    for c in [&mut spaces, &mut tabs] {
-        grey(c, "Not available: wordexact underlines spaces and not tabs, which is WP's default");
+    for (i, c) in [&mut spaces, &mut tabs].into_iter().enumerate() {
+        match text {
+            Some(t) => c.set_value(t.underlined[i]),
+            None => grey(c, "Only for the text, with Format > Font"),
+        }
     }
     underline.end();
 
@@ -242,7 +254,19 @@ pub fn show_font_dialog_with(
     let mut font_map = Button::new(248, 324, 64, 22, "Font Map...");
     grey(&mut font_map, "Not available: wordexact chooses printer fonts by itself");
     let mut initial = Button::new(362, 324, 70, 22, "Initial Font...");
-    grey(&mut initial, "Not available: use File > Document > Default Font");
+    let chosen_initial: Rc<RefCell<Option<(String, f64)>>> = Rc::default();
+    match text {
+        Some(t) => {
+            let (faces, now, chosen) = (faces.to_vec(), t.initial.clone(), chosen_initial.clone());
+            initial.set_callback(move |_| {
+                let (family, size) = chosen.borrow().as_ref().map_or(now.clone(), |(f, pt)| (f.clone(), (pt * 50.0) as u32));
+                if let Some(new) = show_font_dialog(&faces, &family, size, &[]) {
+                    *chosen.borrow_mut() = Some((new.family, new.size_pt));
+                }
+            });
+        }
+        None => grey(&mut initial, "This is the initial font, or one of a style"),
+    }
     let mut resulting = Frame::new(8, 352, 300, 18, "");
     resulting.set_align(Align::Left | Align::Inside);
     let mut install = Button::new(358, 354, 74, 22, "Install Fonts...");
@@ -333,6 +357,8 @@ pub fn show_font_dialog_with(
         color_rgb,
         attrs: out,
         hidden: hidden.value(),
+        underlined: [spaces.value(), tabs.value()],
+        initial: chosen_initial.take(),
     })
 }
 

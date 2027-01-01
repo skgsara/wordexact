@@ -72,6 +72,8 @@ struct Reader<'a> {
     note_methods: [Option<PageNumberMethod>; 2],
     /// Of header and footer, for the sections that say nothing about them.
     heights: [i32; 2],
+    /// Headers and footers of the sections so far, by kind: a section without one goes on with them.
+    inherited: [HeaderSet; 2],
 }
 
 fn number(e: Option<&Element>) -> Option<i32> {
@@ -178,6 +180,7 @@ pub fn read(bytes: &[u8]) -> Option<Flow> {
         // Word's own way for endnotes is i, ii, iii.
         note_methods: [None, Some(PageNumberMethod::LowerRoman)],
         heights: [0; 2],
+        inherited: Default::default(),
     };
     if let Some(t) = part(&format!("{folder}/theme/theme1.xml")) {
         for (slot, name) in r.theme.iter_mut().zip(["majorFont", "minorFont"]) {
@@ -970,6 +973,17 @@ impl Reader<'_> {
                 Some("first") if s.title_page => set.first = Some(blocks),
                 Some("even" | "first") => {}
                 _ => set.odd = Some(blocks),
+            }
+        }
+        for (set, old) in [&mut s.headers, &mut s.footers].into_iter().zip(&mut self.inherited) {
+            for (own, old) in [(&set.odd, &mut old.odd), (&set.even, &mut old.even), (&set.first, &mut old.first)] {
+                if own.is_some() {
+                    old.clone_from(own);
+                }
+            }
+            // The first page of the section shows that of the one before, and the next ones go back.
+            if s.title_page && set.first.is_none() && old.first.is_some() {
+                *set = HeaderSet { even: old.even.clone().filter(|_| self.even_headers), ..old.clone() };
             }
         }
         s.page = Some(page);

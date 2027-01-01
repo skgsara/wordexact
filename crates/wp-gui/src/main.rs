@@ -2948,11 +2948,25 @@ fn main() {
                     };
                     let _ = resolved;
                     let faces = st_rc.borrow().font_faces();
-                    let hidden = st_rc.borrow().in_hidden_text();
-                    if let Some(res) = wp_dialogs::show_font_dialog_with(&faces, &family, size_50pt, &active_attrs, Some(hidden)) {
-                        if res.hidden != hidden {
+                    let text = {
+                        let st = st_rc.borrow();
+                        let (initial, size) = st.initial_font();
+                        wp_dialogs::FontOfText { hidden: st.in_hidden_text(), underlined: st.underline_options(), initial: (initial, size) }
+                    };
+                    if let Some(mut res) = wp_dialogs::show_font_dialog_with(&faces, &family, size_50pt, &active_attrs, Some(&text)) {
+                        if let Some((initial, pt)) = res.initial.take() {
+                            // Text that had the old initial font, and was given no other, has the new one.
+                            let untouched = res.family == family && (res.size_pt * 50.0).round() as u32 == size_50pt;
+                            st_rc.borrow_mut().set_default_font(&initial, pt);
+                            if untouched {
+                                let (family, size, _) = st_rc.borrow().active_font_info();
+                                (res.family, res.size_pt) = (family, f64::from(size) / 50.0);
+                            }
+                        }
+                        if res.hidden != text.hidden {
                             st_rc.borrow_mut().toggle_hidden_text();
                         }
+                        st_rc.borrow_mut().set_underline_options(res.underlined);
                         st_rc.borrow_mut().apply_font_selection(
                             &res.family,
                             res.size_pt,

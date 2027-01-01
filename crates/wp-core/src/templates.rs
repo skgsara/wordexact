@@ -120,6 +120,15 @@ pub fn list(folder: Option<&Path>) -> Vec<TemplateEntry> {
     out
 }
 
+/// Give a template file the description that the list shows (File Info of the dialog).
+pub fn describe(path: &Path, description: &str) -> Result<(), String> {
+    let mut doc = read(path).ok_or_else(|| format!("{}: not a template", path.display()))?;
+    let mut s = doc.document_summary().unwrap_or_default();
+    s.descriptive_name = description.trim().to_string();
+    doc.set_document_summary(&s);
+    crate::atomic_write(path, &doc.to_wpd_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn read(path: &Path) -> Option<Document> {
     let bytes = std::fs::read(path).ok()?;
     crate::convert::import_document(&bytes, None, Some(path), None).ok().map(|d| d.0)
@@ -314,6 +323,21 @@ mod tests {
             let again = Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap();
             assert_eq!(again.plain_text(), text);
         }
+    }
+
+    #[test]
+    fn templates_of_the_user_can_be_described() {
+        let dir = std::env::temp_dir().join(format!("wx_templates_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mine.wpt");
+        std::fs::write(&path, built_in("memo.wpt").unwrap().to_wpd_bytes()).unwrap();
+        describe(&path, " My memo ").unwrap();
+        let all = list(Some(&dir));
+        let mine = all.iter().find(|e| e.file == "mine.wpt").unwrap();
+        assert_eq!(mine.description, "My memo");
+        assert_eq!(open(mine).unwrap().reveal_codes_string(), built_in("memo.wpt").unwrap().reveal_codes_string());
+        assert!(describe(&dir.join("none.wpt"), "x").is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

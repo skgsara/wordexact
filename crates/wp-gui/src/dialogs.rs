@@ -979,6 +979,10 @@ pub struct FontDialogResult {
     pub color_rgb: Option<[u8; 3]>,
     pub attrs: Vec<Attribute>,
     pub hidden: bool,
+    /// Underline Options: spaces, tabs.
+    pub underlined: [bool; 2],
+    /// A new initial font of the document and its size in points.
+    pub initial: Option<(String, f64)>,
 }
 
 pub fn show_document_info_dialog(path: Option<&str>, stats: DocumentStats, wpu_info: &str) {

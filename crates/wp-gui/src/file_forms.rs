@@ -103,6 +103,7 @@ pub enum TemplateAnswer {
     Use(TemplateChoice),
     PersonalInfo,
     Folder,
+    FileInfo(TemplateEntry),
 }
 
 /// WP's ExpressDocs dialog (468 x 333).
@@ -111,8 +112,9 @@ pub fn express_docs(all: &[TemplateEntry], folder: &Path) -> Option<TemplateAnsw
     label(8, 4, 200, "Document Template");
     let mut templates = list(8, 24, 380, 190);
     all.iter().for_each(|e| templates.add(&e.description));
-    let (_b1, folder_pressed) = closing(396, 24, 66, "Folder...", &win);
+    let (_b0, file_info) = closing(396, 24, 66, "File Info", &win);
     let (_b2, info) = closing(396, 54, 66, "User Info", &win);
+    let (_b1, folder_pressed) = closing(396, 84, 66, "Folder...", &win);
     let mut own = Frame::new(8, 218, 450, 18, None).with_label(&format!("Your templates: {}", folder.display()).replace('@', "@@"));
     own.set_align(Align::Left | Align::Inside | Align::Clip);
     own.set_label_size(PX);
@@ -148,13 +150,31 @@ pub fn express_docs(all: &[TemplateEntry], folder: &Path) -> Option<TemplateAnsw
     templates.select(1);
     templates.do_callback();
     let _ = templates.take_focus();
+    let marked = templates.clone();
     wait(win);
+    let at = usize::try_from(marked.value() - 1).ok();
     match chosen.get() {
         Some(i) => Some(TemplateAnswer::Use(TemplateChoice { entry: all.get(i)?.clone(), new_window: new_window.value() })),
+        None if file_info.get() => at.and_then(|i| all.get(i)).cloned().map(TemplateAnswer::FileInfo),
         None if info.get() => Some(TemplateAnswer::PersonalInfo),
         None if folder_pressed.get() => Some(TemplateAnswer::Folder),
         None => None,
     }
+}
+
+/// "File Info" of ExpressDocs (380 x 150): the file, and the description the list shows.
+pub fn template_info(entry: &TemplateEntry) -> Option<String> {
+    let f = Form::new("File Info", 400, 160);
+    f.note(8, 6, 380, 18, "Template Filename:");
+    let name = entry.path.as_ref().map_or_else(|| format!("{} (of wordexact)", entry.file), |p| p.display().to_string());
+    f.note(8, 24, 380, 18, &name);
+    f.note(8, 48, 380, 18, "Template Description:");
+    let mut text = f.text(8, 68, 380, "", &entry.description);
+    if entry.path.is_none() {
+        text.deactivate();
+        text.set_tooltip("The templates of wordexact cannot be changed; those of your directory can");
+    }
+    f.run(110).then(|| text.value().trim().to_string()).filter(|t| entry.path.is_some() && !t.is_empty() && *t != entry.description)
 }
 
 /// One question of a template (232 x 107). `None` is Cancel, which an empty answer is not.

@@ -289,6 +289,12 @@ fn express_docs(state: &State) -> bool {
                 }
                 continue;
             }
+            Some(TemplateAnswer::FileInfo(entry)) => {
+                if let (Some(text), Some(path)) = (forms::template_info(&entry), &entry.path) {
+                    fail(templates::describe(path, &text));
+                }
+                continue;
+            }
             Some(TemplateAnswer::Folder) => {
                 let question = "Directory with your own templates (.wpt files). Empty for the usual one:";
                 if let Some(d) = forms::ask_path("ExpressDocs Directory", question, &p.templates_dir) {

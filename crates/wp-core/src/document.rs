@@ -4275,6 +4275,14 @@ impl Document {
         self.insert_setting(on, !tabs, read, |before| RawVariableFunction::underline_gaps_code(tabs, on, before));
     }
 
+    /// Whether spaces and tabs are underlined at the cursor, in underlined text.
+    pub fn underline_gaps(&self) -> [bool; 2] {
+        [false, true].map(|tabs| {
+            let read = |v: &RawVariableFunction| v.underlines_gaps().filter(|g| g.0 == tabs).map(|g| g.1);
+            self.last_code(read).unwrap_or(!tabs)
+        })
+    }
+
     /// Insert a Thousands Separator (`0xD4 0x01`): tables behind it write their numbers with `ch`.
     pub fn insert_thousands_separator(&mut self, ch: char) {
         let code = |before| RawVariableFunction::thousands_separator_code(ch, before);
