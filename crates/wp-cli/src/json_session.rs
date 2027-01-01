@@ -993,6 +993,9 @@ pub enum Command {
     /// Commands of the Format menu, read by [`Command::parse`].
     #[serde(skip)]
     Format(crate::format_commands::FormatCommand),
+    /// Commands for cells, rectangles and tabular columns, read by [`Command::parse`].
+    #[serde(skip)]
+    Edit(crate::edit_commands::EditCommand),
 }
 
 impl Command {
@@ -1000,7 +1003,11 @@ impl Command {
     pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(json).or_else(|err| match serde_json::from_str(json) {
             Ok(command) => Ok(Self::Format(command)),
-            Err(other) if other.to_string().starts_with("unknown variant") => Err(err),
+            Err(other) if other.to_string().starts_with("unknown variant") => match serde_json::from_str(json) {
+                Ok(command) => Ok(Self::Edit(command)),
+                Err(other) if other.to_string().starts_with("unknown variant") => Err(err),
+                Err(other) => Err(other),
+            },
             Err(other) => Err(other),
         })
     }
@@ -1125,6 +1132,8 @@ pub struct JsonSession {
     pub preferences: Preferences,
     pub macro_recorder: MacroRecorder,
     pub clipboard: String,
+    /// Cells or parts of lines, if the last cut or copy took those.
+    pub block_clip: Option<crate::edit_commands::BlockClip>,
     pub macro_messages: Vec<String>,
     pub doc_path: Option<String>,
     /// Password of the file at `doc_path`, so that a macro's `FileSave` keeps it.
@@ -1148,6 +1157,7 @@ impl JsonSession {
             preferences: Preferences::default(),
             macro_recorder: MacroRecorder::new(),
             clipboard: String::new(),
+            block_clip: None,
             macro_messages: Vec::new(),
             doc_path: None,
             doc_password: None,
@@ -1181,6 +1191,7 @@ impl JsonSession {
 
     fn sync_render_selection(&mut self) {
         self.config.selection = self.normalized_selection();
+        self.config.selection_shape = wp_core::SelectShape::Text;
     }
 
     fn ensure_parent_dir(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -3231,6 +3242,7 @@ impl JsonSession {
                 self.sync_render_selection();
                 Ok(done)
             }
+            Command::Edit(command) => Ok(self.run_edit(command)?),
             Command::InsertOverstrike { chars } => {
                 self.delete_active_selection();
                 self.doc.insert_overstrike(&chars);

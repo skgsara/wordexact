@@ -26,6 +26,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod block_edit;
+mod cell_block;
+pub use cell_block::{CellBlock, CellCopy, CopiedCells, DeleteTable};
 pub(crate) use block_edit::nested_tables_as_text;
 pub use block_edit::DEFAULT_HIGHLIGHT;
 mod aligned_text;

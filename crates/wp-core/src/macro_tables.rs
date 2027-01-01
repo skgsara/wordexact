@@ -336,14 +336,6 @@ pub(crate) fn run_grid(name: &str, args: Args, host: &mut dyn MacroHost) -> bool
         ("tablesplitrow", _) => {
             host.document_mut().split_table_cell(1, count.max(2) as usize);
         }
-        ("selecttablerow" | "selecttablecolumn", _) => {
-            let row = name == "selecttablerow";
-            let line = host.document().table_line(row).unwrap_or_default();
-            if let (Some(&start), Some(&end)) = (line.first(), line.last()) {
-                host.set_selection_anchor(Some(start));
-                host.document_mut().set_cursor(end);
-            }
-        }
         ("postablecelldown" | "postablecellup", _) => {
             let doc = host.document();
             let cursor = doc.cursor();

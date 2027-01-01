@@ -15,6 +15,7 @@ mod box_edit;
 mod canvas;
 mod console;
 mod dialogs;
+mod edit_actions;
 mod expert;
 mod format_actions;
 mod format_dialogs;
@@ -1929,13 +1930,13 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::Cut => {
-                    if let Some(text) = st_rc.borrow_mut().cut() {
+                    if let Some(text) = edit_actions::cut_or_copy(&st_rc, true) {
                         app::copy(&text);
-                        need_redraw = true;
                     }
+                    need_redraw = true;
                 }
                 UiAction::Copy => {
-                    if let Some(text) = st_rc.borrow_mut().copy() {
+                    if let Some(text) = edit_actions::cut_or_copy(&st_rc, false) {
                         app::copy(&text);
                     }
                 }
@@ -2743,6 +2744,7 @@ fn main() {
                         need_full_redraw = true;
                     }
                 }
+                UiAction::Edit(action) => need_full_redraw |= edit_actions::run(action, &st_rc),
                 UiAction::Format(action) => need_full_redraw |= format_actions::run(action, &st_rc),
                 UiAction::ShowParagraphFormatDialog => {
                     let now = st_rc.borrow().document().paragraph_format_at_cursor();
@@ -2846,11 +2848,11 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::DeleteBackward => {
-                    st_rc.borrow_mut().delete_backward();
+                    edit_actions::delete(&st_rc, false);
                     need_redraw = true;
                 }
                 UiAction::DeleteForward => {
-                    st_rc.borrow_mut().delete_forward();
+                    edit_actions::delete(&st_rc, true);
                     need_redraw = true;
                 }
                 UiAction::MoveLeft(ext) => {

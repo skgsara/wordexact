@@ -611,6 +611,18 @@ pub struct LayoutLine {
     /// Places by the widths of the layout where the window draws with others (`drawn.rs`).
     #[serde(skip)]
     pub(crate) measured: Vec<i32>,
+    /// The table cell whose first line on the page this is.
+    #[serde(skip)]
+    pub cell: Option<Box<CellPlace>>,
+}
+
+/// Where a table cell stands, from the left margin and the top of its first line on the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellPlace {
+    left_wpu: i32,
+    top_wpu: i32,
+    width_wpu: i32,
+    height_wpu: i32,
 }
 
 impl LayoutLine {
@@ -1277,6 +1289,15 @@ impl PageLayout {
             }
         }
         line.x_start_wpu + line.width_wpu
+    }
+
+    /// The table cells on the page: a token inside of each, and left, top, right and bottom.
+    pub fn cells(&self) -> impl Iterator<Item = (usize, [i32; 4])> + '_ {
+        self.lines.iter().filter_map(|l| {
+            let c = l.cell.as_ref()?;
+            let (x, y) = (l.margin_left_wpu + c.left_wpu, l.y_top_wpu + c.top_wpu);
+            Some((l.start_token, [x, y, x + c.width_wpu, y + c.height_wpu]))
+        })
     }
 
     /// Compute one WPU selection highlight rectangle per visual line intersecting `[start, end)`.
@@ -3098,6 +3119,7 @@ fn finalize_line_core(
         end_x_wpu: ml + div_round_i64(run_sub, SUB_WPU_PER_WPU) as i32,
         grown_wpu: 0,
         measured: Vec::new(),
+        cell: None,
     });
 
     if let Some(line) = lines.last_mut() {
@@ -3264,7 +3286,8 @@ fn resolve_next_tab_stop(
         }
     }
     let interval_wpu = i64::from(options.tab_interval_wpu.max(120));
-    let next = (min_target / interval_wpu + 1) * interval_wpu;
+    // A stop exactly a space away is near enough, as with the stops of a tab set.
+    let next = ((min_target - 1).div_euclid(interval_wpu) + 1) * interval_wpu;
     Some((next - indent, crate::codes::TabAlign::Left, false))
 }
 
@@ -6049,6 +6072,7 @@ impl TableSink {
     /// Place the part of cell `(row, cell_index)` that fits in `avail` at `dy`.
     fn place(
         &mut self,
+        rect: [i32; 4],
         out: &RegionLayoutOutput,
         (row, cell_index): (usize, usize),
         from: i32,
@@ -6063,6 +6087,14 @@ impl TableSink {
         let base_li = self.lines.len();
         for (k, mut l) in part.lines.into_iter().enumerate() {
             shift_line_xy(&mut l, 0, dy, base_li + k);
+            if k == 0 {
+                l.cell = Some(Box::new(CellPlace {
+                    left_wpu: rect[0] - l.margin_left_wpu,
+                    top_wpu: rect[1] - l.y_top_wpu,
+                    width_wpu: rect[2] - rect[0],
+                    height_wpu: rect[3] - rect[1],
+                }));
+            }
             self.lines.push(l);
         }
         shift_rects_rules(&mut part.fills, &mut part.rules, 0, dy);
@@ -6669,7 +6701,7 @@ fn layout_table_on_page(
             // The first line of a row with a fixed height is shown even if it does not fit.
             let is_whole = fixed_height(origin.0).is_some() && row_heights[r] == fixed_height(r).unwrap_or(0);
             let avail = if is_cut && !is_whole { by1 - dy - pad_bottom } else { i32::MAX };
-            sink.place(&out, origin, from, avail, dy, force_slice);
+            sink.place(rect, &out, origin, from, avail, dy, force_slice);
         }
     }
 
@@ -9650,6 +9682,7 @@ fn layout_single_page(
                             end_x_wpu: line_margin_left,
                             grown_wpu: 0,
             measured: Vec::new(),
+            cell: None,
                         });
                         y_top_wpu += l.height_wpu;
                         sparse = true;

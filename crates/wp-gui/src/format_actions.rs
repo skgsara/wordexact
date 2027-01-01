@@ -191,6 +191,9 @@ impl AppState {
 
     /// The Hidden box of the Font dialog.
     pub fn toggle_hidden_text(&mut self) {
+        if self.selects_parts() {
+            return self.on_every_part(|s| s.toggle_hidden_text());
+        }
         let range = self.normalized_selection();
         let begins = !self.in_hidden_text();
         let command = format!("HiddenText (State: {})", on_off(begins));
@@ -211,6 +214,10 @@ impl AppState {
 
     /// Give the selected text the look QuickFormat took. `true` if there was something to do.
     pub fn apply_quick_format(&mut self) -> bool {
+        if self.selects_parts() {
+            self.on_every_part(|s| _ = s.apply_quick_format());
+            return true;
+        }
         let Some(format) = self.quick_format.clone() else { return false };
         let Some((lo, hi)) = self.normalized_selection() else { return false };
         if format.what != QuickFormatWhat::Attributes {

@@ -3,6 +3,7 @@
 //! wordexact has and WP's menus do not are marked `ours` below and listed in that note.
 
 use crate::canvas::UiAction;
+use crate::edit_actions::EditAction as E;
 use crate::format_actions::FormatAction as F;
 use fltk::enums::{Key, Shortcut};
 use fltk::menu::MenuFlag;
@@ -147,6 +148,9 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Edit/Se&lect/&Paragraph", none, normal, A::SelectParagraph);
     add("&Edit/Se&lect/Pa&ge", none, normal, A::SelectPage);
     add("&Edit/Se&lect/&All", none, div, A::SelectAll);
+    add("&Edit/Se&lect/Tabular &Column", none, normal, A::Edit(E::SelectTabularColumn));
+    add("&Edit/Se&lect/&Rectangle", none, normal, A::Edit(E::SelectRectangle));
+    add("&Edit/Se&lect/&Table", none, normal, A::Edit(E::SelectTable));
     add("&Edit/Edit Graphic Bo&x...", shift | f(11), div, A::EditBox(None));
     add("&Edit/&Find and Replace...", ctrl | f(2), normal, A::ShowFindReplaceDialog);
     add("&Edit/&Go To...", ctrl | 'g', normal, A::ShowGoToDialog);

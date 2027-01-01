@@ -175,6 +175,12 @@ impl Radios {
         }
     }
 
+    pub(crate) fn enable(&self, which: usize, on: bool) {
+        if let Some(b) = self.0.get(which) {
+            if on { b.clone().activate() } else { b.clone().deactivate() }
+        }
+    }
+
     pub(crate) fn chosen(&self) -> usize {
         self.0.iter().position(|b| b.value()).unwrap_or(0)
     }

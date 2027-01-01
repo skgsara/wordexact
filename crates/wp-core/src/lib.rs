@@ -35,6 +35,7 @@ pub mod macro_engine;
 mod macro_format;
 mod macro_graphics;
 mod macro_layout;
+mod macro_select;
 mod macro_tables;
 pub mod merge;
 pub mod merge_codes;
@@ -50,6 +51,7 @@ pub mod prefs;
 pub mod print;
 pub mod proofing;
 pub mod refs;
+pub mod selection;
 mod table_edit;
 pub mod stroke_signs;
 pub mod table_formula;
@@ -126,10 +128,11 @@ pub use wp_charsets::{
     WpCharsetInfo, WP_CHARSET_COUNT,
 };
 pub use document::{
-    CaseMode, CopiedText, DirtyRange, Document, FindOptions, PageGeometry, TableCursorContext,
+    CaseMode, CellBlock, CellCopy, CopiedCells, DeleteTable, CopiedText, DirtyRange, Document, FindOptions, PageGeometry, TableCursorContext,
     TabKeyPlace, DEFAULT_HIGHLIGHT,
 };
 pub use gap_buffer::GapBuffer;
+pub use selection::{SelectKind, SelectShape};
 pub use macro_layout::{move_by_character, step_to_letter, MacroLayout};
 pub use token_buffer::TokenBuffer;
 pub use undo::{PrefixDelta, TokenPatch, UndoEntry, UndoLog};

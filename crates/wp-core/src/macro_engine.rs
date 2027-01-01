@@ -1689,6 +1689,8 @@ struct Interpreter {
     call_depth: usize,
     on_error: Option<String>,
     last_selection: Option<(usize, usize)>,
+    /// Cells, rectangles and tabular columns.
+    selection: crate::macro_select::Selection,
     /// `SelectMode (On!)`: cursor commands extend the block until it is switched off.
     select_mode: bool,
     /// `Typeover (On!)`: typed letters take the place of those behind the cursor.
@@ -1725,6 +1727,7 @@ impl Interpreter {
             call_depth: 0,
             on_error: None,
             last_selection: None,
+            selection: Default::default(),
             select_mode: false,
             typeover: false,
             highlight: crate::DEFAULT_HIGHLIGHT,
@@ -2514,6 +2517,10 @@ impl Interpreter {
     }
 
     fn delete_active_selection(&mut self, host: &mut dyn MacroHost) {
+        if self.selection.delete(host) {
+            self.select_mode = false;
+            return;
+        }
         if let Some(anchor) = host.selection_anchor() {
             let cur = host.document().cursor();
             if anchor != cur {
@@ -2688,6 +2695,9 @@ impl Interpreter {
             return Ok(());
         }
         if crate::macro_format::run(&mut self.format, &lower, &args, host, Self::parse_attr_enum) {
+            return Ok(());
+        }
+        if self.selection.run(&lower, &args, host) {
             return Ok(());
         }
         if crate::macro_tables::run_grid(&lower, &args, host) {
@@ -3501,7 +3511,9 @@ impl Interpreter {
                 }
             }
             "editcut" => {
-                if let Some(a) = host.selection_anchor() {
+                if self.selection.copy(host, true) {
+                    self.select_mode = false;
+                } else if let Some(a) = host.selection_anchor() {
                     host.set_selection_anchor(None);
                     let c = host.document().cursor();
                     let lo = a.min(c);
@@ -3511,7 +3523,8 @@ impl Interpreter {
                 }
             }
             "editcopy" => {
-                if let Some(a) = host.selection_anchor() {
+                let text = !self.selection.copy(host, false);
+                if let Some(a) = host.selection_anchor().filter(|_| text) {
                     let c = host.document().cursor();
                     self.copy(host, a.min(c), a.max(c));
                 }
@@ -3520,6 +3533,9 @@ impl Interpreter {
                 let text = host.clipboard_get();
                 if !text.is_empty() {
                     self.delete_active_selection(host);
+                    if self.selection.paste(host) {
+                        return Ok(());
+                    }
                     match &self.copied {
                         Some((of, copied, prefix)) if *of == text => {
                             host.document_mut().insert_copied_from(prefix.as_ref(), copied);

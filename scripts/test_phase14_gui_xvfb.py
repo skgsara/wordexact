@@ -969,7 +969,7 @@ CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows", "
           "view_toggles", "quickformat", "outline")
 
 
-def main() -> int:
+def main(make=Phase14, checks=CHECKS) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--binary", type=Path, default=REPO_ROOT / "target/debug/wp-gui")
     ap.add_argument("--cli", type=Path, default=REPO_ROOT / "target/debug/wp-cli")
@@ -979,7 +979,7 @@ def main() -> int:
     ap.add_argument("--list", action="store_true", help="print the names of the checks")
     args = ap.parse_args()
     if args.list:
-        print("\n".join(CHECKS))
+        print("\n".join(checks))
         return 0
     tmp = Path(tempfile.mkdtemp(prefix="wx_p14_"))
     xvfb = subprocess.Popen(
@@ -987,11 +987,11 @@ def main() -> int:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    suite = Phase14(args, tmp)
+    suite = make(args, tmp)
     failed = 0
     try:
         time.sleep(1.0)
-        for name in CHECKS:
+        for name in checks:
             if args.only and args.only != name:
                 continue
             try:

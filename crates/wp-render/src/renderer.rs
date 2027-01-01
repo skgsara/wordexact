@@ -310,6 +310,8 @@ pub struct RenderConfig {
     pub enable_kerning: bool,
     /// Optional active token selection `(anchor_token, active_cursor_token)`.
     pub selection: Option<(usize, usize)>,
+    /// Whole cells, a rectangle or tabular columns instead of a run of text.
+    pub selection_shape: wp_core::SelectShape,
     pub show_table_gridlines: bool,
     pub reveal_wrap_lines: bool,
     pub reveal_show_spaces_as_diamonds: bool,
@@ -352,6 +354,7 @@ impl Default for RenderConfig {
             page_index: None,
             enable_kerning: false,
             selection: None,
+            selection_shape: wp_core::SelectShape::Text,
             show_table_gridlines: true,
             reveal_wrap_lines: false,
             reveal_show_spaces_as_diamonds: true,
@@ -459,6 +462,11 @@ pub struct RenderedView {
 }
 
 impl RenderedView {
+    /// Whether the picture was made from `doc` as it is now.
+    pub fn shows(&self, doc: &Document) -> bool {
+        self.last_doc_id == doc.doc_id() && self.last_doc_revision == doc.revision()
+    }
+
     /// Drop cached identity metadata so the next `render_with_cache_into` repaints fully
     /// while still reusing this view's `PixelBuffer` allocation.
     pub fn invalidate_pixel_cache(&mut self) {
@@ -998,13 +1006,16 @@ impl PageRenderer {
             config.height_px
         };
         let reveal_active = config.show_reveal_codes && split_y < config.height_px;
-        let sel = config.selection.and_then(|(a, b)| {
-            if a != b {
-                Some((a.min(b), a.max(b)))
-            } else {
-                None
-            }
-        });
+        let selected = crate::select::Selected::of(doc, doc_layout, config);
+        let sel = selected.as_ref();
+        // What decides whether the same places are selected as before.
+        let same_selection = |before: &RenderConfig| {
+            let pair = |c: &RenderConfig| {
+                let pair = c.selection.map(|(a, b)| (a.min(b), a.max(b)));
+                pair.filter(|(a, b)| a != b || c.selection_shape == wp_core::SelectShape::Cells)
+            };
+            pair(before) == pair(config) && before.selection_shape == config.selection_shape
+        };
         let ink = [
             config.doc_fg_rgb[0],
             config.doc_fg_rgb[1],
@@ -1096,15 +1107,9 @@ impl PageRenderer {
         if can_reuse_buf {
             let rv = view.as_mut().expect("checked is_some");
             let prev_cfg = rv.last_config.expect("checked is_some");
-            let prev_sel = prev_cfg.selection.and_then(|(a, b)| {
-                if a != b {
-                    Some((a.min(b), a.max(b)))
-                } else {
-                    None
-                }
-            });
+            let selection_changed = !same_selection(&prev_cfg);
             let is_cursor_only =
-                rv.last_doc_revision == rev && prev_sel == sel && scrolled_by.is_none();
+                rv.last_doc_revision == rev && !selection_changed && scrolled_by.is_none();
             // What a window must paint after it has moved the rows on its side.
             let mut then = [DirtyRect::EMPTY; 5];
             if let Some(dy) = scrolled_by {
@@ -1167,7 +1172,7 @@ impl PageRenderer {
                         new_p,
                         rect,
                         gap_after,
-                        prev_sel != sel,
+                        selection_changed,
                         [&rv.spell_spans, &spell_spans],
                         [&rv.symbol_marks, &symbol_marks],
                         config.dpi,
@@ -1359,7 +1364,7 @@ impl PageRenderer {
         doc_layout: &DocumentLayout,
         page_rects: &[PageScreenRect],
         config: &RenderConfig,
-        sel: Option<(usize, usize)>,
+        sel: Option<&crate::select::Selected>,
         spell_spans: Option<&[(usize, usize)]>,
         split_y: u32,
         scale: ScaleRatio,
@@ -1664,15 +1669,39 @@ impl PageRenderer {
             }
 
             // Crisp WP 8.1 black selection highlight behind selected body tokens.
-            if let Some((sel_lo, sel_hi)) = sel {
-                for srect in page.selection_rects_wpu(sel_lo, sel_hi) {
-                    let rx0 = wpu_to_screen_x(srect.x_start_wpu);
-                    let rx1 = wpu_to_screen_x(srect.x_end_wpu);
-                    let ry0 = wpu_to_screen_y(srect.y_top_wpu);
-                    let rh = scale
-                        .wpu_to_px(srect.line_height_wpu, config.dpi)
-                        .max(1);
-                    buf.fill_rect_clipped(rx0, ry0, (rx1 - rx0).max(1), rh, ink, doc_clip);
+            for place in sel.map(|s| s.places(page)).unwrap_or_default() {
+                let [x0, y0, x1, y1] = place.rect;
+                let (left, right) = (wpu_to_screen_x(x0), wpu_to_screen_x(x1));
+                let top = wpu_to_screen_y(y0);
+                // A line of text keeps its height in pixels wherever it stands; cells touch.
+                let bottom = if place.is_cell {
+                    wpu_to_screen_y(y1)
+                } else {
+                    top + scale.wpu_to_px(y1 - y0, config.dpi)
+                };
+                let (w, h) = ((right - left).max(1), (bottom - top).max(1));
+                buf.fill_rect_clipped(left, top, w, h, ink, doc_clip);
+                if place.is_cell {
+                    let clip = [
+                        doc_clip[0].max(left),
+                        doc_clip[1].max(top),
+                        doc_clip[2].min(left + w),
+                        doc_clip[3].min(top + h),
+                    ];
+                    for rule in page.table_rules.iter().filter(|_| config.show_table_gridlines) {
+                        // The lines between cells; the outline of the cells stays as it is.
+                        let (rx, ry) = (rule.x0_wpu.min(rule.x1_wpu), rule.y0_wpu.min(rule.y1_wpu));
+                        let thick = table_rule_px(rule.thickness_wpu, scale, config.dpi);
+                        let (sx, sy) = (wpu_to_screen_x(rx), wpu_to_screen_y(ry));
+                        let (rw, rh) = if rule.y0_wpu == rule.y1_wpu {
+                            (wpu_to_screen_x(rule.x0_wpu.max(rule.x1_wpu)) - sx + thick, thick)
+                        } else {
+                            (thick, wpu_to_screen_y(rule.y0_wpu.max(rule.y1_wpu)) - sy + thick)
+                        };
+                        if clip[2] > clip[0] && clip[3] > clip[1] {
+                            buf.fill_rect_clipped(sx, sy, rw, rh, paper, clip);
+                        }
+                    }
                 }
             }
 
@@ -2514,7 +2543,7 @@ impl PageRenderer {
         buf: &mut PixelBuffer,
         lines: &[LayoutLine],
         table_rules: &[LayoutRule],
-        sel: Option<(usize, usize)>,
+        sel: Option<&crate::select::Selected>,
         sheet_x: i32,
         sheet_y: i32,
         content_y_offset_wpu: i32,
@@ -2561,7 +2590,7 @@ impl PageRenderer {
                 wpu_to_screen_y(base) + rows.shift + if y < base { -off } else { off }
             };
             let ink_of = |g: &wp_core::layout::PositionedGlyph| {
-                if sel.is_some_and(|(lo, hi)| g.token_index >= lo && g.token_index < hi) {
+                if sel.is_some_and(|s| s.holds(g.token_index)) {
                     paper
                 } else if g.redline {
                     redline_ink
@@ -2589,7 +2618,7 @@ impl PageRenderer {
                 let gy = row_of(g.baseline_y_wpu);
                 let adv_px = scale.wpu_to_px(g.advance_wpu, dpi).max(1);
 
-                let in_sel = sel.is_some_and(|(lo, hi)| g.token_index >= lo && g.token_index < hi);
+                let in_sel = sel.is_some_and(|s| s.holds(g.token_index));
                 if let Some([r, g_, b]) = g.highlight_rgb.filter(|_| !in_sel) {
                     let height = (line_bot_px - line_top_px).max(1);
                     buf.fill_rect_clipped(gx, line_top_px, adv_px, height, [r, g_, b, 255], doc_clip);

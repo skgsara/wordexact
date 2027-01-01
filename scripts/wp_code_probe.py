@@ -18,6 +18,7 @@ Needs the reference set-up of reference/NOTES.md, Docker, Xvfb and a built wp-cl
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shutil
 import subprocess
@@ -109,6 +110,12 @@ def read_cases(text: str) -> list[tuple[str, str | None, str]]:
     return out
 
 
+def compiler_error(display: int) -> bool:
+    """WP compiles all cases as one macro; an unknown command stops every one of them."""
+    return bool(subprocess.run(["xdotool", "search", "--onlyvisible", "--name", "^Macro Compiler Error$"],
+                               env=dict(os.environ, DISPLAY=f":{display}"), capture_output=True).stdout)
+
+
 def run(cases, display: int, name: str, out: Path, cli: Path, stall: float) -> dict[str, bytes | None]:
     batch = out / "batch"
     G.prepare_batch(batch)
@@ -142,6 +149,9 @@ def run(cases, display: int, name: str, out: Path, cli: Path, stall: float) -> d
                     found[names[first - 1]] = saved.read_bytes()
                     first, last = first + 1, time.monotonic()
                     continue
+                if compiler_error(display):
+                    wp.shot(out / "compile.png")
+                    sys.exit(f"WP cannot compile the macro, see {out}/compile.png")
                 allowed = stall + (10 if last and first == 1 else 0)
                 if not wp.alive() or time.monotonic() - last > allowed:
                     wp.shot(out / f"stall_{first}.png")

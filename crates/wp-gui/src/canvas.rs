@@ -78,6 +78,7 @@ pub enum UiAction {
     ShowZoomDialog,
     /// Commands of `format_actions`.
     Format(crate::format_actions::FormatAction),
+    Edit(crate::edit_actions::EditAction),
     ShowLineHeightDialog,
     ShowForcePageDialog,
     ShowParagraphFormatDialog,
@@ -662,6 +663,10 @@ impl DocumentCanvas {
                                     {
                                         return Cursor::Hand;
                                     }
+                                    // WP shows an arrow where a click takes the whole cell.
+                                    if let Some((_, upper)) = st.cell_side_at_px(local_x, local_y) {
+                                        return if upper { Cursor::N } else { Cursor::W };
+                                    }
                                     let on_paper = rv.page_rects.iter().any(|r| {
                                         local_x >= r.x
                                             && local_x < r.x + r.w
@@ -888,6 +893,26 @@ impl DocumentCanvas {
                             if open_box.is_some() {
                                 dispatch(UiAction::EditBox(open_box));
                                 return true;
+                            }
+                            if !shift {
+                                if let Ok(mut st) = ev_state.try_borrow_mut() {
+                                    let side = st.cell_side_at_px(local_x, local_y);
+                                    if let Some((at, upper)) = side {
+                                        // One click: the cell. Two: its row or column. Three: the table.
+                                        let (row, column) = match clicks {
+                                            0 => (false, false),
+                                            1 => (!upper, upper),
+                                            _ => (true, true),
+                                        };
+                                        if st.select_cells_at(at, row, column) {
+                                            drop(st);
+                                            dragging_selection.set((clicks == 0).then_some((at, false)));
+                                            wid.redraw();
+                                            dispatch(UiAction::SyncChrome);
+                                            return true;
+                                        }
+                                    }
+                                }
                             }
                             let mut start_sel_drag = None;
                             let mut start_div_drag = false;

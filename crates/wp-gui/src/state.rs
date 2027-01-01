@@ -44,6 +44,9 @@ pub enum SaveNeed {
 }
 
 /// A file's path in full, as a file name code shows it.
+mod select;
+pub use select::DeleteCells;
+
 fn full_path_text(path: &Path) -> String {
     std::path::absolute(path)
         .unwrap_or_else(|_| path.to_path_buf())
@@ -124,6 +127,8 @@ pub struct DocumentSession {
     backed_up_rev: Option<(u64, u64)>,
     dirty: bool,
     selection_anchor: Option<usize>,
+    /// What the selection is made of, as long as it starts at the place kept with it.
+    select_kind: (wp_core::SelectKind, Option<usize>),
     preferred_x_wpu: Option<i32>,
     undo_log: UndoLog,
     layout_cache: PagedLayout,
@@ -156,6 +161,7 @@ impl DocumentSession {
             backed_up_rev: None,
             dirty: false,
             selection_anchor: None,
+            select_kind: Default::default(),
             preferred_x_wpu: None,
             undo_log: UndoLog::default(),
             layout_cache: PagedLayout::new(),
@@ -296,6 +302,10 @@ pub struct AppState {
     show_tabs_override: bool,
     /// Copied plain text and tokens, with the prefix of the document they came from.
     internal_clipboard: Option<(String, CopiedText, Option<WpdPrefix>)>,
+    /// The cells or lines the clipboard was cut or copied from, if it was not a run of text.
+    clip_shape: Option<select::ClipShape>,
+    /// Edits belong to one entry of the history, which is made when the group ends.
+    undo_group: bool,
     /// The last deletions, the newest last, for Undelete (Shift+Ctrl+Z). WP keeps three.
     deletions: Vec<Deletion>,
     config: RenderConfig,
@@ -371,6 +381,8 @@ impl AppState {
             mdi_mode: MdiMode::Maximized,
             show_tabs_override: false,
             internal_clipboard: None,
+            clip_shape: None,
+            undo_group: false,
             deletions: Vec::new(),
             config,
             renderer,
@@ -468,6 +480,9 @@ impl AppState {
         f: impl FnOnce(&mut Document, &mut Option<usize>) -> R,
     ) -> (R, bool) {
         let s = &mut self.sessions[self.active_session];
+        if self.undo_group {
+            return (f(&mut s.document, &mut s.selection_anchor), true);
+        }
         let sel_before = s.selection_anchor;
         s.document.begin_undo_capture();
         let ret = f(&mut s.document, &mut s.selection_anchor);
@@ -918,7 +933,7 @@ impl AppState {
         let s = self.active();
         let anchor = s.selection_anchor?;
         let cursor = s.document.cursor();
-        if anchor == cursor {
+        if anchor == cursor && !self.selects_cells() {
             None
         } else {
             Some((anchor, cursor))
@@ -1168,8 +1183,9 @@ impl AppState {
     /// the document is saved under.
     pub fn insert_filename(&mut self, with_path: bool) {
         let path = self.active().file_path.as_deref().map(full_path_text);
+        let area = self.selected_area();
         self.apply_m1_edit("Filename", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_filename(with_path, path.as_deref());
         });
     }
@@ -1182,8 +1198,9 @@ impl AppState {
         let from = other.min_cursor();
         let tokens: Vec<Token> = other.tokens().iter_range(from..other.tokens().len()).cloned().collect();
         let count = tokens.len();
+        let area = self.selected_area();
         self.apply_m1_edit("Insert File", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_tokens_from(other.wpd_prefix(), &tokens);
         });
         Ok(count)
@@ -1338,25 +1355,6 @@ impl AppState {
         self.status_message = None;
     }
 
-    fn delete_active_selection_in(doc: &mut Document, sel_anchor: &mut Option<usize>) -> bool {
-        let pair = sel_anchor.and_then(|a| {
-            let c = doc.cursor();
-            if a == c {
-                None
-            } else {
-                Some((a.min(c), a.max(c)))
-            }
-        });
-        if let Some((lo, hi)) = pair {
-            doc.delete_range_quietly(lo, hi);
-            *sel_anchor = None;
-            true
-        } else {
-            *sel_anchor = None;
-            false
-        }
-    }
-
     pub fn insert_text(&mut self, text: &str) {
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         if normalized.is_empty() && self.normalized_selection().is_none() {
@@ -1368,8 +1366,9 @@ impl AppState {
             && normalized.chars().count() == 1;
         let trigger_ch = normalized.chars().next();
         let qc = std::mem::take(&mut self.quick_correct);
+        let area = self.selected_area();
         self.edit_with_undo(|doc, sel| {
-            let had_selection = Self::delete_active_selection_in(doc, sel);
+            let had_selection = select::take_out(&area, doc, sel);
             if typeover && !had_selection && !normalized.contains('\n') {
                 for ch in normalized.chars() {
                     if matches!(doc.tokens().get(doc.cursor()), Some(Token::Char(_))) {
@@ -1440,8 +1439,9 @@ impl AppState {
             Some(_) => wp_core::TabKeyPlace::default(),
         });
         let qc = std::mem::take(&mut self.quick_correct);
+        let area = self.selected_area();
         self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             match tab {
                 Some(place) => doc.press_tab_key(place),
                 None => doc.insert_token(token),
@@ -1547,8 +1547,9 @@ impl AppState {
     pub fn delete_backward(&mut self) {
         if self.normalized_selection().is_some() {
             let gone = self.selected_tokens();
+            let area = self.selected_area();
             self.edit_with_undo(|doc, sel| {
-                Self::delete_active_selection_in(doc, sel);
+                select::take_out(&area, doc, sel);
             });
             self.note_selection_deleted(gone);
             self.macro_recorder.record(RecordedAction::DeleteBackward);
@@ -1584,8 +1585,9 @@ impl AppState {
     pub fn delete_forward(&mut self) {
         if self.normalized_selection().is_some() {
             let gone = self.selected_tokens();
+            let area = self.selected_area();
             self.edit_with_undo(|doc, sel| {
-                Self::delete_active_selection_in(doc, sel);
+                select::take_out(&area, doc, sel);
             });
             self.note_selection_deleted(gone);
             self.macro_recorder.record(RecordedAction::DeleteForward);
@@ -1618,10 +1620,16 @@ impl AppState {
     }
 
     pub fn toggle_attribute(&mut self, attr: Attribute) {
-        let maybe_sel = self.normalized_selection();
+        if self.toggle_attribute_of_cells(attr) {
+            self.macro_recorder.record(RecordedAction::ToggleAttr(attr));
+            return;
+        }
+        let area = self.selected_area();
         self.edit_with_undo(|doc, sel| {
-            if let Some((lo, hi)) = maybe_sel {
-                doc.toggle_attribute_over(attr, lo, hi);
+            if let Some(area) = &area {
+                for &(lo, hi) in area.spans.iter().rev().filter(|(lo, hi)| lo < hi) {
+                    doc.toggle_attribute_over(attr, lo, hi);
+                }
                 *sel = None;
             } else {
                 *sel = None;
@@ -1637,6 +1645,10 @@ impl AppState {
 
     /// Highlight the selected text. Returns `false` when nothing is selected.
     pub fn highlight_selection(&mut self) -> bool {
+        if self.selects_parts() {
+            self.on_every_part(|s| _ = s.highlight_selection());
+            return true;
+        }
         let Some((lo, hi)) = self.normalized_selection() else { return false };
         let color = self.highlight_color;
         self.set_highlight(lo, hi, Some(color));
@@ -1646,6 +1658,9 @@ impl AppState {
 
     /// Take highlighting from the selected text, or from all of the highlighted text at the cursor.
     pub fn remove_highlight(&mut self) {
+        if self.selects_parts() {
+            return self.on_every_part(|s| s.remove_highlight());
+        }
         let doc = &self.active().document;
         let at_cursor = || doc.highlight_at(doc.cursor()).map(|r| (r.start, r.end));
         let Some((lo, hi)) = self.normalized_selection().or_else(at_cursor) else { return };
@@ -1801,8 +1816,9 @@ impl AppState {
     pub fn insert_table(&mut self, cols: usize, rows: usize) {
         let c = cols.clamp(1, 32);
         let r = rows.clamp(1, 100);
+        let area = self.selected_area();
         let (inserted, changed) = self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             let cells = vec![Vec::new(); c * r];
             doc.insert_table(c, r, None, &cells, None)
         });
@@ -1829,8 +1845,9 @@ impl AppState {
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().map(Token::Char).collect());
         let mut err_out = None;
+        let area = self.selected_area();
         self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             if let Err(e) = doc.insert_image_box(image_bytes, def, cap_toks.as_deref()) {
                 err_out = Some(e.to_string());
             }
@@ -1848,8 +1865,9 @@ impl AppState {
     }
 
     pub fn insert_graphics_line(&mut self, vertical: bool) {
+        let area = self.selected_area();
         self.apply_m1_edit("Inserted graphics line", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             let line = wp_core::native_graphics::LineSpec::new(vertical, (None, None), None, None, [0; 3]);
             doc.insert_graphics_line(&line);
         });
@@ -1873,8 +1891,9 @@ impl AppState {
         let cap_toks: Option<Vec<Token>> = caption
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().map(Token::Char).collect());
+        let area = self.selected_area();
         self.apply_m1_edit("Inserted text box", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_text_box(&body_toks, def, cap_toks.as_deref());
         });
     }
@@ -1888,8 +1907,9 @@ impl AppState {
         let cap_toks: Option<Vec<Token>> = caption
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().map(Token::Char).collect());
+        let area = self.selected_area();
         self.apply_m1_edit("Inserted vector drawing", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_vector_box(scene, def, cap_toks.as_deref());
         });
     }
@@ -1903,8 +1923,9 @@ impl AppState {
         let cap_toks: Option<Vec<Token>> = caption
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().map(Token::Char).collect());
+        let area = self.selected_area();
         self.apply_m1_edit("Inserted chart", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_chart_box(chart, def, cap_toks.as_deref());
         });
     }
@@ -1924,8 +1945,9 @@ impl AppState {
         } else {
             "Inserted equation box"
         };
+        let area = self.selected_area();
         self.apply_m1_edit(label, |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_equation_box(source, def, inline, cap_toks.as_deref());
         });
     }
@@ -2128,8 +2150,9 @@ impl AppState {
         formula: &str,
         num_format: wp_core::CellNumberFormat,
     ) {
+        let area = self.selected_area();
         self.apply_m1_edit(format!("Inserted floating cell '{name}'"), |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_floating_cell(name, formula, num_format);
         });
     }
@@ -2201,8 +2224,9 @@ impl AppState {
     }
 
     pub fn insert_wp_char(&mut self, set: u8, char_num: u8) {
+        let area = self.selected_area();
         self.apply_m1_edit(format!("Inserted WP char ({set},{char_num})"), |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_wp_char(set, char_num);
         });
     }
@@ -2216,8 +2240,9 @@ impl AppState {
     }
 
     pub fn insert_tab_action(&mut self, action: TabAction) {
+        let area = self.selected_area();
         self.apply_m1_edit(action.reveal_label(), |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_tab_action(action);
         });
     }
@@ -2228,8 +2253,9 @@ impl AppState {
     }
 
     pub fn insert_hanging_indent(&mut self) {
+        let area = self.selected_area();
         self.apply_m1_edit("Inserted Hanging Indent", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_hanging_indent();
         });
     }
@@ -2264,45 +2290,51 @@ impl AppState {
     }
 
     pub fn insert_soft_hyphen(&mut self) {
+        let area = self.selected_area();
         self.apply_m1_edit("Inserted Soft Hyphen", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_soft_hyphen();
         });
     }
 
     /// Other Codes > Thousands Separator.
     pub fn insert_thousands_separator(&mut self, ch: char) {
+        let area = self.selected_area();
         self.apply_m1_edit(format!("Thousands separator: {ch}"), |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_thousands_separator(ch);
         });
     }
 
     /// Other Codes > Left [Hd Left Tab]: a left tab that stays one when the tab stops change.
     pub fn insert_hard_left_tab(&mut self) {
+        let area = self.selected_area();
         self.apply_m1_edit("Hd Left Tab", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_hard_left_tab();
         });
     }
 
     pub fn insert_hard_hyphen(&mut self) {
+        let area = self.selected_area();
         self.apply_m1_edit("Inserted Hyphen", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_hard_hyphen();
         });
     }
 
     pub fn insert_hyphenation_soft_return(&mut self) {
+        let area = self.selected_area();
         self.apply_m1_edit("Inserted Hyph SRt", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_hyphenation_soft_return();
         });
     }
 
     pub fn insert_cancel_hyphenation(&mut self) {
+        let area = self.selected_area();
         self.apply_m1_edit("Inserted Cancel Hyph", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_cancel_hyphenation();
         });
     }
@@ -2988,31 +3020,11 @@ impl AppState {
     }
 
     pub fn copy(&mut self) -> Option<String> {
-        let (lo, hi) = self.normalized_selection()?;
-        let doc = &self.active().document;
-        let plain = doc.plain_text_range(lo, hi);
-        let tokens = doc.copied_range(lo, hi);
-        self.internal_clipboard = Some((plain.clone(), tokens, doc.wpd_prefix().cloned()));
-        self.set_status_message("Copied selection");
-        Some(plain)
+        self.take_selection(false, wp_core::CellCopy::Selection)
     }
 
     pub fn cut(&mut self) -> Option<String> {
-        let (lo, hi) = self.normalized_selection()?;
-        let doc = &self.active().document;
-        let plain = doc.plain_text_range(lo, hi);
-        let tokens = doc.copied_range(lo, hi);
-        self.internal_clipboard = Some((plain.clone(), tokens, doc.wpd_prefix().cloned()));
-        self.edit_with_undo(|doc, sel| {
-            doc.delete_range_quietly(lo, hi);
-            *sel = None;
-        });
-        self.active_mut().dirty = true;
-        self.active_mut().preferred_x_wpu = None;
-        self.note_activity();
-        self.set_status_message("Cut selection");
-        self.re_render_at_caret();
-        Some(plain)
+        self.take_selection(true, wp_core::CellCopy::Selection)
     }
 
     pub fn paste(&mut self, os_text: &str) {
@@ -3024,11 +3036,16 @@ impl AppState {
             .filter(|(plain, ..)| plain == &normalized && !plain_only)
             .map(|(_, toks, prefix)| (toks.clone(), prefix.clone()));
 
+        let shaped = self.internal_clipboard.as_ref().is_some_and(|(plain, ..)| plain == &normalized);
+        if shaped && !plain_only && self.paste_shape() {
+            return;
+        }
         if rich.is_none() && normalized.is_empty() {
             return;
         }
+        let area = self.selected_area();
         self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             if let Some((copied, prefix)) = rich {
                 doc.insert_copied_from(prefix.as_ref(), &copied);
             } else {
@@ -3079,6 +3096,7 @@ impl AppState {
             None => (plain, added),
         };
         self.internal_clipboard = Some((text.clone(), tokens, prefix));
+        self.clip_shape = None;
         self.set_status_message("Appended selection to the clipboard");
         Some(text)
     }
@@ -3256,7 +3274,9 @@ impl AppState {
             }
         }
         self.prepare_cursor_move(extend);
-        self.move_one_place(false);
+        if !((extend || self.select_mode) && self.extend_by_cell(false)) {
+            self.move_one_place(false);
+        }
         self.finish_cursor_move(true);
     }
 
@@ -3271,7 +3291,9 @@ impl AppState {
             }
         }
         self.prepare_cursor_move(extend);
-        self.move_one_place(true);
+        if !((extend || self.select_mode) && self.extend_by_cell(true)) {
+            self.move_one_place(true);
+        }
         self.finish_cursor_move(true);
     }
 
@@ -3442,6 +3464,7 @@ impl AppState {
         } else {
             self.rendered().hit_test_document_only(px_x, px_y, min)
         };
+        let (anchor, target) = if in_reveal { (anchor, target) } else { self.whole_words(anchor, target) };
         let s = self.active_mut();
         let clamped_anchor = anchor.clamp(min, s.document.tokens().len());
         let clamped_target = target.clamp(min, s.document.tokens().len());
@@ -3771,6 +3794,10 @@ impl AppState {
         if !std::mem::take(&mut self.pending) {
             return false;
         }
+        if self.undo_group {
+            self.re_render();
+            return true;
+        }
         self.sync_config_from_active();
         let mut moved = false;
         if self.active().view_mode == ViewMode::PageDirect {
@@ -3823,9 +3850,16 @@ impl AppState {
 
     pub fn re_render(&mut self) {
         self.pending = false;
+        if self.undo_group {
+            // The picture is made when the last edit is done; the places of pages are kept up.
+            let opts = PageRenderer::layout_options(&self.config);
+            let s = &mut self.sessions[self.active_session];
+            return s.layout_cache.sync(&s.document, &opts);
+        }
         self.sync_config_from_active();
         let sel = self.selection_pair();
         self.config.selection = sel;
+        self.config.selection_shape = self.selection_shape();
         self.config.show_cursor =
             !self.suppress_cursor && self.has_focus && self.cursor_blink_on && sel.is_none();
         let s = &mut self.sessions[self.active_session];
@@ -4472,8 +4506,9 @@ impl AppState {
         if command == wp_core::merge_codes::cmd::FIELD {
             self.macro_recorder.record(RecordedAction::MergeField(params.to_string()));
         }
+        let area = self.selected_area();
         self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_merge_command(command, params);
         });
         self.active_mut().dirty = true;
@@ -4562,8 +4597,9 @@ impl AppState {
     /// Insert the present date, as text or as a code that stays up to date.
     pub fn insert_date(&mut self, request: &crate::dialogs::DateDialogResult) {
         let now = DateTime::now();
+        let area = self.selected_area();
         self.apply_m1_edit("Date", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             if request.format != doc.date_format_at_cursor() {
                 doc.insert_date_format(&request.format);
             }
@@ -4834,6 +4870,7 @@ impl AppState {
                 if !clip_text.is_empty() {
                     let toks: CopiedText = clip_text.chars().map(Token::Char).collect();
                     self.internal_clipboard = Some((clip_text, toks, None));
+                    self.clip_shape = None;
                 }
                 self.active_mut().preferred_x_wpu = None;
                 self.note_activity();
@@ -5012,6 +5049,10 @@ impl AppState {
     }
 
     pub fn convert_case(&mut self, mode: CaseMode) -> bool {
+        if self.selects_parts() {
+            self.on_every_part(|s| _ = s.convert_case(mode));
+            return true;
+        }
         let (lo, hi) = self.normalized_selection().unwrap_or_else(|| {
             let doc = &self.active().document;
             doc.word_bounds_at(doc.cursor())
@@ -5140,6 +5181,9 @@ impl AppState {
     }
 
     pub fn set_font_face_only(&mut self, family: &str) {
+        if self.selects_parts() {
+            return self.on_every_part(|s| s.set_font_face_only(family));
+        }
         self.change_font(Some(family), None);
         self.macro_recorder.record(RecordedAction::FontFace {
             family: family.to_string(),
@@ -5152,6 +5196,9 @@ impl AppState {
     }
 
     pub fn set_font_size_only(&mut self, size_pt: f64) {
+        if self.selects_parts() {
+            return self.on_every_part(|s| s.set_font_size_only(size_pt));
+        }
         let clamped_pt = size_pt.clamp(4.0, 144.0);
         let size_50pt = (clamped_pt * 50.0).round() as u32;
         self.change_font(None, Some(size_50pt));
@@ -5162,6 +5209,12 @@ impl AppState {
     }
 
     pub fn insert_justification(&mut self, just: Justification) {
+        if self.justify_cells(just) {
+            return self.macro_recorder.record(RecordedAction::Justification(just));
+        }
+        if self.selects_parts() {
+            return self.on_every_part(|s| s.insert_justification(just));
+        }
         self.change_justification(just);
         self.macro_recorder
             .record(RecordedAction::Justification(just));
@@ -5172,6 +5225,9 @@ impl AppState {
     }
 
     pub fn insert_line_spacing(&mut self, spacing: f64) {
+        if self.selects_parts() {
+            return self.on_every_part(|s| s.insert_line_spacing(spacing));
+        }
         let sp = spacing.clamp(0.5, 8.0);
         self.change_line_spacing(sp);
         self.macro_recorder.record(RecordedAction::LineSpacing(sp));
@@ -5188,6 +5244,9 @@ impl AppState {
         color_rgb: Option<[u8; 3]>,
         attrs: &[Attribute],
     ) {
+        if self.selects_parts() {
+            return self.on_every_part(|s| s.apply_font_selection(family, size_pt, color_rgb, attrs));
+        }
         let clamped_pt = size_pt.clamp(4.0, 144.0);
         let size_50pt = (clamped_pt * 50.0).round() as u32;
         let cur_sel = self.normalized_selection();
