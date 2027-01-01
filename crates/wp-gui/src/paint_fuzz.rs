@@ -3,6 +3,7 @@
 //!
 //! `PAINT_DOCS` names other directories of documents, `PAINT_ROUNDS` sets the steps per document,
 //! `PAINT_FIRST_SEED` and `PAINT_SEEDS` choose the random sequences, `PAINT_FONTS` a font folder.
+//! `PAINT_SYMBOLS` turns View > Show ¶ on, so that its marks are compared too.
 use crate::state::AppState;
 use std::path::PathBuf;
 use wp_core::Token;
@@ -150,6 +151,10 @@ fn run(path: &PathBuf, seed: usize, rounds: usize) -> Option<Result<(), String>>
     };
     let mut st = AppState::with_renderer(doc, config, renderer);
     st.defer = true;
+    if std::env::var_os("PAINT_SYMBOLS").is_some() {
+        st.toggle_show_symbols();
+        st.flush_render();
+    }
     let mut screen = st.framebuffer().as_bytes().to_vec();
     let (w, h) = (st.framebuffer().width(), st.framebuffer().height());
     st.take_last_dirty_rect();

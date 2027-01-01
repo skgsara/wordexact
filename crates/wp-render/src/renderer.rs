@@ -394,6 +394,8 @@ pub struct RenderedView {
     pub(crate) last_spell_dict_rev: u64,
     /// The misspelled text that is underlined.
     spell_spans: Vec<(usize, usize)>,
+    /// The codes that View > Show ¶ marked in this picture.
+    symbol_marks: Vec<(usize, crate::show_symbols::Symbol)>,
 }
 
 impl RenderedView {
@@ -985,6 +987,7 @@ impl PageRenderer {
                 marks.dedup_by_key(|m| m.0);
             }
         }
+        let symbol_marks = self.symbol_marks.borrow().clone();
         let spell_opt: Option<&[(usize, usize)]> = if config.show_spell_as_you_go {
             Some(&spell_spans)
         } else {
@@ -1091,6 +1094,7 @@ impl PageRenderer {
                         gap_after,
                         prev_sel != sel,
                         [&rv.spell_spans, &spell_spans],
+                        [&rv.symbol_marks, &symbol_marks],
                         config.dpi,
                         scale,
                         split_y as i32,
@@ -1195,6 +1199,7 @@ impl PageRenderer {
             rv.last_doc_revision = rev;
             rv.last_spell_dict_rev = self.spell_dict_rev;
             rv.spell_spans = spell_spans;
+            rv.symbol_marks = symbol_marks;
             return dirty.clamp_to(config.width_px, config.height_px);
         }
 
@@ -1267,6 +1272,7 @@ impl PageRenderer {
             last_doc_revision: rev,
             last_spell_dict_rev: self.spell_dict_rev,
             spell_spans,
+            symbol_marks,
         });
         DirtyRect::full(config.width_px, config.height_px)
     }
@@ -3542,6 +3548,7 @@ fn page_diff_vertical_band(
     gap_after: i32,
     selection_changed: bool,
     [old_spell, new_spell]: [&[(usize, usize)]; 2],
+    [old_marks, new_marks]: [&[(usize, crate::show_symbols::Symbol)]; 2],
     dpi: u32,
     scale: ScaleRatio,
     split_y: i32,
@@ -3590,6 +3597,24 @@ fn page_diff_vertical_band(
             .iter()
             .any(|&(lo, hi)| (lo..hi).contains(&g.token_index))
     };
+    // The marks of Show ¶ stand for codes, which a line can gain or lose with its glyphs unchanged.
+    let placed = |lines: &[LayoutLine], marks: &[(usize, crate::show_symbols::Symbol)]| {
+        if marks.is_empty() {
+            Vec::new()
+        } else {
+            crate::show_symbols::place_marks(lines, marks)
+        }
+    };
+    let (old_placed, new_placed) = (placed(&old_p.lines, old_marks), placed(&new_p.lines, new_marks));
+    let marks_of = |all: &[crate::show_symbols::PlacedMark], line: usize| {
+        let lo = all.partition_point(|m| m.line < line);
+        let hi = all.partition_point(|m| m.line <= line);
+        (lo, hi)
+    };
+    let same_marks = |line: usize| {
+        let (a, b) = (marks_of(&old_placed, line), marks_of(&new_placed, line));
+        old_placed[a.0..a.1] == new_placed[b.0..b.1]
+    };
     let same = |a: &LayoutLine, b: &LayoutLine| {
         a.y_top_wpu == b.y_top_wpu
             && a.line_height_wpu == b.line_height_wpu
@@ -3616,7 +3641,7 @@ fn page_diff_vertical_band(
         max_lh = max_lh.max(lh);
     };
     for i in 0..common {
-        if !same(&old_p.lines[i], &new_p.lines[i]) {
+        if !same(&old_p.lines[i], &new_p.lines[i]) || !same_marks(i) {
             record(&old_p.lines[i]);
             record(&new_p.lines[i]);
         }
@@ -3861,6 +3886,28 @@ mod tests {
             assert!(dirty.y == 0 && dirty.h >= view.as_ref().unwrap().split_y_px as i32);
         }
         assert!(moved >= 6, "{moved} frames moved rows");
+    }
+
+    /// A code that View > Show ¶ marks can come and go without a change to the glyphs of its
+    /// line: the line is painted again all the same.
+    #[test]
+    fn show_symbols_repaints_a_line_whose_codes_change_under_the_same_glyphs() {
+        let renderer = PageRenderer::new();
+        let mut doc = Document::new();
+        doc.insert_str("one\ntwo\n\n\n\n\n\nlast");
+        let config = RenderConfig { show_symbols: true, show_cursor: false, ..RenderConfig::default() };
+        let (mut paged, mut view) = (PagedLayout::new(), None);
+        renderer.render_with_cache_into(&doc, &config, &mut paged, &mut view);
+        let end_of_two = doc.tokens().iter().position(|t| *t == Token::Char('w')).unwrap() + 2;
+        doc.set_cursor(end_of_two);
+        doc.insert_tab_action(wp_core::TabAction::FlushRight { dot_leader: false });
+        renderer.render_with_cache_into(&doc, &config, &mut paged, &mut view);
+        let scratch = renderer.render(&doc, &config);
+        assert!(view.as_ref().unwrap().buffer.as_bytes() == scratch.as_bytes(), "the mark of the new code");
+        doc.delete_backward();
+        renderer.render_with_cache_into(&doc, &config, &mut paged, &mut view);
+        let scratch = renderer.render(&doc, &config);
+        assert!(view.as_ref().unwrap().buffer.as_bytes() == scratch.as_bytes(), "the mark is gone with its code");
     }
 
     /// Every frame checked the spelling of the pages in the window again.
