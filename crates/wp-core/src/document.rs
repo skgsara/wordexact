@@ -832,7 +832,7 @@ impl Document {
         })
     }
 
-    fn snapshot_prefix_replace_if_capturing(&mut self) {
+    pub(crate) fn snapshot_prefix_replace_if_capturing(&mut self) {
         if let Some(cap) = self.undo_capture.as_mut() {
             if !matches!(cap.prefix_delta, PrefixDelta::Replace { .. }) {
                 // Packets the same edit added before are not part of the state to go back to.

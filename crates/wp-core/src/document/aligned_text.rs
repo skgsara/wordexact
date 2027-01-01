@@ -110,7 +110,7 @@ impl TabKeyPlace {
 impl Document {
     /// The paragraph that holds the place `at`: from behind the last paragraph end to the next,
     /// without that.
-    fn paragraph_around(&self, at: usize) -> Range<usize> {
+    pub(crate) fn paragraph_around(&self, at: usize) -> Range<usize> {
         let (min, len) = (self.min_cursor(), self.tokens.len());
         let at = at.clamp(min, len);
         let start = (min..at).rev().find(|&i| self.tokens[i].is_paragraph_end()).map_or(min, |i| i + 1);
@@ -382,6 +382,19 @@ impl Document {
         self.typed_last = Some((self.revision, self.cursor));
     }
 
+    /// The second pair of start codes, with a bullet or number in it, of a style whose text begins at
+    /// the cursor. WP 8.1 puts a tab typed there in front of the mark.
+    fn list_mark_at_cursor(&self) -> Option<usize> {
+        let start = self.open_paragraph_style(self.cursor)?;
+        let second = |t: &Token| matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (0xDD, 0x06));
+        let mark = (start..self.cursor).find(|&i| second(&self.tokens[i]))?;
+        let is_end = |t: &Token| matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (0xDD, 0x07));
+        let has_mark = self.tokens.iter_range(mark..self.cursor).any(|t| {
+            t.to_plain_text().is_some() && tab_code(t).is_none()
+        });
+        (has_mark && is_end(&self.tokens[self.cursor - 1])).then_some(mark)
+    }
+
     /// Press the Tab key, as WP 8.1 does outside a table with its QuickIndent on:
     ///
     /// - at the start of a paragraph, where only codes and tabs stand in front, a tab;
@@ -389,11 +402,17 @@ impl Document {
     /// - a centre, right, decimal or dot-leader stop gets the tab of its kind;
     /// - at the left end of a later line the paragraph gets a hanging indent, or its first tab
     ///   becomes an indent;
+    /// - at the start of the text of a list item, a tab in front of the bullet or number;
     /// - in underlined text always a tab (double underline makes no difference);
     /// - behind flush-right text and behind the last tab stop nothing happens.
     pub fn press_tab_key(&mut self, place: TabKeyPlace) {
         self.leave_expansion();
         self.cursor = self.cursor.max(self.min_cursor());
+        if let Some(mark) = self.list_mark_at_cursor() {
+            self.splice_tokens_raw(mark, mark, vec![Token::Tab]);
+            self.cursor += 1;
+            return;
+        }
         let flush = |sub: u8| is_flush_right(sub);
         if self.alignment_code_before(self.cursor).is_some_and(|(_, sub)| flush(sub)) {
             return;

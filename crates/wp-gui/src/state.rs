@@ -428,11 +428,7 @@ impl AppState {
         qc: &mut wp_core::QuickCorrectEngine,
         prefs: &wp_core::ProofingPrefs,
     ) {
-        qc.options.enabled = prefs.quick_correct_enabled;
-        qc.options.capitalize_sentence = prefs.quick_correct_caps_sentence;
-        qc.options.correct_two_caps = prefs.quick_correct_two_caps;
-        qc.options.smart_quotes = prefs.quick_correct_smart_quotes;
-        qc.options.double_space_to_single = prefs.quick_correct_double_space;
+        qc.options = prefs.quick_correct_options();
     }
 
     #[inline]
@@ -1386,9 +1382,7 @@ impl AppState {
             return;
         }
         let typeover = self.typeover_mode;
-        let qc_on = self.preferences.proofing.quick_correct_enabled
-            && self.quick_correct.options.enabled
-            && normalized.chars().count() == 1;
+        let qc_on = normalized.chars().count() == 1;
         let trigger_ch = normalized.chars().next();
         let qc = std::mem::take(&mut self.quick_correct);
         let area = self.selected_area();
@@ -1405,7 +1399,7 @@ impl AppState {
                 doc.insert_str(&normalized);
             }
             if let (true, Some(ch)) = (qc_on, trigger_ch) {
-                let _ = qc.apply_on_boundary(doc, ch);
+                qc.after_typing(doc, ch);
             }
         });
         self.quick_correct = qc;
@@ -1428,14 +1422,14 @@ impl AppState {
     }
 
     pub fn insert_token(&mut self, token: Token) {
-        let boundary_ch = match &token {
+        let typed = match &token {
             Token::HardReturn => {
                 self.macro_recorder.record(RecordedAction::HardReturn);
-                Some('\n')
+                None
             }
             Token::Tab => {
                 self.macro_recorder.record(RecordedAction::Tab);
-                Some('\t')
+                None
             }
             Token::HardSpace => {
                 self.macro_recorder.record(RecordedAction::HardSpace);
@@ -1456,8 +1450,6 @@ impl AppState {
             }
             _ => None,
         };
-        let qc_on =
-            self.preferences.proofing.quick_correct_enabled && self.quick_correct.options.enabled;
         // The Tab key writes a tab or an indent, depending on the line.
         let tab = (token == Token::Tab).then(|| match self.selection_pair() {
             None => wp_core::TabKeyPlace::of(self.document(), &self.rendered().document_layout),
@@ -1467,12 +1459,20 @@ impl AppState {
         let area = self.selected_area();
         self.edit_with_undo(|doc, sel| {
             select::take_out(&area, doc, sel);
-            match tab {
-                Some(place) => doc.press_tab_key(place),
-                None => doc.insert_token(token),
+            let is_list = tab.is_some() && qc.before_tab(doc);
+            if !is_list && tab.is_some() {
+                qc.apply_to_word_before(doc);
             }
-            if let (true, Some(ch)) = (qc_on, boundary_ch) {
-                let _ = qc.apply_on_boundary(doc, ch);
+            if token == Token::HardReturn {
+                qc.before_return(doc);
+            }
+            match tab {
+                _ if is_list => {}
+                Some(place) if qc.options.quick_indent => doc.press_tab_key(place),
+                _ => doc.insert_token(token),
+            }
+            if let Some(ch) = typed {
+                qc.after_typing(doc, ch);
             }
         });
         self.quick_correct = qc;
@@ -1574,7 +1574,7 @@ impl AppState {
             let gone = self.selected_tokens();
             let area = self.selected_area();
             self.edit_with_undo(|doc, sel| {
-                select::take_out(&area, doc, sel);
+                select::cut_out(&area, doc, sel);
             });
             self.note_selection_deleted(gone);
             self.macro_recorder.record(RecordedAction::DeleteBackward);
@@ -1612,7 +1612,7 @@ impl AppState {
             let gone = self.selected_tokens();
             let area = self.selected_area();
             self.edit_with_undo(|doc, sel| {
-                select::take_out(&area, doc, sel);
+                select::cut_out(&area, doc, sel);
             });
             self.note_selection_deleted(gone);
             self.macro_recorder.record(RecordedAction::DeleteForward);
@@ -3046,11 +3046,13 @@ impl AppState {
         let area = self.selected_area();
         self.edit_with_undo(|doc, sel| {
             select::take_out(&area, doc, sel);
+            let start = doc.cursor();
             if let Some((copied, prefix)) = rich {
                 doc.insert_copied_from(prefix.as_ref(), &copied);
             } else {
                 doc.insert_str(&normalized);
             }
+            wp_core::space_pasted_words(doc, start);
         });
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
@@ -3679,7 +3681,7 @@ impl AppState {
         }
     }
 
-    fn keep_preferences(&mut self) {
+    pub(crate) fn keep_preferences(&mut self) {
         let path = self.prefs_path.clone().unwrap_or_else(Self::default_prefs_path);
         let status = self.status_message.take();
         match self.save_preferences_file(&path) {
@@ -5948,7 +5950,7 @@ mod tests {
         state.move_doc_end(false);
         state.paste_unformatted_next();
         state.paste(&text);
-        assert!(state.document().reveal_codes_string().ends_with("[Bold Off]bold"));
+        assert!(state.document().reveal_codes_string().ends_with("[Bold Off] bold"));
         state.paste(&text);
         let codes = state.document().reveal_codes_string();
         assert!(codes.ends_with("[Bold Off]bold[Bold On]bold[Bold Off]"), "{codes}");
@@ -6946,7 +6948,7 @@ mod tests {
         state.forget_unformatted_paste();
         state.paste(&text);
         let codes = state.document().reveal_codes_string();
-        assert!(codes.ends_with("[Bold Off][Bold On]bold[Bold Off]"), "{codes}");
+        assert!(codes.ends_with("[Bold Off] [Bold On]bold[Bold Off]"), "{codes}");
     }
 
     #[test]
@@ -7130,7 +7132,7 @@ mod tests {
         state.insert_text("ef");
         let layout = wp_core::layout_document_pages(state.document(), &wp_core::FallbackMetrics, &Default::default());
         let lines: Vec<_> = layout.pages[0].lines.iter().map(|l| (l.text(), l.glyphs[0].style.bold)).collect();
-        assert_eq!(lines, [("abcd".to_string(), true), ("ef".to_string(), true)]);
+        assert_eq!(lines, [("Abcd".to_string(), true), ("ef".to_string(), true)]);
     }
 
     #[test]

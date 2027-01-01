@@ -1268,13 +1268,28 @@ impl JsonSession {
 
     fn insert_typed_text(&mut self, text: &str) {
         self.delete_active_selection();
+        let quick = self.quick_correct.options.enabled.then(|| self.quick_correct.clone());
         for ch in text.chars() {
             match ch {
-                '\n' => self.doc.insert_token(Token::HardReturn),
-                '\t' => self.press_tab_key(),
+                '\n' => {
+                    if let Some(q) = &quick {
+                        q.before_return(&mut self.doc);
+                    }
+                    self.doc.insert_token(Token::HardReturn);
+                }
+                '\t' if quick.as_ref().is_some_and(|q| q.before_tab(&mut self.doc)) => {}
+                '\t' => {
+                    if let Some(q) = &quick {
+                        q.apply_to_word_before(&mut self.doc);
+                    }
+                    self.press_tab_key();
+                }
                 // Live WP 8.1 keyboard '-' emits breakable hyphen 0x84, not ASCII 0x2D.
                 '-' => self.doc.insert_token(Token::RawSingleByte(0x84)),
                 other => self.doc.insert_token(Token::Char(other)),
+            }
+            if let Some(q) = quick.as_ref().filter(|_| !matches!(ch, '\n' | '\t')) {
+                q.after_typing(&mut self.doc, ch);
             }
         }
         self.preferred_x_wpu = None;

@@ -55,6 +55,18 @@ impl Form {
         b
     }
 
+    /// A group that leaves the Return key to the OK button; FLTK's takes it for Down.
+    pub(crate) fn group(&self, x: i32, y: i32, w: i32, h: i32) -> Group {
+        let mut group = Group::new(x, y, w, h, None);
+        let ok = self.ok.clone();
+        group.handle(move |_, event| {
+            let enter = matches!(app::event_key(), Key::Enter | Key::KPEnter);
+            let button = ok.borrow().clone().filter(|_| event == Event::Shortcut && enter);
+            button.map(|mut ok| ok.do_callback()).is_some()
+        });
+        group
+    }
+
     /// Buttons of which one is chosen. They get a group of their own.
     pub(crate) fn radios(&self, rows: &[(i32, i32, &str)], chosen: usize) -> Radios {
         let x0 = rows.iter().map(|r| r.0).min().unwrap_or(0);
@@ -62,7 +74,7 @@ impl Form {
         let width = |label: &str| 9 * label.len() as i32 / 2 + 44;
         let x1 = rows.iter().map(|r| r.0 + width(r.2)).max().unwrap_or(1);
         let y1 = rows.iter().map(|r| r.1 + 22).max().unwrap_or(1);
-        let group = Group::new(x0, y0, x1 - x0, y1 - y0, None);
+        let group = self.group(x0, y0, x1 - x0, y1 - y0);
         let buttons = rows
             .iter()
             .enumerate()
@@ -74,14 +86,6 @@ impl Form {
             })
             .collect();
         group.end();
-        // A group of FLTK takes the Return key for Down.
-        let ok = self.ok.clone();
-        let mut group = group;
-        group.handle(move |_, event| {
-            let enter = matches!(app::event_key(), Key::Enter | Key::KPEnter);
-            let button = ok.borrow().clone().filter(|_| event == Event::Shortcut && enter);
-            button.map(|mut ok| ok.do_callback()).is_some()
-        });
         Radios(buttons)
     }
 
@@ -172,6 +176,14 @@ impl Radios {
     pub(crate) fn choose(&self, which: usize) {
         for (i, b) in self.0.iter().enumerate() {
             b.clone().set_value(i == which);
+        }
+    }
+
+    /// Call `then` with the number of a button when it is chosen.
+    pub(crate) fn on_choice(&self, then: impl Fn(usize) + Clone + 'static) {
+        for (i, b) in self.0.iter().enumerate() {
+            let then = then.clone();
+            b.clone().set_callback(move |_| then(i));
         }
     }
 

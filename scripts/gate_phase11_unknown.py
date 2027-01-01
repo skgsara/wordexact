@@ -452,11 +452,23 @@ def blocks(s):
     s.send(cmd="paste_block")
 
 
+def quick_typing(s):
+    """What QuickCorrect makes of typed text: lists, lines, ordinals, links and marks (docs/re/39)."""
+    s.send(cmd="set_quick_correct", enabled=True)
+    for text in ("*\tone\ntwo\n\tsub\n", "BACK", "3.\tfirst\nsecond\n", "BACK", "a)\tfirst\nsecond\n", "BACK",
+                 "i.\tfirst\n", "BACK", "----\n", "====\n", "\"The 3rd\" -- it's www.x.org, me@x.org end\n"):
+        if text == "BACK":
+            s.send(cmd="press_key", key="Backspace")
+        else:
+            s.send(cmd="type_text", text=text)
+    s.send(cmd="set_quick_correct", enabled=False)
+
+
 FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
     subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps,
-    format_menu, note_options, blocks)}
+    format_menu, note_options, blocks, quick_typing)}
 
 
 def build(cli: Path, name: str, dest: Path) -> str | None:

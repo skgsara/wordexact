@@ -407,6 +407,15 @@ impl Document {
         packet.and_then(|p| p.data.get(27)).is_none_or(|flags| flags & GOES_ON != 0)
     }
 
+    /// The same for the style of a bullet or number, which WP 8.1 goes on with only if the next bit is
+    /// set too: New Bullet or Number on ENTER.
+    fn list_goes_on_after_enter(&self, start: usize) -> bool {
+        const LIST_GOES_ON: u8 = 0x18;
+        let pid = style_pid(&self.tokens[start]);
+        let packet = pid.and_then(|pid| self.wpd_prefix.as_ref()?.packet_by_id(pid));
+        packet.and_then(|p| p.data.get(27)).is_some_and(|flags| flags & LIST_GOES_ON == LIST_GOES_ON)
+    }
+
     /// First token of the paragraph style that is open at `pos`, seen from inside its paragraph.
     pub(super) fn open_paragraph_style(&self, pos: usize) -> Option<usize> {
         let mut undo_depth = 0usize;
@@ -515,7 +524,7 @@ impl Document {
             outer_close = self.end_codes_of_style(start).into_iter().map(Some).collect();
         }
         let has_text = |t: &[Item]| t.iter().flatten().any(is_typed_text);
-        let is_bullet = has_text(&begin);
+        let may_go_on = !has_text(&begin) || self.list_goes_on_after_enter(start);
         let mut new: Vec<Item> = Vec::with_capacity(end - start);
         let count = paragraphs.len();
         type Depths = Vec<(Attribute, i32)>;
@@ -537,10 +546,10 @@ impl Document {
             Some(style) => RawVariableFunction::para_style_on_tokens(&style).into_iter().map(Some).collect(),
             None => begin.clone(),
         };
-        let moves_down = count > 1 && !is_bullet && is_empty(&paragraphs[0]);
+        let moves_down = count > 1 && may_go_on && is_empty(&paragraphs[0]);
         let first = usize::from(moves_down);
         for (k, par) in paragraphs.into_iter().enumerate() {
-            let goes_on = goes_on && !is_bullet && (has_text(&par.content) || k + 1 == count);
+            let goes_on = goes_on && may_go_on && (has_text(&par.content) || k + 1 == count);
             let (open, close) = match par.style {
                 Some(own) if k > first => own,
                 _ if k == first => (begin.clone(), outer_close.clone()),

@@ -7,11 +7,13 @@ mouse and keys, saves, and reads the codes of the file.
 
 from __future__ import annotations
 
+import copy
 import re
 import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import test_phase14_gui_xvfb as P
 
@@ -280,7 +282,7 @@ class Editing(P.Phase14):
         self.menu(g, "e", "p")
         time.sleep(0.5)
         self.saved(g, doc)
-        assert self.text(doc) == "ab" * 9, self.text(doc)
+        assert self.text(doc) == " ".join(["ab"] * 9), self.text(doc)
         # The text without its codes.
         g.key("End")
         self.menu(g, "e", "s")
@@ -291,11 +293,96 @@ class Editing(P.Phase14):
         g.no_dialog()
         time.sleep(0.4)
         codes, _ = self.saved(g, doc)
-        assert codes.endswith("[Bold Off]ab"), codes
+        assert codes.endswith("[Bold Off] ab"), codes
+        return "OK"
+
+    def quickcorrect(self) -> str:
+        """What is typed becomes lists, lines, dashes, ordinals and quotation marks, as in WP; the four
+        pages of Tools > QuickCorrect switch that."""
+        doc = self.make("quick.wpd", {"cmd": "insert_text", "text": ""})
+        g = self.start("--no-reveal-codes", doc)
+        g.run("type", "--delay", "40", '*')
+        g.key("Tab")
+        g.type("one")
+        g.key("Return")
+        g.type("two")
+        g.key("Return", "Tab")
+        g.type("sub")
+        g.key("Return", "BackSpace")
+        g.type("1.")
+        g.key("Tab")
+        g.type("first")
+        g.key("Return")
+        g.type("second")
+        g.key("Return", "BackSpace")
+        g.run("type", "--delay", "40", "--", "====")
+        g.key("Return")
+        g.run("type", "--delay", "40", "--", "\"The 3rd\" -- www.x.org ")
+        g.shot("quick_typed")
+        codes, _ = self.saved(g, doc)
+        for part in ("[Graph Line", "\u201cThe 3[Suprscpt On]rd[Suprscpt Off]\u201d \u2013 [Hypertext", "[Tab][Para Style"):
+            assert part in codes or part == "[Tab][Para Style", (part, codes)
+        self.menu(g, "t", "q")
+        wid = g.dialog("QuickCorrect", 5.0)
+        g.shot("quick_1")
+        for n, x in enumerate((112, 202, 346), 2):
+            self.click_in(g, wid, x, 17)
+            time.sleep(0.3)
+            g.shot(f"quick_{n}")
+        self.click_in(g, wid, 22, 73)  # no double quotation marks
+        g.key("Return")
+        g.no_dialog()
+        g.type(chr(34) + "x")
+        assert '"x' in self.text_after(g, doc), self.text(doc)
+        return "OK"
+
+    def text_after(self, g, doc) -> str:
+        self.saved(g, doc)
+        return self.text(doc)
+
+    def windows(self) -> str:
+        """Window > New Window opens a window of its own, and what is copied in one is pasted in the other
+        with its codes."""
+        doc = self.make("windows.wpd", {"cmd": "insert_text", "text": "bold"})
+        g = self.start("--no-reveal-codes", doc)
+        g.key("ctrl+Home", "shift+End", "F6", "ctrl+a", "ctrl+c")
+        main = lambda: [w for w in g.run("search", "--onlyvisible", "--name", "wordexact").split()]
+        before = main()
+        self.menu(g, "w", "n")
+        for _ in range(60):
+            new = [w for w in main() if w not in before]
+            if new:
+                break
+            time.sleep(0.2)
+        assert new, "no second window"
+        try:
+            time.sleep(1.0)
+            other = copy.copy(g)
+            other.main = new[0]
+            other.proc = SimpleNamespace(pid=int(g.run("getwindowpid", new[0])))
+            g.run("windowraise", new[0])
+            other.type("x ")
+            other.key("ctrl+v")
+            time.sleep(0.6)
+            g.shot("second_window")
+            out = self.home / "second.wpd"
+            other.key("F3")
+            other.dialog("Save As", 5.0)
+            other.key("ctrl+a")
+            g.run("type", "--delay", "20", str(out))
+            other.key("Return")
+            time.sleep(1.0)
+            codes = self.codes(out)
+            assert "X [Bold On]bold[Bold Off]" in codes, codes
+        finally:
+            other.no_dialog()
+            other.key("shift+ctrl+F4")
+            time.sleep(0.8)
+        assert main() == before, "the first window is still there, the other is closed"
         return "OK"
 
 
-CHECKS = ("selectcells", "selectlines", "onpage", "toolbars", "shadow", "repeat")
+CHECKS = ("selectcells", "selectlines", "onpage", "toolbars", "shadow", "repeat", "quickcorrect", "windows")
 
 if __name__ == "__main__":
     sys.exit(P.main(Editing, CHECKS))

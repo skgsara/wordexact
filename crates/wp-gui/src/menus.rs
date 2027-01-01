@@ -387,6 +387,8 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Tools/Re&ference/&Generate...", ctrl | f(9), normal, A::RunGenerate);
 
     // Window
+    add("&Window/&New Window", none, normal, A::Edit(E::NewWindow));
+    add("&Window/&Open Window...", none, div, A::Edit(E::OpenWindow));
     add("&Window/&Cascade", none, radio, A::SetMdiCascade);
     add("&Window/&Tile Top to Bottom", none, normal, A::TileWindows(false));
     add("&Window/Tile &Side by Side", none, div, A::TileWindows(true));
@@ -395,7 +397,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     // ours: one frame holds all documents, so these four have no counterpart in WP.
     add("&Window/Maximize", none, radio, A::SetMdiMaximized);
     add("&Window/Document Tabs", none, toggle, A::ToggleDocTabs);
-    add("&Window/&Next Document", none, normal, A::NextDocument);
+    add("&Window/Ne&xt Document", none, normal, A::NextDocument);
     add("&Window/&Previous Document", none, normal, A::PrevDocument);
     add("&Window/Reset Layout", none, div, A::ResetView);
 

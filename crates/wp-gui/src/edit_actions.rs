@@ -27,6 +27,10 @@ pub enum EditAction {
     ConvertNotes(wp_core::NoteKind),
     /// View > Shadow Cursor.
     ToggleShadowCursor,
+    /// Window > New Window: a document window of its own.
+    NewWindow,
+    /// Window > Open Window: the same with a document to choose.
+    OpenWindow,
 }
 
 /// Carry out `action`. `true` if the window has to be drawn again.
@@ -57,6 +61,8 @@ pub fn run(action: EditAction, state: &Rc<RefCell<AppState>>) -> bool {
             });
             true
         }
+        // Carried out where the other commands for files are.
+        EditAction::NewWindow | EditAction::OpenWindow => false,
         EditAction::ToggleShadowCursor => {
             st.toggle_shadow_cursor();
             true

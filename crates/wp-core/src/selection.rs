@@ -284,3 +284,119 @@ pub fn paste_rows(
     }
     doc.set_cursor(places[0].at);
 }
+
+/// The character at token `at`, and `None` where a paragraph begins or ends.
+fn letter_at(doc: &Document, at: Option<usize>) -> Option<char> {
+    match doc.tokens().get(at?)?.typed().as_ref() {
+        Token::Char(c) => Some(*c),
+        Token::ExtendedChar { .. } => doc.tokens().get(at?)?.to_plain_text(),
+        t if t.is_paragraph_end() => None,
+        // Codes are no neighbours that need or leave a space.
+        _ => Some('\u{0}'),
+    }
+}
+
+/// What stands beside `at`, in front of it or behind it, past codes that switch attributes.
+fn beside(doc: &Document, at: usize, in_front: bool) -> Option<char> {
+    let is_attr = |i: &usize| matches!(doc.tokens().get(*i), Some(Token::AttrOn(_) | Token::AttrOff(_)));
+    let i = if in_front {
+        (doc.min_cursor()..at).rev().find(|i| !is_attr(i))
+    } else {
+        (at..doc.tokens().len()).find(|i| !is_attr(i))
+    };
+    letter_at(doc, i)
+}
+
+/// Delete `[lo, hi)`, as WP 8.1's Cut and Delete do: a whole word goes with the space that would be left
+/// over beside it.
+pub fn delete_words(doc: &mut Document, lo: usize, hi: usize) {
+    let words = lo < hi && [beside(doc, lo, false), beside(doc, hi, true)].iter().all(|c| c.is_some_and(char::is_alphanumeric));
+    let (before, after) = (beside(doc, lo, true), beside(doc, hi, false));
+    doc.delete_range_quietly(lo, hi);
+    if !words {
+        return;
+    }
+    let at = doc.cursor();
+    let ends = after.is_none_or(|c| c == ' ' || c.is_ascii_punctuation() && !matches!(c, '(' | '[' | '{'));
+    if before == Some(' ') && ends {
+        if letter_at(doc, at.checked_sub(1)) == Some(' ') {
+            doc.delete_range_quietly(at - 1, at);
+        }
+    } else if before.is_none() && after == Some(' ') && letter_at(doc, Some(at)) == Some(' ') {
+        doc.delete_range_quietly(at, at + 1);
+    }
+}
+
+/// Text was pasted from `start` to the cursor: put a space where a word now touches another, as WP 8.1
+/// does.
+pub fn space_pasted_words(doc: &mut Document, start: usize) {
+    let end = doc.cursor();
+    if start >= end {
+        return;
+    }
+    let is_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let last = beside(doc, end, true);
+    let is_mark = last.is_some_and(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'));
+    let in_front = is_word(beside(doc, start, true)) && is_word(beside(doc, start, false));
+    let behind = (is_word(last) || is_mark) && is_word(beside(doc, end, false));
+    if behind {
+        doc.insert_char(' ');
+    }
+    if in_front {
+        let at = doc.cursor();
+        doc.set_cursor(start);
+        doc.insert_char(' ');
+        doc.set_cursor(at + 1);
+    }
+}
+
+#[cfg(test)]
+mod smart_tests {
+    use super::*;
+
+    fn doc(text: &str) -> Document {
+        let mut doc = Document::new();
+        doc.insert_str(text);
+        doc
+    }
+
+    /// Seen in live WP 8.1 with the word in brackets selected.
+    #[test]
+    fn a_word_that_is_cut_takes_its_space_along() {
+        for (text, left) in [
+            ("[One] two", "two"),
+            ("One [two], three", "One, three"),
+            ("One [two] three", "One three"),
+            ("One [tw]o three", "One o three"),
+            ("One two [three]\nx", "One two\nx"),
+            ("[One ]two", "two"),
+        ] {
+            let (lo, hi) = (text.find('[').unwrap(), text.find(']').unwrap() - 1);
+            let mut doc = doc(&text.replace(['[', ']'], ""));
+            delete_words(&mut doc, lo, hi);
+            assert_eq!(doc.plain_text(), left, "{text}");
+        }
+    }
+
+    #[test]
+    fn pasted_words_get_spaces() {
+        for (text, clip, now) in [
+            ("six|", "One", "six One"),
+            ("|One two", "One", "One One two"),
+            ("tw|o", "One", "tw One o"),
+            ("three.|", "One", "three.One"),
+            ("(|x", "One", "(One x"),
+            ("three|", "One ", "three One "),
+            ("A|One", ",", "A, One"),
+        ] {
+            let at = text.find('|').unwrap();
+            let mut doc = doc(&text.replace('|', ""));
+            doc.set_cursor(at);
+            doc.insert_str(clip);
+            space_pasted_words(&mut doc, at);
+            assert_eq!(doc.plain_text(), now, "{text}");
+            let behind = if now.ends_with(&text[at + 1..]) { text.len() - at - 1 } else { 0 };
+            assert_eq!(doc.cursor(), now.chars().count() - behind, "{text}");
+        }
+    }
+}

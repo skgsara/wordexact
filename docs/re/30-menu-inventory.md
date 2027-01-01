@@ -277,8 +277,8 @@ the subject of the other notes.
 
 | Command | Key shown in the menu | wordexact | Note |
 |---|---|---|---|
-| New Window | Ctrl+N | shallow | a new document in the same window |
-| Open Window... |  | shallow | File > Open |
+| New Window | Ctrl+N | working | Window > New Window; Ctrl+N makes a new document in the same window |
+| Open Window... |  | working | Window > Open Window |
 | Remote Window... |  | missing |  |
 | Save All | Shift+Ctrl+S | working | File > Save All |
 | File Manager... |  | missing |  |

@@ -575,11 +575,60 @@ pub struct ProofingPrefs {
     pub quick_correct_two_caps: bool,
     pub quick_correct_smart_quotes: bool,
     pub quick_correct_double_space: bool,
+    /// Names of the other QuickCorrect choices that are switched off (`QuickCorrectOptions::named`).
+    pub quick_correct_off: Vec<String>,
+    /// `any`, `one` or `two` spaces behind a sentence.
+    pub quick_correct_sentence_spaces: String,
+    /// The double and the single quotation marks, each pair as opening and closing mark.
+    pub quick_correct_quotes: String,
     pub check_duplicate_words: bool,
     pub check_irregular_caps: bool,
     pub ignore_words_with_numbers: bool,
     pub ignore_all_caps: bool,
     pub user_dictionary_path: String,
+}
+
+impl ProofingPrefs {
+    pub fn quick_correct_options(&self) -> crate::QuickCorrectOptions {
+        use crate::SentenceSpaces;
+        let mut options = crate::QuickCorrectOptions {
+            enabled: self.quick_correct_enabled,
+            capitalize_sentence: self.quick_correct_caps_sentence,
+            correct_two_caps: self.quick_correct_two_caps,
+            smart_quotes: self.quick_correct_smart_quotes,
+            double_space_to_single: self.quick_correct_double_space,
+            sentence_spaces: match self.quick_correct_sentence_spaces.as_str() {
+                "one" => SentenceSpaces::One,
+                "two" => SentenceSpaces::Two,
+                _ => SentenceSpaces::Any,
+            },
+            ..Default::default()
+        };
+        if let Ok([a, b, c, d]) = <[char; 4]>::try_from(self.quick_correct_quotes.chars().collect::<Vec<_>>()) {
+            (options.double_marks, options.single_marks) = ([a, b], [c, d]);
+        }
+        for (name, on) in options.named() {
+            *on = !self.quick_correct_off.iter().any(|off| off == name);
+        }
+        options
+    }
+
+    pub fn set_quick_correct_options(&mut self, mut options: crate::QuickCorrectOptions) {
+        use crate::SentenceSpaces;
+        self.quick_correct_enabled = options.enabled;
+        self.quick_correct_caps_sentence = options.capitalize_sentence;
+        self.quick_correct_two_caps = options.correct_two_caps;
+        self.quick_correct_smart_quotes = options.smart_quotes;
+        self.quick_correct_double_space = options.double_space_to_single;
+        self.quick_correct_sentence_spaces = match options.sentence_spaces {
+            SentenceSpaces::Any => "any",
+            SentenceSpaces::One => "one",
+            SentenceSpaces::Two => "two",
+        }
+        .to_string();
+        self.quick_correct_quotes = options.double_marks.iter().chain(&options.single_marks).collect();
+        self.quick_correct_off = options.named().iter().filter(|(_, on)| !**on).map(|(n, _)| n.to_string()).collect();
+    }
 }
 
 impl Default for ProofingPrefs {
@@ -589,8 +638,11 @@ impl Default for ProofingPrefs {
             quick_correct_enabled: true,
             quick_correct_caps_sentence: true,
             quick_correct_two_caps: true,
-            quick_correct_smart_quotes: false,
-            quick_correct_double_space: false,
+            quick_correct_smart_quotes: true,
+            quick_correct_double_space: true,
+            quick_correct_off: Vec::new(),
+            quick_correct_sentence_spaces: "any".to_string(),
+            quick_correct_quotes: "\u{201C}\u{201D}\u{2018}\u{2019}".to_string(),
             check_duplicate_words: true,
             check_irregular_caps: true,
             ignore_words_with_numbers: true,
@@ -921,6 +973,9 @@ impl Preferences {
             "quick_correct_double_space = {}\n",
             self.proofing.quick_correct_double_space
         ));
+        out.push_str(&format!("quick_correct_off = {}\n", self.proofing.quick_correct_off.join(", ")));
+        out.push_str(&format!("quick_correct_sentence_spaces = {}\n", self.proofing.quick_correct_sentence_spaces));
+        out.push_str(&format!("quick_correct_quotes = {}\n", self.proofing.quick_correct_quotes));
         out.push_str(&format!(
             "check_duplicate_words = {}\n",
             self.proofing.check_duplicate_words
@@ -1205,6 +1260,16 @@ impl Preferences {
                 ("proofing", "quick_correct_double_space") => {
                     prefs.proofing.quick_correct_double_space =
                         parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("proofing", "quick_correct_off") => {
+                    prefs.proofing.quick_correct_off =
+                        val.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
+                }
+                ("proofing", "quick_correct_sentence_spaces") => {
+                    prefs.proofing.quick_correct_sentence_spaces = val.to_string();
+                }
+                ("proofing", "quick_correct_quotes") => {
+                    prefs.proofing.quick_correct_quotes = val.to_string();
                 }
                 ("proofing", "check_duplicate_words") => {
                     prefs.proofing.check_duplicate_words =

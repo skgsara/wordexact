@@ -2,11 +2,12 @@
 <!-- index: Tools menu -->
 
 ## Spelling and words
-<!-- index: Spell Checker; spelling; dictionary; Thesaurus; synonyms; QuickCorrect; Spell-As-You-Go; Line Hyphenation; hyphenation -->
+<!-- index: Spell Checker; spelling; dictionary; Thesaurus; synonyms; QuickCorrect; QuickBullets; smart quotes; Spell-As-You-Go; Line Hyphenation; hyphenation -->
 
 - **Spell Check...** goes through the document and stops at every word it does not know (Ctrl+F1). Add keeps a word, Skip All passes it. Load Dict... adds a word list or a Hunspell dictionary.
 - **Thesaurus...** shows words of similar and opposite meaning (Alt+F1).
-- **QuickCorrect...** corrects usual slips while you type, and expands abbreviations of your own.
+- **QuickCorrect...** corrects usual slips while you type, and expands abbreviations of your own. Its pages also switch curly quotation marks, capitals at the start of a sentence, links from addresses, and what the line below tells.
+  Type `*` or `1.` and press Tab to begin a list; Return makes the next item and Backspace ends the list. `----` and Return draws a line, `--` becomes a dash, and `1st` gets raised letters.
 - **Proofread > Spell-As-You-Go** draws a red line under unknown words; the right mouse button offers others. **Proofread > Off** ends it.
 - **Language > Hyphenation...** divides words at the ends of lines.
 

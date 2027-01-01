@@ -35,6 +35,7 @@ pub mod macro_engine;
 mod macro_format;
 mod macro_graphics;
 mod macro_layout;
+mod as_you_go;
 mod macro_select;
 mod macro_tables;
 pub mod merge;
@@ -132,7 +133,7 @@ pub use document::{
     TabKeyPlace, DEFAULT_HIGHLIGHT,
 };
 pub use gap_buffer::GapBuffer;
-pub use selection::{SelectKind, SelectShape};
+pub use selection::{delete_words, space_pasted_words, SelectKind, SelectShape};
 pub use macro_layout::{move_by_character, step_to_letter, MacroLayout};
 pub use token_buffer::TokenBuffer;
 pub use undo::{PrefixDelta, TokenPatch, UndoEntry, UndoLog};
@@ -177,7 +178,7 @@ pub use print::{
     PrintJobReport, PrintPayloadFormat, PrintTargetOs, PrinterInfo,
 };
 pub use proofing::{
-    scan_document_words, QuickCorrectEngine, QuickCorrectEvent, QuickCorrectOptions,
+    scan_document_words, QuickCorrectEngine, QuickCorrectEvent, QuickCorrectOptions, SentenceSpaces,
     SpellCheckOptions, SpellDictionary, SpellIssue, SpellIssueKind, Thesaurus, ThesaurusEntry,
 };
 pub use units::{

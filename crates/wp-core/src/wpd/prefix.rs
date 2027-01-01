@@ -504,7 +504,14 @@ impl PrefixPacket {
                 }
                 units.push(u);
             }
-            (String::from_utf16(&units).ok()?, None)
+            let mut name = String::with_capacity(units.len());
+            for c in char::decode_utf16(units) {
+                let c = c.ok()?;
+                let wp = u16::try_from(u32::from(c)).ok().map(u16::to_le_bytes).filter(|b| (1..=15).contains(&b[1]));
+                let shown = wp.and_then(|[n, set]| crate::wp_charsets::wp_extended_char_to_unicode(set, n));
+                name.push(shown.unwrap_or(c));
+            }
+            (name, None)
         } else {
             return None;
         };
@@ -558,8 +565,13 @@ impl PrefixPacket {
             (0x24u16, 40usize, nb)
         } else {
             let mut nb = Vec::new();
-            for u in name.encode_utf16() {
-                nb.extend_from_slice(&u.to_le_bytes());
+            for c in name.chars() {
+                // Other characters than those of ASCII stand there as set and number.
+                let wp = crate::wp_charsets::unicode_to_wp_extended_char(c).filter(|_| !c.is_ascii());
+                match wp {
+                    Some((set, n)) => nb.extend_from_slice(&[n, set]),
+                    None => c.encode_utf16(&mut [0; 2]).iter().for_each(|u| nb.extend_from_slice(&u.to_le_bytes())),
+                }
             }
             nb.extend_from_slice(&0u16.to_le_bytes());
             let name_end = 32 + nb.len();
@@ -2049,6 +2061,15 @@ impl WpdPrefix {
             Some(p) => p.id,
             None => self.append_packet(flags, packet_type, 1, data),
         }
+    }
+
+    /// Add the style of a bullet or number that the Return key goes on with.
+    pub(crate) fn add_list_style(&mut self, name: &str, on: &[Token], off: &[Token]) -> u16 {
+        let (pid, _) = self.add_style_data_packet(name, StyleKind::Paragraph, &[], on, &[], off);
+        if let Some(packet) = self.packets.iter_mut().find(|p| p.id == pid) {
+            packet.data[27] = 0x1C;
+        }
+        pid
     }
 
     /// Ensure the paragraph style used for bullets of 1-based `level` exists: the bullet

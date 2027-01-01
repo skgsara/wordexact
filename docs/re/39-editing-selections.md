@@ -154,3 +154,45 @@ clipboard. The macro command `PasteSpecial` has a third, `OnlyFunctions!`: the c
 Repeat Next Action holds for the next command, whether from a key, a menu or a button: Paste came eight
 times, Ctrl+D wrote the date eight times, and Bold was switched eight times. A command with a dialog opens it
 once.
+
+## 10. QuickCorrect while typing
+
+Tools > QuickCorrect has four pages: QuickCorrect (words and their replacements), QuickLinks, Format-As-You-Go and
+SmartQuotes. Every choice is on at first, and End of Sentence Corrections is None. The keys were pressed in the
+live program and the codes read from the file it saved.
+
+| Typed | WP writes |
+|---|---|
+| `"a" 'b'` | `F0 20 04`, `F0 1F 04` and `F0 1D 04`, `F0 1C 04`; straight behind a digit |
+| `a--b`, `c -- d`, `a---b` | `F0 21 04` (en dash), `F0 22 04` (em dash); not in `x--- y`, and not for more hyphens |
+| two spaces between words | one; two behind a sentence stay |
+| a small letter at the start of a sentence | the capital, at once. A new paragraph begins a sentence only if the one before it ended one |
+| `1st`, `11th` and a space | the two letters between `F2 05` and `F3 05`; not `2st` or `a1st` |
+| `----` or `====` and Return | a horizontal line, `DF 03`, 16 WPU or double with 48 WPU, then the Hard Return |
+| `*`, `o`, `-`, `>`, `+`, `^` and Tab at the start of a paragraph | a paragraph style "Quick" and the bullet: characters 6,34; 4,0; 4,50; 6,27; 5,72; 6,96 |
+| `1.`, `1)`, `a.`, `a)`, `i.`, `i)` and Tab | a style "Quick 1." and so on, with a counter of one level named "1, 2, 3,", "a, b, c," or "i., ii., iii.,". A capital letter becomes a small one |
+| another number than the next | `D8 00` sets the counter in front of the style |
+| `www.x.org`, `http://..`, `ftp://..`, `mailto:..`, `a@b.c` and a space | a hypertext link; `mailto:` is added for the last |
+
+The number of a list is a display code for the counter in the style's second On part, and the counter goes up in
+its Off part. The Return key goes on with the style: its packet has the flags `1C`. With *New Bullet or Number on
+ENTER* off in Insert > Bullets & Numbering they are `14`, and the next paragraph has no style. WP also ends the
+style of a bullet with the flags `0C`, which wordexact writes for its own bullets. Return in an empty item moves it
+down, Backspace takes the bullet away, and Tab at its start stands between the two pairs of start codes, in front
+of the bullet.
+
+The characters of a style's name other than ASCII are WP's own, set and number, not Unicode.
+
+wordexact does all this (`crates/wp-core/src/as_you_go.rs`). Differences: a mark behind an address stays outside
+of the link, which WP makes part of it; WP's list of QuickLinks words (`@name`) and the list of exceptions to
+capitals cannot be edited; no capital for the first letter when only dashes stand before it. It adds *Check Text*,
+which corrects the whole document.
+
+## 11. Words that are cut and pasted
+
+Cut and Delete take the space beside a whole word along: `One two, three` without `two` is `One, three`. Paste puts
+a space where a word would touch another one, on either side: `One` in `two` gives `tw One o`. Nothing is added
+behind a full stop or a bracket. A mark such as a comma gets a space only behind it.
+
+In Select mode a typed letter extends the selection to the next such letter and takes it in, Return to the next
+Hard Return. Nothing happens if there is none.

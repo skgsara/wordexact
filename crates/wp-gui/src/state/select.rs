@@ -42,7 +42,30 @@ pub(super) fn take_out(area: &Option<SelectedArea>, doc: &mut Document, sel: &mu
     true
 }
 
+/// Cut or delete what is selected. A word takes the space beside it along.
+pub(super) fn cut_out(area: &Option<SelectedArea>, doc: &mut Document, sel: &mut Option<usize>) -> bool {
+    match area {
+        Some(SelectedArea { block: None, spans, kind: SelectKind::Text, .. }) if spans.len() == 1 => {
+            *sel = None;
+            wp_core::delete_words(doc, spans[0].0, spans[0].1);
+            true
+        }
+        _ => take_out(area, doc, sel),
+    }
+}
+
 impl AppState {
+    /// What was copied last: its text, with codes, and the packets they need.
+    pub fn clipboard(&self) -> Option<&(String, wp_core::CopiedText, Option<wp_core::WpdPrefix>)> {
+        self.internal_clipboard.as_ref()
+    }
+
+    /// Another window has copied this.
+    pub fn set_clipboard(&mut self, text: String, codes: wp_core::CopiedText, prefix: Option<wp_core::WpdPrefix>) {
+        self.internal_clipboard = Some((text, codes, prefix));
+        self.clip_shape = None;
+    }
+
     fn select_kind(&self) -> SelectKind {
         let s = self.active();
         let (kind, anchor) = s.select_kind;
@@ -311,7 +334,7 @@ impl AppState {
                 doc.cut_cells(block, cells);
                 *sel = None;
             }
-            None => _ = take_out(&Some(area.clone()), doc, sel),
+            None => _ = cut_out(&Some(area.clone()), doc, sel),
         });
         self.after_command("Cut selection");
         Some(plain)

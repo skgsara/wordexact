@@ -29,9 +29,11 @@ mod ruler;
 #[cfg(test)]
 mod paint_fuzz;
 mod part_dialogs;
+mod quick_correct;
 mod state;
 mod table_dialogs;
 mod toolbars;
+mod windows;
 mod wp_dialogs;
 
 use canvas::{DocumentCanvas, UiAction, CANVAS_BEZEL_PX};
@@ -322,6 +324,7 @@ struct Startup {
 }
 
 fn build_initial_state(opts: &CliOptions) -> Result<Startup, String> {
+    windows::join();
     // A test option or a macro must not run on without its file.
     let may_ask =
         opts.dump_canvas.is_none() && opts.smoke_exit_ms.is_none() && opts.macro_path.is_none();
@@ -1739,6 +1742,19 @@ fn main() {
                     let doc_dir = st_rc.borrow().file_path().and_then(Path::parent).map(Path::to_path_buf);
                     if let Some(path) = wp_dialogs::open_file_dialog(doc_dir.as_deref()) {
                         need_full_redraw |= open_asking(&st_rc, &path);
+                    }
+                }
+                UiAction::Edit(edit_actions::EditAction::NewWindow) => {
+                    if let Err(e) = windows::open(&st_rc.borrow(), None) {
+                        dialogs::show_error_dialog(&e);
+                    }
+                }
+                UiAction::Edit(edit_actions::EditAction::OpenWindow) => {
+                    let doc_dir = st_rc.borrow().file_path().and_then(Path::parent).map(Path::to_path_buf);
+                    if let Some(path) = wp_dialogs::open_file_dialog(doc_dir.as_deref()) {
+                        if let Err(e) = windows::open(&st_rc.borrow(), Some(&path)) {
+                            dialogs::show_error_dialog(&e);
+                        }
                     }
                 }
                 UiAction::CloseDoc => {
@@ -3389,38 +3405,16 @@ fn main() {
                     }
                 }
                 UiAction::ShowQuickCorrectDialog => {
-                    loop {
-                        let (entries, enabled) = {
-                            let st = st_rc.borrow();
-                            let qc = st.quick_correct();
-                            (qc.entries().clone(), qc.options.enabled)
-                        };
-                        let Some(res) = dialogs::show_quick_correct_dialog(&entries, enabled)
-                        else {
-                            break;
-                        };
-                        match res {
-                            dialogs::QuickCorrectDialogResult::Add { from, to } => {
-                                st_rc.borrow_mut().quick_correct_mut().add_entry(&from, &to);
-                            }
-                            dialogs::QuickCorrectDialogResult::Delete(from) => {
-                                st_rc.borrow_mut().quick_correct_mut().remove_entry(&from);
-                            }
-                            dialogs::QuickCorrectDialogResult::ToggleEnabled(en) => {
-                                let mut prefs = st_rc.borrow().preferences().clone();
-                                prefs.proofing.quick_correct_enabled = en;
-                                let mut st = st_rc.borrow_mut();
-                                st.set_preferences(prefs);
-                                st.quick_correct_mut().options.enabled = en;
-                            }
-                            dialogs::QuickCorrectDialogResult::RunBatch => {
-                                let n = st_rc.borrow_mut().run_quick_correct_batch();
-                                st_rc
-                                    .borrow_mut()
-                                    .set_status_message(format!("QuickCorrect: {n} replacement(s)"));
-                                need_full_redraw = true;
-                                break;
-                            }
+                    let (entries, options) = {
+                        let st = st_rc.borrow();
+                        (st.quick_correct().entries().clone(), st.preferences().proofing.quick_correct_options())
+                    };
+                    if let Some(new) = quick_correct::show(&entries, &options) {
+                        let mut st = st_rc.borrow_mut();
+                        st.set_quick_correct(&entries, &new);
+                        if new.check_document {
+                            let n = st.run_quick_correct_batch();
+                            st.set_status_message(format!("QuickCorrect: {n} replacement(s)"));
                         }
                         need_full_redraw = true;
                     }
@@ -3530,10 +3524,17 @@ fn main() {
         let st_rc = Rc::clone(&shared_state);
         Rc::new(move |action: UiAction| {
             let times = st_rc.try_borrow_mut().map_or(1, |mut st| st.take_repeat_for(&action));
+            if let UiAction::PasteText(text) = &action {
+                windows::fetch_clipboard(&mut st_rc.borrow_mut(), text);
+            }
             for _ in 1..times {
                 dispatch(action.clone());
             }
+            let copies = matches!(action, UiAction::Copy | UiAction::Cut | UiAction::AppendToClipboard);
             dispatch(action);
+            if copies {
+                windows::share_clipboard(&st_rc.borrow());
+            }
         })
     };
 
@@ -4244,6 +4245,7 @@ fn main() {
     }
 
     app.run().expect("FLTK event loop exited with error");
+    windows::leave();
 }
 
 #[cfg(test)]

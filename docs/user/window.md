@@ -1,8 +1,10 @@
 # Window menu
-<!-- index: Window menu; several documents -->
+<!-- index: Window menu; several documents; New Window; Open Window -->
 
-All documents share one window of the program. The end of this menu lists them; choose one to bring it to the front.
+The documents you open share one window of the program. The end of this menu lists them; choose one to bring it to the front.
 
+- **New Window** opens a second window with a document of its own, beside this one. What you copy in one can be pasted in the other, with its formatting.
+- **Open Window...** does the same with a document you choose.
 - **Cascade** shows each document in a frame of its own, one over the other.
 - **Tile Top to Bottom** and **Tile Side by Side** show all of them at once.
 - **Minimize All** leaves only their titles at the bottom. A click on a title brings the document back.
