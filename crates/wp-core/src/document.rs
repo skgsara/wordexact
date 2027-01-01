@@ -1018,11 +1018,146 @@ impl Document {
         if self.cursor < min {
             self.cursor = min;
         }
-        let pos = self.cursor;
+        let pos = self.end_aligned_text_for(self.cursor, &token);
+        let ends_line = token.is_paragraph_end();
         self.insert_token_raw(pos, token);
-        self.cursor += 1;
+        self.cursor = pos + 1;
+        if ends_line {
+            // What stood behind the cursor is a line of its own now and no longer aligned.
+            self.settle_aligned_text_end(pos + 1);
+        }
         self.settle_paragraph_style(pos..pos + 1);
         self.settle_note_numbers();
+    }
+
+    /// Whether `tok` is a code after which WP 8.1 ends the text with `0x88`: centre on margin
+    /// or position, flush right, a right tab, `E0 C0` (docs/re/18, "The end of centred text").
+    fn aligns_text(tok: &Token) -> bool {
+        matches!(tok, Token::RawVariable(v)
+            if v.group == 0xE0 && matches!(v.subgroup, 0x40 | 0x42 | 0x48 | 0x80 | 0x82 | 0x90..=0x93 | 0xC0))
+    }
+
+    /// Whether `tok` ends the text that an alignment code governs: the next tab, indent or
+    /// alignment code, or the end of the line.
+    fn ends_aligned_text(tok: &Token) -> bool {
+        tok.is_paragraph_end() || matches!(&*tok.typed(), Token::Tab) || matches!(tok, Token::RawVariable(v) if v.group == 0xE0)
+    }
+
+    /// The alignment code of its line that the text at `pos` follows, as its subgroup.
+    fn alignment_at(&self, pos: usize) -> Option<u8> {
+        let at = self.alignment_code_before(pos)?;
+        match &self.tokens[at] {
+            Token::RawVariable(v) => Some(v.subgroup),
+            _ => None,
+        }
+    }
+
+    /// Where that code stands.
+    fn alignment_code_before(&self, pos: usize) -> Option<usize> {
+        let min = self.min_cursor();
+        let at = (min..pos.min(self.tokens.len()))
+            .rev()
+            .find(|&i| self.tokens[i].is_line_break() || Self::ends_aligned_text(&self.tokens[i]))
+            .filter(|&i| Self::aligns_text(&self.tokens[i]))?;
+        // Behind flush-right text a centre code changes nothing: the text stays flush right.
+        let sub = |i: usize| match &self.tokens[i] {
+            Token::RawVariable(v) => v.subgroup,
+            _ => 0,
+        };
+        if matches!(sub(at), 0x40 | 0x42) {
+            if let Some(before) = self.alignment_code_before(at).filter(|&i| matches!(sub(i), 0x80 | 0x82)) {
+                return Some(before);
+            }
+        }
+        Some(at)
+    }
+
+    /// Center or Flush Right given again for text that is already centred or flush right:
+    /// WP 8.1 adds no code, it turns the dot leader of the one that is there on, and off with
+    /// the next (seen for one, two and three `LineCenter ()` and `LineFlushRight ()`; behind
+    /// flush-right text a second centre code was inserted instead).
+    fn toggle_dot_leader_of_alignment(&mut self, action: crate::codes::TabAction) -> bool {
+        use crate::codes::TabAction;
+        let Some(at) = self.alignment_code_before(self.cursor) else {
+            return false;
+        };
+        let Token::RawVariable(v) = &self.tokens[at] else {
+            return false;
+        };
+        let other = match (action, v.subgroup) {
+            (TabAction::CenterOnMargins { .. }, 0x40) => 0x42,
+            (TabAction::CenterOnMargins { .. }, 0x42) => 0x40,
+            (TabAction::FlushRight { .. }, 0x80) => 0x82,
+            (TabAction::FlushRight { .. }, 0x82) => 0x80,
+            _ => return false,
+        };
+        let mut code = v.clone();
+        code.subgroup = other;
+        self.remove_token_raw(at);
+        self.insert_token_raw(at, Token::RawVariable(code));
+        true
+    }
+
+    fn in_aligned_text(&self, pos: usize) -> bool {
+        self.alignment_at(pos).is_some()
+    }
+
+    /// WP writes `0x88` behind aligned text when the line ends or the next alignment code
+    /// comes, and takes it away when text is typed behind it. Does that for `token`, about to
+    /// be inserted at `pos`, and returns where to insert it.
+    fn end_aligned_text_for(&mut self, pos: usize, token: &Token) -> usize {
+        let end_mark = Token::RawSingleByte(crate::refs::END_OF_ALIGNED_TEXT);
+        let marked = pos > self.min_cursor() && self.tokens.get(pos - 1) == Some(&end_mark);
+        if Self::ends_aligned_text(token) {
+            // In front of a tab or alignment code WP writes it behind centred text and behind
+            // the text of a right tab, not behind flush-right text.
+            let wanted = match self.alignment_at(pos) {
+                Some(0x80 | 0x82) => token.is_paragraph_end(),
+                Some(_) => true,
+                None => false,
+            };
+            if !marked && wanted {
+                self.insert_token_raw(pos, end_mark);
+                return pos + 1;
+            }
+        } else if marked && !token.is_line_break() {
+            self.remove_token_raw(pos - 1);
+            return pos - 1;
+        }
+        pos
+    }
+
+    /// After the line end or the tab or alignment code at `pos` is gone: the aligned text in
+    /// front of it goes on to the next such code, and `0x88` with it (seen in live WP 8.1).
+    fn settle_aligned_text_end(&mut self, pos: usize) {
+        let end_mark = Token::RawSingleByte(crate::refs::END_OF_ALIGNED_TEXT);
+        let min = self.min_cursor();
+        let mut pos = pos;
+        while pos > min && self.tokens.get(pos - 1) == Some(&end_mark) {
+            pos -= 1;
+            self.remove_token_raw(pos);
+            if self.cursor > pos {
+                self.cursor -= 1;
+            }
+        }
+        let end = (pos..self.tokens.len()).find(|&i| self.tokens[i].is_line_break() || Self::ends_aligned_text(&self.tokens[i]));
+        let Some(end) = end.filter(|&i| Self::ends_aligned_text(&self.tokens[i])) else {
+            return;
+        };
+        let marked = end > pos && self.tokens[end - 1] == end_mark;
+        if self.in_aligned_text(pos) {
+            if !marked {
+                self.insert_token_raw(end, end_mark);
+                if self.cursor >= end {
+                    self.cursor += 1;
+                }
+            }
+        } else if marked {
+            self.remove_token_raw(end - 1);
+            if self.cursor >= end {
+                self.cursor -= 1;
+            }
+        }
     }
 
     /// Insert a character (mapping `'\n'` to `HardReturn` and `'\t'` to `Tab`).
@@ -1088,7 +1223,6 @@ impl Document {
         let min = self.min_cursor();
         let mut pos = self.skip_undo_text_backward(self.cursor);
         // Backspace passes over the marks WP keeps for itself, such as the end of centred text.
-        let end_mark = Token::RawSingleByte(crate::refs::END_OF_ALIGNED_TEXT);
         while pos > min && self.tokens.get(pos - 1).is_some_and(Token::is_unseen_mark) {
             pos = self.skip_undo_text_backward(pos - 1);
         }
@@ -1134,12 +1268,9 @@ impl Document {
         self.cursor -= 1;
         let removed = self.remove_token_raw(self.cursor);
         self.remove_matching_attr_partner(self.cursor, &removed);
-        if removed.is_paragraph_end() {
-            // The centred text goes on with the next line now.
-            while self.cursor > min && self.tokens.get(self.cursor - 1) == Some(&end_mark) {
-                self.cursor -= 1;
-                self.remove_token_raw(self.cursor);
-            }
+        if Self::ends_aligned_text(&removed) {
+            // The aligned text goes on with what follows now.
+            self.settle_aligned_text_end(self.cursor);
         }
         Some(removed)
     }
@@ -1223,12 +1354,8 @@ impl Document {
         }
         let removed = self.remove_token_raw(self.cursor);
         self.remove_matching_attr_partner(self.cursor, &removed);
-        if removed.is_paragraph_end() {
-            let min = self.min_cursor();
-            while self.cursor > min && is_end_mark(self.tokens.get(self.cursor - 1)) {
-                self.cursor -= 1;
-                self.remove_token_raw(self.cursor);
-            }
+        if Self::ends_aligned_text(&removed) {
+            self.settle_aligned_text_end(self.cursor);
         }
         Some(removed)
     }
@@ -3880,6 +4007,9 @@ impl Document {
 
     /// Insert a `0xE0` Tab, Indent, Back Tab, Center on Margins, or Flush Right action code.
     pub fn insert_tab_action(&mut self, action: crate::codes::TabAction) {
+        if self.toggle_dot_leader_of_alignment(action) {
+            return;
+        }
         self.insert_token(Token::RawVariable(RawVariableFunction::tab_action_code(
             action,
         )));

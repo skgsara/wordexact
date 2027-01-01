@@ -201,8 +201,45 @@ end of such a line of a wordexact file, WP saved
 that is: the text kept for undo stands behind the end codes of the style, then `0x88`, then the
 Hard Return. wordexact now hides `0x88` in Reveal Codes, Backspace passes over it, and Delete
 from the end of `Name` removes it together with the Hard Return, so one key joins the paragraphs
-(test `one_key_joins_paragraphs_over_wp_undo_text_and_the_end_of_centred_text`). wordexact does
-not write `0x88` itself yet.
+(test `one_key_joins_paragraphs_over_wp_undo_text_and_the_end_of_centred_text`).
+
+**When WP writes it (2027-01-01).** Nineteen macros were played in live WP 8.1 and in
+`wp-cli play-macro`, and the codes of the two saved files compared; all nineteen are equal now
+(`C` = `E0 40`, `R` = `E0 80`, `~` = `0x88`, `|` = Hard Return):
+
+| Keys | WP's codes |
+|---|---|
+| plain line, centred line, flush-right line, a line with both | `plain|` `Cmid~|` `Rright~|` `leftCmid~Rright~|` |
+| Center at the start of a line with text, Enter | `C~|abc` |
+| Flush Right, text, Hard Page | `Rmid~[HPg]` |
+| Enter in the middle of centred `abcdef` | `Cabc~|def` |
+| Enter before the last letter of `Cmid~|` | `Cmi~|d|`: the rest loses its mark |
+| `X` typed at the end of `Cmid~|` | `CmidX|`: the mark is gone |
+| the same, then Enter | `CmidX~||` |
+| Backspace at the end of `Cmid~|` | `Cmi~|` |
+| Delete at the end of `plain|` in front of `Cmid~|` | `plainCmid~|` |
+| Delete at the end of `Cmid~|` in front of `Rright~|` | `Cmid~Rright~|` |
+| Delete at the end of `Cmid~|` in front of `plain|`; Backspace at the start of `last|` behind `Rright~|` | `Cmidplain~|`, `Rrightlast~|` |
+| Delete on the centre code (Reveal Codes open) | `mid|`: its mark goes too |
+| Backspace on the `R` of `leftCmid~Rright~|` | `leftCmidright~|` |
+| Bold switched on inside centred text | `Ca[Bold On]b~|` |
+| Flush Right, `a`, Center, `b`, Center, `c`, Enter | `RaCbCc~|`: no mark in front of a centre code behind flush-right text |
+| Center, `a`, Center, `b`, Flush Right twice, `c`, Enter | `E0 42` `ab~` `E0 82` `c~|`: the second Center or Flush Right adds no code, it switches the dot leader of the first on |
+| Center three times, Flush Right three times | `E0 40`, `E0 80` again |
+
+So the mark is written by the key that ends the aligned text (a line end, or the next tab or
+alignment code), not by the formatter: text typed behind it removes it and it stays away until
+the line ends again. That explains the 133 places in the corpus where aligned text has none.
+Counted over the 148 files as WP saved them (one file with runs of `88` left out): 6,781 of
+6,914 pieces of text behind `E0 40`, `42`, `48`, `80`, `82`, `90`-`93` and `C0` end with `0x88`;
+behind `E0 80/82` none of 26 has one in front of another `E0` code. Behind a decimal tab
+(`E0 D0`-`D3`) the mark stands in the middle of the text 43 times (not examined).
+
+wordexact does this in `Document::insert_token` (`end_aligned_text_for`), in Delete and
+Backspace (`settle_aligned_text_end`) and in `insert_tab_action` (dot leader); tests
+`crates/wp-core/tests/aligned_text_end.rs`. Not covered: text that is pasted or replaced, a
+Heading whose style centres it (WP ends such a line with `0x88` too), decimal tabs, and tabs
+that wordexact writes in the short form.
 
 ### Attribute pairs (live WP 8.1, 2026-12-31)
 
@@ -264,6 +301,45 @@ style code. With copy and paste of random ranges, 2 of 8,000 sessions still end 
 without On. In both, Backspace or Delete first joined two paragraphs that each had a style and
 left both styles in one paragraph (`[end of Heading 2][start of Heading 1]` with no line end
 between); the paste into that paragraph then went wrong. That joining is the open defect.
+
+Rules that keep such pairs whole in wordexact (tests `style_edits.rs`, `attr_fuzz.rs`):
+
+- The codes inside a style's begin and end codes are never taken as the partner of a code in the
+  text, nor are codes in WP's undo text.
+- Deleting one half of an Off/On pair in a styled paragraph deletes the other half.
+- Enter inside such a pair closes it in the first paragraph and opens it again in the second.
+- When the style goes or another one is applied, when paragraphs are joined, and after a paste,
+  an Off code that no On code precedes is removed together with the On code that followed it.
+
+Random-edit check (`cargo test -p wp-core --test attr_fuzz`, see its header for the settings):
+20,000 sessions of 60 edits with headings and without paste gave no unpaired code and no changed
+style code. With copy and paste of random ranges, 2 of 8,000 sessions still end with an Off code
+without On. In both, Backspace or Delete first joined two paragraphs that each had a style and
+left both styles in one paragraph (`[end of Heading 2][start of Heading 1]` with no line end
+between); the paste into that paragraph then went wrong.
+
+### Joining two paragraphs with styles (live WP 8.1, 2027-01-01)
+
+A file with `One` as Heading 1, `Two` as Heading 2 and a plain line was opened in WP and one
+key pressed by a macro; the codes below are WP's save, without its undo text.
+
+| Key | WP's result |
+|---|---|
+| `DeleteCharNext` at the end of `One` (Reveal Codes closed or open) | `[Heading 1 begin]One[Heading 1 end]` `88` `Two[HRt]`: every code of Heading 2 is gone, begin and end |
+| `DeleteCharPrevious` at the start of `Two`, Reveal Codes closed | the same |
+| the same with Reveal Codes open | the Hard Return stays; the style of `Two` is gone (`..[HRt]Two[HRt]`) |
+| `DeleteCharNext` at the end of Heading 1 `One`, plain text behind | `[Heading 1 begin]One[Heading 1 end]` `88` `plain[HRt]` |
+| `DeleteCharNext` at the end of `plain`, Heading 2 `Two` behind; `DeleteCharPrevious` at the start of `Two` | `plainTwo`: no style code left |
+
+So the paragraph that is joined to another loses its style, and the one in front keeps its own.
+WP leaves the joined text behind the end codes of the first style (and the `88` where it was);
+wordexact does the same with the text and writes `88` at the new end of the line.
+
+`Document::unstyle_joined_paragraph_at` does this after Delete, Backspace, the deletion of a
+block and a paste: a second paragraph style in one paragraph is taken out, begin and end codes,
+and with it the Off/On pairs that only made sense inside it. The random-edit check now also
+fails when a paragraph has two styles. Three runs of 20,000 sessions of 60 edits with copy and
+paste (`WE_ATTR_SESSIONS=20000`, seeds 1, 7 and 23) ended without a failure.
 
 ## 8. Live verification
 
