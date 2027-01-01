@@ -1,4 +1,4 @@
-# Status and handoff (2027-01-01, after the third round)
+# Status and handoff (2027-01-01, after the fourth round)
 
 Where the project stands against its goal, what is still wrong, and how to go on. The plan itself is
 [ROADMAP.md](../ROADMAP.md). The goal check that led to this state is
@@ -11,15 +11,15 @@ Where the project stands against its goal, what is still wrong, and how to go on
 | Goal | State | Evidence |
 |---|---|---|
 | Real files survive | Good | 148/148 WP 6-8 files are byte-identical after an unedited save |
-| WP accepts our files | Good on the fixtures | Live WP 8.1 opens, edits and saves 33 of 33 files: `scripts/gate_phase10_live.py`. It shows no `[Unknown]` code in 32 documents, one per feature family, nor in the 20 headers, notes, captions, equations, boxes and Delay codes the script opens, and loses no code: `scripts/gate_phase11_unknown.py` |
+| WP accepts our files | Good on the fixtures | Live WP 8.1 opens, edits and saves 33 of 33 files: `scripts/gate_phase10_live.py`. It shows no `[Unknown]` code in 57 documents, one per feature family, nor in the 54 headers, notes, captions, equations, boxes and Delay codes the script opens, and loses no code: `scripts/gate_phase11_unknown.py` |
 | Same text as WP | Nearly | 281/285 old files (WP 4.2/5.x), 49/49 WP 6-8 files, 99/99 shipped templates. Of the four, two lose letters in WP, one loses a stretch of text and its last page there, one is in a format WP does not know |
-| Same page counts | Partly | 258/283 old, 48/49 WP 6-8, 99/99 shipped |
-| Same line ends | Partly | 95.8% of 133,383 old, 98.8% of 20,306 WP 6-8, 304 of 404 shipped |
+| Same page counts | Partly | 264/283 old, 48/49 WP 6-8, 99/99 shipped |
+| Same line ends | Partly | 95.9% of 133,383 old, 98.8% of 20,306 WP 6-8, 304 of 404 shipped |
 | Codes shown raw | Met on the real files | None in the 434 files of the three sets (205 before the third round) |
-| Pixel-exact canvas | Not met | First three pages, WP's ink that is ink here too: 14 fixtures 72.6% as users get it and 77.6% with Corel's fonts, 15 real files 72.0% and 88.9%. 1 of 14 fixtures is exact, with Corel's fonts. `scripts/gate_phase13_canvas.py` compares without tolerance against floors that only rise |
-| PDF parity | Partly | WP 8.1 for Linux has no PDF export; its PostScript is the reference. `scripts/compare_print.py` compares page contents. WP 6-8 files: same page count in 46 of 48, 91% of lines with the same text, 76.8% of WP's lines at the same baseline. Shipped: 94 of 97, 86%, 79.0% |
-| All features | Not met | 216 menu commands: 144 working, 29 shallow, 43 missing ([note 30](re/30-menu-inventory.md)). All 28 shipped macros parse; most still name commands wordexact does not know |
-| Speed and memory | Good on this machine | At 0.10 CPU and 24 MiB no measured step is slower than WP at 2, 40 and 200 pages (`bench_vs_xwp.py --gate` exits 0). Typing 600 characters is not reliably inside the gate: the X server is sometimes slow for both programs. Not measured again after the third round, except idle memory: 19.7 MiB resident at 2 pages against WP's 9 to 11 |
+| Pixel-exact canvas | Not met | First three pages, WP's ink that is ink here too: 14 fixtures 88.5% as users get it and 93.6% with Corel's fonts, 15 real files 72.5% and 89.4%. 1 of 14 fixtures is exact, with Corel's fonts. Most of the rise of the fixtures comes from `phase9_m3_old_boxes`, which is compared as wordexact saves it now, because WP shows nothing of its old codes. `scripts/gate_phase13_canvas.py` compares without tolerance against floors that only rise; that file is one pixel below its floor since the merge |
+| PDF parity | Partly | WP 8.1 for Linux has no PDF export; its PostScript is the reference. `scripts/compare_print.py` compares page contents. WP 6-8 files: same page count in 46 of 48, 78.0% of WP's lines at the same baseline. Shipped: 95 of 97, 80.4%. Fixtures: 13 of 14, 86.0% |
+| All features | Nearly | 216 menu commands: 210 working, 5 shallow, 1 missing ([note 30](re/30-menu-inventory.md), classified by hand; "working" allows a simpler dialog). 11 of the 28 shipped macros give WP's codes in the parts compared; 17 are not compared or differ |
+| Speed and memory | Good on this machine | At 0.10 CPU and 24 MiB no measured step is slower than WP at 2, 40 and 200 pages (`bench_vs_xwp.py --gate` exits 0). Typing 600 characters is not reliably inside the gate: the X server is sometimes slow for both programs. Not measured again after the third and fourth rounds |
 | 7 Linux and Windows targets | Good | See "Last CI run" below |
 | macOS | Waiting | GitHub's hosted runners; opt-in in CI |
 | Packages | Made, not released | `.deb`, `.tar.gz`, `.zip` and a Windows setup program ([note 36](re/36-packaging.md)). See "Last CI run" for the release workflow |
@@ -37,18 +37,36 @@ A reviewer printed 13,536 more at sizes not in the file; all equal.
 
 ## Last CI run
 
-Both runs are of `06fc988`, the merged third round, on 2027-01-01.
-
-- [CI run 53147274290](https://github.com/skgsara/wordexact/actions/runs/53147274290): all 11 jobs green. The 82 digests are equal on the 7 targets (this compares
-  wordexact with itself, not with WP). New in it: 41 window checks on Linux, a package installed and used
-  on four Linux systems, and a document typed and saved with real key events on the three Windows targets.
-- [Release run 53147270000](https://github.com/skgsara/wordexact/actions/runs/53147270000): optimized packages for the 7 targets, each installed on clean systems, used and
-  removed again. No draft was made: that needs a version tag or `create_draft`.
+- [CI run 53191455537](https://github.com/skgsara/wordexact/actions/runs/53191455537) of `0cb8965` (File and Tools merged): all jobs green, the digests are equal on the 7 targets
+  (this compares wordexact with itself, not with WP).
+- [Release run 53191450042](https://github.com/skgsara/wordexact/actions/runs/53191450042) of the same commit: packages for the 7 targets. No draft was made: that needs a version tag
+  or `create_draft`.
+- The runs of the whole fourth round up to `9b6b95b` fail in the Linux window job, by faults of the checks
+  that are repaired after it. Look at the newest run of the pull request.
 
 GitHub's Windows ARM machines show Windows' own page for a Microsoft account over the screen; the window
-test ends it there. `.gitattributes` keeps Git for Windows from changing line ends: help pages and tables
+test ends it there. Once, on `fca53aa`, the program did not end after Shift+Ctrl+F4 on that machine; the cause is
+not known, and the test now says more. `.gitattributes` keeps Git for Windows from changing line ends: help pages and tables
 are built into the programs. CI runs for pull requests, pushes to `main` and by hand; the release
 workflow also when a push changes the packaging.
+
+## What changed in the fourth round (2027-01-01)
+
+Four pieces of work, each checked by a second, independent review against live WP 8.1 with cases of its
+own, then merged. The reviews repaired several ways to lose text or damage tables.
+
+- **Graphics ([note 38](re/38-graphics.md)).** Shapes drawn with the mouse, custom boxes and all box commands, graphics styles,
+  equations after WP's grammar with the formula WP keeps, charts and drawings that WP's own editors open,
+  bar codes, WP's dashes and gradients.
+- **Editing ([note 39](re/39-editing-selections.md)).** Cells, rectangles and tabular columns; headers, notes and boxes are edited on the page;
+  14 toolbars; Web Page view; Shadow Cursor; Paste Special; QuickCorrect with lists, quotes and links; New Window.
+- **Tools ([note 40](re/40-tools-menu.md)).** The five Reference bars, outlines with WP's styles, merge with its dialogs and macros, a
+  grammar checker of our own, languages, character maps, an address book, the macro window and many commands.
+- **File ([note 41](re/41-file-menu.md)).** Word, RTF, HTML, WordPerfect 4.2 to 5.1 and text converters, templates, Version
+  Control in WP's format, linked spreadsheets, mail, remote files, File Manager, WP's Open and Save As menus.
+
+Afterwards the owner's rule was applied: print uses the printer's fonts, files that are open are locked,
+and proofreading marks are on at the start, as in a fresh WP.
 
 ## What changed in the third round (2027-01-01)
 
@@ -103,53 +121,58 @@ The first round of the same day is described in [the audit's follow-up](AUDIT-20
 Data and compatibility:
 - Justification, font, size and line spacing set inside one of WP's own headings change the
   automatic style in WP; here they do not (WP drops the change on the next opening).
-- Merge: STEPON does not stop for a key; two REPEATROW forms differ in one field ([note 24](re/24-native-merge.md)).
-- Macros: with `SelectMode (On!)` Enter, Tab and codes replace the block here; `Undo` is unknown; dialog,
-  search-option, table-cell and note-edit commands are not built. `ExportPdf` and `ExportPostScript`
-  lay text out with approximate widths.
-- Smart quotes, smart-paste spaces and QuickBullets while typing are not built.
-- `kalend_h.wpt` and `kalend_b.wpt` are not byte-identical after an unedited save (1,152 of 1,156 files
-  of `test_lossless_roundtrip.py --all`; the other two are style files that are not documents).
+- `oz/attend.wpt`: a word typed into the prompt of a merge code removes an end mark in the line before. 1,153 of
+  1,156 files pass `test_lossless_roundtrip.py --all`; the other two are style files that are not documents.
+- Chinese and Japanese letters and emoji have no place in WP's format and become `?` when saved, without a warning.
+- Word's `.doc` is read, not written. WordStar was never tried with a real file. Mail, `scp`, `lp` and
+  Remote Window were tried only with stand-in scripts.
+- Merge: STEPON does not stop for a key; EMBEDMACRO, SYSTEM in tables and WP's merged envelopes are not compared.
+- Macros: the table functions DateText and DateValue are missing, and Match commands for fonts know only Off. `Print`
+  only makes a trial run unless the macro says otherwise. Boxes, shapes, equations, charts and drawings are not recorded.
+- The grammar checker looks at a few neighbouring words: it misses "The dogs is here". On 2.2 million words
+  of the corpus it marked 142 places, 2 of them wrongly as far as short extracts show.
+- The address book can be read only by its owner, but it is not encrypted.
 
 Layout:
-- Legacy page counts: 25 of 283 differ ([note 22](re/22-real-file-comparison.md)).
-- Advance past the foot of the page, and Advance in headers, notes and cells.
-- Parallel columns with a paragraph border and line spacing 1.5: the last line is 112 WPU too low.
-- Footnotes below the text on a page where Endnote Placement put endnotes stand 648 WPU too low.
-- In a damaged table whose cell overlaps the text behind it `PagedLayout` puts the caret on another
-  line than the full layout (`PAGED_FIRST_SEED=904`, round 24).
-- Dashed and dotted lines have our own pattern; rounded corners are drawn square.
-- File `d8226e38bd20`: the header of 77 pages is printed 132 WPU too low, and missing on page 81.
-- `greeting.wpt` shows 4 pages in the window where WP prints 1; the labels of `buscard2.wpt` stand elsewhere.
+- Legacy page counts: 19 of 283 differ ([note 22](re/22-real-file-comparison.md)). Two of them, `1b128423bf84` and `c9c49537b707`, were
+  equal before the merge; in the first a line end that is now right no longer hides another error.
+- Advance: text that goes up out of its cell, a note whose Advance does not fit, and Advance Down in a cell higher
+  than the rest of the page.
+- File `d8226e38bd20`: the header is printed 40 WPU too low.
+- The last row of a WP 5.x table with a double line below it can be 48 WPU too high.
+- `buscard2.wpt`: lines stand 78 WPU too low. `phase9_m4_data.wpd` has 5 pages, WP prints 4.
+- Notes numbered only by WP's system Footnote style show no number.
+- In PDF, letters behind a soft hyphen can overlap in a line with substituted characters.
+- A caption too long for the page under a box moves the box up; WP makes it lower.
 
 Canvas:
-- Baseline rows are tables for 100 and 150%; at other zooms 467 of 657 lines (75 and 150% together)
-  stand in WP's rows.
-- Boxes, pictures, fills and tables: the fixture `phase9_m3_old_boxes` has 31% of WP's ink and 3 pages for 2.
+- Real files have far less of WP's ink than the fixtures as users get them, mostly because of other fonts.
+- Accented Greek letters are saved and shown in Reveal Codes, but the free fonts have no glyph: a box is drawn.
+  With Corel's fonts some Greek capitals have wrong glyphs.
+- Pictorial fill patterns are a grey tint. Charts are drawn flat after a change; drawings with curves, groups
+  or dashed lines are shown but cannot be opened in the editor.
+- Equations: 14 of 149 formulas of the reviewer differ by 3 to 70 units (scripts of scripts under large signs).
 - Underline of raised text; single pixels of Outline; redline marks: 3 of 184 in one file elsewhere.
 - Synthetic italic differs from WP above about 366 px per em. Fonts with LanguageGroup 1 differ.
 
 Speed and memory:
 - Resident memory is about twice WP's; the thesaurus now loads on first use.
-- The speed gate was not run after the third round. Files with printer fonts lay out slower (a rough
-  timing: 33 to 46 ms for 72 pages).
+- The speed gate was not run after the third and fourth rounds.
 
 Window:
-- 43 menu commands are missing and 29 shallow ([note 30](re/30-menu-inventory.md)).
-- Headers, footers, notes and box text are edited in a separate window; WP edits them on the page.
-- Print or Export while an editing window is active outputs the part, not its document.
+- Not built: Booklet Printing; secondary pages, chapters and volumes in Print; Font Map, Install Fonts, Print Quality and
+  Print Color; Generate's two options; parts of Outline Define and the Styles Editor; WP's own menus in Web Page view;
+  editing QuickCorrect's QuickLinks and exceptions; some toolbar buttons ([note 39](re/39-editing-selections.md), section 7).
+- Each window is a process of its own: changed preferences reach other windows when they are opened again.
 - The `no-pango` build, which the packages use, shows boxes for Chinese, Hebrew and Arabic file names.
-- The four rebuilt dialogs were not compared with WP control by control.
 - `fltk::app::add_handler` of fltk-rs 1.5.24 has a wrong return type: do not use it (see `help.rs`).
 
 ## Next steps
 
-1. Phase 14: shapes, charts, equations and custom boxes in WP's own format; column, rectangle and cell
-   selection; editing on the page; Grammatik and the other Tools and File commands; file
-   converters including MS Word; macro commands.
+1. The fifth round, in four pieces: page counts and print positions; the canvas; macros and the rest of the
+   Tools menu; what is left in the window, with a capture of each command beside WP's.
 2. Phase 12: run the speed gate several times on a quiet machine; memory.
-3. Phase 13: boxes and tables on the canvas, rules and baselines in print, rows at other zooms.
-4. Phase 15: the open question below; macOS.
+3. Phase 15: the open question below; macOS.
 
 ## Decisions
 
@@ -167,6 +190,9 @@ Settled by the owner:
   - Attributes switched in an automatic heading change the style, and WP's opening undoes that.
   - Save writes over a file that another program changed, without a question. A file that is open in
     another window or another wordexact is read-only, as in WP ([note 28](re/28-performance.md)).
+  - Old temporary versions above the limit of Version Control are dropped. A name ending in `.doc` gets a
+    WordPerfect file. Saving as WP 4.2 writes accented letters as WP 8.1 does.
+  - Spell-, Grammar- and Prompt-As-You-Go are on until the user switches them off.
 - The widths of 14 display faces measured from live WP are wanted (2027-01-01).
 - Packages: the `no-pango` build, no code signing, the id `io.github.skgsara.wordexact` and the maintainer
   line "The wordexact contributors" are right (2027-01-01).
@@ -176,6 +202,10 @@ Settled by the owner:
 Chosen without the owner, who left it open (2027-01-01):
 - The Phase 12 gate fails when the median of a step is slower than WP's by more than 10%, or by more than
   100 ms if that is more (5 ms for one typed character). Runs differ by about 100 ms.
+
+- Macros in a form file are played only after a question with No as the answer of the Enter key. WP does not ask.
+- `Mr.` and `vol.` do not make QuickCorrect write a capital behind them. WP writes one.
+- A document that becomes a Web page keeps the codes a Web page cannot show. WP drops them.
 
 Open:
 - The text of the public release page `corpus-v1` still calls all its files public domain or permissively
@@ -193,7 +223,7 @@ cargo build --workspace && cargo build --workspace --release
 
 | Check | Command | Needs |
 |---|---|---|
-| All tests and offline suites | `python3 scripts/run_checks.py` (848 tests, 9 suites, about 2 minutes) | nothing |
+| All tests and offline suites | `python3 scripts/run_checks.py` (1055 tests, 9 suites, about 3 minutes) | nothing |
 | Unedited save | `python3 scripts/test_lossless_roundtrip.py` | corpus |
 | Comparison with WP | `python3 scripts/compare_real_files.py oracle`, then `printed`, then `compare` | corpus, Docker, WP |
 | WP accepts our files | `python3 scripts/gate_phase10_live.py`, `python3 scripts/gate_phase11_unknown.py` | Docker, WP |
@@ -203,7 +233,7 @@ cargo build --workspace && cargo build --workspace --release
 | Canvas against WP's window | `python3 scripts/gate_phase13_canvas.py` (`--real`, `--corel-fonts`, `--zoom 75 150`) | Docker, WP the first time |
 | Print against WP's | `python3 scripts/compare_print.py print` once, then `compare --as-users` | Docker, WP the first time |
 | Codes of a macro in both programs | `python3 scripts/wp_code_probe.py --ours` | Docker, WP |
-| Window | `python3 scripts/run_gui_checks.py` (41 parts) | Xvfb |
+| Window | `python3 scripts/run_gui_checks.py` (86 parts) | Xvfb |
 | Packages | `packaging/linux/build.sh`, `package.py`, `test_install.sh` ([note 36](re/36-packaging.md)) | Docker |
 | Speed | `python3 scripts/bench_vs_xwp.py --trials 3 --cpu 0.10 --mem 24 --gate` | Docker, WP, `no-pango` build |
 | Random edits | tests `paged_layout`, `paint_fuzz` (also with `PAINT_SYMBOLS=1`), `attr_fuzz` with the settings in notes [28](re/28-performance.md) and [18](re/18-native-outline-encoding.md) | nothing |

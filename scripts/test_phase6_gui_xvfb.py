@@ -102,6 +102,13 @@ def count_color(rgb: bytes, predicate) -> int:
     return n
 
 
+def no_proofreading() -> Path:
+    """Preferences without the marks of the proofreader, which a plain rendering does not have."""
+    ini = OUT_DIR / "no_marks.ini"
+    ini.write_text("[proofing]\nspell_as_you_go = false\ngrammar_as_you_go = false\n")
+    return ini
+
+
 def wait_for_window(env: dict[str, str], pattern: str, timeout: float = 10.0) -> str:
     deadline = time.monotonic() + timeout
     seen = ""  # found twice: the window of a program that has just ended may still be listed
@@ -175,6 +182,7 @@ def main() -> int:
         proc = subprocess.Popen(
             [
                 str(WP_GUI),
+                "--prefs", str(no_proofreading()),
                 "--canvas-size", f"{CANVAS_W}x{CANVAS_H}",
                 "--reveal-codes",
                 "--hide-cursor",
