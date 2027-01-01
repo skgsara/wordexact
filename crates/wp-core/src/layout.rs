@@ -978,7 +978,15 @@ impl DocumentLayout {
             .position(|&(p, l)| p == cur_pi && l == cur_li)
             .unwrap_or(0);
         let max_flat = (flat.len() - 1) as isize;
-        let target_flat = (cur_flat as isize + delta_lines).clamp(0, max_flat) as usize;
+        let mut target_flat = (cur_flat as isize + delta_lines).clamp(0, max_flat) as usize;
+        // The lines of one row beside a box are left together.
+        while target_flat != cur_flat && flat[target_flat].0 == cur_pi && self.pages[cur_pi].same_row(cur_li, flat[target_flat].1) {
+            let next = (target_flat as isize + delta_lines.signum()).clamp(0, max_flat) as usize;
+            if next == target_flat {
+                return None;
+            }
+            target_flat = next;
+        }
         if target_flat == cur_flat {
             return None;
         }
@@ -1211,6 +1219,19 @@ impl PageLayout {
         rects
     }
 
+    /// `true` if lines `a` and `b` are in one row of text beside graphics boxes: the text runs
+    /// from each to the next at the same height.
+    pub fn same_row(&self, a: usize, b: usize) -> bool {
+        let (a, b) = (a.min(b), a.max(b));
+        b < self.lines.len()
+            && self.lines[a..=b].windows(2).all(|w| {
+                w[0].ended_by == LineBreakKind::SoftReturn
+                    && w[0].y_top_wpu == w[1].y_top_wpu
+                    && w[0].end_token == w[1].start_token
+                    && self.page_width_wpu - w[0].margin_right_wpu <= w[1].margin_left_wpu
+            })
+    }
+
     /// Return the index of the visual line owning `cursor_token`.
     pub fn line_index_for_cursor(&self, cursor_token: usize) -> usize {
         if self.lines.is_empty() {
@@ -1273,7 +1294,15 @@ impl PageLayout {
         }
         let cur_idx = self.line_index_for_cursor(cursor_token);
         let max_idx = (self.lines.len() - 1) as isize;
-        let target_idx = (cur_idx as isize + delta_lines).clamp(0, max_idx) as usize;
+        let mut target_idx = (cur_idx as isize + delta_lines).clamp(0, max_idx) as usize;
+        // The lines of one row beside a box are left together.
+        while target_idx != cur_idx && self.same_row(cur_idx, target_idx) {
+            let next = (target_idx as isize + delta_lines.signum()).clamp(0, max_idx) as usize;
+            if next == target_idx {
+                return None;
+            }
+            target_idx = next;
+        }
         if target_idx == cur_idx {
             return None;
         }
@@ -3578,6 +3607,8 @@ fn layout_subdocument(
                         state.page_width_wpu,
                         state.margin_left_wpu,
                         state.margin_right_wpu,
+                        &lines,
+                        min_room_wpu(&state, metrics),
                     );
                 }
                 continue;
@@ -4971,6 +5002,8 @@ fn layout_region_lines(
                     state.page_width_wpu,
                     state.line_margins().0,
                     state.line_margins().1,
+                    &lines,
+                    min_room_wpu(&state, metrics),
                 );
         }
         let mut max_sub = (state.page_width_wpu - line_margin_right - line_margin_left).max(120)
@@ -5121,6 +5154,8 @@ fn layout_region_lines(
                     state.page_width_wpu,
                     state.line_margins().0,
                     state.line_margins().1,
+                    &lines,
+                    min_room_wpu(&state, metrics),
                 );
                 max_sub = (state.page_width_wpu - line_margin_right - line_margin_left).max(120)
                     as i64
@@ -7135,6 +7170,9 @@ fn layout_single_page(
         let mut active_exclusions: Vec<BoxExclusion> = page_boxes.values().copied().collect();
         // Line count and top of the line that begins with boxes, before it made room for them.
         let mut boxes_top: Option<(usize, i32)> = None;
+        let mut box_row = BoxRow::default();
+        // Margins of the line before the indent code at this token changed them.
+        let mut indent_base: Option<(usize, (i32, i32))> = None;
         let mut endnote_lines: Vec<LayoutLine> = Vec::new();
         let mut comments: Vec<LayoutComment> = Vec::new();
         let mut hyperlinks: Vec<LayoutHyperlink> = Vec::new();
@@ -7803,6 +7841,9 @@ fn layout_single_page(
                                 page_width_wpu,
                                 state.line_margins().0,
                                 state.line_margins().1,
+                                &lines,
+                                &mut box_row,
+                                min_room_wpu(&state, metrics),
                             );
                         }
                         cur_sub_wpu += item.sub_wpu_width;
@@ -7868,6 +7909,9 @@ fn layout_single_page(
                             state.line_margins().1,
                             chrome.body_bottom_wpu,
                             (tokens, idx + 1),
+                            &lines,
+                            &mut box_row,
+                            min_room_wpu(&state, metrics),
                         ) {
                             Some(m) => (line_margin_left, line_margin_right) = m,
                             None => empty_to_page_end = true,
@@ -8366,6 +8410,7 @@ fn layout_single_page(
                     idx += 1;
                     continue;
                 }
+                indent_base = Some((idx, state.line_margins()));
                 let margins = indent::LineMargins { left: &mut line_margin_left, right: &mut line_margin_right };
                 if indent::is_ignored(tok, &current, &state)
                     || indent::apply(rv, idx, &mut current, margins, &mut state, metrics, options)
@@ -8392,15 +8437,21 @@ fn layout_single_page(
             }
             if takes_room && current.is_empty() && !active_exclusions.is_empty() && !empty_to_page_end {
                 let fb = default_metrics_for(&state, metrics);
+                // An indent code at the start of the line is a tab on this line; only the lines
+                // after it begin at the indent.
+                let base = indent_base.filter(|b| b.0 == idx).map_or(state.line_margins(), |b| b.1);
                 match line_start_beside_boxes(
                     &active_exclusions,
                     &mut y_top_wpu,
                     fb.line_height_wpu,
                     page_width_wpu,
-                    state.line_margins().0,
-                    state.line_margins().1,
+                    base.0,
+                    base.1,
                     chrome.body_bottom_wpu,
                     (tokens, idx),
+                    &lines,
+                    &mut box_row,
+                    min_room_wpu(&state, metrics),
                 ) {
                     Some(m) => (line_margin_left, line_margin_right) = m,
                     None => empty_to_page_end = true,
@@ -8895,6 +8946,9 @@ fn layout_single_page(
                             page_width_wpu,
                             line_margin_left,
                             line_margin_right,
+                            &lines,
+                            &mut box_row,
+                            min_room_wpu(&last_break_state, metrics),
                         );
                         line_margin_left = eml;
                         line_margin_right = emr;
@@ -8904,6 +8958,75 @@ fn layout_single_page(
                     current = tail;
                     cur_sub_wpu = current.iter().map(|it| it.sub_wpu_width).sum();
                     last_break_after = current.iter().rposition(|it| it.can_break_after);
+                    // Beside a box the next room can be narrower than the word that was taken
+                    // along: WP 8.1 cuts it where the room ends and goes on in the next one.
+                    while !active_exclusions.is_empty() && !current.is_empty() {
+                        let max_sub = max_sub_of(page_width_wpu, line_margin_left, line_margin_right);
+                        if cur_sub_wpu + item.sub_wpu_width <= max_sub {
+                            break;
+                        }
+                        let mut fits = 0usize;
+                        let mut sub = 0i64;
+                        for it in current.iter() {
+                            if sub + it.sub_wpu_width > max_sub && fits > 0 {
+                                break;
+                            }
+                            sub += it.sub_wpu_width;
+                            fits += 1;
+                        }
+                        if check_overflow(
+                            lines.is_empty(),
+                            y_top_wpu,
+                            &current,
+                            line_spacing_fp16,
+                            fb,
+                            &page_footnotes,
+                            line_start_footnotes_len,
+                            &state,
+                        ) {
+                            break;
+                        }
+                        let rest = current.split_off(fits);
+                        let end_tok = current.last().map_or(idx, |it| it.token_index + 1);
+                        finalize_line_core(
+                            &mut lines,
+                            &mut y_top_wpu,
+                            page_width_wpu,
+                            std::mem::take(&mut current),
+                            line_start_tok,
+                            end_tok,
+                            line_margin_left,
+                            line_margin_right,
+                            line_just,
+                            line_spacing_fp16,
+                            LineBreakKind::SoftReturn,
+                            fb,
+                            if cursor_pos.is_none() { cursor_tok } else { None },
+                            &mut cursor_pos,
+                            Some((&mut hyperlinks, &hyperlink_defs)),
+                        );
+                        paragraph_lines.push(LineStart {
+                            token: line_start_tok,
+                            state: line_start_state.clone(),
+                            f1: line_start_f1,
+                            footnotes: line_start_footnotes_len,
+                        });
+                        line_start_tok = rest.first().map_or(item.token_index, |it| it.token_index);
+                        (line_margin_left, line_margin_right) = constrain_margins_for_exclusions(
+                            &active_exclusions,
+                            &mut y_top_wpu,
+                            fb.line_height_wpu,
+                            page_width_wpu,
+                            state.line_margins().0,
+                            state.line_margins().1,
+                            &lines,
+                            &mut box_row,
+                            min_room_wpu(&last_break_state, metrics),
+                        );
+                        current = rest;
+                        cur_sub_wpu = current.iter().map(|it| it.sub_wpu_width).sum();
+                        last_break_after = None;
+                    }
                     let _ = resume_tok;
                 } else {
                     if check_overflow(
@@ -8968,6 +9091,9 @@ fn layout_single_page(
                             page_width_wpu,
                             line_margin_left,
                             line_margin_right,
+                            &lines,
+                            &mut box_row,
+                            min_room_wpu(&last_break_state, metrics),
                         );
                         line_margin_left = eml;
                         line_margin_right = emr;
@@ -9812,6 +9938,73 @@ impl BoxExclusion {
     }
 }
 
+/// The row of text beside boxes that is being filled. WP 8.1 fills every room of a row from the
+/// left, each with a line of its own, and then goes down (`docs/re/23-native-graphics.md`).
+#[derive(Debug, Clone, Copy)]
+struct BoxRow {
+    /// Number of finished lines when the room was given out.
+    lines: usize,
+    y_wpu: i32,
+    /// Rooms of the row that start left of this are used up.
+    after_wpu: i32,
+    /// Right end of the room given out last.
+    right_wpu: i32,
+    /// Foot of the highest line of the row so far.
+    bottom_wpu: i32,
+}
+
+impl Default for BoxRow {
+    fn default() -> Self {
+        Self { lines: 0, y_wpu: i32::MIN, after_wpu: i32::MIN, right_wpu: i32::MIN, bottom_wpu: i32::MIN }
+    }
+}
+
+/// Narrowest room beside a box that WP 8.1 puts text in: two average letters of the font
+/// (166 WPU in 12 point Times, 240 in 12 point Courier). A narrower room stays empty.
+fn min_room_wpu(state: &LayoutState, metrics: &dyn FontMetricsProvider) -> i32 {
+    let (_, style, _) = state.effective_style_and_offset('M');
+    2 * measure::average_advance_wpu(metrics, &style)
+}
+
+/// The rooms that boxes leave in a line from `y0` to `y1` between `left` and `right`, from the
+/// left, and the foot to go below when a box allows no text beside it.
+fn rooms_beside_boxes(exclusions: &[BoxExclusion], y0: i32, y1: i32, left: i32, right: i32) -> (Vec<(i32, i32)>, Option<i32>) {
+    use crate::codes::BoxWrapType;
+    let mut jumped_to: Option<i32> = None;
+    let mut taken: Vec<(i32, i32)> = Vec::new();
+    for ex in exclusions {
+        if ex.y1_wpu <= y0 || ex.y0_wpu >= y1 {
+            continue;
+        }
+        match ex.wrap {
+            BoxWrapType::NoWrapBehind | BoxWrapType::NoWrapInFront => {}
+            BoxWrapType::NeitherSide => {
+                jumped_to = Some(jumped_to.unwrap_or(ex.y1_wpu).max(ex.y1_wpu));
+            }
+            // Text on the larger side only, on the left one if they are equal.
+            BoxWrapType::SquareLargest if ex.x0_wpu - left >= right - ex.x1_wpu => {
+                taken.push((ex.x0_wpu, right.max(ex.x1_wpu)));
+            }
+            BoxWrapType::SquareLargest => taken.push((left.min(ex.x0_wpu), ex.x1_wpu)),
+            _ => taken.push(ex.taken((left, right))),
+        }
+    }
+    taken.sort_unstable();
+    let mut rooms = Vec::with_capacity(taken.len() + 1);
+    let mut start = left;
+    for (x0, x1) in taken.into_iter().chain([(right, right)]) {
+        if x0.min(right) > start {
+            rooms.push((start, x0.min(right)));
+        }
+        start = start.max(x1);
+    }
+    (rooms, jumped_to)
+}
+
+/// Margins of the line that begins at `y_top_wpu` beside the boxes of `exclusions`. `lines` are
+/// the lines finished so far and `row` the state kept from one call to the next: a line that
+/// follows a soft line end goes into the next room of the same row, if there is one.
+#[allow(clippy::too_many_arguments)]
 fn constrain_margins_for_exclusions(
     exclusions: &[BoxExclusion],
     y_top_wpu: &mut i32,
@@ -9819,6 +10012,9 @@ fn constrain_margins_for_exclusions(
     page_w_wpu: i32,
     base_ml: i32,
     base_mr: i32,
+    lines: &[LayoutLine],
+    row: &mut BoxRow,
+    min_room_wpu: i32,
 ) -> (i32, i32) {
     use crate::codes::BoxWrapType;
     if exclusions.is_empty() {
@@ -9826,65 +10022,62 @@ fn constrain_margins_for_exclusions(
     }
     let lh = line_h_wpu.max(120);
     let (left, right) = (base_ml, page_w_wpu - base_mr);
+    let min_room = min_room_wpu.max(1);
+    let mut after = i32::MIN;
+    if row.y_wpu != i32::MIN {
+        let follows = lines.len() == row.lines + 1 && lines.last().is_some_and(|l| l.y_top_wpu == row.y_wpu);
+        if row.lines == lines.len() && *y_top_wpu == row.y_wpu {
+            // The same line again, after a code at its start.
+            after = row.after_wpu;
+        } else if follows {
+            row.bottom_wpu = row.bottom_wpu.max(*y_top_wpu);
+            if lines.last().is_some_and(|l| l.ended_by == LineBreakKind::SoftReturn) {
+                let (rooms, jump) = rooms_beside_boxes(exclusions, row.y_wpu, row.y_wpu + lh, left, right);
+                let next = rooms.into_iter().find(|r| r.0 >= row.right_wpu && r.1 - r.0 >= min_room);
+                if let (Some((x0, x1)), None) = (next, jump) {
+                    *y_top_wpu = row.y_wpu;
+                    *row = BoxRow { lines: lines.len(), after_wpu: row.right_wpu, right_wpu: x1, ..*row };
+                    return (x0, page_w_wpu - x1);
+                }
+            }
+            *y_top_wpu = row.bottom_wpu;
+        }
+    }
     for _ in 0..8 {
         let y0 = *y_top_wpu;
         let y1 = y0 + lh;
-        let mut jumped_to: Option<i32> = None;
         // WP 8.1 goes down line by line until there is room.
         let below = |foot: i32| y0 + (foot - y0 + lh - 1) / lh * lh;
-
-        let mut taken: Vec<(i32, i32)> = Vec::new();
-        for ex in exclusions {
-            if ex.y1_wpu <= y0 || ex.y0_wpu >= y1 {
-                continue;
-            }
-            match ex.wrap {
-                BoxWrapType::NoWrapBehind | BoxWrapType::NoWrapInFront => {}
-                BoxWrapType::NeitherSide => {
-                    jumped_to = Some(jumped_to.unwrap_or(ex.y1_wpu).max(ex.y1_wpu));
-                }
-                _ => taken.push(ex.taken((left, right))),
-            }
-        }
-        // The widest room between the boxes, the first of equal ones.
-        taken.sort_unstable();
-        let (mut ml, mut mr) = (base_ml, base_mr);
-        let mut widest = i32::MIN;
-        let mut start = left;
-        for (x0, x1) in taken.into_iter().chain([(right, right)]) {
-            if x0.min(right) - start > widest {
-                widest = x0.min(right) - start;
-                (ml, mr) = (start, page_w_wpu - x0.min(right));
-            }
-            start = start.max(x1);
-        }
+        let (rooms, jumped_to) = rooms_beside_boxes(exclusions, y0, y1, left, right);
         if let Some(ny) = jumped_to {
             if ny > *y_top_wpu {
                 *y_top_wpu = below(ny);
+                after = i32::MIN;
                 continue;
             }
         }
-        if page_w_wpu - ml - mr < MIN_LINE_WPU {
-            let next_y = exclusions
-                .iter()
-                .filter(|ex| {
-                    ex.y1_wpu > y0
-                        && ex.y0_wpu < y1
-                        && !matches!(
-                            ex.wrap,
-                            BoxWrapType::NoWrapBehind | BoxWrapType::NoWrapInFront
-                        )
-                })
-                .map(|ex| ex.y1_wpu)
-                .min();
-            if let Some(ny) = next_y {
-                if ny > *y_top_wpu {
-                    *y_top_wpu = below(ny);
-                    continue;
-                }
-            }
+        if let Some(&(x0, x1)) = rooms.iter().find(|r| r.0 >= after && r.1 - r.0 >= min_room) {
+            let bottom = if row.y_wpu == y0 { row.bottom_wpu } else { y0 };
+            *row = BoxRow { lines: lines.len(), y_wpu: y0, after_wpu: after, right_wpu: x1, bottom_wpu: bottom };
+            return (x0, page_w_wpu - x1);
         }
-        return (ml, mr);
+        let next_y = exclusions
+            .iter()
+            .filter(|ex| {
+                ex.y1_wpu > y0
+                    && ex.y0_wpu < y1
+                    && !matches!(ex.wrap, BoxWrapType::NoWrapBehind | BoxWrapType::NoWrapInFront)
+            })
+            .map(|ex| ex.y1_wpu)
+            .min();
+        match next_y {
+            Some(ny) if ny > *y_top_wpu => {
+                *y_top_wpu = below(ny);
+                after = i32::MIN;
+            }
+            // Nothing stands beside the line: the margins themselves leave no room.
+            _ => return (base_ml, base_mr),
+        }
     }
     (base_ml, base_mr)
 }
@@ -9902,15 +10095,21 @@ fn line_start_beside_boxes(
     base_mr: i32,
     bottom_wpu: i32,
     next: (&GapBuffer<Token>, usize),
+    lines: &[LayoutLine],
+    row: &mut BoxRow,
+    min_room_wpu: i32,
 ) -> Option<(i32, i32)> {
     let top = *y_top_wpu;
-    let margins =
-        constrain_margins_for_exclusions(exclusions, y_top_wpu, line_h_wpu, page_w_wpu, base_ml, base_mr);
+    let before = *row;
+    let margins = constrain_margins_for_exclusions(
+        exclusions, y_top_wpu, line_h_wpu, page_w_wpu, base_ml, base_mr, lines, row, min_room_wpu,
+    );
     if *y_top_wpu > top
         && *y_top_wpu + line_h_wpu > bottom_wpu
         && only_empty_lines_follow(next.0, next.1)
     {
         *y_top_wpu = top;
+        *row = before;
         return None;
     }
     Some(margins)

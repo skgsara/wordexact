@@ -27,8 +27,9 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
   ends beyond `W`.
 - Of several spaces at the margin two stay on the line and the others start the next one.
 - A word can be divided after a hyphen character (`84`) and at an em dash. Digits stay with the word they touch.
-- A line beside a graphics box is filled if at least 90 WPU are left for it. If not, text and empty
-  lines go below the box.
+- A line beside a graphics box is filled if the room is at least two average letters of the font wide
+  (166 WPU in 12 point Times). If not, text and empty lines go below the box. Every such room of a row
+  is filled, from the left ([note 23](23-native-graphics.md), "Text beside boxes").
 
 ### Tabs, indents and aligned text (`E0`)
 

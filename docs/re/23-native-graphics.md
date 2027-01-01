@@ -150,6 +150,54 @@ Measured in 88 documents with two or three paragraph boxes, all placed alike by 
   all of it. Boxes over or behind the text are moved too, but take no room themselves.
 - A box at a fixed distance from the edge of the page is not moved.
 - Text that finds no room also goes down by whole lines.
+- A box wider than a first room that begins at the left margin reaches into that margin: its own space
+  at the right stays inside the room, whatever its alignment, and a negative offset takes it further left
+  (second box 1500 wide in a room of 880: right-aligned, centered and left-aligned alike, the text right of
+  it starts where the room ends; with offsets of -300 and -800 it starts 180 and 680 further left). A box
+  wider than a room that ends at the right margin starts at the left of the room, as before.
+
+## Text beside boxes
+
+Measured on 2027-01-01 with 69 documents of wordexact (one or two text boxes 1000 or 1500 high at the
+left, in the middle or at the right, paragraph and page anchored, a long paragraph beside them), read
+back from the copy WP 8.1 saves after laying them out; `crates/wp-core/tests/native_graphics.rs`.
+
+- A row of text beside boxes has one room between each pair of neighbours. WP fills every room of the
+  row from the left and then goes down one line. Each room is a line of its own in the file, ended by a
+  soft return. Three rooms (two page boxes) are filled the same way.
+- A room is used if it is at least two average letters of the font wide: 166 WPU in 12 point Times
+  (165 is left empty), 332 to 334 at 24 point, 83 or 84 at 6 point, between 169 and 200 in 12 point
+  Arial, between 201 and 250 in 12 point Courier. The average letter is the one that letter spacing
+  uses ([note 27](27-line-breaking.md), section 1). The same limit holds when the room is the only
+  one of the row (a box that leaves 164 at its left and nothing at its right: the text goes below).
+- A hard return ends the row: the next paragraph begins in the first room of the next row.
+- A row is as high as its highest line (24 point text in the second room: the next row is 424 lower).
+- Centered, right-aligned and justified text is set within its room. Tab stops keep their places on the
+  page; a tab with no stop left in its room goes to the next room. An indent holds in every room it
+  reaches into.
+- A word that does not fit the rest of a room goes to the next room. If that one is narrower than the
+  word, the word is cut where the room ends and goes on in the following room (`alp` + `ha`), also when
+  the following room would hold it whole.
+- With text allowed on the larger side only, or on one side only, the other rooms of the box stay empty.
+- The caret goes down from a row to the next row, not to the next room (WP's line walk stops once a
+  row).
+
+What WP writes for a row (`E2 00` in front of each line: a flag byte, then the room twice as left and
+right edge; the second pair has the indent in it):
+
+| Flag | Meaning |
+|---|---|
+| `04` | a room with text; another room of the row follows |
+| `00` | the last room of the row, or the full width again |
+| `05` | a room too narrow for text; WP ends it with `B0`, or begins the next line with `B3` |
+| `01` | a room 1 WPU wide where a box stands at the margin |
+
+`BC` stands where a word was cut at the end of a room. wordexact does not write these codes; WP adds
+them when it lays the file out.
+
+Not measured: which baseline the lines of a row with different fonts share (wordexact gives each
+line its own), and rows inside table cells, headers and notes, where wordexact uses the same rule
+but cuts no words.
 
 ## Boxes near the end of a page
 
@@ -220,8 +268,6 @@ code. `tests/fixtures/phase9_m3_old_boxes.wpd` is such a file.
 
 - Fill patterns 19 to 24, 26, 30 and 31 (tiles, shingles, waves and other pictures) are drawn as
   a tint of the same darkness. Gradients and patterns in tables and paragraph borders are not read.
-- Text goes on one side of a box or between two boxes, on the widest; WP fills every room from the
-  left in turn, from about 160 WPU on.
 - WP makes the first row of a table higher when its cell stands behind a paragraph box, so that the text
   of the cell begins below the box. wordexact draws box and table over each other.
 - A box as high as the page with text in the same paragraph: wordexact puts the text below the margin.
