@@ -5,7 +5,7 @@ use crate::codes::{
     PageNumberMethod, PageNumberPosition, RawVariableFunction, StyleMarkerKind, TableCellSpan,
     Token,
 };
-use crate::gap_buffer::GapBuffer;
+use crate::token_buffer::TokenBuffer;
 use crate::wpd::SaveLayout;
 use crate::native_table::{
     self, row_format, CellCode, ColumnFormat, FloatingCell, NumberType, RowFormat, TableFormat,
@@ -95,7 +95,7 @@ impl Default for PageGeometry {
 /// Linear token-stream WordPerfect document backed by a gap buffer with a single insertion cursor.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Document {
-    tokens: GapBuffer<Token>,
+    tokens: TokenBuffer,
     cursor: usize,
     /// Page settings at the start of the text: `base_page` changed by the codes before the text.
     page: PageGeometry,
@@ -389,7 +389,7 @@ impl Document {
     /// Create an empty document with default US Letter geometry and 1" margins.
     pub fn new() -> Self {
         Self {
-            tokens: GapBuffer::new(),
+            tokens: TokenBuffer::new(),
             cursor: 0,
             page: PageGeometry::default(),
             base_page: PageGeometry::default(),
@@ -423,7 +423,7 @@ impl Document {
         let (page, page_codes_len) = page_settings(PageGeometry::default(), file.tokens.iter());
         let keep_short_codes = file.tokens.iter().any(crate::wpd::complete::is_short_code);
         let mut doc = Self {
-            tokens: GapBuffer::from_vec(file.tokens),
+            tokens: TokenBuffer::from_vec(file.tokens),
             cursor: 0,
             page,
             base_page: PageGeometry::default(),
@@ -607,7 +607,7 @@ impl Document {
     }
 
     /// Borrow the full linear token stream backed by a `GapBuffer`.
-    pub fn tokens(&self) -> &GapBuffer<Token> {
+    pub fn tokens(&self) -> &TokenBuffer {
         &self.tokens
     }
 
@@ -6203,7 +6203,7 @@ impl Document {
         let min_c = self.min_cursor();
         let open_prefix: Vec<Token> = self.tokens.iter().take(min_c).cloned().collect();
         let mut out = Self {
-            tokens: GapBuffer::from_vec(open_prefix),
+            tokens: TokenBuffer::from_vec(open_prefix),
             cursor: min_c,
             page: self.page,
             base_page: self.page,
@@ -6389,7 +6389,7 @@ pub(crate) struct EditableTable {
 }
 
 impl ScannedTable {
-    fn into_editable(self, tokens: &crate::gap_buffer::GapBuffer<Token>) -> EditableTable {
+    fn into_editable(self, tokens: &crate::token_buffer::TokenBuffer) -> EditableTable {
         let raw = |i: usize| match tokens.get(i) {
             Some(Token::RawVariable(v)) => Some(v.clone()),
             _ => None,
@@ -6630,7 +6630,7 @@ fn shift_table_formulas(t: &mut EditableTable, is_row: bool, at_idx: usize, delt
     }
 }
 
-fn tokens_plain_text_slice(tokens: &crate::gap_buffer::GapBuffer<Token>, start: usize, end: usize) -> String {
+fn tokens_plain_text_slice(tokens: &crate::token_buffer::TokenBuffer, start: usize, end: usize) -> String {
     let mut s = String::new();
     let mut undo = UndoText::default();
     for i in start..end.min(tokens.len()) {
@@ -6644,7 +6644,7 @@ fn tokens_plain_text_slice(tokens: &crate::gap_buffer::GapBuffer<Token>, start: 
     s
 }
 
-fn scan_doc_tables(tokens: &crate::gap_buffer::GapBuffer<Token>) -> Vec<ScannedTable> {
+fn scan_doc_tables(tokens: &crate::token_buffer::TokenBuffer) -> Vec<ScannedTable> {
     let mut tables = Vec::new();
     // Most documents have no table.
     if !tokens.iter().any(|t| matches!(t, Token::RawVariable(v) if v.is_table_def_on())) {
@@ -6793,7 +6793,7 @@ pub(crate) fn apply_legacy_table_meta(
     metas: &[(usize, crate::codes::TableProMeta)],
     prefix: &mut WpdPrefix,
 ) -> Vec<Token> {
-    let tokens = GapBuffer::from_vec(tokens);
+    let tokens = TokenBuffer::from_vec(tokens);
     let tables = scan_doc_tables(&tokens);
     let mut out = Vec::with_capacity(tokens.len());
     let mut at = 0;

@@ -18,6 +18,7 @@ pub mod filename;
 pub mod format_codes;
 pub mod font_choice;
 pub mod gap_buffer;
+pub mod token_buffer;
 pub mod generate;
 pub mod graphics;
 pub mod hash;
@@ -116,6 +117,7 @@ pub use document::{
     DEFAULT_HIGHLIGHT,
 };
 pub use gap_buffer::GapBuffer;
+pub use token_buffer::TokenBuffer;
 pub use undo::{PrefixDelta, TokenPatch, UndoEntry, UndoLog};
 pub use export::{
     base14_font_name, char_to_winansi, export_pdf, export_pdf_document, export_pdf_with_options,

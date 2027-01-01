@@ -862,7 +862,7 @@ impl PagedLayout {
 /// place behind everything a line shows, with nothing but spaces in between.
 pub(crate) fn caret_from_lines(
     page: &PageLayout,
-    tokens: &GapBuffer<Token>,
+    tokens: &TokenBuffer,
     cur: usize,
 ) -> Option<LayoutCursor> {
     let soft = |l: &LayoutLine| {

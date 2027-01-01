@@ -271,7 +271,7 @@ impl LayoutScratch {
     pub(super) fn table(
         &self,
         doc: &Document,
-        tokens: &GapBuffer<Token>,
+        tokens: &TokenBuffer,
         start: usize,
         content_w: i32,
     ) -> Rc<ParsedTable> {

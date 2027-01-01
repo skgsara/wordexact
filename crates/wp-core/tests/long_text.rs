@@ -135,7 +135,8 @@ fn cutting_and_pasting_a_long_text_takes_little_memory() {
     let mut d = doc(&text);
     let mut undo = wp_core::UndoLog::default();
     let (lo, hi) = (d.min_cursor(), d.tokens().len());
-    let as_tokens = (hi - lo) * std::mem::size_of::<Token>();
+    // A token in a document takes four bytes on every machine (`TokenBuffer`).
+    let as_tokens = (hi - lo) * 4;
     let copied = d.copied_range(lo, hi);
     let before = allocated::now();
     d.begin_undo_capture();
@@ -162,7 +163,6 @@ fn cutting_and_pasting_a_long_text_takes_little_memory() {
             _ => undo.redo(&mut d, &mut none),
         });
         assert!(done && all(&d).is_empty() == empty && (empty || all(&d) == text));
-        // A token is 16 bytes on a 64-bit machine and 8 on a 32-bit one; the text is as long on both.
         let most = if empty { 4 * text.len() } else { as_tokens + 4 * text.len() };
         assert!(peak < most, "{peak} bytes to undo or redo {as_tokens} bytes of tokens");
     }

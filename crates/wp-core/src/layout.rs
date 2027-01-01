@@ -12,7 +12,7 @@ use crate::codes::{
     SUPPRESS_PRINT_BOTTOM_CENTER,
 };
 use crate::document::Document;
-use crate::gap_buffer::GapBuffer;
+use crate::token_buffer::TokenBuffer;
 use crate::native_table::{
     CellCode, CellFrame, CellJustify, CellLook, CellText, ColumnFormat, RowFormat, Side, TableLook,
     TablePosition, UndoText, BOTTOM, DEFAULT_ROW_MARGIN_BOTTOM, DEFAULT_ROW_MARGIN_TOP, LEFT,
@@ -1843,7 +1843,7 @@ impl LayoutState {
     }
 
     /// Apply the codes in table cells that stay in force after their cell.
-    fn apply_table_codes(&mut self, doc: &Document, tokens: &GapBuffer<Token>, range: std::ops::Range<usize>) {
+    fn apply_table_codes(&mut self, doc: &Document, tokens: &TokenBuffer, range: std::ops::Range<usize>) {
         let mut undo_depth = 0usize;
         for tok in tokens.iter_range(range.start..range.end.min(tokens.len())) {
             match tok {
@@ -1876,7 +1876,7 @@ impl LayoutState {
     fn pass_columns(
         &mut self,
         doc: &Document,
-        tokens: &GapBuffer<Token>,
+        tokens: &TokenBuffer,
         range: std::ops::Range<usize>,
         indents: Option<Indents>,
     ) {
@@ -3380,7 +3380,7 @@ fn layout_subdocument(
     let mut dummy_cursor = None;
     let mut boxes = boxes::RegionBoxes::default();
     let mut art = SubdocumentText::default();
-    let mut table_tokens: Option<GapBuffer<Token>> = None;
+    let mut table_tokens: Option<TokenBuffer> = None;
     let mut table_end = 0;
 
     let push_pending = |mut item: PendingItem,
@@ -3554,7 +3554,7 @@ fn layout_subdocument(
                     );
                     (cur_sub_wpu, last_char, last_break_after) = (0, None, None);
                 }
-                let tokens = &*table_tokens.get_or_insert_with(|| GapBuffer::from_vec(sub_tokens.to_vec()));
+                let tokens = &*table_tokens.get_or_insert_with(|| TokenBuffer::from_vec(sub_tokens.to_vec()));
                 let width = state.page_width_wpu - state.margin_left_wpu - state.margin_right_wpu;
                 let table = parse_table_at(doc, tokens, tok_index, width.max(120)).into();
                 let notes = BlockNotes::none(doc, &state, metrics, options);
@@ -4227,7 +4227,7 @@ struct ParsedTable {
 
 fn parse_table_at(
     doc: &Document,
-    tokens: &GapBuffer<Token>,
+    tokens: &TokenBuffer,
     start_idx: usize,
     default_content_w: i32,
 ) -> ParsedTable {
@@ -4346,7 +4346,7 @@ fn parse_table_at(
 }
 
 /// Rows that Block Protect codes in a table keep together. One without end goes to the last row.
-fn protected_rows(tokens: &GapBuffer<Token>, rows: &[ParsedRow], from: usize, to: usize) -> Vec<(usize, usize)> {
+fn protected_rows(tokens: &TokenBuffer, rows: &[ParsedRow], from: usize, to: usize) -> Vec<(usize, usize)> {
     let mut found = Vec::new();
     let mut open = None;
     let row_of = |tok: usize| {
@@ -4561,7 +4561,7 @@ fn slice_region(out: &RegionLayoutOutput, from: i32, avail: i32, force: bool) ->
 }
 
 /// `true` if the text of a column ends with a return, so that one empty line follows its `lines`.
-fn ends_in_empty_line(tokens: &GapBuffer<Token>, lines: &[LayoutLine]) -> bool {
+fn ends_in_empty_line(tokens: &TokenBuffer, lines: &[LayoutLine]) -> bool {
     lines.last().is_some_and(|l| {
         l.ended_by == LineBreakKind::HardReturn
             && tokens.get(l.end_token).map(page_end::wake).is_some_and(|t| match t {
@@ -4583,7 +4583,7 @@ enum RegionStopReason {
 #[allow(clippy::too_many_arguments)]
 fn layout_region_lines(
     doc: &Document,
-    tokens: &GapBuffer<Token>,
+    tokens: &TokenBuffer,
     start_tok: usize,
     end_tok: usize,
     x_left_wpu: i32,
@@ -5356,7 +5356,7 @@ struct TableGrid {
 }
 
 impl TableGrid {
-    fn new(tbl: &ParsedTable, rows: Vec<usize>, tokens: &GapBuffer<Token>, doc: &Document) -> Self {
+    fn new(tbl: &ParsedTable, rows: Vec<usize>, tokens: &TokenBuffer, doc: &Document) -> Self {
         let mut grid = Self { origins: Vec::with_capacity(rows.len()), looks: BTreeMap::new(), rows };
         for (k, &r) in grid.rows.iter().enumerate() {
             let mut above = match k.checked_sub(1) {
@@ -5449,7 +5449,7 @@ fn span_origin(tbl: &ParsedTable, row: usize, col: usize) -> Option<(usize, usiz
 #[allow(clippy::too_many_arguments)]
 fn layout_table_on_page(
     doc: &Document,
-    tokens: &GapBuffer<Token>,
+    tokens: &TokenBuffer,
     tbl: &ParsedTable,
     resume: Option<&TableResume>,
     start_y_wpu: i32,
@@ -5907,7 +5907,7 @@ struct ColumnsPageOutput {
 }
 
 /// End of the column text that starts at `start_tok` (next Column Define/Off, HardPage, or EOF).
-fn columns_region_end(tokens: &GapBuffer<Token>, start_tok: usize) -> usize {
+fn columns_region_end(tokens: &TokenBuffer, start_tok: usize) -> usize {
     (start_tok..tokens.len())
         .find(|&i| match &tokens[i] {
             Token::HardPage => true,
@@ -5920,7 +5920,7 @@ fn columns_region_end(tokens: &GapBuffer<Token>, start_tok: usize) -> usize {
 #[allow(clippy::too_many_arguments)]
 fn layout_columns_on_page(
     doc: &Document,
-    tokens: &GapBuffer<Token>,
+    tokens: &TokenBuffer,
     start_tok: usize,
     def: &ColumnDef,
     start_y_wpu: i32,
@@ -6315,7 +6315,7 @@ fn layout_columns_on_page(
 #[allow(clippy::too_many_arguments)]
 fn balanced_row(
     doc: &Document,
-    tokens: &GapBuffer<Token>,
+    tokens: &TokenBuffer,
     range: std::ops::Range<usize>,
     cols: &[(i32, i32)],
     start_y_wpu: i32,
@@ -6473,7 +6473,7 @@ fn balanced_row(
 /// The line between columns that the last Col Border code (`0xD2 0x03`) in `range` asks for.
 fn column_border(
     doc: &Document,
-    tokens: &GapBuffer<Token>,
+    tokens: &TokenBuffer,
     range: std::ops::Range<usize>,
 ) -> Option<Option<LineStyle>> {
     let border = |t: &Token| match t {
@@ -6488,7 +6488,7 @@ fn column_border(
 }
 
 /// The last Block Protect code among `range`, for blocks that end or start inside columns.
-fn last_block_protect(tokens: &GapBuffer<Token>, range: std::ops::Range<usize>) -> Option<bool> {
+fn last_block_protect(tokens: &TokenBuffer, range: std::ops::Range<usize>) -> Option<bool> {
     tokens
         .iter_range(range.start..range.end.min(tokens.len()))
         .filter_map(|t| match t {
@@ -6739,7 +6739,7 @@ struct BlockNotes<'a> {
 /// Call `f` for every live note reference in `range`, keeping the note counters of `state`.
 fn walk_note_refs(
     doc: &Document,
-    tokens: &GapBuffer<Token>,
+    tokens: &TokenBuffer,
     range: std::ops::Range<usize>,
     state: &mut LayoutState,
     f: impl FnMut(usize, BlockNote),
@@ -6750,7 +6750,7 @@ fn walk_note_refs(
 /// Like [`walk_note_refs`]. With `all`, every formatting code changes `state`.
 fn walk_codes(
     doc: &Document,
-    tokens: &GapBuffer<Token>,
+    tokens: &TokenBuffer,
     range: std::ops::Range<usize>,
     all: bool,
     state: &mut LayoutState,
@@ -6803,7 +6803,7 @@ impl<'a> BlockNotes<'a> {
     #[allow(clippy::too_many_arguments)]
     fn collect(
         doc: &'a Document,
-        tokens: &GapBuffer<Token>,
+        tokens: &TokenBuffer,
         range: std::ops::Range<usize>,
         state: &LayoutState,
         initial_font_family: &'a str,
@@ -6961,7 +6961,7 @@ impl<'a> BlockNotes<'a> {
 #[allow(clippy::too_many_arguments)]
 fn layout_single_page(
     doc: &Document,
-    tokens: &GapBuffer<Token>,
+    tokens: &TokenBuffer,
     page_index: usize,
     page_start_tok: usize,
     page_entry_state: &LayoutState,
@@ -10147,7 +10147,7 @@ fn line_start_beside_boxes(
     base_ml: i32,
     base_mr: i32,
     bottom_wpu: i32,
-    next: (&GapBuffer<Token>, usize),
+    next: (&TokenBuffer, usize),
 ) -> Option<(i32, i32)> {
     let top = *y_top_wpu;
     let margins =
@@ -10163,7 +10163,7 @@ fn line_start_beside_boxes(
 }
 
 /// `true` if nothing is shown between token `from` and the next hard page or the end.
-fn only_empty_lines_follow(tokens: &GapBuffer<Token>, from: usize) -> bool {
+fn only_empty_lines_follow(tokens: &TokenBuffer, from: usize) -> bool {
     let mut deleted = 0usize;
     for t in tokens.iter_range(from..tokens.len()) {
         match t {
