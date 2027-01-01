@@ -268,7 +268,7 @@ WP does not use the requested zoom exactly.
 - `r = floor(1200/q)` pixels per inch: 109 at 110 %, 133 at 130 %, 171 at 180 %, 70 at 70 %.
 - Vertical positions use q, horizontal text positions and the font size use r. Every zoom is rasterized again at its own ppem = floor((s·r + 600)/3600); bitmaps are never scaled.
 
-### 6.2 Vertical (verified, 72 lines at 75, 100, 200 %, and all lines of section 0; restated in 9.10)
+### 6.2 Vertical (verified, 72 lines at 75, 100, 200 %, and all lines of section 0; restated in 9.10; cases at 75 and 150 % where it does not hold in 9.11)
 Y = top of the line from the top of the page, H = its height, A = its ascent, D = H - A its descent, all in WPU (appendix).
 - Baseline row = round(Y/q) + round(H/q) - round(D/q): the line's height and its descent are rounded to pixels on their own. (First written as round(Y/q) + round(2·A/q) - round(A/q), which is the same number for the proportional faces it was fitted on and wrong for a fixed-pitch line, 9.10.)
 - Rows from round((Y + H)/q) on are not drawn: descenders, and the second line of a double underline, are cut there.
@@ -398,6 +398,36 @@ Checked on the window captures of the 14 fixtures at 100 %, now that the letters
 - In use since this round: the rows above; the caret at the column of the letter behind it (6.3) instead of the rounded page position; spelling marks at the columns and rows of their letters; strikeout as long as the underline; zoom steps of 6.1 (`ScaleRatio::from_percent`; text columns and glyph sizes use r, page geometry q); the thickness table of 6.5. Zoom steps, thickness and the caret were not compared with a live window in this round: the zoom figures are those of 6.1, and WP's own caret was not measured.
 - What the layout would have to change for the rows: nothing was found. The line tops and ascents of these fixtures are WP's (`?Line` of the live program equals wordexact's Y on the two table fixtures line for line, and the ascents are the appendix's). What still differs inside a line is horizontal: with the best shift per line 74,446 of wordexact's 97,225 ink pixels in these lines coincide, 72,547 without a shift, so about 23 % of the ink stands in other columns than WP's (advance widths and justified spaces, bold and italic faces, text beside boxes).
 - One number for the layout: WP's print puts the baseline of the fixed-pitch 10 pt line 117 WPU below its top; wordexact has 114 (the screen row is the same).
+
+### 9.11 Second reading of 9.9 to 11, 2027-01-01 (reviewer's own cases on live WP)
+Glyphs, all against new prints by WP:
+- The 12 bundled faces at 10, 11, 13, 18, 21, 29, 41, 58, 75, 100, 150 and 300 pixels per em (2.4 to 72 pt), sizes that are not in the committed file: 13,536 of 13,536 equal. The eight Heros and Termes faces also at 375, Termes regular at thirteen sizes from 308 to 400 and Heros italic from 308 to 391 pixels per em: all equal, 400 included.
+- The seven committed sizes printed again: 11,186 bitmaps, all the same as the stored ones; `export` writes the committed files byte for byte.
+- Six of the faces of 11.4 at 11, 21 and 37 pixels per em: 1,692 of 1,692.
+- **The slant of 5.1 is not WP's at very large sizes**: the Termes copy with the italic attribute is equal up to 366 pixels per em (88 pt at 300 dpi) and differs in every glyph at 375, 391 and 396 (WP's bitmaps are wider and a row higher there). Not studied; on the screen this is 66 pt and more at 400 %.
+- `LanguageGroup 1` at the other sizes: 69 to 81 of 94 equal, as in section 7.
+
+Screen, two new documents (12 pt lines, a blank line, double underline, strikeout, a fixed-pitch 10 pt line, a 14 pt and two 9 pt lines, a table of three rows with a cell of three lines; attributes inside a line and over bold), WP's window against `wp-cli render` and against the renderer at other zooms:
+- **100 %**: every line and table row stands in WP's rows; 8,793 of WP's 8,952 and 3,991 of 4,011 ink pixels coincide (the rest: WP's caret, single columns in four lines). Strikeout and both underlines have WP's length inside a line, at the start of a line and across a bold run in the second document; at the end of two lines of the first WP's double underline ends one column later and its strikeout one column earlier than wordexact's.
+- **WP leaves the pixel column at the left margin empty** for text, underlines and strikeout (14 pixels in the two captures: the serif of `F`, the first pixel of each rule); table rules do use that column. wordexact draws it. Open.
+- WP's caret at the start of a 12 pt line is 20 rows high (the rows of the line and the first row of the next); wordexact draws 19.
+- **Other zooms** (one document at 75, 130, 150 and 200 %): letters and columns are WP's. On the lines that stand in the right row every ink pixel of WP coincides (75 %: 443/443, 420/420, 341/341, 411/411; 150 %: 791/791, 1,671/1,671; 200 %: 2,636/2,636, 1,046/1,046, 2,586/2,586), so the zoom steps, the glyph sizes from r and the run rule hold there. The single table rule is 2 pixels at 150 %. The fixed-pitch line at 130 % is the exception: 612 of 657.
+- **The baseline row of 6.2 is not WP's at every zoom.** Rows from the top row of the line to the baseline, lines without spelling marks:
+
+| line | 75 % (q 16) | 100 % | 130 % | 150 % (q 8) | 200 % |
+|---|---|---|---|---|---|
+| Roman-WP 12 pt (H 224, A 181), WP | 12 | 15 | 20 | 22 | 30 |
+| the same, 6.2 with H and D (in use) | **11** | 15 | 20 | **23** | 30 |
+| the same, 6.2 as first written | 12 | 15 | 20 | 22 | 30 |
+| Courier-WP 10 pt (H 166, A 114), WP | 7 | 10 | 12 | 13 | 19 |
+| the same, H and D | 7 | 10 | 12 | **14** | 19 |
+| the same, first form | 7 | **9** | 12 | **15** | 19 |
+| Roman-WP 14 pt (H 257, A 205), WP | 13 | 17 | 23 | 24 | 34 |
+| the same, H and D | 13 | 17 | 23 | **25** | 34 |
+| the same, first form | 13 | 17 | 23 | **25** | 34 |
+
+  So the form in use is right at 100, 130 and 200 %, one row low for all three at 150 % and one row high for the 12 pt line at 75 %; the first form is right for the 12 pt line everywhere and wrong for the fixed-pitch line. Rounding the baseline as one position (the drawing before 9.10) gives the same rows as the form in use in fourteen of these fifteen cases (35 for the 14 pt line at 200 %), so nothing here got worse with 9.10. No form that fits all fifteen was found.
+- At 130, 150 and 200 % the lines under which WP had drawn spelling marks (and both 9 pt lines, which had marks) stood one to three rows higher than their neighbours of the same kind; at 75 and 100 % they did not. Whether that is the second drawing of such a line or the face was not separated.
 
 ## 10. The fill stage as the program does it
 
