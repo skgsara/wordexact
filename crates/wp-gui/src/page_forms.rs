@@ -107,10 +107,10 @@ pub fn line_spacing(now: f64) -> Option<f64> {
     let form = Form::new("Line Spacing", 193, 150);
     let shown = format!("{now:.2}");
     let field = form.text(52, 38, 40, "Spacing:", shown.trim_end_matches('0').trim_end_matches('.'));
-    form.step(&field, 0.1, (0.5, 160.0));
+    form.step(&field, 0.1, (0.5, 8.0));
     let value = {
         let field = field.clone();
-        move || field.value().trim().parse::<f64>().ok().map(|v| v.clamp(0.5, 160.0))
+        move || field.value().trim().parse::<f64>().ok().map(|v| v.clamp(0.5, 8.0))
     };
     let shown = value.clone();
     let picture = form.preview(136, 5, 52, 92, move |x, y, w, h| {

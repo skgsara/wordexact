@@ -18,15 +18,17 @@ use wp_core::DefToc;
 use wp_core::{
     compare_documents, decode_wcm_source, encode_wcm_bytes,
     execute_macro, remove_compare_markings, AdvanceKind,
-    Attribute, CaseMode, CenterPageMode, ColumnType, CompareOptions, CompareSummary, CounterAction,
+    Attribute, CaseMode, CenterPageMode, CompareOptions, CompareSummary, CounterAction,
     CopiedText, CounterPacketDef, CrossRefKind, Document, DocumentSummary, ExportOptions,
     FindOptions, FontEmbedMode, GenerateReport, HeaderFooterKind,
     HeaderFooterOccurrence, HyperlinkDef, PagedLayout, InlineNumberKind, Justification,
     LayoutOptions, MacroHost, MacroRecorder, MacroRunResult,
-    OutlinePreset, PageNumberMethod, PageNumberPosition, Preferences,
+    Preferences,
     RawVariableFunction, RecordedAction, RemoveMarkingsMode, StyleKind, TabAction, TabSetDef,
     Token, UndoLog, WatermarkKind, WpdPrefix, Wpu, DEFAULT_MAX_MACRO_STEPS,
 };
+#[cfg(test)]
+use wp_core::{ColumnType, OutlinePreset, PageNumberMethod, PageNumberPosition};
 use wp_render::{
     CanvasHit, DirtyRect, PageRenderer, PixelBuffer, RenderConfig, RenderedView, ViewMode,
 };
@@ -51,6 +53,7 @@ pub enum SaveNeed {
 /// A file's path in full, as a file name code shows it.
 mod on_page;
 mod page;
+mod places;
 mod select;
 mod shadow;
 pub use shadow::{ShadowAlign, ShadowPlace};
@@ -369,6 +372,8 @@ pub struct AppState {
     pub(crate) drawing: Option<crate::graphics_actions::Drawing>,
     macro_recorder: MacroRecorder,
     pub(crate) quick_format: Option<crate::format_actions::QuickFormat>,
+    /// Document and place of the cursor before the last jump.
+    last_place: Option<(u64, usize)>,
     last_find: String,
     last_replace: String,
     last_macro_path: Option<PathBuf>,
@@ -445,6 +450,7 @@ impl AppState {
             drawing: None,
             macro_recorder: MacroRecorder::new(),
             quick_format: None,
+            last_place: None,
             last_find: String::new(),
             last_replace: String::new(),
             last_macro_path: None,
@@ -673,6 +679,7 @@ impl AppState {
         }
         self.note_activity();
         self.re_render();
+        self.find_quickmark_on_open();
         Ok(self.active_session)
     }
 
@@ -989,6 +996,7 @@ impl AppState {
         s.lock_file(&path);
         s.file_path = Some(path);
         s.disk_format = format;
+        self.find_quickmark_on_open();
         release_freed_memory();
     }
 
@@ -1857,6 +1865,7 @@ impl AppState {
         self.re_render_at_caret();
     }
 
+    #[cfg(test)]
     pub fn set_page_numbering(
         &mut self,
         pos: PageNumberPosition,
@@ -2192,6 +2201,7 @@ impl AppState {
         self.re_render_at_caret();
     }
 
+    #[cfg(test)]
     pub fn set_columns(&mut self, col_type: ColumnType, num_cols: u8, gutter_in: f64) {
         let n = num_cols.clamp(2, 16);
         let gutter_wpu = Wpu::from_inches(gutter_in.clamp(0.0, 2.0)).0;
@@ -2599,17 +2609,6 @@ impl AppState {
             self.re_render();
         }
         ok
-    }
-
-    pub fn insert_outline_define(&mut self, preset: OutlinePreset, style_name: Option<&str>) {
-        let name = style_name.map(|s| s.to_string());
-        self.apply_m1_edit(
-            format!("Outline: {}", preset.display_name()),
-            move |doc, sel| {
-                *sel = None;
-                doc.insert_outline_define(preset, name.as_deref());
-            },
-        );
     }
 
     pub fn insert_outline_item(&mut self, level: u8, is_bullet: bool, marker: &str) {
@@ -3950,6 +3949,7 @@ impl AppState {
         Ok(bytes.len())
     }
 
+    #[cfg(test)]
     pub fn insert_paper_size(&mut self, width: Wpu, height: Wpu) {
         self.edit_with_undo(|doc, _| {
             doc.insert_paper_size(width, height);
@@ -4281,6 +4281,9 @@ impl AppState {
         }
         // A command like any other: work put off for idle time does not start during it.
         self.note_activity();
+        if is_wpd && self.preferences.file_menu.quickmark_on_save && !self.in_part_view() {
+            self.set_quickmark();
+        }
         let opts = PageRenderer::layout_options(&self.config);
         let session = &mut self.sessions[self.active_session];
         let layout = (is_wpd && session.document.save_needs_layout()).then(|| {
@@ -7025,7 +7028,7 @@ mod tests {
             },
             "Spec",
         );
-        state.insert_outline_define(OutlinePreset::Legal, None);
+        state.apply_m1_edit("Outline", |doc, _| _ = doc.insert_outline_define(OutlinePreset::Legal, None));
         state.insert_outline_item(1, false, "1.");
         state.insert_text("Heading");
         state.insert_token(Token::HardReturn);

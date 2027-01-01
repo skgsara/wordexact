@@ -211,13 +211,20 @@ pub fn decode(prefix: Option<&WpdPrefix>, code: &RawVariableFunction) -> Option<
             RefCode::CrossRef(kind, take_name(&mut nd()?))
         }
         (0xD4, 0x34) => RefCode::LinkBegin(HyperlinkDef {
-            target: packet_name(prefix, pid, PACKET_LINK_TARGET),
+            target: match nd() {
+                // 1: a document or bookmark, 2: a macro.
+                Some([2, ..]) => format!("{MACRO_LINK}{}", packet_name(prefix, pid, PACKET_LINK_TARGET)),
+                _ => packet_name(prefix, pid, PACKET_LINK_TARGET),
+            },
             bookmark: packet_name(prefix, ids.get(1).copied(), PACKET_LINK_BOOKMARK),
         }),
         (0xD4, 0x36) => RefCode::LinkEnd,
         _ => return None,
     })
 }
+
+/// Stands in front of the name of a macro that a hypertext link plays.
+pub const MACRO_LINK: &str = "macro:";
 
 fn decode_definition(prefix: &WpdPrefix, pid: u16) -> Option<RefDefinition> {
     let pkt = prefix.packet_by_id(pid)?;
@@ -758,16 +765,17 @@ impl WpdPrefix {
             text => self.shared_packet(0, packet_type, name_bytes(text)),
         };
         let pids = [
-            name(PACKET_LINK_TARGET, &def.target),
+            name(PACKET_LINK_TARGET, def.target.strip_prefix(MACRO_LINK).unwrap_or(&def.target)),
             name(PACKET_LINK_BOOKMARK, &def.bookmark),
         ];
+        let kind = if def.target.starts_with(MACRO_LINK) { 2 } else { 1 };
         let style = self.ensure_ref_style(STYLE_HYPERTEXT);
         let raw = |subgroup: u8, body: &[u8]| {
             Token::RawVariable(RawVariableFunction::new(0xD4, subgroup, body.to_vec()))
         };
         let style_code = Token::RawVariable;
         let mut open = vec![
-            RawVariableFunction::with_packets(0xD4, 0x34, 0x82, &pids, &[1], &NO_OFFSET),
+            RawVariableFunction::with_packets(0xD4, 0x34, 0x82, &pids, &[kind], &NO_OFFSET),
             style_code(RawVariableFunction::style_char_begin_on(style.pid, style.hash)),
         ];
         open.extend(link_style_on());

@@ -296,7 +296,7 @@ pub fn show_dialog(dialog: &mut MacroDialog) -> Option<String> {
         }
     }
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         fltk::app::wait();
     }

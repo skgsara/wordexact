@@ -18,10 +18,13 @@ mod chart_editor;
 mod console;
 mod dialogs;
 mod edit_actions;
+mod document_actions;
+mod document_forms;
 mod draw_editor;
 mod equation_editor;
 mod expert;
 mod file_lock;
+mod fit_text;
 mod file_actions;
 mod file_dialog;
 mod file_forms;
@@ -2131,12 +2134,6 @@ fn main() {
                     }
                     need_full_redraw = true;
                 }
-                UiAction::ShowRepeatDialog => {
-                    if let Some(times) = dialogs::show_repeat_dialog() {
-                        st_rc.borrow_mut().set_repeat_next(times);
-                    }
-                    need_redraw = true;
-                }
                 UiAction::SelectAll => {
                     st_rc.borrow_mut().select_all();
                     need_redraw = true;
@@ -2325,10 +2322,6 @@ fn main() {
                         }
                     }
                 }
-                UiAction::InsertEndnotePlacement => {
-                    st_rc.borrow_mut().insert_endnote_placement(false);
-                    need_redraw = true;
-                }
                 UiAction::ShowWatermarkDialog => {
                     let names = ["Watermark A", "Watermark B"];
                     if let Some(ans) = part_dialogs::show_select_part_dialog("Watermark", &names, true) {
@@ -2384,31 +2377,6 @@ fn main() {
                         }
                     }
                 }
-                UiAction::ShowBookmarkDialog => {
-                    let existing: Vec<String> = st_rc
-                        .borrow()
-                        .document()
-                        .bookmarks()
-                        .into_iter()
-                        .filter(|(_, _, bm)| !bm.is_quickmark && !bm.is_selected_end)
-                        .map(|(_, _, bm)| bm.name)
-                        .collect();
-                    match dialogs::show_bookmark_dialog(&existing) {
-                        Some(dialogs::BookmarkDialogResult::Create(name)) => {
-                            st_rc.borrow_mut().insert_bookmark(&name);
-                            need_redraw = true;
-                        }
-                        Some(dialogs::BookmarkDialogResult::GoTo(name)) => {
-                            st_rc.borrow_mut().goto_bookmark(&name);
-                            need_redraw = true;
-                        }
-                        Some(dialogs::BookmarkDialogResult::Delete(name)) => {
-                            st_rc.borrow_mut().delete_bookmark(&name);
-                            need_redraw = true;
-                        }
-                        None => {}
-                    }
-                }
                 UiAction::SetQuickMark => {
                     st_rc.borrow_mut().set_quickmark();
                     need_redraw = true;
@@ -2418,29 +2386,13 @@ fn main() {
                         need_redraw = true;
                     }
                 }
-                UiAction::ShowHyperlinkDialog => {
-                    let existing: Vec<String> = st_rc
-                        .borrow()
-                        .document()
-                        .bookmarks()
-                        .into_iter()
-                        .filter(|(_, _, bm)| !bm.is_quickmark && !bm.is_selected_end)
-                        .map(|(_, _, bm)| bm.name)
-                        .collect();
-                    match dialogs::show_hyperlink_dialog(&existing) {
-                        Some(dialogs::HyperlinkDialogResult::Apply { def, label }) => {
-                            st_rc.borrow_mut().insert_or_apply_hyperlink(&def, &label);
-                            need_redraw = true;
-                        }
-                        Some(dialogs::HyperlinkDialogResult::Remove) => {
-                            st_rc.borrow_mut().remove_hyperlink_at_cursor();
-                            need_redraw = true;
-                        }
-                        None => {}
-                    }
-                }
                 UiAction::FollowHyperlink(hl) => {
-                    if hl.target.is_empty() && !hl.bookmark.is_empty() {
+                    if let Some(name) = document_actions::macro_of_link(&hl.target) {
+                        let path = st_rc.borrow().macro_path(name);
+                        let res = st_rc.borrow_mut().play_macro_file(&path);
+                        report_macro_problems(&st_rc, res.err());
+                        need_full_redraw = true;
+                    } else if hl.target.is_empty() && !hl.bookmark.is_empty() {
                         st_rc.borrow_mut().goto_bookmark(&hl.bookmark);
                         need_redraw = true;
                     } else if hl.target.to_ascii_lowercase().ends_with(".wpd") {
@@ -2479,30 +2431,16 @@ fn main() {
                         } else {
                             format!("Hyperlink: {}#{}", hl.target, hl.bookmark)
                         };
+                        let lower = hl.target.to_ascii_lowercase();
+                        let web = ["http://", "https://", "ftp://", "mailto:", "www."];
+                        if web.iter().any(|s| lower.starts_with(s)) {
+                            let scheme = if lower.starts_with("www.") { "http://" } else { "" };
+                            let place = if hl.bookmark.is_empty() { String::new() } else { format!("#{}", hl.bookmark) };
+                            if let Err(e) = help::open_in_browser(&format!("{scheme}{}{place}", hl.target)) {
+                                dialogs::show_error_dialog(&format!("The browser does not start: {e}"));
+                            }
+                        }
                         st_rc.borrow_mut().set_status_message(msg);
-                    }
-                }
-                UiAction::ShowOutlineBulletsDialog => {
-                    match dialogs::show_outline_bullets_dialog() {
-                        Some(dialogs::OutlineBulletsDialogResult::Define(preset)) => {
-                            st_rc.borrow_mut().insert_outline_define(preset, None);
-                            need_redraw = true;
-                        }
-                        Some(dialogs::OutlineBulletsDialogResult::InsertItem {
-                            level,
-                            is_bullet,
-                        }) => {
-                            let marker = if is_bullet {
-                                wp_core::OutlinePreset::bullet_for_level(level).to_string()
-                            } else {
-                                "1.".to_string()
-                            };
-                            st_rc
-                                .borrow_mut()
-                                .insert_outline_item(level, is_bullet, &marker);
-                            need_redraw = true;
-                        }
-                        None => {}
                     }
                 }
                 UiAction::PromoteOutline => {
@@ -2538,17 +2476,6 @@ fn main() {
                     }
                 }
                 UiAction::Tools(action) => need_full_redraw |= tools_actions::run(action, &st_rc),
-                UiAction::ShowCompareDialog => {
-                    if let Some(res) = dialogs::show_document_compare_dialog() {
-                        match st_rc
-                            .borrow_mut()
-                            .compare_with_file(&res.original_path, res.options)
-                        {
-                            Ok(_) => need_full_redraw = true,
-                            Err(err) => dialogs::show_error_dialog(&err),
-                        }
-                    }
-                }
                 UiAction::RemoveCompareMarkings(mode) => {
                     st_rc.borrow_mut().remove_compare_markings(mode);
                     need_full_redraw = true;
@@ -2927,13 +2854,6 @@ fn main() {
                         need_redraw = true;
                     }
                 }
-                UiAction::ShowDocumentSummaryDialog => {
-                    let cur = st_rc.borrow().document_summary().unwrap_or_default();
-                    if let Some(next) = dialogs::show_document_summary_dialog(&cur) {
-                        st_rc.borrow_mut().set_document_summary(&next);
-                        need_redraw = true;
-                    }
-                }
                 UiAction::ShowPreferencesDialog => {
                     let cur = st_rc.borrow().preferences().clone();
                     let def_path = st_rc.borrow().prefs_path.clone().unwrap_or_else(AppState::default_prefs_path);
@@ -2969,38 +2889,6 @@ fn main() {
                             }
                         }
                         need_redraw = true;
-                    }
-                }
-                UiAction::ShowGoToDialog => {
-                    st_rc.borrow_mut().finish_layout();
-                    let (cur_pg, total_pg, bookmarks) = {
-                        let st = st_rc.borrow();
-                        let dl = &st.rendered().document_layout;
-                        let bms: Vec<String> = st
-                            .document()
-                            .bookmarks()
-                            .into_iter()
-                            .filter(|(_, _, bm)| !bm.is_quickmark && !bm.is_selected_end)
-                            .map(|(_, _, bm)| bm.name)
-                            .collect();
-                        (
-                            dl.cursor.map(|c| c.displayed_page_number).unwrap_or(1),
-                            dl.page_count(),
-                            bms,
-                        )
-                    };
-                    match dialogs::show_go_to_dialog(cur_pg as usize, total_pg, &bookmarks) {
-                        Some(dialogs::GoToDialogResult::Page(pg)) => {
-                            if st_rc.borrow_mut().go_to_page(pg) {
-                                need_redraw = true;
-                            }
-                        }
-                        Some(dialogs::GoToDialogResult::Bookmark(name)) => {
-                            if st_rc.borrow_mut().goto_bookmark(&name) {
-                                need_redraw = true;
-                            }
-                        }
-                        None => {}
                     }
                 }
                 UiAction::ConvertCase(mode) => {
@@ -3051,6 +2939,20 @@ fn main() {
                     st_rc.borrow_mut().toggle_macro_pause();
                     need_redraw = true;
                 }
+                UiAction::ShowDocumentSummaryDialog
+                | UiAction::ShowDocumentInfo
+                | UiAction::ShowCompareDialog
+                | UiAction::ShowRemoveCompareDialog
+                | UiAction::ShowGoToDialog
+                | UiAction::ShowBookmarkDialog
+                | UiAction::ShowHyperlinkDialog
+                | UiAction::ShowDateDialog
+                | UiAction::ShowOutlineBulletsDialog
+                | UiAction::InsertLastBullet
+                | UiAction::ShowCreateTableDialog
+                | UiAction::InsertEndnotePlacement
+                | UiAction::ShowRepeatDialog
+                | UiAction::ShowSortDialog => need_full_redraw |= document_actions::run(&action, &st_rc).unwrap_or(false),
                 UiAction::ShowMarginsDialog => need_full_redraw |= page_actions::margins(&st_rc),
                 UiAction::ShowPageSizeDialog => need_full_redraw |= page_actions::page_size(&st_rc),
                 UiAction::ShowHeaderFooterDialog => {
@@ -3090,12 +2992,6 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::ShowSuppressDialog => need_full_redraw |= page_actions::suppress(&st_rc),
-                UiAction::ShowCreateTableDialog => {
-                    if let Some((cols, rows)) = dialogs::show_create_table_dialog() {
-                        st_rc.borrow_mut().insert_table(cols, rows);
-                        need_redraw = true;
-                    }
-                }
                 UiAction::ShowColumnsDialog => need_full_redraw |= page_actions::columns(&st_rc),
                 UiAction::ShowStylesDialog => {
                     let existing = st_rc.borrow().document().styles();
@@ -3143,29 +3039,6 @@ fn main() {
                         }
                         need_redraw = true;
                     }
-                }
-                UiAction::ShowDocumentInfo => {
-                    let (path, stats, wpu_info) = {
-                        let st = st_rc.borrow();
-                        let pg = st.document().page();
-                        let info = format!(
-                            "Page: {:.2}\" x {:.2}\" ({} x {} WPU)\nMargins (L/R/T/B): {:.2}\" / {:.2}\" / {:.2}\" / {:.2}\"",
-                            pg.width.to_inches(),
-                            pg.height.to_inches(),
-                            pg.width.0,
-                            pg.height.0,
-                            pg.margin_left.to_inches(),
-                            pg.margin_right.to_inches(),
-                            pg.margin_top.to_inches(),
-                            pg.margin_bottom.to_inches()
-                        );
-                        (
-                            st.file_path().map(|p| p.display().to_string()),
-                            st.word_count_stats(),
-                            info,
-                        )
-                    };
-                    dialogs::show_document_info_dialog(path.as_deref(), stats, &wpu_info);
                 }
                 UiAction::ShowAboutDialog => dialogs::show_about_dialog(),
                 UiAction::SaveDocEncrypted => {
@@ -3287,13 +3160,6 @@ fn main() {
                     }
                 }
                 UiAction::ShowSubdivideDialog => need_full_redraw |= page_actions::subdivide(&st_rc),
-                UiAction::ShowDateDialog => {
-                    let format = st_rc.borrow().document().date_format_at_cursor();
-                    if let Some(req) = dialogs::show_date_dialog(&format) {
-                        st_rc.borrow_mut().insert_date(&req);
-                        need_full_redraw = true;
-                    }
-                }
                 UiAction::ShowEnvelopeDialog => {
                     let detected = wp_core::detect_mailing_address(st_rc.borrow().document());
                     address_forms::use_book(address_forms::book_path(&st_rc.borrow()));
@@ -3313,14 +3179,6 @@ fn main() {
                                 st_rc.borrow_mut().create_labels_into_new_tab(form, &req.entries);
                             }
                             form => st_rc.borrow_mut().insert_labels(form.as_ref()),
-                        }
-                        need_full_redraw = true;
-                    }
-                }
-                UiAction::ShowSortDialog => {
-                    if let Some(opts) = dialogs::show_sort_dialog() {
-                        if let Err(err) = st_rc.borrow_mut().sort_active_document(&opts) {
-                            dialogs::show_error_dialog(&err);
                         }
                         need_full_redraw = true;
                     }

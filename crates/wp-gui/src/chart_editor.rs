@@ -237,7 +237,7 @@ fn edit(st: &Rc<RefCell<AppState>>, start: &ChartSpec, table: Option<Vec<Vec<Str
         let win = win.clone();
         cancel.set_callback(move |_| win.clone().hide());
     }
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }

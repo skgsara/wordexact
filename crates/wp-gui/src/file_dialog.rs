@@ -385,7 +385,7 @@ pub fn quickfinder(dir: &Path) -> Option<PathBuf> {
         let mut w = win.clone();
         close.set_callback(move |_| w.hide());
     }
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -430,7 +430,7 @@ fn open_viewer(b: &Shared) {
         let mut w = win.clone();
         close.set_callback(move |_| w.hide());
     }
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -789,7 +789,7 @@ fn show(kind: Kind, start: &Path, preset: &str, quick: &str) -> Shown {
     let _ = name.set_position(0);
     let _ = name.set_mark(name.value().len() as i32);
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }

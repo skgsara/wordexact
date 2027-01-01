@@ -266,7 +266,7 @@ pub fn grammatik(state: &State) -> bool {
         });
     }
 
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         fltk::app::wait();
     }

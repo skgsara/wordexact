@@ -176,8 +176,16 @@ pub fn print_as_asked(
     Ok(report)
 }
 
+/// Print the document summary alone.
+pub(crate) fn print_summary(state: &State) {
+    let page = state.borrow().document_summary().map(|s| summary_page(&s));
+    let Some(page) = page else { return };
+    let result = state.borrow().print_document(&page, &print_options("Document Summary".into(), page.duplex()));
+    told(state, result);
+}
+
 /// The document summary as a page.
-fn summary_page(s: &wp_core::DocumentSummary) -> Document {
+pub(crate) fn summary_page(s: &wp_core::DocumentSummary) -> Document {
     let mut doc = Document::new();
     let date = |d: &Option<wp_core::SummaryDate>| d.as_ref().map(wp_core::SummaryDate::format_iso).unwrap_or_default();
     for (name, value) in [

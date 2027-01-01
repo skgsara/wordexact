@@ -39,7 +39,7 @@ View > Guidelines... | Guidelines | Table; Margins; Columns; Headers/Footers; Us
 View > Zoom... | Set Zoom | 50%; 75%; 100%; 150%; 200%; Margin Width; Page Width; Full Page; Other:; OK; Cancel; Help
 Insert > Date/Time... | Date/Time | Current Format:; Date/Time formats:; Keep the inserted date current; New Format...; Apply Format; Insert; Cancel; Help
 Insert > Bullets & Numbering... | Bullets & Numbers | Styles:; Starting Value:; Paragraph Level:; Edit...; New Bullet or Number on ENTER; OK; Cancel; Help
-Insert > Table... | Create Table | Table; Floating Cell; Columns:; Rows:; SpeedFormat...; Table style:; Drag to create a new table; OK; Cancel; Help
+Insert > Table... | Create Table | Table; Floating Cell; Columns:; Rows:; SpeedFormat...; Table style:; Drag to create a new table ! a place drawn with the mouse for the table is not built; OK; Cancel; Help
 Insert > Header/Footer... | Headers/Footers | Header A; Header B; Footer A; Footer B; Create; Edit; Discontinue; Cancel; Help
 Insert > Footnote > Edit... | Edit Footnote | Footnote Number:; OK; Cancel; Help
 Insert > Footnote > New Number... | Footnote Number | Increase; Decrease; New Number:; OK; Cancel; Help

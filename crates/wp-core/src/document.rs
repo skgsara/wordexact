@@ -35,6 +35,8 @@ mod aligned_text;
 mod automatic_style;
 use automatic_style::STYLE_HISTORY;
 pub use aligned_text::TabKeyPlace;
+mod places;
+pub use places::{TablePlace, TextCounts};
 mod settings_at;
 mod copied_text;
 pub use copied_text::CopiedText;
@@ -4232,6 +4234,11 @@ impl Document {
         self.ensure_wpd_prefix_mut().set_document_summary(summary)
     }
 
+    pub fn delete_document_summary(&mut self) {
+        self.snapshot_prefix_replace_if_capturing();
+        self.ensure_wpd_prefix_mut().clear_packets(&[crate::wpd::PACKET_EXTENDED_DOC_SUMMARY]);
+    }
+
     /// Insert a Justification (`0xD3 0x05`) token at the cursor.
     pub fn insert_justification(&mut self, just: crate::layout::Justification) {
         self.insert_token(Token::RawVariable(RawVariableFunction::justification(
@@ -5058,10 +5065,11 @@ impl Document {
 
     /// Delete all tokens belonging to the named Bookmark (both ends for selected bookmarks).
     pub fn delete_bookmark(&mut self, name: &str) -> bool {
+        let end = self.bookmark_range(name).map(|r| r.1);
         let targets: Vec<usize> = self
             .bookmarks()
             .into_iter()
-            .filter(|(_, _, d)| !d.is_quickmark && d.name.eq_ignore_ascii_case(name))
+            .filter(|(idx, _, d)| !d.is_quickmark && (d.name.eq_ignore_ascii_case(name) || Some(*idx) == end))
             .map(|(idx, _, _)| idx)
             .collect();
         if targets.is_empty() {

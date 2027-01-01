@@ -283,12 +283,16 @@ impl Form {
     }
 
     /// The same with Close in place of OK and Cancel, for a window whose buttons act at once.
-    pub(crate) fn run_close(mut self, y: i32) {
+    pub(crate) fn run_close(self, y: i32) {
+        self.run_close_as(y, "Close");
+    }
+
+    pub(crate) fn run_close_as(mut self, y: i32, label: &str) {
         let w = self.width;
         self.win.set_size(w, y + 43);
         let mut sep = Frame::new(0, y, w, 2, "");
         sep.set_frame(FrameType::EngravedFrame);
-        let ok = ReturnButton::new(8, y + 9, 66, 26, "Close");
+        let ok = ReturnButton::new(8, y + 9, 66, 26, None).with_label(label);
         *self.ok.borrow_mut() = Some(ok.clone());
         let mut cancel = Button::new(0, 0, 0, 0, "");
         cancel.hide();

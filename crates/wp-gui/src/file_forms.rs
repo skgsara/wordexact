@@ -29,7 +29,7 @@ fn window(title: &str, w: i32, h: i32) -> Window {
 
 fn wait(mut win: Window) {
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }

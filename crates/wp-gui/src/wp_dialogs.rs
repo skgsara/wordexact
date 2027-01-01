@@ -596,7 +596,7 @@ pub fn show_print_dialog(
         cancel.set_callback(move |_| w.hide());
     }
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }

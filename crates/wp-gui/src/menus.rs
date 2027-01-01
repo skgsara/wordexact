@@ -14,7 +14,7 @@ use fltk::enums::{Key, Shortcut};
 use fltk::menu::MenuFlag;
 use wp_core::style_contents::EditedStyle;
 use wp_core::{
-    CaseMode, InlineNumberKind, Justification, NoteKind, PartNumber, RemoveMarkingsMode,
+    CaseMode, InlineNumberKind, Justification, NoteKind, PartNumber,
     TabAction,
 };
 
@@ -105,25 +105,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&File/&Document/&Expand Master...", none, normal, A::Tools(T::ExpandMaster));
     add("&File/&Document/&Condense Master...", none, div, A::Tools(T::CondenseMaster));
     add("&File/&Document/&Add Compare Markings...", none, normal, A::ShowCompareDialog);
-    add(
-        "&File/&Document/&Remove Compare Markings",
-        none,
-        normal,
-        A::RemoveCompareMarkings(RemoveMarkingsMode::RemoveRedlineAndStrikeout),
-    );
-    // ours: WP offers these two as choices of its Remove Compare Markings dialog.
-    add(
-        "&File/&Document/Remove Strikeout Only",
-        none,
-        normal,
-        A::RemoveCompareMarkings(RemoveMarkingsMode::RemoveStrikeoutOnly),
-    );
-    add(
-        "&File/&Document/Reject Compare Changes",
-        none,
-        normal,
-        A::RemoveCompareMarkings(RemoveMarkingsMode::RejectChanges),
-    );
+    add("&File/&Document/&Remove Compare Markings...", none, normal, A::ShowRemoveCompareDialog);
     add("&File/&Document/Default &Font...", none, normal, A::Format(F::DefaultFont));
     add("&File/&Document/Current &Document Style...", none, normal, A::Tools(T::EditStyle(EditedStyle::Document)));
     add("&File/&Document/Redline &Method...", none, normal, A::Format(F::RedlineMethod));

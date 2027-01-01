@@ -355,7 +355,7 @@ def menu_steps(rows: list[list[Row]], wanted: str) -> list[int] | None:
     for bar in (r for w in rows for r in w if r.kind == "MenuBar"):
         entries, at, steps = bar.entries, 0, []
         for level, part in enumerate(parts):
-            part, above, found = plain(part), 0, False
+            part, above, found = part.replace("\\/", "/").strip(), 0, False
             while at < len(entries) and entries[at] != "":
                 e = entries[at]
                 name = plain(e.lstrip(">-") if e[0] in ">-" else e)
@@ -407,7 +407,7 @@ class Ours:
             p.wait()
             log.close()
             if "panicked" in (home / "log").read_text(errors="replace"):
-                print(f"PANIC {c.path}: {(home / 'log').read_text()[-600:]}", flush=True)
+                print(f"PANIC {c.path}: {(home / 'log').read_text()[:800]}", flush=True)
             shutil.rmtree(home, ignore_errors=True)
 
     def drive(self, c: Command, out: Path, home: Path, names: Path, p: subprocess.Popen) -> str:

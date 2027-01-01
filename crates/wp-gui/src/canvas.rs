@@ -196,6 +196,8 @@ pub enum UiAction {
     DemoteOutline,
     ShowCounterDialog,
     ShowCompareDialog,
+    ShowRemoveCompareDialog,
+    InsertLastBullet,
     RemoveCompareMarkings(wp_core::RemoveMarkingsMode),
     ToggleShowComments,
     ToggleShowSymbols,
@@ -969,7 +971,9 @@ impl DocumentCanvas {
                             }
                             let shift = app::event_state().contains(Shortcut::Shift);
                             let ctrl = app::event_state().contains(Shortcut::Ctrl);
-                            if ctrl {
+                            // With active links a click follows one; the Ctrl key does in any case.
+                            let follows = ev_state.try_borrow().is_ok_and(|st| st.preferences().file_menu.links_active);
+                            if ctrl || (follows && !shift && clicks == 0) {
                                 let hl = ev_state
                                     .try_borrow()
                                     .ok()
@@ -1397,7 +1401,7 @@ fn xwp8_keydown(key: Key, mods: Shortcut, text: &str, in_table: bool) -> Option<
         let ch = key_ascii_lower(key)?;
         if shift {
             return match ch {
-                'b' => Some(UiAction::InsertOutlineItem { bullet: true }),
+                'b' => Some(UiAction::InsertLastBullet),
                 'z' => Some(UiAction::Undelete),
                 'q' => Some(UiAction::SetQuickMark),
                 'r' => Some(UiAction::Redo),
@@ -1665,7 +1669,7 @@ mod tests {
             (Key::F6, ctrl, "ShowOtherCodesDialog"),
             (Key::Tab, ctrl, "InsertTabOrIndent"),
             (ch('z'), sc, "Undelete"),
-            (ch('b'), sc, "InsertOutlineItem { bullet: true }"),
+            (ch('b'), sc, "InsertLastBullet"),
             (ch('h'), ctrl, "InsertOutlineItem { bullet: false }"),
             (ch('k'), ctrl, "-"),
             (Key::F1, none, "ShowHelpContents"),

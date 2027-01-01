@@ -1,7 +1,6 @@
 //! Classic Motif-style FLTK dialogs for `wordexact`.
 
 use crate::icons::{apply_icon, IconId};
-use crate::state::DocumentStats;
 use fltk::app;
 use fltk::browser::HoldBrowser;
 use fltk::button::{Button, CheckButton, RadioRoundButton, ReturnButton};
@@ -19,11 +18,10 @@ use std::rc::Rc;
 use wp_core::sheet::LabelForm;
 use wp_core::{
     wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode, AdvanceKind,
-    Attribute, ColorScheme, CompareGranularity, CompareOptions,
-    CounterAction, CounterPacketDef, DefaultViewPref,
-    DefaultZoomPref, DocumentSummary, FindOptions,
-    HyperlinkDef, InlineNumberKind, Justification, KeyboardProfile, MeasureUnit, PartNumber, PartNumberOp,
-    OutlinePreset, PageNumberMethod, Preferences, RawVariableFunction,
+    Attribute, ColorScheme, CounterAction, CounterPacketDef, DefaultViewPref,
+    DefaultZoomPref, FindOptions,
+    InlineNumberKind, Justification, KeyboardProfile, MeasureUnit, PartNumber, PartNumberOp,
+    PageNumberMethod, Preferences, RawVariableFunction,
     RedlineMethod, SaveWorkspacePref, StyleDefinition, StyleKind, TabSetDef,
     Token, Wpu, WP_CHARSET_COUNT,
 };
@@ -89,7 +87,7 @@ pub(crate) fn run_modal(mut win: Window, mut ok: ReturnButton, mut cancel: Butto
         cancel.set_callback(move |_| w.hide());
     }
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -131,7 +129,7 @@ pub(crate) fn button_dialog<const N: usize>(title: &str, msg: &str, buttons: [&s
         }
     }
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -225,7 +223,7 @@ pub fn show_save_format_dialog(
         cancel.set_callback(move |_| w.hide());
     }
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -428,7 +426,7 @@ pub fn show_number_values_dialog() -> Option<Vec<Token>> {
     });
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -451,49 +449,6 @@ pub enum StylesDialogResult {
         underline: bool,
         justification: Option<Justification>,
     },
-}
-
-/// Show Motif Create Table dialog (default 3x3). Returns `Some((cols, rows))` on OK.
-pub fn show_create_table_dialog() -> Option<(usize, usize)> {
-    let result: Rc<RefCell<Option<(usize, usize)>>> = Rc::new(RefCell::new(None));
-
-    let mut win = Window::default()
-        .with_size(260, 150)
-        .with_label("Create Table");
-    win.make_modal(true);
-
-    let mut cols_input = Input::new(115, 22, 120, 24, "Columns:");
-    cols_input.set_value("3");
-    let mut rows_input = Input::new(115, 56, 120, 24, "Rows:");
-    rows_input.set_value("3");
-
-    let mut ok = ReturnButton::new(72, 102, 78, 26, "OK");
-    let mut cancel = Button::new(158, 102, 78, 26, "Cancel");
-
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        let ci = cols_input.clone();
-        let ri = rows_input.clone();
-        ok.set_callback(move |_| {
-            let cols = ci.value().trim().parse::<usize>().unwrap_or(3).clamp(1, 32);
-            let rows = ri.value().trim().parse::<usize>().unwrap_or(3).clamp(1, 100);
-            *res.borrow_mut() = Some((cols, rows));
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = *result.borrow();
-    out
 }
 
 /// Show Motif Styles dialog listing built-in Headings 1-5 plus existing document styles,
@@ -582,7 +537,7 @@ pub fn show_styles_dialog(existing: &[StyleDefinition]) -> Option<StylesDialogRe
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -655,7 +610,7 @@ fn show_create_style_subdialog() -> Option<StylesDialogResult> {
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -677,21 +632,6 @@ pub struct FontDialogResult {
     pub initial: Option<(String, f64)>,
 }
 
-pub fn show_document_info_dialog(path: Option<&str>, stats: DocumentStats, wpu_info: &str) {
-    let p = path.unwrap_or("(unsaved buffer)");
-    let msg = format!(
-        "File: {p}\n{wpu_info}\n\nPages: {}\nWords: {}\nCharacters: {}\nLines: {}\n\nTokens: {}  |  Codes: {}  |  Packets: {}",
-        stats.pages,
-        stats.words,
-        stats.characters,
-        stats.lines,
-        stats.tokens,
-        stats.formatting_codes,
-        stats.packet_count
-    );
-    show_info_window("Document Information", &msg, 440, 240);
-}
-
 /// A small modal window with a row of buttons; returns the index of the button pressed.
 fn run_buttons(win: &mut Window, buttons: &mut [&mut Button]) -> Option<usize> {
     let pressed: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
@@ -704,7 +644,7 @@ fn run_buttons(win: &mut Window, buttons: &mut [&mut Button]) -> Option<usize> {
         });
     }
     win.end();
-    win.show();
+    crate::fit_text::show(win);
     while win.shown() {
         app::wait();
     }
@@ -763,18 +703,6 @@ pub fn show_undo_history_dialog(undo: &[&str], redo: &[&str]) -> Option<HistoryR
         }),
         _ => None,
     }
-}
-
-/// Edit > Repeat Next Action: how many times. WP's dialog starts at 8.
-pub fn show_repeat_dialog() -> Option<u32> {
-    let mut win = Window::default().with_size(300, 110).with_label("Repeat");
-    win.make_modal(true);
-    let mut times = IntInput::new(232, 14, 50, 24, "Number of Times to Repeat Next Action:");
-    times.set_value("8");
-    let ok = ReturnButton::new(14, 70, 78, 26, "OK");
-    let cancel = Button::new(208, 70, 78, 26, "Cancel");
-    win.end();
-    run_modal(win, ok, cancel).then(|| times.value().trim().parse::<u32>().unwrap_or(8).max(1))
 }
 
 /// View > Zoom, with the choices of WP's Set Zoom dialog.
@@ -891,7 +819,7 @@ fn show_info_window(title: &str, body: &str, w: i32, h: i32) {
         ok.set_callback(move |_| w_close.hide());
     }
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -1092,73 +1020,7 @@ pub fn show_find_replace_dialog(
     }
 
     win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
-
-/// Result returned from the Go To modal dialog (Page number or Bookmark jump).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GoToDialogResult {
-    Page(usize),
-    Bookmark(String),
-}
-
-pub fn show_go_to_dialog(
-    current_page: usize,
-    total_pages: usize,
-    bookmarks: &[String],
-) -> Option<GoToDialogResult> {
-    let result: Rc<RefCell<Option<GoToDialogResult>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default().with_size(300, 168).with_label("Go To");
-    win.make_modal(true);
-
-    let mut lbl = Frame::new(14, 12, 270, 20, "");
-    lbl.set_label(&format!("Page number (1-{total_pages}):"));
-    lbl.set_align(Align::Left | Align::Inside);
-
-    let mut pg_in = IntInput::new(115, 36, 168, 24, "Page:");
-    pg_in.set_value(&current_page.to_string());
-
-    let mut bm_ch = Choice::new(115, 72, 168, 24, "Bookmark:");
-    bm_ch.add_choice("(Use page number)");
-    for b in bookmarks {
-        let escaped = b.replace('/', "\\/");
-        bm_ch.add_choice(&escaped);
-    }
-    bm_ch.set_value(0);
-    let bm_list = bookmarks.to_vec();
-
-    let mut ok = ReturnButton::new(122, 120, 76, 26, "OK");
-    let mut cancel = Button::new(206, 120, 76, 26, "Cancel");
-
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        ok.set_callback(move |_| {
-            let idx = bm_ch.value();
-            if idx > 0 {
-                if let Some(name) = bm_list.get((idx - 1) as usize) {
-                    *res.borrow_mut() = Some(GoToDialogResult::Bookmark(name.clone()));
-                    w.hide();
-                    return;
-                }
-            }
-            let n = pg_in.value().trim().parse::<usize>().unwrap_or(current_page);
-            *res.borrow_mut() = Some(GoToDialogResult::Page(n.max(1)));
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -1212,88 +1074,11 @@ pub fn show_highlight_color_dialog(current: ([u8; 3], u8)) -> Option<([u8; 3], u
     });
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
     let out = *result.borrow();
-    out
-}
-
-pub fn show_document_summary_dialog(current: &DocumentSummary) -> Option<DocumentSummary> {
-    let result: Rc<RefCell<Option<DocumentSummary>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default()
-        .with_size(450, 395)
-        .with_label("Document Summary");
-    win.make_modal(true);
-
-    let mut name_in = Input::new(145, 16, 288, 24, "Descriptive Name:");
-    name_in.set_value(&current.descriptive_name);
-    let mut type_in = Input::new(145, 46, 288, 24, "Descriptive Type:");
-    type_in.set_value(&current.descriptive_type);
-    let mut author_in = Input::new(145, 76, 288, 24, "Author:");
-    author_in.set_value(&current.author);
-    let mut typist_in = Input::new(145, 106, 288, 24, "Typist:");
-    typist_in.set_value(&current.typist);
-    let mut subj_in = Input::new(145, 136, 288, 24, "Subject:");
-    subj_in.set_value(&current.subject);
-    let mut acct_in = Input::new(145, 166, 288, 24, "Account:");
-    acct_in.set_value(&current.account);
-    let mut kw_in = Input::new(145, 196, 288, 24, "Keywords:");
-    kw_in.set_value(&current.keywords);
-    let mut abs_in = MultilineInput::new(145, 226, 288, 92, "Abstract:");
-    abs_in.set_value(&current.abstract_text);
-
-    let date_txt = format!(
-        "Created: {}   Revised: {}",
-        current
-            .creation_date
-            .map(|d| d.format_iso())
-            .unwrap_or_else(|| "(none)".to_string()),
-        current
-            .revision_date
-            .map(|d| d.format_iso())
-            .unwrap_or_else(|| "(none)".to_string())
-    );
-    let mut date_lbl = Frame::new(16, 326, 418, 20, "");
-    date_lbl.set_label(&date_txt);
-    date_lbl.set_align(Align::Left | Align::Inside);
-    date_lbl.set_label_size(11);
-
-    let mut ok = ReturnButton::new(269, 356, 78, 26, "OK");
-    let mut cancel = Button::new(355, 356, 78, 26, "Cancel");
-
-    let base = current.clone();
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        ok.set_callback(move |_| {
-            *res.borrow_mut() = Some(DocumentSummary {
-                descriptive_name: name_in.value(),
-                descriptive_type: type_in.value(),
-                creation_date: base.creation_date,
-                revision_date: base.revision_date,
-                author: author_in.value(),
-                typist: typist_in.value(),
-                subject: subj_in.value(),
-                account: acct_in.value(),
-                keywords: kw_in.value(),
-                abstract_text: abs_in.value(),
-            });
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
     out
 }
 
@@ -1454,7 +1239,7 @@ pub fn show_preferences_hub_dialog(
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -1616,7 +1401,7 @@ fn show_pref_display_dialog(cur: &Preferences) -> Option<Preferences> {
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -1684,7 +1469,7 @@ fn show_pref_environment_dialog(cur: &Preferences) -> Option<Preferences> {
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -1748,7 +1533,7 @@ fn show_pref_files_dialog(cur: &Preferences) -> Option<Preferences> {
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -1795,7 +1580,7 @@ fn show_pref_summary_dialog(cur: &Preferences) -> Option<Preferences> {
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -1866,7 +1651,7 @@ fn show_pref_font_dialog(cur: &Preferences) -> Option<Preferences> {
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -1913,7 +1698,7 @@ fn show_pref_convert_dialog(cur: &Preferences) -> Option<Preferences> {
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -1960,7 +1745,7 @@ fn show_pref_app_bar_dialog(cur: &Preferences) -> Option<Preferences> {
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -2007,7 +1792,7 @@ fn show_pref_keyboard_dialog(cur: &Preferences) -> Option<Preferences> {
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -2055,7 +1840,7 @@ fn show_pref_colors_dialog(cur: &Preferences) -> Option<Preferences> {
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -2099,7 +1884,7 @@ fn show_pref_print_dialog(cur: &Preferences) -> Option<Preferences> {
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -2319,220 +2104,10 @@ pub fn show_wp_chars_dialog(on_insert: Rc<dyn Fn(u8, u8)>) {
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
-}
-
-/// Result returned from `show_bookmark_dialog`.
-#[derive(Debug, Clone)]
-pub enum BookmarkDialogResult {
-    Create(String),
-    GoTo(String),
-    Delete(String),
-}
-
-/// Insert -> Bookmark dialog (create point/selected, jump to, or delete).
-pub fn show_bookmark_dialog(existing: &[String]) -> Option<BookmarkDialogResult> {
-    let result: Rc<RefCell<Option<BookmarkDialogResult>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default().with_size(360, 260).with_label("Bookmark");
-    win.make_modal(true);
-
-    let name_in = Input::new(112, 16, 232, 24, "Bookmark name:");
-    let mut browser = HoldBrowser::new(14, 52, 332, 140, "");
-    for b in existing {
-        browser.add(b);
-    }
-
-    let mut create_btn = ReturnButton::new(14, 210, 78, 26, "Create");
-    let mut goto_btn = Button::new(98, 210, 72, 26, "Go To");
-    let mut del_btn = Button::new(176, 210, 72, 26, "Delete");
-    let mut close_btn = Button::new(268, 210, 76, 26, "Close");
-
-    let list_goto = existing.to_vec();
-    let list_del = existing.to_vec();
-
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        let ni = name_in.clone();
-        create_btn.set_callback(move |_| {
-            let n = ni.value().trim().to_string();
-            if !n.is_empty() {
-                *res.borrow_mut() = Some(BookmarkDialogResult::Create(n));
-                w.hide();
-            }
-        });
-    }
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        let br = browser.clone();
-        goto_btn.set_callback(move |_| {
-            let idx = br.value();
-            if idx > 0 {
-                if let Some(n) = list_goto.get((idx - 1) as usize) {
-                    *res.borrow_mut() = Some(BookmarkDialogResult::GoTo(n.clone()));
-                    w.hide();
-                }
-            }
-        });
-    }
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        let br = browser.clone();
-        del_btn.set_callback(move |_| {
-            let idx = br.value();
-            if idx > 0 {
-                if let Some(n) = list_del.get((idx - 1) as usize) {
-                    *res.borrow_mut() = Some(BookmarkDialogResult::Delete(n.clone()));
-                    w.hide();
-                }
-            }
-        });
-    }
-    {
-        let mut w = win.clone();
-        close_btn.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
-
-/// Result returned from `show_hyperlink_dialog`.
-#[derive(Debug, Clone)]
-pub enum HyperlinkDialogResult {
-    Apply { def: HyperlinkDef, label: String },
-    Remove,
-}
-
-/// Insert -> Hyperlink dialog (external URL/file or internal bookmark).
-pub fn show_hyperlink_dialog(bookmarks: &[String]) -> Option<HyperlinkDialogResult> {
-    let result: Rc<RefCell<Option<HyperlinkDialogResult>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default().with_size(390, 235).with_label("Hyperlink");
-    win.make_modal(true);
-
-    let target_in = Input::new(130, 18, 242, 24, "Document / URL:");
-    let mut bm_in = Input::new(130, 50, 242, 24, "Bookmark (opt):");
-    if let Some(first) = bookmarks.first() {
-        bm_in.set_value(first);
-    }
-    let label_in = Input::new(130, 82, 242, 24, "Link text (opt):");
-
-    let mut rem_btn = Button::new(14, 182, 112, 26, "Remove Link");
-    let mut ok = ReturnButton::new(212, 182, 76, 26, "OK");
-    let mut cancel = Button::new(296, 182, 76, 26, "Cancel");
-
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        rem_btn.set_callback(move |_| {
-            *res.borrow_mut() = Some(HyperlinkDialogResult::Remove);
-            w.hide();
-        });
-    }
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        ok.set_callback(move |_| {
-            let def = HyperlinkDef {
-                target: target_in.value().trim().to_string(),
-                bookmark: bm_in.value().trim().to_string(),
-            };
-            if !def.target.is_empty() || !def.bookmark.is_empty() {
-                *res.borrow_mut() = Some(HyperlinkDialogResult::Apply {
-                    def,
-                    label: label_in.value(),
-                });
-                w.hide();
-            }
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
-
-/// Result returned from `show_outline_bullets_dialog`.
-#[derive(Debug, Clone)]
-pub enum OutlineBulletsDialogResult {
-    Define(OutlinePreset),
-    InsertItem { level: u8, is_bullet: bool },
-}
-
-/// Insert -> Outline / Bullets dialog.
-pub fn show_outline_bullets_dialog() -> Option<OutlineBulletsDialogResult> {
-    let result: Rc<RefCell<Option<OutlineBulletsDialogResult>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default()
-        .with_size(340, 200)
-        .with_label("Outline / Bullets");
-    win.make_modal(true);
-
-    let mut preset_ch = Choice::new(125, 18, 195, 24, "Outline style:");
-    preset_ch.add_choice("Paragraph|Outline|Legal|Legal 2|Numbers|Bullets|Headings");
-    preset_ch.set_value(2); // Legal
-
-    let mut lvl_in = IntInput::new(125, 54, 70, 24, "Item level (1-8):");
-    lvl_in.set_value("1");
-
-    let bullet_chk = CheckButton::new(125, 86, 170, 22, "Insert bullet item");
-
-    let mut def_btn = Button::new(14, 146, 118, 26, "Define Outline");
-    let mut ins_btn = ReturnButton::new(146, 146, 98, 26, "Insert Item");
-    let mut cancel = Button::new(252, 146, 74, 26, "Cancel");
-
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        let pch = preset_ch.clone();
-        def_btn.set_callback(move |_| {
-            let preset = OutlinePreset::from_u8(pch.value().max(0) as u8)
-                .unwrap_or(OutlinePreset::Legal);
-            *res.borrow_mut() = Some(OutlineBulletsDialogResult::Define(preset));
-            w.hide();
-        });
-    }
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        ins_btn.set_callback(move |_| {
-            let level = lvl_in.value().trim().parse::<u8>().unwrap_or(1).clamp(1, 8);
-            *res.borrow_mut() = Some(OutlineBulletsDialogResult::InsertItem {
-                level,
-                is_bullet: bullet_chk.is_checked(),
-            });
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
 }
 
 /// Result returned from `show_counter_dialog`.
@@ -2619,80 +2194,7 @@ pub fn show_counter_dialog() -> Option<CounterDialogResult> {
     }
 
     win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
-
-/// Result returned from `show_document_compare_dialog`.
-#[derive(Debug, Clone)]
-pub struct CompareDialogResult {
-    pub original_path: PathBuf,
-    pub options: CompareOptions,
-}
-
-/// File -> Document -> Add Compare Markings dialog.
-pub fn show_document_compare_dialog() -> Option<CompareDialogResult> {
-    let result: Rc<RefCell<Option<CompareDialogResult>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default()
-        .with_size(400, 185)
-        .with_label("Add Compare Markings");
-    win.make_modal(true);
-
-    let path_in = Input::new(118, 20, 194, 24, "Original .wpd:");
-    let mut browse = Button::new(318, 20, 68, 24, "Browse");
-
-    let mut gran_ch = Choice::new(118, 56, 194, 24, "Compare by:");
-    gran_ch.add_choice("Word|Phrase|Sentence|Paragraph");
-    gran_ch.set_value(0);
-
-    let moved_chk = CheckButton::new(118, 90, 210, 22, "Mark moved text blocks");
-
-    let mut ok = ReturnButton::new(222, 138, 76, 26, "OK");
-    let mut cancel = Button::new(308, 138, 76, 26, "Cancel");
-
-    {
-        let mut pi = path_in.clone();
-        browse.set_callback(move |_| {
-            if let Some(p) = open_file_dialog() {
-                pi.set_value(&p.to_string_lossy());
-            }
-        });
-    }
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        ok.set_callback(move |_| {
-            let p = path_in.value().trim().to_string();
-            if p.is_empty() {
-                return;
-            }
-            let granularity = match gran_ch.value() {
-                1 => CompareGranularity::Phrase,
-                2 => CompareGranularity::Sentence,
-                3 => CompareGranularity::Paragraph,
-                _ => CompareGranularity::Word,
-            };
-            *res.borrow_mut() = Some(CompareDialogResult {
-                original_path: PathBuf::from(p),
-                options: CompareOptions {
-                    granularity,
-                    mark_moved_text: moved_chk.is_checked(),
-                },
-            });
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -2931,7 +2433,7 @@ pub fn show_insert_image_box_dialog() -> Option<ImageBoxDialogResult> {
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -3010,7 +2512,7 @@ pub fn show_table_borders_shading_dialog() -> Option<TableBordersShadingDialogRe
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -3069,7 +2571,7 @@ pub fn show_table_formula_dialog() -> Option<TableFormulaDialogResult> {
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -3118,7 +2620,7 @@ pub fn show_floating_cell_dialog() -> Option<FloatingCellDialogResult> {
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -3160,7 +2662,7 @@ pub fn show_spell_checker_dialog(
         let mut w = win.clone();
         close.set_callback(move |_| w.hide());
         win.end();
-        win.show();
+        crate::fit_text::show(&mut win);
         while win.shown() {
             app::wait();
         }
@@ -3266,7 +2768,7 @@ pub fn show_spell_checker_dialog(
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -3410,7 +2912,7 @@ pub fn show_thesaurus_dialog(
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -3479,7 +2981,7 @@ pub fn show_envelope_dialog(detected_mailing: Option<&str>) -> Option<EnvelopeDi
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -3587,7 +3089,7 @@ pub fn show_labels_dialog() -> Option<LabelsDialogResult> {
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -3600,68 +3102,6 @@ pub fn show_labels_dialog() -> Option<LabelsDialogResult> {
 pub struct DateDialogResult {
     pub format: Vec<u16>,
     pub automatic: bool,
-}
-
-/// Date/Time dialog: a format, and whether the date stays up to date.
-pub fn show_date_dialog(current: &[u16]) -> Option<DateDialogResult> {
-    use wp_core::dates::{date_format_from_text, date_format_to_text, DateTime};
-    const FORMATS: [&str; 10] = [
-        "[Month] [Day(#)], [Year(4#)]",
-        "[Weekday], [Month] [Day(#)], [Year(4#)]",
-        "[Day(#)] [Month], [Year(4#)]",
-        "[Month(#)]/[Day(#)]/[Year(2#)]",
-        "[Month(#)]/[Day(#)]/[Year(4#)]",
-        "[Mth] [Day(#)], [Year(4#)]",
-        "[Month] [Year(4#)]",
-        "[Hour(12)]:[Minute(0#)] [AM]",
-        "[Hour(24)]:[Minute(0#)]",
-        "[Month] [Day(#)], [Year(4#)] [Hour(12)]:[Minute(0#)] [AM]",
-    ];
-    let now = DateTime::now();
-    let result: Rc<RefCell<Option<DateDialogResult>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default().with_size(440, 330).with_label("Date/Time");
-    win.make_modal(true);
-    let mut list = HoldBrowser::new(16, 16, 408, 170, "");
-    for format in FORMATS {
-        list.add(&now.format(&date_format_from_text(format)));
-    }
-    let mut custom = Input::new(90, 200, 334, 24, "Format:");
-    custom.set_value(&date_format_to_text(current));
-    let auto = CheckButton::new(90, 236, 300, 22, "Automatic update");
-    let mut ok = ReturnButton::new(252, 284, 80, 28, "Insert");
-    let mut cancel = Button::new(344, 284, 80, 28, "Cancel");
-    {
-        let mut custom = custom.clone();
-        list.set_callback(move |b| {
-            let row = usize::try_from(b.value() - 1).ok();
-            if let Some(format) = row.and_then(|i| FORMATS.get(i)) {
-                custom.set_value(format);
-            }
-        });
-    }
-    {
-        let (res, mut w) = (Rc::clone(&result), win.clone());
-        ok.set_callback(move |_| {
-            let format = date_format_from_text(&custom.value());
-            if format.is_empty() {
-                show_error_dialog("Please choose a date format.");
-                return;
-            }
-            *res.borrow_mut() = Some(DateDialogResult { format, automatic: auto.is_checked() });
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
 }
 
 /// Classic Motif Multi-Key Sort dialog.
@@ -3735,7 +3175,7 @@ pub fn show_sort_dialog() -> Option<wp_core::SortOptions> {
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -3772,7 +3212,7 @@ pub fn show_password_dialog(title: &str, prompt: &str) -> Option<String> {
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }

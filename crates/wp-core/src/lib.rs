@@ -9,6 +9,7 @@ pub mod afm;
 pub mod atomic_file;
 pub mod bar_code;
 pub mod border_styles;
+pub mod bullets;
 pub mod chart;
 pub mod codes;
 pub mod compare;

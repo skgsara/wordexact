@@ -449,6 +449,13 @@ pub struct FileMenuPrefs {
     pub link_icons: bool,
     /// QuickList of the file dialogs: `path` or `path|description`, one in a line.
     pub quicklist: String,
+    /// How often Repeat Next Action offers to repeat.
+    pub repeat_times: u32,
+    /// The QuickMark is set when a document is saved, and gone to when it is opened.
+    pub quickmark_on_save: bool,
+    pub quickmark_on_open: bool,
+    /// A click on a link goes to its target.
+    pub links_active: bool,
     /// Paper sizes the user made, one in a line: see [`crate::paper::Paper::to_line`].
     pub paper_sizes: String,
     /// Directories with the user's own Type 1 fonts, one in a line.
@@ -471,6 +478,10 @@ impl Default for FileMenuPrefs {
             links_on_open: false,
             link_icons: true,
             quicklist: String::new(),
+            repeat_times: 8,
+            quickmark_on_save: false,
+            quickmark_on_open: false,
+            links_active: true,
             paper_sizes: String::new(),
             font_dirs: String::new(),
             font_map: String::new(),
@@ -492,6 +503,10 @@ impl FileMenuPrefs {
             ("links_on_open".into(), self.links_on_open.to_string()),
             ("link_icons".into(), self.link_icons.to_string()),
             ("quicklist".into(), self.quicklist.clone()),
+            ("repeat_times".into(), self.repeat_times.to_string()),
+            ("quickmark_on_save".into(), self.quickmark_on_save.to_string()),
+            ("quickmark_on_open".into(), self.quickmark_on_open.to_string()),
+            ("links_active".into(), self.links_active.to_string()),
             ("paper_sizes".into(), self.paper_sizes.clone()),
             ("font_dirs".into(), self.font_dirs.clone()),
             ("font_map".into(), self.font_map.clone()),
@@ -510,6 +525,10 @@ impl FileMenuPrefs {
             "templates_dir" => self.templates_dir = val.into(),
             "links_on_open" => self.links_on_open = parse_bool_val(val)?,
             "quicklist" => self.quicklist = val.into(),
+            "repeat_times" => self.repeat_times = val.parse::<u32>().ok()?.clamp(1, 9999),
+            "quickmark_on_save" => self.quickmark_on_save = parse_bool_val(val)?,
+            "quickmark_on_open" => self.quickmark_on_open = parse_bool_val(val)?,
+            "links_active" => self.links_active = parse_bool_val(val)?,
             "paper_sizes" => self.paper_sizes = val.into(),
             "font_dirs" => self.font_dirs = val.into(),
             "font_map" => self.font_map = val.into(),

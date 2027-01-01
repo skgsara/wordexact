@@ -89,7 +89,7 @@ pub fn show_undelete_bar(mut pressed: impl FnMut(UndeleteButton)) -> UndeleteBut
     }
     let _ = (&mut restore, &mut next, &mut previous, &mut cancel);
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
         match last.take() {
