@@ -4,6 +4,7 @@
 //! wordexact versions. See `docs/re/23-native-graphics.md` for the record layouts.
 
 use crate::codes::Token;
+use crate::fill::{FillKind, FillPattern, GradientShape};
 use crate::graphics::{
     arc_polygon_points, integer_sin_cos_1024, DecodedRaster, VectorGraphic, VectorPrimitive,
     MAX_GRAPHIC_DIM, MAX_RASTER_BYTES, WPG_META_MAGIC,
@@ -95,8 +96,25 @@ struct Object {
 struct Pen {
     rgb: [u8; 3],
     width: i64,
-    dashed: bool,
+    /// Number of a dash style, 0 for a whole line.
+    dash: u16,
+    /// Shapes of the start and end of open lines: 1 flat, 2 square, 3 round.
+    ends: [u8; 2],
 }
+
+/// The brush apart from its first color.
+#[derive(Clone, Copy, Default)]
+struct Brush {
+    back: [u8; 3],
+    pattern: u8,
+    /// Shape, angle and center of a gradient.
+    gradient: Option<GradientShape>,
+    degrees: i16,
+    center: (u16, u16),
+}
+
+/// More pieces of a dashed line than this are drawn as a whole line.
+const MAX_DASHES: usize = 4000;
 
 struct Decoder {
     double: bool,
@@ -106,6 +124,7 @@ struct Decoder {
     top: i64,
     pen: Pen,
     brush: [u8; 3],
+    brush_look: Brush,
     palette: Vec<[u8; 4]>,
     bitmap: Option<([i64; 4], Matrix)>,
     text_at: Option<(i64, i64, Matrix)>,
@@ -139,8 +158,9 @@ pub(crate) fn decode(bytes: &[u8], start: usize) -> VectorGraphic {
         upi: 1200,
         left: 0,
         top: 0,
-        pen: Pen { rgb: [0; 3], width: 0, dashed: false },
+        pen: Pen { rgb: [0; 3], width: 0, dash: 0, ends: [1; 2] },
         brush: [255; 3],
+        brush_look: Brush::default(),
         palette: Vec::new(),
         bitmap: None,
         text_at: None,
@@ -196,7 +216,9 @@ impl Decoder {
     /// Draw the metafile of a capsule that has no WPG 2.0 version of the same picture.
     fn play_metafile(&mut self) {
         if let Some((bytes, area)) = self.metafile.take() {
-            self.out.primitives.extend(crate::wmf::play(&bytes, area));
+            let mut picture = crate::wmf::play(&bytes, area);
+            split_dashed_lines(&mut picture);
+            self.out.primitives.extend(picture);
         }
     }
 
@@ -247,13 +269,46 @@ impl Decoder {
                     self.pen.rgb = *c;
                 }
             }
-            0x29 => self.pen.dashed = r.u16().is_some_and(|v| v != 0),
+            0x29 => self.pen.dash = r.u16().unwrap_or(0),
+            0x2D => {
+                if let Some(ends) = rec.first_chunk::<2>() {
+                    self.pen.ends = *ends;
+                }
+            }
+            0x2F => {
+                r.u16();
+                if let (Some(degrees), Some(x), Some(y)) = (r.u16(), r.u16(), r.u16()) {
+                    (self.brush_look.degrees, self.brush_look.center) = (degrees as i16, (x, y));
+                }
+            }
+            0x33 => {
+                if let Some(c) = rec.first_chunk::<3>() {
+                    self.brush_look.back = *c;
+                }
+            }
+            0x35 => self.brush_look.pattern = rec.first().copied().unwrap_or(0),
             0x2B => self.pen.width = r.i16().unwrap_or(0) * ONE,
             0x2C => self.pen.width = r.i32().unwrap_or(0),
-            // Brush color; gradients are shown in their first color.
+            // Brush color; or kind, count and colors of a gradient.
             0x31 => {
-                if let Some(c) = rec.get(1..4) {
+                let kind = rec.first().copied().unwrap_or(0);
+                let (gradient, at) = match kind {
+                    0 => (None, 1),
+                    4 => (Some(GradientShape::Radial), 3),
+                    0x0A => (Some(GradientShape::Rectangular), 3),
+                    1 => (Some(GradientShape::Linear), 3),
+                    _ => (None, 3),
+                };
+                if let Some(c) = rec.get(at..at + 3) {
                     self.brush = [c[0], c[1], c[2]];
+                }
+                self.brush_look.gradient = gradient;
+                match rec.get(at + 4..at + 7) {
+                    Some(c) if gradient.is_some() => self.brush_look.back = [c[0], c[1], c[2]],
+                    _ => self.brush_look.gradient = None,
+                }
+                if kind != 0 {
+                    self.brush_look.pattern = 0;
                 }
             }
             0x15..=0x21 => {
@@ -404,7 +459,7 @@ impl Decoder {
                     }
                     paths.push(points);
                 } else {
-                    self.out.primitives.push(VectorPrimitive::PolyCurve {
+                    self.push(VectorPrimitive::PolyCurve {
                         start, segments, closed, fill_rgb: fill, stroke_rgb: stroke, stroke_wpu,
                     });
                 }
@@ -414,7 +469,7 @@ impl Decoder {
                 let radius = self.coord(r).unwrap_or(0);
                 if o.m.b == 0 && o.m.c == 0 && self.compound.is_none() {
                     let (p, q) = (self.place(&o.m, a), self.place(&o.m, b));
-                    self.out.primitives.push(VectorPrimitive::Rect {
+                    self.push(VectorPrimitive::Rect {
                         x: p[0].min(q[0]),
                         y: p[1].min(q[1]),
                         w: (p[0] - q[0]).abs(),
@@ -468,6 +523,134 @@ impl Decoder {
         Some(())
     }
 
+    /// Add an object, with its fill and line as WP draws them.
+    fn push(&mut self, mut p: VectorPrimitive) {
+        let (mut fill, mut stroke, outline, closed) = match &mut p {
+            VectorPrimitive::Rect { x, y, w, h, radius_wpu, fill_rgb, stroke_rgb, .. } => {
+                let points = crate::graphics::rounded_rect_polygon_points(*x, *y, *w, *h, *radius_wpu);
+                (fill_rgb.take(), stroke_rgb.take(), points, true)
+            }
+            VectorPrimitive::Ellipse { cx, cy, rx, ry, fill_rgb, stroke_rgb, .. } => {
+                let points = arc_polygon_points(*cx, *cy, *rx, *ry, 0, 3600, false);
+                (fill_rgb.take(), stroke_rgb.take(), points, true)
+            }
+            VectorPrimitive::Arc { cx, cy, rx, ry, start_deg10, end_deg10, pie, fill_rgb, stroke_rgb, .. } => {
+                let points = arc_polygon_points(*cx, *cy, *rx, *ry, *start_deg10, *end_deg10, *pie);
+                (fill_rgb.take(), stroke_rgb.take(), points, *pie)
+            }
+            VectorPrimitive::Polygon { points, closed, fill_rgb, stroke_rgb, .. } => {
+                (fill_rgb.take(), stroke_rgb.take(), points.clone(), *closed)
+            }
+            VectorPrimitive::PolyCurve { start, segments, closed, fill_rgb, stroke_rgb, .. } => {
+                let (mut points, mut from) = (vec![*start], *start);
+                for s in segments.iter() {
+                    let to = [s[4], s[5]];
+                    points.extend(crate::graphics::subdivide_cubic_bezier(from, [s[0], s[1]], [s[2], s[3]], to, 8));
+                    from = to;
+                }
+                (fill_rgb.take(), stroke_rgb.take(), points, *closed)
+            }
+            VectorPrimitive::Line { x0, y0, x1, y1, stroke_rgb, .. } => {
+                (None, Some(*stroke_rgb), vec![[*x0, *y0], [*x1, *y1]], false)
+            }
+            _ => return self.out.primitives.push(p),
+        };
+        if let Some(pattern) = fill.and_then(|fg| self.shading(fg)) {
+            fill = None;
+            self.shade(&outline, pattern);
+        }
+        if let Some(rgb) = stroke.filter(|_| self.pen.dash != 0 || !closed && self.pen.ends != [1; 2]) {
+            if self.dashes(&outline, closed, rgb) {
+                stroke = None;
+            }
+        }
+        if fill.is_none() && stroke.is_none() {
+            return;
+        }
+        match &mut p {
+            VectorPrimitive::Rect { fill_rgb, stroke_rgb, .. }
+            | VectorPrimitive::Ellipse { fill_rgb, stroke_rgb, .. }
+            | VectorPrimitive::Arc { fill_rgb, stroke_rgb, .. }
+            | VectorPrimitive::Polygon { fill_rgb, stroke_rgb, .. }
+            | VectorPrimitive::PolyCurve { fill_rgb, stroke_rgb, .. } => (*fill_rgb, *stroke_rgb) = (fill, stroke),
+            _ => {}
+        }
+        self.out.primitives.push(p);
+    }
+
+    fn shading(&self, fg: [u8; 3]) -> Option<FillPattern> {
+        let b = &self.brush_look;
+        let kind = match (b.gradient, b.pattern) {
+            (Some(shape), _) => FillKind::Gradient { shape, steps: 0, degrees: b.degrees, center: b.center },
+            (None, n @ 1..=31) => FillKind::Pattern(n),
+            _ => return None,
+        };
+        Some(FillPattern { kind, fg, bg: b.back })
+    }
+
+    fn shade(&mut self, points: &[[i32; 2]], pattern: FillPattern) {
+        let range = |i: usize| {
+            let v = points.iter().map(|p| p[i]);
+            v.clone().min().zip(v.max())
+        };
+        let (Some((x, x1)), Some((y, y1))) = (range(0), range(1)) else { return };
+        let (w, h) = ((x1 - x).max(1), (y1 - y).max(1));
+        // The pieces of very many shaded areas would take too much memory; they get one color.
+        let raster = pattern.raster((w, h));
+        if raster.rgba.len() > MAX_RASTER_BYTES / 4 - self.raster_bytes.min(MAX_RASTER_BYTES / 4) {
+            return self.out.primitives.push(VectorPrimitive::Polygon {
+                points: points.to_vec(), closed: true, fill_rgb: Some(pattern.average()), stroke_rgb: None, stroke_wpu: 1,
+            });
+        }
+        self.raster_bytes += raster.rgba.len();
+        self.out.primitives.push(VectorPrimitive::Shaded { points: points.to_vec(), x, y, w, h, pattern, raster });
+    }
+
+    /// Draw a line in pieces, or with other ends than flat ones. `false`: draw it whole.
+    fn dashes(&mut self, points: &[[i32; 2]], closed: bool, rgb: [u8; 3]) -> bool {
+        let width = self.scaled(&IDENTITY, self.pen.width).max(1);
+        let mut points = points.to_vec();
+        points.dedup();
+        if points.len() < 2 {
+            return false;
+        }
+        if closed {
+            points.push(points[0]);
+        } else {
+            let last = points.len() - 1;
+            for (end, at, from) in [(self.pen.ends[0], 0, 1), (self.pen.ends[1], last, last - 1)] {
+                let [x, y] = points[at];
+                let (dx, dy) = (i64::from(x - points[from][0]), i64::from(y - points[from][1]));
+                let length = ((dx * dx + dy * dy) as u64).isqrt().max(1) as i64;
+                match end {
+                    2 => {
+                        let more = |d: i64| (d * i64::from(width) / (2 * length)) as i32;
+                        points[at] = [x + more(dx), y + more(dy)];
+                    }
+                    3 => self.out.primitives.push(VectorPrimitive::Ellipse {
+                        cx: x, cy: y, rx: width / 2, ry: width / 2, fill_rgb: Some(rgb), stroke_rgb: None, stroke_wpu: 1,
+                    }),
+                    _ => {}
+                }
+            }
+        }
+        let pattern = crate::draw_object::dash_pattern(self.pen.dash);
+        let line = |a: [i32; 2], b: [i32; 2], dashed| VectorPrimitive::Line {
+            x0: a[0], y0: a[1], x1: b[0], y1: b[1], stroke_rgb: rgb, stroke_wpu: width, dashed,
+        };
+        let pieces = if pattern.is_empty() { None } else { split_dashes(&points, pattern) };
+        match pieces {
+            Some(pieces) if self.out.primitives.len() + pieces.len() < MAX_PRIMITIVES => {
+                self.out.primitives.extend(pieces.into_iter().map(|[a, b]| line(a, b, true)));
+            }
+            _ if points.len() == 2 => self.out.primitives.push(line(points[0], points[1], false)),
+            _ => self.out.primitives.push(VectorPrimitive::Polygon {
+                points, closed, fill_rgb: None, stroke_rgb: Some(rgb), stroke_wpu: width,
+            }),
+        }
+        true
+    }
+
     fn path(
         &mut self,
         points: Vec<[i32; 2]>,
@@ -479,11 +662,11 @@ impl Decoder {
         if let Some((.., paths)) = &mut self.compound {
             paths.push(points);
         } else if let ([a, b], false, Some(rgb)) = (&points[..], closed, stroke_rgb) {
-            self.out.primitives.push(VectorPrimitive::Line {
-                x0: a[0], y0: a[1], x1: b[0], y1: b[1], stroke_rgb: rgb, stroke_wpu, dashed: self.pen.dashed,
+            self.push(VectorPrimitive::Line {
+                x0: a[0], y0: a[1], x1: b[0], y1: b[1], stroke_rgb: rgb, stroke_wpu, dashed: false,
             });
         } else if points.len() > 1 {
-            self.out.primitives.push(VectorPrimitive::Polygon { points, closed, fill_rgb, stroke_rgb, stroke_wpu });
+            self.push(VectorPrimitive::Polygon { points, closed, fill_rgb, stroke_rgb, stroke_wpu });
         }
     }
 
@@ -502,7 +685,7 @@ impl Decoder {
                 }
             }
             if !points.is_empty() {
-                self.out.primitives.push(VectorPrimitive::Polygon {
+                self.push(VectorPrimitive::Polygon {
                     points, closed: true, fill_rgb: Some(self.brush), stroke_rgb: None, stroke_wpu: 1,
                 });
             }
@@ -538,7 +721,7 @@ impl Decoder {
             let center = self.place(&o.m, c);
             let edge = self.place(&o.m, (c.0 + radii.0, c.1 + radii.1));
             let (rx, ry) = ((edge[0] - center[0]).abs(), (edge[1] - center[1]).abs());
-            self.out.primitives.push(if whole {
+            self.push(if whole {
                 VectorPrimitive::Ellipse {
                     cx: center[0], cy: center[1], rx, ry, fill_rgb: fill, stroke_rgb: stroke, stroke_wpu,
                 }
@@ -612,6 +795,57 @@ impl Decoder {
             py = py.saturating_add((size_50pt * 28 / 60) as i32);
         }
     }
+}
+
+/// Cut dashed lines that came whole from older formats into WP's dashes.
+pub(crate) fn split_dashed_lines(primitives: &mut Vec<VectorPrimitive>) {
+    if !primitives.iter().any(|p| matches!(p, VectorPrimitive::Line { dashed: true, .. })) {
+        return;
+    }
+    let mut out = Vec::with_capacity(primitives.len());
+    for p in std::mem::take(primitives) {
+        let VectorPrimitive::Line { x0, y0, x1, y1, stroke_rgb, stroke_wpu, dashed: true } = p else {
+            out.push(p);
+            continue;
+        };
+        let pieces = split_dashes(&[[x0, y0], [x1, y1]], crate::draw_object::dash_pattern(3));
+        let pieces = pieces.filter(|p| out.len() + p.len() < MAX_PRIMITIVES);
+        out.extend(pieces.unwrap_or_else(|| vec![[[x0, y0], [x1, y1]]]).into_iter().map(|[a, b]| {
+            VectorPrimitive::Line { x0: a[0], y0: a[1], x1: b[0], y1: b[1], stroke_rgb, stroke_wpu, dashed: true }
+        }));
+    }
+    *primitives = out;
+}
+
+/// The pieces of a dashed line. The pattern goes on around corners, as in PostScript.
+fn split_dashes(points: &[[i32; 2]], pattern: &[i32]) -> Option<Vec<[[i32; 2]; 2]>> {
+    let mut out = Vec::new();
+    let (mut at, mut left) = (0, i64::from(pattern[0]));
+    for w in points.windows(2) {
+        let (dx, dy) = (i64::from(w[1][0] - w[0][0]), i64::from(w[1][1] - w[0][1]));
+        let length = ((dx * dx + dy * dy) as u64).isqrt() as i64;
+        let point = |d: i64| {
+            let part = |v: i64| (v * d + length / 2 * v.signum()) / length.max(1);
+            [w[0][0] + part(dx) as i32, w[0][1] + part(dy) as i32]
+        };
+        let mut done = 0;
+        while done < length {
+            let step = left.min(length - done);
+            if at % 2 == 0 {
+                out.push([point(done), point(done + step)]);
+                if out.len() > MAX_DASHES {
+                    return None;
+                }
+            }
+            done += step;
+            left -= step;
+            if left == 0 {
+                at += 1;
+                left = i64::from(pattern[at % pattern.len()]);
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Angle of a point on an ellipse, in tenths of a degree counterclockwise from the right.
@@ -887,6 +1121,11 @@ impl Writer {
                 d.extend([0, 3, 0, 0, 0, 0]);
                 self.record(4, 0x1C, 1, &d);
                 self.record(4, 0x0F, 0, &text_stream(text, *size_50pt, *rgb, *bold));
+            }
+            VectorPrimitive::Shaded { points, pattern, .. } => {
+                self.primitive(&VectorPrimitive::Polygon {
+                    points: points.clone(), closed: true, fill_rgb: Some(pattern.average()), stroke_rgb: None, stroke_wpu: 1,
+                });
             }
             VectorPrimitive::Raster { x, y, w, h, raster } => {
                 let mut d = vec![0, 0];

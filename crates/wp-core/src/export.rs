@@ -1908,6 +1908,8 @@ fn emit_ps_rect_stroke(
     t_c: i64,
 ) {
     let th = t_c.max(6).min(w_c.max(6)).min(h_c.max(6));
+    // The line lies on the edge, half of it outside.
+    let (x_c, y_bot_c, w_c, h_c) = (x_c - th / 2, y_bot_c - th / 2, w_c + th, h_c + th);
     for (rx, ry, rw, rh) in [
         (x_c, y_bot_c + h_c - th, w_c, th),
         (x_c, y_bot_c, w_c, th),
@@ -2070,21 +2072,15 @@ fn render_ps_graphics_box(
                         y1,
                         stroke_rgb,
                         stroke_wpu,
-                        dashed,
+                        ..
                     } => {
                         emit_ps_rgb(ps, cur_rgb, (stroke_rgb[0], stroke_rgb[1], stroke_rgb[2]));
                         let lw = vec_stroke_centipt(gbox, vw, *stroke_wpu);
                         let p0 = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x0, *y0);
                         let p1 = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x1, *y1);
                         let _ = writeln!(ps, "{} setlinewidth", fmt_centipt(lw));
-                        if *dashed {
-                            ps.push_str("[4 3] 0 setdash\n");
-                        }
                         emit_ps_poly_path(ps, &[p0, p1], false);
                         ps.push_str("stroke\n");
-                        if *dashed {
-                            ps.push_str("[] 0 setdash\n");
-                        }
                     }
                     VectorPrimitive::Rect {
                         x,
@@ -2300,6 +2296,16 @@ fn render_ps_graphics_box(
                             }
                             let _ = writeln!(ps, "{lit} {} {} T", fmt_centipt(rx_c), fmt_centipt(y_c));
                         }
+                    }
+                    VectorPrimitive::Shaded { points, x, y, w, h, raster, .. } => {
+                        let place = |[x, y]: [i32; 2]| vec_pt_centipt(gbox, vw, vh, page_height_wpu, x, y);
+                        let points: Vec<_> = points.iter().map(|p| place(*p)).collect();
+                        let (a, b) = (place([*x, *y]), place([x.saturating_add(*w), y.saturating_add(*h)]));
+                        ps.push_str("gsave\n");
+                        emit_ps_poly_path(ps, &points, true);
+                        ps.push_str("eoclip newpath\n");
+                        emit_ps_raster(ps, a.0, b.1, b.0 - a.0, a.1 - b.1, raster, images);
+                        ps.push_str("grestore\n");
                     }
                     VectorPrimitive::Raster {
                         x,
@@ -2715,6 +2721,8 @@ fn emit_pdf_rect_stroke(
     t_c: i64,
 ) {
     let th = t_c.max(6).min(w_c.max(6)).min(h_c.max(6));
+    // The line lies on the edge, half of it outside.
+    let (x_c, y_bot_c, w_c, h_c) = (x_c - th / 2, y_bot_c - th / 2, w_c + th, h_c + th);
     for (rx, ry, rw, rh) in [
         (x_c, y_bot_c + h_c - th, w_c, th),
         (x_c, y_bot_c, w_c, th),
@@ -2875,7 +2883,7 @@ fn render_pdf_graphics_box(
                         y1,
                         stroke_rgb,
                         stroke_wpu,
-                        dashed,
+                        ..
                     } => {
                         close_text(content, in_text);
                         emit_pdf_rgb(content, cur_rgb, (stroke_rgb[0], stroke_rgb[1], stroke_rgb[2]));
@@ -2883,14 +2891,8 @@ fn render_pdf_graphics_box(
                         let p0 = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x0, *y0);
                         let p1 = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x1, *y1);
                         let _ = writeln!(content, "{} w", fmt_centipt(lw));
-                        if *dashed {
-                            content.push_str("[4 3] 0 d\n");
-                        }
                         emit_pdf_poly_path(content, &[p0, p1], false);
                         content.push_str("S\n");
-                        if *dashed {
-                            content.push_str("[] 0 d\n");
-                        }
                     }
                     VectorPrimitive::Rect {
                         x,
@@ -3122,6 +3124,20 @@ fn render_pdf_graphics_box(
                                 fmt_centipt(y_c)
                             );
                         }
+                    }
+                    VectorPrimitive::Shaded { points, x, y, w, h, .. } => {
+                        close_text(content, in_text);
+                        let place = |[x, y]: [i32; 2]| vec_pt_centipt(gbox, vw, vh, page_height_wpu, x, y);
+                        let points: Vec<_> = points.iter().map(|p| place(*p)).collect();
+                        let (a, b) = (place([*x, *y]), place([x.saturating_add(*w), y.saturating_add(*h)]));
+                        if let Some(index) = page_images.get(*img_cursor) {
+                            content.push_str("q\n");
+                            emit_pdf_poly_path(content, &points, true);
+                            content.push_str("W* n\n");
+                            emit_pdf_raster(content, a.0, b.1, b.0 - a.0, a.1 - b.1, *index);
+                            content.push_str("Q\n");
+                        }
+                        *img_cursor += 1;
                     }
                     VectorPrimitive::Raster {
                         x,

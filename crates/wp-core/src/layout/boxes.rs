@@ -233,7 +233,7 @@ pub(super) fn collect_boxes(lines: &mut [LayoutLine], out: &mut Vec<LayoutGraphi
 }
 
 pub(super) fn push_box(mut b: LayoutGraphicsBox, out: &mut Vec<LayoutGraphicsBox>) {
-    let token = b.token_index;
+    let (token, layer) = (b.token_index, b.layer);
     let start = out.len();
     let mut inner = Vec::new();
     if let LayoutBoxContent::TextBox { lines } = &mut b.content {
@@ -242,7 +242,7 @@ pub(super) fn push_box(mut b: LayoutGraphicsBox, out: &mut Vec<LayoutGraphicsBox
     collect_boxes(&mut b.caption_lines, &mut inner);
     out.push(b);
     out.extend(inner);
-    out[start..].iter_mut().for_each(|b| b.token_index = token);
+    out[start..].iter_mut().for_each(|b| (b.token_index, b.layer) = (token, layer));
 }
 
 /// The boxes of a table cell, a column, a header or any other text that is laid out apart.
@@ -518,6 +518,7 @@ fn place_line(s: &LineSpec, at: &Place) -> Placed {
             caption_lines: Vec::new(),
             content: LayoutBoxContent::TextBox { lines: Vec::new() },
             text_turns: 0,
+            layer: 0,
             inline_origin: (FIXED_X, 0),
         },
         inline: in_text.then_some((lm, 0)),
@@ -660,7 +661,7 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
                     let high = fit(iw, nh, nw);
                     size = Some(if high <= ih { (iw, high) } else { (fit(ih, nw, nh), ih) });
                 }
-                LayoutBoxContent::Graphic(g)
+                LayoutBoxContent::Graphic(g.changed(s.picture_change()))
             }
             None => LayoutBoxContent::TextBox { lines: Vec::new() },
         }
@@ -850,6 +851,7 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
             caption_lines: caption,
             content,
             text_turns: turns,
+            layer: s.layer.1,
             inline_origin: origin,
         },
         inline: inline_size,

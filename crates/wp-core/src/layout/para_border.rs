@@ -383,6 +383,7 @@ pub(super) fn painted(area: LayoutRect, pattern: Option<FillPattern>, rules: Vec
         caption_lines: Vec::new(),
         content: LayoutBoxContent::TextBox { lines: Vec::new() },
         text_turns: 0,
+        layer: 0,
         inline_origin: (0, 0),
     }
 }

@@ -2008,6 +2008,8 @@ impl PageRenderer {
                                    rh: i32,
                                    th: i32,
                                    rgba: [u8; 4]| {
+                    // The line lies on the edge, half of it outside.
+                    let (rx, ry, rw, rh) = (rx - th / 2, ry - th / 2, rw + th, rh + th);
                     buf.fill_rect_clipped(rx, ry, rw, th, rgba, content_clip);
                     buf.fill_rect_clipped(rx, ry + rh - th, rw, th, rgba, content_clip);
                     buf.fill_rect_clipped(rx, ry, th, rh, rgba, content_clip);
@@ -2025,6 +2027,12 @@ impl PageRenderer {
                             stroke_wpu,
                             dashed,
                         } => {
+                            let rgba = [stroke_rgb[0], stroke_rgb[1], stroke_rgb[2], 255];
+                            if ms(*stroke_wpu) > 1 {
+                                let (a, b) = ([mx(*x0), my(*y0)], [mx(*x1), my(*y1)]);
+                                buf.draw_flat_line_clipped(a, b, ms(*stroke_wpu), rgba, content_clip);
+                                continue;
+                            }
                             buf.draw_line_thick_clipped(
                                 mx(*x0),
                                 my(*y0),
@@ -2294,6 +2302,15 @@ impl PageRenderer {
                                 }
                                 pen_x = pen_x.saturating_add(adv_px);
                             }
+                        }
+                        VectorPrimitive::Shaded { points, x, y, w, h, pattern, .. } => {
+                            let pts: Vec<[i32; 2]> = points.iter().map(|p| [mx(p[0]), my(p[1])]).collect();
+                            let (left, top) = (mx(*x), my(*y));
+                            let painter = pattern.painter(mx(x.saturating_add(*w)) - left, my(y.saturating_add(*h)) - top);
+                            buf.paint_polygon_clipped(&pts, content_clip, |x, y| {
+                                let [r, g, b] = painter.color(x - left, y - top);
+                                [r, g, b, 255]
+                            });
                         }
                         VectorPrimitive::Raster {
                             x,

@@ -8,6 +8,7 @@
 //! All rasterization/geometry helpers use pure integer arithmetic so rendered
 //! output and PS/PDF exports are bit-identical across all 9 target platforms.
 
+use crate::picture_change::PictureChange;
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -137,6 +138,7 @@ pub enum VectorPrimitive {
         y1: i32,
         stroke_rgb: [u8; 3],
         stroke_wpu: i32,
+        /// In a decoded picture: a piece of a dashed line, which ends before its last point.
         dashed: bool,
     },
     Rect {
@@ -203,6 +205,16 @@ pub enum VectorPrimitive {
         h: i32,
         raster: DecodedRaster,
     },
+    /// An area with a gradient or pattern. `raster` is the fill of the rectangle around it, for printing.
+    Shaded {
+        points: Vec<[i32; 2]>,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        pattern: crate::fill::FillPattern,
+        raster: DecodedRaster,
+    },
 }
 
 /// Decoded vector graphic in local WPU coordinates (origin top-left).
@@ -218,6 +230,12 @@ pub struct VectorGraphic {
 }
 
 impl VectorGraphic {
+    /// Cut the dashed lines of old formats into their pieces.
+    fn in_dashes(mut self) -> Self {
+        crate::wpg2::split_dashed_lines(&mut self.primitives);
+        self
+    }
+
     /// Clamp file-supplied geometry to `MAX_VECTOR_COORD_WPU`.
     fn clamp_geometry(mut self) -> Self {
         let pos = |v: &mut i32| *v = (*v).clamp(-MAX_VECTOR_COORD_WPU, MAX_VECTOR_COORD_WPU);
@@ -248,6 +266,11 @@ impl VectorGraphic {
                 }
                 VectorPrimitive::Text { x, y, .. } => {
                     [x, y].into_iter().for_each(pos);
+                }
+                VectorPrimitive::Shaded { points, x, y, w, h, .. } => {
+                    points.iter_mut().flatten().for_each(pos);
+                    [x, y].into_iter().for_each(pos);
+                    [w, h].into_iter().for_each(ext);
                 }
                 VectorPrimitive::Raster { x, y, w, h, .. } => {
                     [x, y].into_iter().for_each(pos);
@@ -287,7 +310,7 @@ impl DecodedGraphic {
             Self::Vector(v) => (None, &v.primitives[..]),
         };
         whole.into_iter().chain(primitives.iter().filter_map(|p| match p {
-            VectorPrimitive::Raster { raster, .. } => Some(raster),
+            VectorPrimitive::Raster { raster, .. } | VectorPrimitive::Shaded { raster, .. } => Some(raster),
             _ => None,
         }))
     }
@@ -300,7 +323,7 @@ impl DecodedGraphic {
                 .primitives
                 .iter()
                 .map(|p| match p {
-                    VectorPrimitive::Polygon { points, .. } => std::mem::size_of_val(&points[..]),
+                    VectorPrimitive::Polygon { points, .. } | VectorPrimitive::Shaded { points, .. } => std::mem::size_of_val(&points[..]),
                     VectorPrimitive::PolyCurve { segments, .. } => {
                         std::mem::size_of_val(&segments[..])
                     }
@@ -323,6 +346,7 @@ static DECODED_CACHE: Mutex<Vec<CachedGraphic>> = Mutex::new(Vec::new());
 
 struct CachedGraphic {
     encoded: Arc<[u8]>,
+    change: Option<PictureChange>,
     decoded: Arc<DecodedGraphic>,
     bytes: usize,
 }
@@ -338,6 +362,8 @@ pub struct SharedGraphic(GraphicSource);
 enum GraphicSource {
     /// Bytes that are known to decode.
     Encoded(Arc<[u8]>),
+    /// The same, shown with changes.
+    Changed(Arc<[u8]>, PictureChange),
     Decoded(Arc<DecodedGraphic>),
     /// A gradient or pattern for an area of this size in WPU, painted when needed.
     Fill(crate::fill::FillPattern, (i32, i32)),
@@ -346,16 +372,26 @@ enum GraphicSource {
 impl SharedGraphic {
     /// `None` if `bytes` cannot be decoded.
     pub fn from_encoded(bytes: &[u8]) -> Option<Self> {
-        let encoded = match cached_graphic(bytes) {
+        let encoded = match cached_graphic(bytes, None) {
             Some((encoded, _)) => encoded,
             None => {
                 let decoded = decode_graphic(bytes).ok()?;
                 let encoded: Arc<[u8]> = bytes.into();
-                cache_graphic(encoded.clone(), decoded);
+                cache_graphic(encoded.clone(), None, decoded);
                 encoded
             }
         };
         Some(Self(GraphicSource::Encoded(encoded)))
+    }
+
+    /// The picture with the changes of its box.
+    pub(crate) fn changed(self, change: PictureChange) -> Self {
+        match self.0 {
+            GraphicSource::Encoded(bytes) if change != PictureChange::default() => {
+                Self(GraphicSource::Changed(bytes, change))
+            }
+            _ => self,
+        }
     }
 
     pub(crate) fn from_fill(fill: crate::fill::FillPattern, size_wpu: (i32, i32)) -> Self {
@@ -367,14 +403,22 @@ impl SharedGraphic {
         match &self.0 {
             GraphicSource::Decoded(d) => d.clone(),
             GraphicSource::Fill(fill, size) => Arc::new(DecodedGraphic::Raster(fill.raster(*size))),
-            GraphicSource::Encoded(bytes) => match cached_graphic(bytes) {
+            GraphicSource::Encoded(bytes) => Self::decode_known(bytes),
+            GraphicSource::Changed(bytes, change) => match cached_graphic(bytes, Some(change)) {
                 Some((_, decoded)) => decoded,
-                None => {
-                    // `from_encoded` decoded the same bytes, and decoding is deterministic.
-                    let decoded = decode_graphic(bytes).expect("bytes decoded before");
-                    cache_graphic(bytes.clone(), decoded)
-                }
+                None => cache_graphic(bytes.clone(), Some(*change), change.apply(&Self::decode_known(bytes))),
             },
+        }
+    }
+
+    fn decode_known(bytes: &Arc<[u8]>) -> Arc<DecodedGraphic> {
+        match cached_graphic(bytes, None) {
+            Some((_, decoded)) => decoded,
+            None => {
+                // `from_encoded` decoded the same bytes, and decoding is deterministic.
+                let decoded = decode_graphic(bytes).expect("bytes decoded before");
+                cache_graphic(bytes.clone(), None, decoded)
+            }
         }
     }
 
@@ -382,6 +426,7 @@ impl SharedGraphic {
     pub(crate) fn same_source(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (GraphicSource::Encoded(a), GraphicSource::Encoded(b)) => Arc::ptr_eq(a, b) || a == b,
+            (GraphicSource::Changed(a, c), GraphicSource::Changed(b, d)) => c == d && (Arc::ptr_eq(a, b) || a == b),
             (GraphicSource::Decoded(a), GraphicSource::Decoded(b)) => Arc::ptr_eq(a, b),
             (GraphicSource::Fill(a, size), GraphicSource::Fill(b, other)) => a == b && size == other,
             _ => false,
@@ -425,9 +470,9 @@ fn lock_decoded_cache() -> MutexGuard<'static, Vec<CachedGraphic>> {
     DECODED_CACHE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn cached_graphic(encoded: &[u8]) -> Option<(Arc<[u8]>, Arc<DecodedGraphic>)> {
+fn cached_graphic(encoded: &[u8], change: Option<&PictureChange>) -> Option<(Arc<[u8]>, Arc<DecodedGraphic>)> {
     let mut cache = lock_decoded_cache();
-    let i = cache.iter().rposition(|c| *c.encoded == *encoded)?;
+    let i = cache.iter().rposition(|c| c.change.as_ref() == change && *c.encoded == *encoded)?;
     let hit = cache.remove(i);
     let found = (hit.encoded.clone(), hit.decoded.clone());
     cache.push(hit);
@@ -435,14 +480,15 @@ fn cached_graphic(encoded: &[u8]) -> Option<(Arc<[u8]>, Arc<DecodedGraphic>)> {
 }
 
 /// Remember a decoded picture and forget the least recently used ones that no longer fit.
-fn cache_graphic(encoded: Arc<[u8]>, decoded: DecodedGraphic) -> Arc<DecodedGraphic> {
+fn cache_graphic(encoded: Arc<[u8]>, change: Option<PictureChange>, decoded: DecodedGraphic) -> Arc<DecodedGraphic> {
     let decoded = Arc::new(decoded);
     let bytes = encoded.len() + decoded.heap_bytes();
     let mut cache = lock_decoded_cache();
     // Another thread may have decoded the same picture.
-    cache.retain(|c| *c.encoded != *encoded);
+    cache.retain(|c| c.change != change || *c.encoded != *encoded);
     cache.push(CachedGraphic {
         encoded,
+        change,
         decoded: decoded.clone(),
         bytes,
     });
@@ -1144,6 +1190,7 @@ pub fn decode_wpg1(bytes: &[u8]) -> Result<VectorGraphic, GraphicsError> {
         primitives,
         meta_json,
     }
+    .in_dashes()
     .clamp_geometry())
 }
 
@@ -1497,7 +1544,7 @@ pub fn encode_wpg1(vg: &VectorGraphic) -> Vec<u8> {
                 p.extend_from_slice(&tb[..len]);
                 push_rec(&mut body, 0x15, &p);
             }
-            VectorPrimitive::Raster { .. } => {}
+            VectorPrimitive::Raster { .. } | VectorPrimitive::Shaded { .. } => {}
         }
     }
 
@@ -1914,6 +1961,7 @@ pub fn decode_wpg2(bytes: &[u8]) -> Result<VectorGraphic, GraphicsError> {
         primitives,
         meta_json,
     }
+    .in_dashes()
     .clamp_geometry())
 }
 
@@ -3688,11 +3736,11 @@ mod tests {
         let source = |n: u8| -> Arc<[u8]> { vec![n; 9].into() };
         for n in 0..6 {
             let raster = DecodedRaster::try_new(4000, 3000, vec![0; 48_000_000]).unwrap();
-            cache_graphic(source(n), DecodedGraphic::Raster(raster));
+            cache_graphic(source(n), None, DecodedGraphic::Raster(raster));
             let held: usize = lock_decoded_cache().iter().map(|c| c.bytes).sum();
             assert!(held <= DECODED_CACHE_BYTES, "{held} bytes after {n}");
         }
-        assert!(cached_graphic(&source(0)).is_none());
+        assert!(cached_graphic(&source(0), None).is_none());
     }
 
     #[test]

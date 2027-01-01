@@ -860,9 +860,16 @@ pub struct LayoutGraphicsBox {
     /// Quarter turns of the text around the content rectangle, counterclockwise.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub text_turns: u8,
+    /// Number of the layer WP stores. The boxes of a page are in the order of their layers.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub layer: u16,
     /// Where the text line has the start and baseline of a character box, for `boxes`.
     #[serde(skip)]
     inline_origin: (i32, i32),
+}
+
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
 }
 
 fn is_zero_u8(v: &u8) -> bool {
@@ -10497,6 +10504,7 @@ fn layout_single_page(
         graphics_boxes[body_boxes..].iter_mut().for_each(|b| b.token_index = 0);
         graphics_boxes.extend(patterns);
         graphics_boxes.splice(0..0, page_border);
+        graphics_boxes.sort_by_key(|b| b.layer);
         let mut bookmark_targets: BTreeMap<String, i32> = BTreeMap::new();
         for (_, name, by) in bookmark_log {
             bookmark_targets.entry(name).or_insert(by);
