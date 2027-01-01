@@ -97,10 +97,11 @@ TeX Gyre fonts and the word list.
 |---|---|---|
 | Linux programs of 4 targets | `build.sh` in bullseye, `check_elf.sh` | all need glibc 2.30 and 6 to 13 libraries of the list |
 | `.deb` x86_64 | `test_install.sh` on Debian bookworm and trixie, Ubuntu 22.04 and 24.04 | passed on all four |
-| `.tar.gz` x86_64 | the same on trixie and Ubuntu 22.04 | passed |
+| `.tar.gz` x86_64 | the same on trixie and Ubuntu 22.04, and into a directory named `a b&c\|100%` | passed |
 | `.deb` i386 | the same on a 32-bit Debian bookworm | passed |
 | `.deb` arm64 and armhf | installed in Debian bookworm, started under QEMU: typed, saved, read back, ended | worked |
-| setup program x86_64 | a debug build for `x86_64-pc-windows-gnu`, under Wine 9: installed with `/S`, `test_windows_gui.py`, removed; a file of the person's own stayed | worked |
+| setup programs x86_64 and i686 | release builds for `*-pc-windows-gnu`, under Wine 9: installed with `/S`, `test_windows_gui.py`, installed again over it, removed; a file of the person's own stayed | worked |
+| setup program aarch64 | made by NSIS, not run | made |
 | window tests | `run_gui_checks.py` in a fresh clone | 32 parts, 0 failed |
 | same input, same package | `package.py` run twice | equal SHA-256 for `.deb` and `.tar.gz` |
 | metadata | `appstreamcli validate`, `desktop-file-validate`, `lintian` | no errors, but lintian's "embedded-library" for FreeType, libpng and libjpeg, which FLTK and wp-render bring |
