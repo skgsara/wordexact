@@ -84,8 +84,10 @@ TeX Gyre fonts and the word list.
   the file back with `wp-cli`.
 - The dependencies of the native Linux and Windows jobs are cached (`Swatinem/rust-cache`, by target and
   `Cargo.lock`; our own crates are always built).
-- The armv7 tests run with light optimization under QEMU; that job took 38 of the 38 minutes of the
-  last run. Overflow checks and debug assertions stay on.
+- The armv7 tests run with light optimization under QEMU (`opt-level = 1`); overflow checks and debug
+  assertions stay on. That job took 38 minutes of the last run, which waits for it. In the lab the
+  whole script now takes 11.5 minutes, with all 734 tests passed and its 82 digests equal to those
+  of x86_64.
 
 ## Checked on 2027-01-01
 
@@ -98,6 +100,7 @@ TeX Gyre fonts and the word list.
 | `.deb` arm64 and armhf | installed in Debian bookworm, started under QEMU: typed, saved, read back, ended | worked |
 | setup program x86_64 | a debug build for `x86_64-pc-windows-gnu`, under Wine 9: installed with `/S`, `test_windows_gui.py`, removed; a file of the person's own stayed | worked |
 | window tests | `run_gui_checks.py` in a fresh clone | 31 parts, 0 failed |
+| same input, same package | `package.py` run twice | equal SHA-256 for `.deb` and `.tar.gz` |
 | metadata | `appstreamcli validate`, `desktop-file-validate`, `lintian` | no errors, but lintian's "embedded-library" for FreeType, libpng and libjpeg, which FLTK and wp-render bring |
 
 `test_install.sh` installs only the package and what it names, looks for missing libraries, opens a
