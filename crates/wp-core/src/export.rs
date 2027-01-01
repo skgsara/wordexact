@@ -1198,7 +1198,7 @@ impl FontRegistry {
                             } = prim
                             {
                                 let st = FontStyle {
-                                    family: crate::layout::DEFAULT_FONT_FAMILY.into(),
+                                    family: crate::graphics::TEXT_FAMILY.into(),
                                     size_50pt: *size_50pt,
                                     bold: *bold,
                                     italic: false,
@@ -1846,10 +1846,10 @@ fn vector_text_runs(
         i64::from(gbox.content_h_wpu.max(1)),
         vh,
     ))
-    .clamp(200, 12_000) as u32;
+    .clamp(20, 12_000) as u32;
     let size_c = size_50pt_to_centipt(scaled_50pt);
     let style = FontStyle {
-        family: crate::layout::DEFAULT_FONT_FAMILY.into(),
+        family: crate::graphics::TEXT_FAMILY.into(),
         size_50pt: scaled_50pt,
         bold,
         italic: false,
@@ -1910,6 +1910,8 @@ fn emit_ps_rect_stroke(
     t_c: i64,
 ) {
     let th = t_c.max(6).min(w_c.max(6)).min(h_c.max(6));
+    // The line lies on the edge, half of it outside.
+    let (x_c, y_bot_c, w_c, h_c) = (x_c - th / 2, y_bot_c - th / 2, w_c + th, h_c + th);
     for (rx, ry, rw, rh) in [
         (x_c, y_bot_c + h_c - th, w_c, th),
         (x_c, y_bot_c, w_c, th),
@@ -2072,21 +2074,15 @@ fn render_ps_graphics_box(
                         y1,
                         stroke_rgb,
                         stroke_wpu,
-                        dashed,
+                        ..
                     } => {
                         emit_ps_rgb(ps, cur_rgb, (stroke_rgb[0], stroke_rgb[1], stroke_rgb[2]));
                         let lw = vec_stroke_centipt(gbox, vw, *stroke_wpu);
                         let p0 = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x0, *y0);
                         let p1 = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x1, *y1);
                         let _ = writeln!(ps, "{} setlinewidth", fmt_centipt(lw));
-                        if *dashed {
-                            ps.push_str("[4 3] 0 setdash\n");
-                        }
                         emit_ps_poly_path(ps, &[p0, p1], false);
                         ps.push_str("stroke\n");
-                        if *dashed {
-                            ps.push_str("[] 0 setdash\n");
-                        }
                     }
                     VectorPrimitive::Rect {
                         x,
@@ -2158,7 +2154,7 @@ fn render_ps_graphics_box(
                         stroke_wpu,
                     } => {
                         let pts: Vec<(i64, i64)> =
-                            crate::graphics::ellipse_polygon_points(*cx, *cy, *rx, *ry, 36)
+                            crate::graphics::ellipse_polygon_points(*cx, *cy, *rx, *ry, 72)
                                 .into_iter()
                                 .map(|p| vec_pt_centipt(gbox, vw, vh, page_height_wpu, p[0], p[1]))
                                 .collect();
@@ -2303,6 +2299,16 @@ fn render_ps_graphics_box(
                             let _ = writeln!(ps, "{lit} {} {} T", fmt_centipt(rx_c), fmt_centipt(y_c));
                         }
                     }
+                    VectorPrimitive::Shaded { points, x, y, w, h, raster, .. } => {
+                        let place = |[x, y]: [i32; 2]| vec_pt_centipt(gbox, vw, vh, page_height_wpu, x, y);
+                        let points: Vec<_> = points.iter().map(|p| place(*p)).collect();
+                        let (a, b) = (place([*x, *y]), place([x.saturating_add(*w), y.saturating_add(*h)]));
+                        ps.push_str("gsave\n");
+                        emit_ps_poly_path(ps, &points, true);
+                        ps.push_str("eoclip newpath\n");
+                        emit_ps_raster(ps, a.0, b.1, b.0 - a.0, a.1 - b.1, raster, images);
+                        ps.push_str("grestore\n");
+                    }
                     VectorPrimitive::Raster {
                         x,
                         y,
@@ -2354,8 +2360,7 @@ fn render_ps_graphics_box(
                     y0_wpu: oy + rule.y0_wpu,
                     x1_wpu: ox + rule.x1_wpu,
                     y1_wpu: oy + rule.y1_wpu,
-                    thickness_wpu: rule.thickness_wpu,
-                    rgb: rule.rgb,
+                    ..*rule
                 };
                 emit_ps_rgb(ps, cur_rgb, (shifted.rgb[0], shifted.rgb[1], shifted.rgb[2]));
                 let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, &shifted);
@@ -2370,10 +2375,10 @@ fn render_ps_graphics_box(
             }
             if !eq.segments.is_empty() {
                 let saved_rgb = *cur_rgb;
-                ps.push_str("gsave\n0 setlinecap 0 setlinejoin\n");
+                ps.push_str("gsave\n1 setlinecap 1 setlinejoin\n");
                 for seg in &eq.segments {
                     emit_ps_rgb(ps, cur_rgb, (seg.rgb[0], seg.rgb[1], seg.rgb[2]));
-                    let lw = wpu_to_centipt(seg.thickness_wpu.max(12));
+                    let lw = wpu_to_centipt(seg.thickness_wpu.max(4));
                     let x0 = wpu_to_centipt(ox + seg.x0_wpu);
                     let y0 = page_y_centipt(page_height_wpu, oy + seg.y0_wpu);
                     let x1 = wpu_to_centipt(ox + seg.x1_wpu);
@@ -2398,9 +2403,9 @@ fn render_ps_graphics_box(
     }
 
     // 3. Border rules.
-    for rule in &gbox.border_rules {
+    for rule in gbox.border_rules.iter().flat_map(crate::layout::LayoutRule::pieces) {
         emit_ps_rgb(ps, cur_rgb, (rule.rgb[0], rule.rgb[1], rule.rgb[2]));
-        let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, rule);
+        let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, &rule);
         let _ = writeln!(
             ps,
             "{} {} {} {} TF",
@@ -2471,10 +2476,10 @@ fn render_ps_page_body(
             fmt_centipt(h_c)
         );
     }
-    for rule in layout.table_rules.iter().chain(layout.footnote_rules.iter()) {
+    for rule in layout.table_rules.iter().chain(layout.footnote_rules.iter()).flat_map(crate::layout::LayoutRule::pieces) {
         let rgb = (rule.rgb[0], rule.rgb[1], rule.rgb[2]);
         emit_ps_rgb(ps, &mut cur_rgb, rgb);
-        let (rx, ry, rw, rh) = rule_rect_centipt(layout.page_height_wpu, rule);
+        let (rx, ry, rw, rh) = rule_rect_centipt(layout.page_height_wpu, &rule);
         let _ = writeln!(
             ps,
             "{} {} {} {} TF",
@@ -2717,6 +2722,8 @@ fn emit_pdf_rect_stroke(
     t_c: i64,
 ) {
     let th = t_c.max(6).min(w_c.max(6)).min(h_c.max(6));
+    // The line lies on the edge, half of it outside.
+    let (x_c, y_bot_c, w_c, h_c) = (x_c - th / 2, y_bot_c - th / 2, w_c + th, h_c + th);
     for (rx, ry, rw, rh) in [
         (x_c, y_bot_c + h_c - th, w_c, th),
         (x_c, y_bot_c, w_c, th),
@@ -2877,7 +2884,7 @@ fn render_pdf_graphics_box(
                         y1,
                         stroke_rgb,
                         stroke_wpu,
-                        dashed,
+                        ..
                     } => {
                         close_text(content, in_text);
                         emit_pdf_rgb(content, cur_rgb, (stroke_rgb[0], stroke_rgb[1], stroke_rgb[2]));
@@ -2885,14 +2892,8 @@ fn render_pdf_graphics_box(
                         let p0 = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x0, *y0);
                         let p1 = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x1, *y1);
                         let _ = writeln!(content, "{} w", fmt_centipt(lw));
-                        if *dashed {
-                            content.push_str("[4 3] 0 d\n");
-                        }
                         emit_pdf_poly_path(content, &[p0, p1], false);
                         content.push_str("S\n");
-                        if *dashed {
-                            content.push_str("[] 0 d\n");
-                        }
                     }
                     VectorPrimitive::Rect {
                         x,
@@ -2966,7 +2967,7 @@ fn render_pdf_graphics_box(
                     } => {
                         close_text(content, in_text);
                         let pts: Vec<(i64, i64)> =
-                            crate::graphics::ellipse_polygon_points(*cx, *cy, *rx, *ry, 36)
+                            crate::graphics::ellipse_polygon_points(*cx, *cy, *rx, *ry, 72)
                                 .into_iter()
                                 .map(|p| vec_pt_centipt(gbox, vw, vh, page_height_wpu, p[0], p[1]))
                                 .collect();
@@ -3125,6 +3126,20 @@ fn render_pdf_graphics_box(
                             );
                         }
                     }
+                    VectorPrimitive::Shaded { points, x, y, w, h, .. } => {
+                        close_text(content, in_text);
+                        let place = |[x, y]: [i32; 2]| vec_pt_centipt(gbox, vw, vh, page_height_wpu, x, y);
+                        let points: Vec<_> = points.iter().map(|p| place(*p)).collect();
+                        let (a, b) = (place([*x, *y]), place([x.saturating_add(*w), y.saturating_add(*h)]));
+                        if let Some(index) = page_images.get(*img_cursor) {
+                            content.push_str("q\n");
+                            emit_pdf_poly_path(content, &points, true);
+                            content.push_str("W* n\n");
+                            emit_pdf_raster(content, a.0, b.1, b.0 - a.0, a.1 - b.1, *index);
+                            content.push_str("Q\n");
+                        }
+                        *img_cursor += 1;
+                    }
                     VectorPrimitive::Raster {
                         x,
                         y,
@@ -3197,8 +3212,7 @@ fn render_pdf_graphics_box(
                     y0_wpu: oy + rule.y0_wpu,
                     x1_wpu: ox + rule.x1_wpu,
                     y1_wpu: oy + rule.y1_wpu,
-                    thickness_wpu: rule.thickness_wpu,
-                    rgb: rule.rgb,
+                    ..*rule
                 };
                 emit_pdf_rgb(content, cur_rgb, (shifted.rgb[0], shifted.rgb[1], shifted.rgb[2]));
                 let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, &shifted);
@@ -3213,10 +3227,10 @@ fn render_pdf_graphics_box(
             }
             if !eq.segments.is_empty() {
                 let saved_rgb = *cur_rgb;
-                content.push_str("q\n0 J 0 j\n");
+                content.push_str("q\n1 J 1 j\n");
                 for seg in &eq.segments {
                     emit_pdf_rgb(content, cur_rgb, (seg.rgb[0], seg.rgb[1], seg.rgb[2]));
-                    let lw = wpu_to_centipt(seg.thickness_wpu.max(12));
+                    let lw = wpu_to_centipt(seg.thickness_wpu.max(4));
                     let x0 = wpu_to_centipt(ox + seg.x0_wpu);
                     let y0 = page_y_centipt(page_height_wpu, oy + seg.y0_wpu);
                     let x1 = wpu_to_centipt(ox + seg.x1_wpu);
@@ -3246,9 +3260,9 @@ fn render_pdf_graphics_box(
     // 3. Border rules.
     if !gbox.border_rules.is_empty() {
         close_text(content, in_text);
-        for rule in &gbox.border_rules {
+        for rule in gbox.border_rules.iter().flat_map(crate::layout::LayoutRule::pieces) {
             emit_pdf_rgb(content, cur_rgb, (rule.rgb[0], rule.rgb[1], rule.rgb[2]));
-            let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, rule);
+            let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, &rule);
             let _ = writeln!(
                 content,
                 "{} {} {} {} re f",
@@ -3394,10 +3408,10 @@ fn render_pdf_page_stream(
             fmt_centipt(h_c)
         );
     }
-    for rule in layout.table_rules.iter().chain(layout.footnote_rules.iter()) {
+    for rule in layout.table_rules.iter().chain(layout.footnote_rules.iter()).flat_map(crate::layout::LayoutRule::pieces) {
         let rgb = (rule.rgb[0], rule.rgb[1], rule.rgb[2]);
         emit_pdf_rgb(&mut content, &mut cur_rgb, rgb);
-        let (rx, ry, rw, rh) = rule_rect_centipt(layout.page_height_wpu, rule);
+        let (rx, ry, rw, rh) = rule_rect_centipt(layout.page_height_wpu, &rule);
         let _ = writeln!(
             content,
             "{} {} {} {} re f",

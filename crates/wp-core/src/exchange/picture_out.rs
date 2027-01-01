@@ -102,6 +102,13 @@ struct Shape {
     dashed: bool,
 }
 
+/// `None` if nothing of the picture can be seen.
+fn mean_color(r: &DecodedRaster) -> Option<[u8; 3]> {
+    let seen = || r.rgba.chunks_exact(4).filter(|p| p[3] > 127);
+    let n = seen().count() as u64;
+    (n > 0).then(|| [0, 1, 2].map(|i| (seen().map(|p| u64::from(p[i])).sum::<u64>() / n) as u8))
+}
+
 fn shape(p: &VectorPrimitive) -> Option<Shape> {
     use VectorPrimitive::*;
     Some(match p {
@@ -151,6 +158,15 @@ fn shape(p: &VectorPrimitive) -> Option<Shape> {
             fill: *fill_rgb,
             line: *stroke_rgb,
             width: *stroke_wpu,
+            dashed: false,
+        },
+        // A metafile has no gradients: the area gets the mean of its colors.
+        Shaded { points, raster, .. } => Shape {
+            points: points.clone(),
+            closed: true,
+            fill: mean_color(raster),
+            line: None,
+            width: 0,
             dashed: false,
         },
         Text { .. } | Raster { .. } => return None,

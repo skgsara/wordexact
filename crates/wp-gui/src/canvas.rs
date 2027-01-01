@@ -83,6 +83,8 @@ pub enum UiAction {
     /// Commands of `file_actions`.
     File(crate::file_actions::FileAction),
     Edit(crate::edit_actions::EditAction),
+    /// Commands of `graphics_actions`.
+    Graphics(crate::graphics_actions::GraphicsAction),
     ShowLineHeightDialog,
     ShowForcePageDialog,
     ShowParagraphFormatDialog,
@@ -612,6 +614,9 @@ impl DocumentCanvas {
                     if let Some(place) = shadow.get() {
                         draw_shadow(place, wx + CANVAS_BEZEL_PX, wy + CANVAS_BEZEL_PX);
                     }
+                    if let Some(shape) = &st.drawing {
+                        shape.paint(wx + CANVAS_BEZEL_PX, wy + CANVAS_BEZEL_PX);
+                    }
                     draw::pop_clip();
                     counter.set(counter.get().saturating_add(1));
                 }
@@ -644,7 +649,6 @@ impl DocumentCanvas {
                 "Hide Reveal Codes",
                 "Preferences...",
             ]);
-            let box_ctx_menu = fltk::menu::MenuItem::new(&["Edit Box...", "Delete Box"]);
             let prev_grp = fltk::group::Group::try_current();
             fltk::group::Group::set_current(None::<&fltk::group::Group>);
             let dyn_spell_menu = Rc::new(RefCell::new(fltk::menu::MenuButton::new(0, 0, 0, 0, "")));
@@ -686,6 +690,17 @@ impl DocumentCanvas {
                         true
                     }
                     Event::Enter | Event::Move => {
+                        let drawing = ev_state.try_borrow_mut().is_ok_and(|mut st| {
+                            st.drawing_move(local_x, local_y);
+                            st.drawing.is_some()
+                        });
+                        if drawing {
+                            if let Some(mut win) = wid.top_window() {
+                                win.set_cursor(Cursor::Cross);
+                            }
+                            wid.redraw();
+                            return true;
+                        }
                         let ctrl = app::event_state().contains(Shortcut::Ctrl);
                         let cursor = ev_state.try_borrow().ok().map(|st| {
                             if let Some(grip) = st.grip_at_px(local_x, local_y) {
@@ -747,11 +762,28 @@ impl DocumentCanvas {
                                     st.select_box(Some(at));
                                 }
                                 wid.redraw();
-                                let picked = box_ctx_menu.popup(app::event_x(), app::event_y());
-                                match picked.and_then(|item| item.label()).as_deref() {
-                                    Some("Edit Box...") => dispatch(UiAction::EditBox(Some(at))),
-                                    Some("Delete Box") => dispatch(UiAction::DeleteSelectedBox),
-                                    _ => {}
+                                let spec = ev_state.try_borrow().ok().and_then(|st| st.document().box_at(at));
+                                let commands: Vec<_> = crate::graphics_actions::BOX_MENU
+                                    .iter()
+                                    .filter(|c| spec.as_ref().is_some_and(|b| crate::graphics_actions::applies(c.1, b)))
+                                    .collect();
+                                let picked = {
+                                    let mut menu = dyn_spell_menu.borrow_mut();
+                                    menu.clear();
+                                    for c in &commands {
+                                        menu.add(c.0, Shortcut::None, fltk::menu::MenuFlag::Normal, |_| {});
+                                    }
+                                    menu.resize(app::event_x(), app::event_y(), 0, 0);
+                                    menu.popup()
+                                };
+                                // Submenus have names of their own, so the last part tells the command.
+                                let label = picked.and_then(|item| item.label());
+                                let chosen = commands
+                                    .iter()
+                                    .find(|c| label.as_deref() == Some(&*crate::graphics_actions::last_part(c.0)));
+                                if let Some(c) = chosen {
+                                    let action = crate::graphics_actions::GraphicsAction::Box(c.1);
+                                    dispatch(UiAction::Graphics(action));
                                 }
                                 return true;
                             }
@@ -924,6 +956,17 @@ impl DocumentCanvas {
                         }
                         if app::event_button() == 1 {
                             let clicks = app::event_clicks_num();
+                            if let Ok(mut st) = ev_state.try_borrow_mut() {
+                                if st.drawing.is_some() {
+                                    if st.drawing_press(local_x, local_y, clicks > 0) {
+                                        st.finish_drawing();
+                                        drop(st);
+                                        dispatch(UiAction::SyncChrome);
+                                    }
+                                    wid.redraw();
+                                    return true;
+                                }
+                            }
                             let shift = app::event_state().contains(Shortcut::Shift);
                             let ctrl = app::event_state().contains(Shortcut::Ctrl);
                             if ctrl {
@@ -949,6 +992,7 @@ impl DocumentCanvas {
                             // WP selects a box with a click, moves it by dragging and opens it with
                             // a double click.
                             let mut open_box = None;
+                            let mut selection_changed = false;
                             if let Ok(mut st) = ev_state.try_borrow_mut() {
                                 // The text of a box is edited where it is clicked.
                                 let in_text = !shift && st.over_part_text(local_x, local_y);
@@ -958,6 +1002,7 @@ impl DocumentCanvas {
                                     if at.is_some() || st.selected_box().is_some() {
                                         st.select_box(at);
                                         wid.redraw();
+                                        selection_changed = true;
                                     }
                                     grip = at.map(|_| Grip::default());
                                 }
@@ -966,9 +1011,14 @@ impl DocumentCanvas {
                                         open_box = st.selected_box().map(|b| b.0);
                                     } else {
                                         box_drag.set(Some((grip, [local_x, local_y, local_x, local_y])));
-                                        return true;
                                     }
                                 }
+                            }
+                            if selection_changed {
+                                dispatch(UiAction::SyncChrome);
+                            }
+                            if box_drag.get().is_some() {
+                                return true;
                             }
                             if open_box.is_some() {
                                 dispatch(UiAction::EditBox(open_box));
@@ -1037,6 +1087,10 @@ impl DocumentCanvas {
                         false
                     }
                     Event::Drag => {
+                        if ev_state.try_borrow_mut().is_ok_and(|mut st| st.drawing_move(local_x, local_y)) {
+                            wid.redraw();
+                            return true;
+                        }
                         if let Some((grip, [x0, y0, ..])) = box_drag.get() {
                             box_drag.set(Some((grip, [x0, y0, local_x, local_y])));
                             wid.redraw();
@@ -1061,6 +1115,18 @@ impl DocumentCanvas {
                         false
                     }
                     Event::Released => {
+                        if let Ok(mut st) = ev_state.try_borrow_mut() {
+                            if st.drawing_ends_on_release() {
+                                st.finish_drawing();
+                                drop(st);
+                                dispatch(UiAction::SyncChrome);
+                                wid.redraw();
+                                return true;
+                            }
+                            if st.drawing.is_some() {
+                                return true;
+                            }
+                        }
                         if let Some((grip, [x0, y0, x, y])) = box_drag.take() {
                             // A click often moves the mouse a little.
                             if (x - x0).abs().max((y - y0).abs()) > 2 {
@@ -1113,6 +1179,13 @@ impl DocumentCanvas {
                         if minimized {
                             return false;
                         }
+                        if app::event_key() == Key::Escape
+                            && ev_state.try_borrow_mut().is_ok_and(|mut st| st.cancel_drawing())
+                        {
+                            wid.redraw();
+                            dispatch(UiAction::SyncChrome);
+                            return true;
+                        }
                         let selected = ev_state.try_borrow().ok().and_then(|st| st.selected_box());
                         if let Some((at, _)) = selected {
                             let action = match app::event_key() {
@@ -1121,8 +1194,12 @@ impl DocumentCanvas {
                                 _ => None,
                             };
                             let done = action.is_some() || app::event_key() == Key::Escape;
-                            let modifier = app::event_key().bits() >= Key::ShiftL.bits();
-                            if action.is_none() && !(modifier && !done) {
+                            // Commands from the keyboard are for the box; what moves or types is not.
+                            let key = app::event_key().bits();
+                            let command = key >= Key::ShiftL.bits()
+                                || (Key::F1.bits()..=Key::F12.bits()).contains(&key)
+                                || app::event_state().intersects(Shortcut::Ctrl | Shortcut::Alt);
+                            if action.is_none() && (done || !command) {
                                 if let Ok(mut st) = ev_state.try_borrow_mut() {
                                     st.select_box(None);
                                 }

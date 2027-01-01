@@ -1,5 +1,6 @@
 //! Software page and Reveal Codes split-pane renderer driven by `wp-core` WPU layout.
 
+use crate::rules::{rule_pixels, Screen};
 use crate::buffer::PixelBuffer;
 use crate::font::{FontCatalog, RasterMode};
 use crate::sheet::{
@@ -14,7 +15,7 @@ use wp_core::layout::{
 };
 use wp_core::{
     arc_polygon_points, rounded_rect_polygon_points, subdivide_cubic_bezier, Attribute,
-    BoxWrapType, DecodedGraphic, Document, StyleMarkerKind, Token, VectorPrimitive, Wpu, DEFAULT_FONT_FAMILY,
+    BoxWrapType, DecodedGraphic, Document, StyleMarkerKind, Token, VectorPrimitive, Wpu,
 };
 
 /// Exact WP 8.1 Page View vertical gap between stacked pages at 100 DPI:
@@ -1749,16 +1750,9 @@ impl PageRenderer {
                         let [r, g, b] = rule.rgb;
                         (table_rule_px(rule.thickness_wpu, scale, config.dpi), [r, g, b, 255])
                     };
-                    if rule.y0_wpu == rule.y1_wpu {
-                        let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
-                        let x1 = wpu_to_screen_x(rule.x0_wpu.max(rule.x1_wpu));
-                        let y0 = wpu_to_screen_y(rule.y0_wpu);
-                        buf.fill_rect_clipped(x0, y0, (x1 - x0) + thick, thick, rgba, doc_clip);
-                    } else {
-                        let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
-                        let y0 = wpu_to_screen_y(rule.y0_wpu.min(rule.y1_wpu));
-                        let y1 = wpu_to_screen_y(rule.y0_wpu.max(rule.y1_wpu));
-                        buf.fill_rect_clipped(x0, y0, thick, (y1 - y0) + thick, rgba, doc_clip);
+                    let screen = Screen { x: &wpu_to_screen_x, y: &wpu_to_screen_y, len: &|v| scale.wpu_to_px(v, config.dpi) };
+                    for [x, y, w, h] in rule_pixels(rule, &screen, thick) {
+                        buf.fill_rect_clipped(x, y, w, h, rgba, doc_clip);
                     }
                 }
             }
@@ -2207,6 +2201,8 @@ impl PageRenderer {
                                    rh: i32,
                                    th: i32,
                                    rgba: [u8; 4]| {
+                    // The line lies on the edge, half of it outside.
+                    let (rx, ry, rw, rh) = (rx - th / 2, ry - th / 2, rw + th, rh + th);
                     buf.fill_rect_clipped(rx, ry, rw, th, rgba, content_clip);
                     buf.fill_rect_clipped(rx, ry + rh - th, rw, th, rgba, content_clip);
                     buf.fill_rect_clipped(rx, ry, th, rh, rgba, content_clip);
@@ -2224,6 +2220,12 @@ impl PageRenderer {
                             stroke_wpu,
                             dashed,
                         } => {
+                            let rgba = [stroke_rgb[0], stroke_rgb[1], stroke_rgb[2], 255];
+                            if ms(*stroke_wpu) > 1 {
+                                let (a, b) = ([mx(*x0), my(*y0)], [mx(*x1), my(*y1)]);
+                                buf.draw_flat_line_clipped(a, b, ms(*stroke_wpu), rgba, content_clip);
+                                continue;
+                            }
                             buf.draw_line_thick_clipped(
                                 mx(*x0),
                                 my(*y0),
@@ -2452,9 +2454,9 @@ impl PageRenderer {
                             let scaled_50pt = ((i64::from(*size_50pt)
                                 .saturating_mul(i64::from(gbox.content_h_wpu.max(1))))
                                 / vh)
-                                .clamp(200, 12_000) as u32;
+                                .clamp(20, 12_000) as u32;
                             let style = FontStyle {
-                                family: DEFAULT_FONT_FAMILY.into(),
+                                family: wp_core::graphics::TEXT_FAMILY.into(),
                                 size_50pt: scaled_50pt,
                                 bold: *bold,
                                 italic: false,
@@ -2493,6 +2495,15 @@ impl PageRenderer {
                                 }
                                 pen_x = pen_x.saturating_add(adv_px);
                             }
+                        }
+                        VectorPrimitive::Shaded { points, x, y, w, h, pattern, .. } => {
+                            let pts: Vec<[i32; 2]> = points.iter().map(|p| [mx(p[0]), my(p[1])]).collect();
+                            let (left, top) = (mx(*x), my(*y));
+                            let painter = pattern.painter(mx(x.saturating_add(*w)) - left, my(y.saturating_add(*h)) - top);
+                            buf.paint_polygon_clipped(&pts, content_clip, |x, y| {
+                                let [r, g, b] = painter.color(x - left, y - top);
+                                [r, g, b, 255]
+                            });
                         }
                         VectorPrimitive::Raster {
                             x,
@@ -2586,7 +2597,7 @@ impl PageRenderer {
                 let (ox, oy) = equation_origin_wpu(gbox, eq);
                 for rule in &eq.rules {
                     let thick = scale
-                        .wpu_to_px(rule.thickness_wpu.max(12), dpi)
+                        .wpu_to_px(rule.thickness_wpu.max(4), dpi)
                         .max(1);
                     let rgba = [rule.rgb[0], rule.rgb[1], rule.rgb[2], 255];
                     if rule.y0_wpu == rule.y1_wpu {
@@ -2603,7 +2614,7 @@ impl PageRenderer {
                 }
                 for seg in &eq.segments {
                     let thick = scale
-                        .wpu_to_px(seg.thickness_wpu.max(12), dpi)
+                        .wpu_to_px(seg.thickness_wpu.max(4), dpi)
                         .max(1);
                     buf.draw_line_thick_clipped(
                         wpu_to_screen_x(ox + seg.x0_wpu),
@@ -2672,16 +2683,16 @@ impl PageRenderer {
                 .wpu_to_px(rule.thickness_wpu.max(12), dpi)
                 .max(1);
             let rgba = [rule.rgb[0], rule.rgb[1], rule.rgb[2], 255];
-            if rule.y0_wpu == rule.y1_wpu {
-                let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
-                let x1 = wpu_to_screen_x(rule.x0_wpu.max(rule.x1_wpu));
-                let y0 = wpu_to_screen_y(rule.y0_wpu);
-                buf.fill_rect_clipped(x0, y0, (x1 - x0) + thick, thick, rgba, doc_clip);
-            } else {
-                let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
-                let y0 = wpu_to_screen_y(rule.y0_wpu.min(rule.y1_wpu));
-                let y1 = wpu_to_screen_y(rule.y0_wpu.max(rule.y1_wpu));
-                buf.fill_rect_clipped(x0, y0, thick, (y1 - y0) + thick, rgba, doc_clip);
+            // The lower and right edges stand by the size of the box in whole pixels.
+            let (top, left, len) = (wpu_to_screen_y(gbox.y_wpu), wpu_to_screen_x(gbox.x_wpu), |v: i32| scale.wpu_to_px(v, dpi));
+            let inside = |v: i32, size: i32| if v > size / 2 { len(size) - len(size - v) } else { len(v) };
+            let screen = Screen {
+                x: &|v| left + inside(v - gbox.x_wpu, gbox.width_wpu),
+                y: &|v| top + inside(v - gbox.y_wpu, gbox.height_wpu),
+                len: &len,
+            };
+            for [x, y, w, h] in rule_pixels(rule, &screen, thick) {
+                buf.fill_rect_clipped(x, y, w, h, rgba, doc_clip);
             }
         }
 
@@ -3561,7 +3572,9 @@ fn rows_of(
 ) -> LineRows {
     let plain_top = y_px(line.y_top_wpu);
     let pad = wp_core::native_table::DEFAULT_ROW_MARGIN_TOP;
-    let under_rule = table_rules.iter().find(|r| {
+    // Only at 100 %; at 75, 130, 150 and 200 % such a line stands like any other (note 29, section 6.5).
+    let at_full_size = len_px(3600) == 300;
+    let under_rule = table_rules.iter().filter(|_| at_full_size).find(|r| {
         r.y0_wpu == r.y1_wpu
             && line.y_top_wpu.checked_sub(r.y0_wpu) == Some(pad)
             && r.x0_wpu.min(r.x1_wpu) <= line.x_start_wpu
@@ -4742,7 +4755,7 @@ mod tests {
     #[test]
     fn the_first_line_of_a_table_cell_is_counted_from_the_rule_above_it() {
         let px = |v: i32| Wpu(v).to_pixels(100);
-        let rule = |y: i32| LayoutRule { x0_wpu: 1200, y0_wpu: y, x1_wpu: 9000, y1_wpu: y, thickness_wpu: 12, rgb: [0, 0, 0] };
+        let rule = |y: i32| LayoutRule { x0_wpu: 1200, y0_wpu: y, x1_wpu: 9000, y1_wpu: y, thickness_wpu: 12, rgb: [0, 0, 0], dash: 0, part: None };
         let rules = [rule(2197), rule(2569), rule(3389)];
         let baseline = |y_top: i32| px(y_top + 181) + rows(y_top, 224, 181, &rules).shift;
         // Rule rows 183, 214 and 282; the text starts 9 rows below each.

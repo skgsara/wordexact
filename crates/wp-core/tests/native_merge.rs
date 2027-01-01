@@ -723,3 +723,18 @@ fn a_form_and_its_macro_cannot_start_each_other_for_ever() {
     assert!(play_merge_macro(&dir, &MergeMacro::File("..".into()), &mut doc).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Live WP 8.1, with the label template `buscard2.wpt` and copies of it with another size in the code.
+#[test]
+fn a_paper_size_ends_labels_unless_it_is_that_of_their_sheet() {
+    let form = LabelPreset::Avery5160.spec().form();
+    for (size, label) in [(form.sheet, true), ((8400, 10800), false)] {
+        let mut doc = Document::new();
+        doc.insert_labels(Some(&form));
+        doc.insert_paper_size(wp_core::Wpu(size.0), wp_core::Wpu(size.1));
+        doc.insert_str("Text");
+        let out = layout(&reload(&doc));
+        let page = &out.pages[0];
+        assert_eq!((page.sheet.is_some(), page.page_width_wpu), (label, if label { form.label.0 } else { size.0 }));
+    }
+}

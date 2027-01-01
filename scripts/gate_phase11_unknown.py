@@ -191,6 +191,11 @@ def equation(s):
     s.send(cmd="insert_equation_box", source="x = {-b +- sqrt{b^2 - 4ac}} over {2a}", inline=False,
            **{"def": {"kind": "equation", "anchor": "paragraph", "horiz_align": "center", "width_wpu": 4000, "height_wpu": 800}})
     s.enter()
+    s.enter()
+    for source in ("2 left ( stack {alpha # beta} right )", "longdiv 5 25", "M bar + matrix {a & b # c & d}"):
+        s.send(cmd="insert_styled_box", style="Inline Equation", text=source, equation_size_50pt=900,
+               equation_rgb=[255, 0, 0, 100], equation_face="Times New Roman")
+        s.enter()
 
 
 def chart(s):
@@ -619,11 +624,92 @@ def quick_typing(s):
     s.send(cmd="set_quick_correct", enabled=False)
 
 
+
+
+def shapes(s):
+    """Every shape of Insert > Shape, with each kind of line, fill, end and shadow (docs/re/38)."""
+    s.text("Shapes")
+    s.enter()
+    for command in (
+          {"shape": "line", "points": [[1500, 2000], [3500, 2400]], "ends": ["arrow", "round"], "line_width_wpu": 48},
+          {"shape": "polyline", "points": [[4000, 2000], [5000, 2800], [6000, 2100]], "dash": 8},
+          {"shape": "polygon", "points": [[6500, 2000], [8500, 2200], [7000, 3200]], "pattern": 7},
+          {"shape": "rectangle", "points": [[1500, 4000], [3500, 5000]], "shadow": "bottom_right"},
+          {"shape": "rounded_rectangle", "points": [[4000, 4000], [6000, 5000]], "gradient": ["linear", 45, 50, 50]},
+          {"shape": "circle", "points": [[6500, 4000], [7700, 4900]], "fill": False},
+          {"shape": "ellipse", "points": [[1500, 6000], [3500, 7000]], "gradient": ["radial", 0, 25, 25]},
+          {"shape": "arrow", "points": [[4000, 6000], [6000, 7000]], "line_rgb": [255, 0, 0]},
+          {"shape": "arrow", "points": [[8500, 6000], [6500, 7000]], "line_width_wpu": 0}):
+        s.send(cmd="insert_shape", **command)
+
+
+def styled_boxes(s):
+    """Boxes of WP's styles with their commands; lines of its list; a bar code."""
+    s.text("Boxes")
+    s.enter()
+    for command in (
+          {"style": "Text Box", "text": "turned", "text_turns": 1, "height_wpu": 900},
+          {"style": "Sticky Note Text", "text": "a note", "x_wpu": 2000, "y_wpu": 4000},
+          {"style": "Inline Text", "text": "in the line"}, {"style": "Draw Object Text", "text": "over it"},
+          {"style": "User", "text": "user", "horizontal": "left", "wrap": "contour", "wrap_side": "both"},
+          {"style": "Table", "text": "table", "anchor": "page", "horizontal": "center", "vertical": "center"},
+          {"style": "Button", "text": "OK"}):
+        s.send(cmd="insert_styled_box", **command)
+    at = s.send(cmd="insert_image_box", synthetic="png_gradient", **{"def": IMAGE_BOX}, caption="Turned")
+    at = cursor(s) - 1
+    s.send(cmd="edit_box", token_index=at, image_degrees=30, mirror=[True, False], contrast_percent=40,
+           image_shift_percent=[10, -10], caption_turns=1, caption_side="right",
+           looks={"border": "Shadow", "fill": "10% Fill", "fill_colors": [[255, 0, 0, 30], [255, 255, 255, 100]]})
+    s.send(cmd="insert_custom_line", style="Triple 1", space_wpu=[100, 200])
+    s.send(cmd="insert_custom_line", style="Dashed", vertical=True, x_wpu=900, y_wpu=3000, length_wpu=4000, rgb=[0, 0, 255])
+    s.text("ZIP ")
+    s.send(cmd="insert_bar_code", digits="84057-1234")
+    s.text(" end")
+
+
+def drawing(s):
+    """A drawing as Draw Picture makes it, a box in a line of text and turned captions."""
+    s.text("Drawing")
+    s.enter()
+    look = {"fill_rgb": [255, 220, 120], "stroke_rgb": [0, 0, 0], "stroke_wpu": 34}
+    at = s.send(cmd="insert_styled_box", style="Image")["token_index"]
+    s.send(cmd="set_drawing", token_index=at, drawing={"width_wpu": 13200, "height_wpu": 10200, "bg_rgb": None, "shapes": [
+        {"type": "rect", "x": 1500, "y": 1500, "w": 3000, "h": 2000, "radius_wpu": 0, **look},
+        {"type": "ellipse", "cx": 7500, "cy": 2500, "rx": 1500, "ry": 1000, **look},
+        {"type": "line", "x0": 4500, "y0": 2500, "x1": 6000, "y1": 2500, "stroke_rgb": [200, 0, 0], "stroke_wpu": 34,
+         "arrow_end": True, "dashed": False},
+        {"type": "text", "x": 6500, "y": 6000, "text": "Text", "size_50pt": 2400, "rgb": [0, 0, 0], "bold": False}]})
+    for turns, width, offset in ((1, [2, 65535], 0), (2, [1, 32768], 50), (3, [0, 800], 25)):
+        at = s.send(cmd="insert_styled_box", style="Figure", anchor="character", vertical="bottom", width_wpu=1200,
+                    height_wpu=900, caption_turns=turns, caption_width=width, caption_offset_percent=offset)["token_index"]
+        s.send(cmd="edit_box", token_index=at, caption="Turned")
+    s.enter()
+
+
+def graphics_styles(s):
+    """Styles of boxes, lines, borders and fills: new ones and changed ones, all in use."""
+    s.text("Styles")
+    s.enter()
+    for command in (
+          {"sort": "line", "name": "My Line", "lines": [[40, 20, [255, 0, 0], 0], [16, 16, [0, 0, 0], 0]]},
+          {"sort": "border", "name": "My Border", "edges": ["My Line", "Double", None, "Single"], "inside_wpu": [60, 60, 60, 60]},
+          {"sort": "border", "name": "Round", "radius_wpu": 240, "border_shadow": [3, 100, [128, 0, 0]]},
+          {"sort": "fill", "name": "My Fill", "colors": [[255, 0, 0, 100], [255, 255, 0, 100]], "gradient": ["radial", 30, 25, 75]},
+          {"sort": "box", "name": "My Box", "width_wpu": 2400, "height_wpu": 900, "looks": {"border": "Round", "fill": "My Fill"}},
+          {"sort": "box", "name": "User", "width_wpu": 3000, "horizontal": "left"}):
+        s.send(cmd="save_graphics_style", **command)
+    for style in ("My Box", "User"):
+        s.send(cmd="insert_styled_box", style=style, text="text")
+    s.send(cmd="edit_box", token_index=cursor(s) - 1, looks={"border": "My Border", "fill": "Waves"})
+    s.send(cmd="insert_custom_line", style="Triple 1")
+    s.text("end")
+
+
 FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
     subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps,
-    format_menu, note_options, blocks, quick_typing, web_page, definitions, own_outlines, wp_outlines, note_styles, language, greek_map, cyrillic_map, macro_parts,
+    format_menu, note_options, shapes, styled_boxes, graphics_styles, drawing, blocks, quick_typing, web_page, definitions, own_outlines, wp_outlines, note_styles, language, greek_map, cyrillic_map, macro_parts,
     sheetlink, sheetmerge, template_forms, template_invoice, template_report,
     template_resume, *map(imported, ("doc", "docx", "rtf", "html")))}
 

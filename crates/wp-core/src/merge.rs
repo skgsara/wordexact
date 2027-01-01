@@ -4,10 +4,8 @@
 //! deterministic `LF`-only output with optional `fixed_date` overrides for CI parity.
 
 use crate::sheet::LabelForm;
-use crate::chart::{VectorScene, VectorShape};
 use crate::codes::{
-    AdvanceKind, BorderEdgeStyle, BoxAnchor, BoxHorizAlign, BoxVertAlign, BoxWrapType,
-    GraphicsBoxDef, GraphicsBoxKind, Token,
+    AdvanceKind, Token,
 };
 use crate::document::Document;
 use crate::merge_codes::{cmd, MergeCode};
@@ -616,76 +614,6 @@ pub fn extract_zip_digits(text: &str) -> Option<String> {
     best
 }
 
-/// Encode a USPS POSTNET barcode into pure-integer WPG 2.0 vector bytes.
-pub fn encode_postnet_wpg2(zip_raw: &str) -> Option<Vec<u8>> {
-    let digits: Vec<u8> = zip_raw
-        .bytes()
-        .filter(|b| b.is_ascii_digit())
-        .map(|b| b - b'0')
-        .collect();
-    let payload: Vec<u8> = match digits.len() {
-        5 | 9 | 11 => digits,
-        n if n > 11 => digits[..11].to_vec(),
-        n if n >= 5 => digits[..5].to_vec(),
-        _ => return None,
-    };
-    let sum: u32 = payload.iter().map(|&d| d as u32).sum();
-    let check = ((10 - (sum % 10)) % 10) as u8;
-    let mut full = payload;
-    full.push(check);
-
-    const PATTERNS: [[u8; 5]; 10] = [
-        [1, 1, 0, 0, 0], // 0
-        [0, 0, 0, 1, 1], // 1
-        [0, 0, 1, 0, 1], // 2
-        [0, 0, 1, 1, 0], // 3
-        [0, 1, 0, 0, 1], // 4
-        [0, 1, 0, 1, 0], // 5
-        [0, 1, 1, 0, 0], // 6
-        [1, 0, 0, 0, 1], // 7
-        [1, 0, 0, 1, 0], // 8
-        [1, 0, 1, 0, 0], // 9
-    ];
-
-    let mut bars: Vec<u8> = Vec::with_capacity(full.len() * 5 + 2);
-    bars.push(1); // Start frame bar (tall)
-    for d in full {
-        bars.extend_from_slice(&PATTERNS[d as usize]);
-    }
-    bars.push(1); // Stop frame bar (tall)
-
-    // Standard USPS POSTNET dimensions in WPU (1200 WPU/in):
-    // bar width ≈ 0.020" (24 WPU), pitch ≈ 0.045" (54 WPU), tall ≈ 0.125" (150 WPU), short ≈ 0.050" (60 WPU).
-    let pitch = 54i32;
-    let bar_w = 24i32;
-    let tall_h = 150i32;
-    let short_h = 60i32;
-    let total_w = (bars.len() as i32) * pitch + bar_w;
-    let mut shapes = Vec::with_capacity(bars.len());
-    for (i, &tall) in bars.iter().enumerate() {
-        let h = if tall == 1 { tall_h } else { short_h };
-        let x = (i as i32) * pitch;
-        let y = tall_h - h;
-        shapes.push(VectorShape::Rect {
-            x,
-            y,
-            w: bar_w,
-            h,
-            radius_wpu: 0,
-            fill_rgb: Some([0, 0, 0]),
-            stroke_rgb: None,
-            stroke_wpu: 0,
-        });
-    }
-    let scene = VectorScene {
-        width_wpu: total_w,
-        height_wpu: tall_h,
-        bg_rgb: Some([255, 255, 255]),
-        shapes,
-    };
-    Some(scene.to_wpg2_bytes())
-}
-
 /// Build a standalone envelope `Document` formatted with exact paper size, advances, and optional POSTNET barcode.
 pub fn build_envelope_document(spec: &EnvelopeSpec) -> Document {
     let (w, h) = spec.size.dimensions_wpu();
@@ -717,19 +645,7 @@ pub fn build_envelope_document(spec: &EnvelopeSpec) -> Document {
             .clone()
             .or_else(|| extract_zip_digits(&spec.mailing_address));
         if let Some(z) = zip {
-            if let Some(wpg) = encode_postnet_wpg2(&z) {
-                let mut bdef = GraphicsBoxDef::default();
-                bdef.kind = GraphicsBoxKind::Image;
-                bdef.anchor = BoxAnchor::Paragraph;
-                bdef.horiz_align = BoxHorizAlign::Left;
-                bdef.vert_align = BoxVertAlign::Top;
-                bdef.wrap = BoxWrapType::NeitherSide;
-                bdef.width_wpu = 3400;
-                bdef.height_wpu = 190;
-                bdef.outside_space_wpu = 40;
-                bdef.inside_pad_wpu = 0;
-                bdef.border = BorderEdgeStyle::none();
-                let _ = doc.insert_image_box(&wpg, bdef, None);
+            if doc.insert_bar_code(&z) {
                 doc.insert_token(Token::HardReturn);
             }
         }
@@ -1526,11 +1442,6 @@ mod tests {
 
     #[test]
     fn postnet_envelope_labels_and_sort_work() {
-        let wpg = encode_postnet_wpg2("84057-1234").expect("postnet WPG2");
-        let decoded = crate::graphics::decode_wpg2(&wpg).expect("decode postnet WPG2");
-        // Start + (9 + 1 check) * 5 + Stop = 52 bars
-        assert_eq!(decoded.primitives.len(), 52);
-
         let env = build_envelope_document(&EnvelopeSpec {
             size: EnvelopeSize::Com10,
             return_address: "wordexact Labs\nOrem, UT 84057".to_string(),
@@ -1539,7 +1450,7 @@ mod tests {
             postnet_zip: None,
         });
         assert_eq!(env.page().width, Wpu(11_400));
-        assert!(env.reveal_codes_string().contains("[Box]"));
+        assert!(env.reveal_codes_string().contains("[Bar Code]"));
 
         let labels = build_labels_document(
             &LabelPreset::Avery5160.spec(),

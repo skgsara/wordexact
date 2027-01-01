@@ -4,6 +4,7 @@ mod diff;
 mod edit_commands;
 mod file_commands;
 mod format_commands;
+mod graphics_commands;
 mod json_session;
 mod tools_commands;
 

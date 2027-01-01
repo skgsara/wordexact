@@ -48,6 +48,8 @@ mod paged;
 mod para_border;
 mod printed;
 mod redline;
+mod rule;
+pub use rule::{dashes, RulePart};
 mod style_end;
 use column_notes::ColumnNotes;
 use indent::{Indents, ParagraphFormat};
@@ -686,6 +688,12 @@ pub struct LayoutRule {
     pub y1_wpu: i32,
     pub thickness_wpu: i32,
     pub rgb: [u8; 3],
+    /// WP's dash style, 1 to 14; 0 is a whole line.
+    #[serde(default, skip_serializing_if = "rule::is_zero")]
+    pub dash: u8,
+    /// Set if the line is one of several that belong together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<RulePart>,
 }
 
 /// Non-printing Comment marker positioned in the page's left margin.
@@ -932,9 +940,22 @@ pub struct LayoutGraphicsBox {
     /// Quarter turns of the text around the content rectangle, counterclockwise.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub text_turns: u8,
+    /// Number of the layer WP stores. The boxes of a page are in the order of their layers.
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub layer: u16,
+    /// What is drawn before the box: its shadow, and the frame of a box with round corners.
+    #[serde(skip)]
+    frame: Option<Box<LayoutGraphicsBox>>,
+    /// A caption whose lines are not level, until it is put among the boxes of the page.
+    #[serde(skip)]
+    turned_caption: Option<Box<LayoutGraphicsBox>>,
     /// Where the text line has the start and baseline of a character box, for `boxes`.
     #[serde(skip)]
     inline_origin: (i32, i32),
+}
+
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
 }
 
 fn is_zero_u8(v: &u8) -> bool {
@@ -962,12 +983,21 @@ impl LayoutGraphicsBox {
         Some(crate::graphics::SharedGraphic::from_fill(self.fill_pattern?, size))
     }
 
+    /// Whether text runs through the box.
+    fn is_through(&self) -> bool {
+        use crate::codes::BoxWrapType;
+        matches!(self.wrap, BoxWrapType::NoWrapBehind | BoxWrapType::NoWrapInFront)
+    }
+
     /// Move the box and all that is in it.
     pub(crate) fn shift(&mut self, dx: i32, dy: i32) {
         self.x_wpu += dx;
         self.y_wpu += dy;
         self.content_x_wpu += dx;
         self.content_y_wpu += dy;
+        for other in [&mut self.frame, &mut self.turned_caption].into_iter().flatten() {
+            other.shift(dx, dy);
+        }
         shift_rects_rules(self.fill_rect.as_mut_slice(), &mut self.border_rules, dx, dy);
         let text = match &mut self.content {
             LayoutBoxContent::TextBox { lines } => lines.as_mut_slice(),
@@ -2110,7 +2140,13 @@ impl LayoutState {
                 handled |= apply_number_code(raw, &mut self.displayed_page_number, &mut self.part_numbers);
 
                 if let Some((w, h)) = raw.paper_size_wpu() {
-                    if w >= 1200 && h >= 1200 {
+                    // The size of the sheet of labels does not end them (buscard2.wpt in live WP 8.1);
+                    // another size does, and the margins of the label stay.
+                    let labels = self.sheet.filter(|g| g.labels);
+                    if w >= 1200 && h >= 1200 && labels.is_none_or(|g| g.sheet != (w, h)) {
+                        if labels.is_some() {
+                            (self.sheet, self.sheet_index) = (None, 0);
+                        }
                         self.page_width_wpu = w;
                         self.page_height_wpu = h;
                     }
@@ -6323,7 +6359,7 @@ fn takes_room(tok: &Token) -> bool {
                 || rv.is_hard_eol_soft_page()
                 || rv.inline_number_on().is_some()
                 || rv.overstrike_chars().is_some()
-                || crate::native_graphics::is_graphics_code(rv)
+                || boxes::is_drawn(rv)
         }
         _ => true,
     }
@@ -7688,6 +7724,8 @@ fn column_border_rules(style: &LineStyle, columns: &[(i32, i32)], top: i32, bott
                 y0_wpu: top,
                 x1_wpu: mid,
                 y1_wpu: bottom,
+                dash: line.dash,
+                part: None,
                 // The usual thin line is as thick as those of tables.
                 thickness_wpu: if line.width <= 0x10 { 12 } else { i32::from(line.width) },
                 rgb: line.rgb,
@@ -8155,7 +8193,7 @@ fn layout_single_page(
                         || rv.counter_op().is_some_and(|(_, op)| !matches!(op, crate::codes::CounterCode::Set(..)))
                         || rv.inline_number_on().is_some()
                         || rv.graphics_box_full().is_some()
-                        || crate::native_graphics::is_graphics_code(rv)
+                        || boxes::is_drawn(rv)
                         || rv.merge_code().is_some()
                         || rv.hidden_text().is_some()
                         || rv.overstrike_chars().is_some()
@@ -10716,6 +10754,12 @@ fn layout_single_page(
                 .last()
                 .map(|l| l.y_top_wpu + l.line_height_wpu)
                 .unwrap_or(chrome.body_top_wpu);
+            // Boxes that text stands beside or below belong to what is centered (live WP 8.1, note 38).
+            let moves = |b: &LayoutGraphicsBox| {
+                !b.is_through() && b.token_index < next_page_start_tok
+            };
+            let box_bottom = active_exclusions.iter().map(|e| e.y1_wpu).max().filter(|_| graphics_boxes.iter().any(moves));
+            let last_bottom = last_bottom.max(box_bottom.unwrap_or(0));
             let content_h = (last_bottom - chrome.body_top_wpu).max(0);
             let avail_h = (chrome.body_bottom_wpu - chrome.body_top_wpu).max(0);
             let shift_y = ((avail_h - content_h).max(0)) / 2;
@@ -10731,6 +10775,7 @@ fn layout_single_page(
                     f.y_wpu += shift_y;
                 }
                 patterns.iter_mut().for_each(|b| b.shift(0, shift_y));
+                graphics_boxes.iter_mut().filter(|b| moves(b)).for_each(|b| b.shift(0, shift_y));
                 for r in &mut table_rules {
                     r.y0_wpu += shift_y;
                     r.y1_wpu += shift_y;
@@ -10895,6 +10940,7 @@ fn layout_single_page(
         graphics_boxes[body_boxes..].iter_mut().for_each(|b| b.token_index = 0);
         graphics_boxes.extend(patterns);
         graphics_boxes.splice(0..0, page_border);
+        graphics_boxes.sort_by_key(|b| b.layer);
         let mut bookmark_targets: BTreeMap<String, i32> = BTreeMap::new();
         for (_, name, by) in bookmark_log {
             bookmark_targets.entry(name).or_insert(by);

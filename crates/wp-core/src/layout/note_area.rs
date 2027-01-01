@@ -30,6 +30,8 @@ pub(super) fn separator_rules(
             y1_wpu: y,
             thickness_wpu: NOTE_LINE_THICKNESS_WPU,
             rgb: [0; 3],
+            dash: 0,
+            part: None,
         }),
         Some(line) => style_rules(&mut rules, &line, false, x, y, length),
         None => {}

@@ -364,6 +364,8 @@ pub struct AppState {
     kept_preferences: Preferences,
     /// The graphics box with handles: document, its revision, and the token of the box.
     pub(crate) selected_box: Option<(u64, u64, usize)>,
+    /// The shape that is being drawn with the mouse.
+    pub(crate) drawing: Option<crate::graphics_actions::Drawing>,
     macro_recorder: MacroRecorder,
     pub(crate) quick_format: Option<crate::format_actions::QuickFormat>,
     last_find: String,
@@ -439,6 +441,7 @@ impl AppState {
             after_macro: Vec::new(),
             kept_preferences: Preferences::default(),
             selected_box: None,
+            drawing: None,
             macro_recorder: MacroRecorder::new(),
             quick_format: None,
             last_find: String::new(),
@@ -1963,60 +1966,6 @@ impl AppState {
             select::take_out(&area, doc, sel);
             let line = wp_core::native_graphics::LineSpec::new(vertical, (None, None), None, None, [0; 3]);
             doc.insert_graphics_line(&line);
-        });
-    }
-
-    pub fn insert_vector_box(
-        &mut self,
-        scene: &wp_core::VectorScene,
-        def: wp_core::GraphicsBoxDef,
-        caption: Option<&str>,
-    ) {
-        let cap_toks: Option<Vec<Token>> = caption
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().map(Token::Char).collect());
-        let area = self.selected_area();
-        self.apply_m1_edit("Inserted vector drawing", |doc, sel| {
-            select::take_out(&area, doc, sel);
-            doc.insert_vector_box(scene, def, cap_toks.as_deref());
-        });
-    }
-
-    pub fn insert_chart_box(
-        &mut self,
-        chart: &wp_core::ChartSpec,
-        def: wp_core::GraphicsBoxDef,
-        caption: Option<&str>,
-    ) {
-        let cap_toks: Option<Vec<Token>> = caption
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().map(Token::Char).collect());
-        let area = self.selected_area();
-        self.apply_m1_edit("Inserted chart", |doc, sel| {
-            select::take_out(&area, doc, sel);
-            doc.insert_chart_box(chart, def, cap_toks.as_deref());
-        });
-    }
-
-    pub fn insert_equation_box(
-        &mut self,
-        source: &str,
-        def: wp_core::GraphicsBoxDef,
-        inline: bool,
-        caption: Option<&str>,
-    ) {
-        let cap_toks: Option<Vec<Token>> = caption
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().map(Token::Char).collect());
-        let label = if inline {
-            "Inserted inline equation"
-        } else {
-            "Inserted equation box"
-        };
-        let area = self.selected_area();
-        self.apply_m1_edit(label, |doc, sel| {
-            select::take_out(&area, doc, sel);
-            doc.insert_equation_box(source, def, inline, cap_toks.as_deref());
         });
     }
 
@@ -7090,30 +7039,14 @@ mod tests {
     #[test]
     fn phase9_m3_gui_state_graphics_equations_and_table_pro() {
         let mut state = AppState::new(Document::new(), RenderConfig::default());
-        state.insert_equation_box(
-            "e^{i pi} + 1 = 0",
-            wp_core::GraphicsBoxDef::default(),
-            true,
-            None,
-        );
-        state.insert_chart_box(
-            &wp_core::ChartSpec {
-                chart_type: wp_core::ChartType::Bar,
-                title: "Sales".into(),
-                x_label: String::new(),
-                y_label: String::new(),
-                categories: vec!["Q1".into(), "Q2".into()],
-                series: vec![wp_core::ChartSeries {
-                    name: "Rev".into(),
-                    values_milli: vec![10_000, 20_000],
-                    rgb: wp_core::DEFAULT_CHART_PALETTE[0],
-                }],
-                width_wpu: 3600,
-                height_wpu: 2000,
-            },
-            wp_core::GraphicsBoxDef::default(),
-            None,
-        );
+        state.apply_m1_edit("Equation", |doc, _| {
+            doc.insert_equation_box("e^{i pi} + 1 = 0", wp_core::GraphicsBoxDef::default(), true, None);
+        });
+        let grid = [["", "Rev"], ["Q1", "10"], ["Q2", "20"]].map(|r| r.map(String::from).to_vec());
+        let chart = wp_core::ChartSpec::from_table_grid(wp_core::ChartType::Bar, "Sales", &grid);
+        state.apply_m1_edit("Chart", |doc, _| {
+            doc.insert_chart_box(&chart, wp_core::GraphicsBoxDef::default(), None);
+        });
         state.insert_table(2, 2);
         state.table_prev_cell();
         state.table_set_formula("=12*5", wp_core::CellNumberFormat::Currency(2));

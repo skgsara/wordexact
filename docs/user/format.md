@@ -87,6 +87,11 @@ A setting from this menu holds from the cursor on, to the next setting of its ki
 
 **Styles...** keeps formatting under a name (Alt+F8). **Edit...** opens the codes of a style in a window of their own; OK on the bar keeps them, and all text that uses the style changes. Five heading levels are there from the start, and they are in the property bar too.
 
+## Graphics styles
+<!-- index: Graphics Styles; Create Graphics Style; Edit Box Style; Edit Line Style; Edit Border Style; Edit Fill Style; round corners; shadow -->
+
+**Graphics Styles...** lists the styles of boxes, lines, borders and fills. Edit changes one for everything in the document that uses it; Create makes a new one, which the dialogs for boxes then offer. A border can have round corners and a shadow. Delete takes away a style of your own that nothing uses, or puts back a changed style of WordPerfect's.
+
 ## Table
 <!-- index: Table Format; Table Borders & Fill; Table Formula; table, rows and columns; join cells; split a cell; formula; calculate -->
 

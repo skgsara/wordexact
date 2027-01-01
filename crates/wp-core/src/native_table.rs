@@ -10,7 +10,7 @@ use crate::codes::{Token,
     Attribute, BorderEdgeStyle, BorderLineStyle, FloatingCellDef, RawVariableFunction,
     TableCellSpan, TableCellStyle, TableVertAlign,
 };
-use crate::layout::{Justification, LayoutRule};
+use crate::layout::{Justification, LayoutRule, RulePart};
 use crate::native_formula::{decode_formula, encode_formula, encode_literal, literal_number};
 use crate::portable_math;
 use crate::table_formula::CellNumberFormat;
@@ -1023,7 +1023,7 @@ fn style_payload(data: &[u8]) -> Option<&[u8]> {
 
 impl LineLook {
     fn single() -> Self {
-        Self { strokes: vec![Stroke { gap: 0, thickness: 16, pattern: 1, rgb: [0; 3] }] }
+        Self { strokes: vec![Stroke { gap: 0, thickness: 16, pattern: 0, rgb: [0; 3] }] }
     }
 
     fn parse(data: &[u8]) -> Option<Self> {
@@ -1254,46 +1254,21 @@ fn draw_side(
     out: &mut BTreeSet<LayoutRule>,
 ) {
     for (k, s) in line.strokes.iter().enumerate() {
-        let from = from + corners[0].map_or(0, |l| l.offset(k));
-        let to = to - corners[1].map_or(0, |l| l.offset(k));
+        let insets = corners.map(|c| c.map_or(0, |l| l.offset(k)));
+        let (from, to) = (from + insets[0], to - insets[1]);
         let across = match side {
             TOP => rect[1] + line.offset(k),
             LEFT => rect[0] + line.offset(k),
             BOTTOM => rect[3] - line.offset(k) - s.thickness,
             _ => rect[2] - line.offset(k) - s.thickness,
         };
-        // WP's own printer output: dashes of 64 with gaps of 16, dots of 18 with gaps of 18.
-        let (dash, gap) = match s.pattern {
-            PATTERN_DASHED => (64, 16),
-            PATTERN_DOTTED => (18, 18),
-            _ => ((to - from).max(1), 1),
-        };
-        let mut at = from;
-        while at < to {
-            // A rule is drawn `thickness` longer than the distance between its ends.
-            let end = (at + dash).min(to) - s.thickness;
-            let end = end.max(at);
-            let (x0, y0, x1, y1) =
-                if side % 2 == 0 { (at, across, end, across) } else { (across, at, across, end) };
-            if side % 2 == 1 && y0 == y1 {
-                // A piece shorter than it is thick; keep it upright.
-                out.insert(rule(x0, y0, x1, y1 + 1, s));
-            } else {
-                out.insert(rule(x0, y0, x1, y1, s));
-            }
-            at += dash + gap;
+        let (x, y) = if side % 2 == 0 { (from, across) } else { (across, from) };
+        let rule = LayoutRule::new(side % 2 == 1, x, y, to - from, s.thickness, s.rgb);
+        let (offset_wpu, far) = (line.offset(k), side == BOTTOM || side == RIGHT);
+        let part = (line.strokes.len() > 1).then(|| RulePart { offset_wpu, total_wpu: line.total(), far, insets });
+        if to > from {
+            out.insert(LayoutRule { dash: s.pattern, part, ..rule });
         }
-    }
-}
-
-fn rule(x0: i32, y0: i32, x1: i32, y1: i32, s: &Stroke) -> LayoutRule {
-    LayoutRule {
-        x0_wpu: x0,
-        y0_wpu: y0,
-        x1_wpu: x1,
-        y1_wpu: y1,
-        thickness_wpu: s.thickness,
-        rgb: s.rgb,
     }
 }
 

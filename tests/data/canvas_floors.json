@@ -86,7 +86,7 @@
  "43d5eb629559_186698": {
   "extra": 12945,
   "ink": 24976,
-  "lines": 1845,
+  "lines": 1849,
   "pages": 1,
   "rows": 70
  },
@@ -126,8 +126,8 @@
   "rows": 58
  },
  "8ee3dd3b2b29_145272": {
-  "extra": 34794,
-  "ink": 39713,
+  "extra": 32021,
+  "ink": 42588,
   "lines": 86,
   "pages": 1,
   "rows": 172
@@ -140,8 +140,8 @@
   "rows": 178
  },
  "97a76ace5645_147845": {
-  "extra": 39057,
-  "ink": 59215,
+  "extra": 38235,
+  "ink": 60058,
   "lines": 488,
   "pages": 1,
   "rows": 67
@@ -336,11 +336,11 @@
   "rows": 10
  },
  "phase2_gate 150 % corel": {
-  "extra": 775,
-  "ink": 22076,
+  "extra": 0,
+  "ink": 22851,
   "lines": 10,
   "pages": 1,
-  "rows": 9
+  "rows": 10
  },
  "phase2_gate 75 %": {
   "extra": 766,
@@ -371,32 +371,32 @@
   "rows": 41
  },
  "phase5_m2_tables_cols_styles 150 %": {
-  "extra": 5255,
-  "ink": 33134,
+  "extra": 3224,
+  "ink": 35165,
   "lines": 20,
   "pages": 1,
-  "rows": 15
+  "rows": 24
  },
  "phase5_m2_tables_cols_styles 150 % corel": {
-  "extra": 4720,
-  "ink": 33983,
+  "extra": 1607,
+  "ink": 37096,
   "lines": 20,
   "pages": 1,
-  "rows": 14
+  "rows": 24
  },
  "phase5_m2_tables_cols_styles 75 %": {
-  "extra": 2243,
-  "ink": 10571,
+  "extra": 1526,
+  "ink": 11288,
   "lines": 20,
   "pages": 1,
-  "rows": 16
+  "rows": 33
  },
  "phase5_m2_tables_cols_styles 75 % corel": {
-  "extra": 1587,
-  "ink": 11016,
+  "extra": 681,
+  "ink": 11922,
   "lines": 20,
   "pages": 1,
-  "rows": 16
+  "rows": 33
  },
  "phase5_m2_tables_cols_styles corel": {
   "extra": 15,
@@ -413,32 +413,32 @@
   "rows": 27
  },
  "phase5_m3_export_layout 150 %": {
-  "extra": 8717,
-  "ink": 60715,
+  "extra": 7811,
+  "ink": 61621,
   "lines": 29,
   "pages": 1,
-  "rows": 22
+  "rows": 24
  },
  "phase5_m3_export_layout 150 % corel": {
-  "extra": 3042,
-  "ink": 65734,
+  "extra": 1045,
+  "ink": 67731,
   "lines": 29,
   "pages": 1,
-  "rows": 21
+  "rows": 24
  },
  "phase5_m3_export_layout 75 %": {
-  "extra": 6778,
-  "ink": 22620,
+  "extra": 6606,
+  "ink": 22792,
   "lines": 29,
   "pages": 1,
-  "rows": 21
+  "rows": 23
  },
  "phase5_m3_export_layout 75 % corel": {
-  "extra": 4814,
-  "ink": 24569,
+  "extra": 4571,
+  "ink": 24812,
   "lines": 29,
   "pages": 1,
-  "rows": 21
+  "rows": 23
  },
  "phase5_m3_export_layout corel": {
   "extra": 1465,
@@ -616,88 +616,88 @@
   "rows": 1
  },
  "phase9_m3_graphics_tables_eq": {
-  "extra": 27551,
-  "ink": 63991,
-  "lines": 46,
+  "extra": 11488,
+  "ink": 80313,
+  "lines": 47,
   "pages": 1,
-  "rows": 93
+  "rows": 96
  },
  "phase9_m3_graphics_tables_eq 150 %": {
-  "extra": 60448,
-  "ink": 99344,
-  "lines": 46,
+  "extra": 56274,
+  "ink": 104610,
+  "lines": 47,
   "pages": 1,
-  "rows": 15
+  "rows": 35
  },
  "phase9_m3_graphics_tables_eq 150 % corel": {
-  "extra": 59850,
-  "ink": 101109,
-  "lines": 46,
+  "extra": 55135,
+  "ink": 106881,
+  "lines": 47,
   "pages": 1,
-  "rows": 15
+  "rows": 35
  },
  "phase9_m3_graphics_tables_eq 75 %": {
-  "extra": 14897,
-  "ink": 56622,
-  "lines": 46,
+  "extra": 11588,
+  "ink": 59907,
+  "lines": 47,
   "pages": 1,
-  "rows": 26
+  "rows": 77
  },
  "phase9_m3_graphics_tables_eq 75 % corel": {
-  "extra": 13592,
-  "ink": 57735,
-  "lines": 46,
+  "extra": 9524,
+  "ink": 61792,
+  "lines": 47,
   "pages": 1,
-  "rows": 25
+  "rows": 77
  },
  "phase9_m3_graphics_tables_eq corel": {
-  "extra": 21358,
-  "ink": 66510,
-  "lines": 46,
+  "extra": 5325,
+  "ink": 82828,
+  "lines": 47,
   "pages": 1,
-  "rows": 97
+  "rows": 100
  },
  "phase9_m3_old_boxes": {
-  "extra": 57067,
-  "ink": 12825,
-  "lines": 17,
-  "pages": 0,
-  "rows": 62
+  "extra": 11454,
+  "ink": 80347,
+  "lines": 47,
+  "pages": 1,
+  "rows": 96
  },
  "phase9_m3_old_boxes 150 %": {
-  "extra": 70495,
-  "ink": 9660,
-  "lines": 17,
-  "pages": 0,
-  "rows": 20
+  "extra": 56272,
+  "ink": 104612,
+  "lines": 47,
+  "pages": 1,
+  "rows": 35
  },
  "phase9_m3_old_boxes 150 % corel": {
-  "extra": 71068,
-  "ink": 9756,
-  "lines": 17,
-  "pages": 0,
-  "rows": 20
+  "extra": 55133,
+  "ink": 106883,
+  "lines": 47,
+  "pages": 1,
+  "rows": 35
  },
  "phase9_m3_old_boxes 75 %": {
-  "extra": 37945,
-  "ink": 9881,
-  "lines": 17,
-  "pages": 0,
-  "rows": 60
+  "extra": 11546,
+  "ink": 59949,
+  "lines": 47,
+  "pages": 1,
+  "rows": 77
  },
  "phase9_m3_old_boxes 75 % corel": {
-  "extra": 37706,
-  "ink": 9999,
-  "lines": 17,
-  "pages": 0,
-  "rows": 60
+  "extra": 9482,
+  "ink": 61834,
+  "lines": 47,
+  "pages": 1,
+  "rows": 77
  },
  "phase9_m3_old_boxes corel": {
-  "extra": 54300,
-  "ink": 12791,
-  "lines": 17,
-  "pages": 0,
-  "rows": 62
+  "extra": 5284,
+  "ink": 82869,
+  "lines": 47,
+  "pages": 1,
+  "rows": 100
  },
  "phase9_m4_data": {
   "extra": 3438,

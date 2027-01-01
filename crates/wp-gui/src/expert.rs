@@ -4,6 +4,8 @@
 //! (docs/re/35-help.md); the tips are ours. Buttons whose command wordexact does not have are
 //! left out: add a line to [`pages`] when a command is built.
 
+use crate::graphics_actions::GraphicsAction as G;
+use wp_core::draw_object::ShapeKind;
 use crate::canvas::UiAction;
 use crate::edit_actions::EditAction;
 use crate::file_actions::FileAction;
@@ -171,8 +173,17 @@ fn pages() -> Vec<Page> {
                 (
                     "Add Shapes & Lines",
                     List(vec![
+                        ("Draw Line", A::Graphics(G::Draw(ShapeKind::Line))),
                         ("Horizontal Line", A::InsertGraphicsLine(false)),
                         ("Vertical Line", A::InsertGraphicsLine(true)),
+                        ("Custom Line", A::Graphics(G::CustomLine)),
+                        ("Polyline", A::Graphics(G::Draw(ShapeKind::Polyline))),
+                        ("Polygon", A::Graphics(G::Draw(ShapeKind::Polygon))),
+                        ("Rectangle", A::Graphics(G::Draw(ShapeKind::Rectangle))),
+                        ("Rounded Rectangle", A::Graphics(G::Draw(ShapeKind::RoundedRectangle))),
+                        ("Circle", A::Graphics(G::Draw(ShapeKind::Circle))),
+                        ("Ellipse", A::Graphics(G::Draw(ShapeKind::Ellipse))),
+                        ("Arrow", A::Graphics(G::Draw(ShapeKind::Arrow))),
                     ]),
                 ),
                 (

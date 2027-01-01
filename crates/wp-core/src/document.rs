@@ -5522,6 +5522,32 @@ impl Document {
         crate::graphics::SharedGraphic::from_encoded(bytes)
     }
 
+    /// The chart in the box at `at`, WP's or ours.
+    pub fn box_chart(&self, at: usize) -> Option<crate::chart::ChartSpec> {
+        crate::chart::ChartSpec::from_wpg2_bytes(self.box_picture(at)?)
+    }
+
+    /// The drawing in the box at `at` as shapes, if it is one.
+    pub fn box_drawing(&self, at: usize) -> Option<crate::chart::VectorScene> {
+        crate::chart::VectorScene::from_wpg2_bytes(self.box_picture(at)?)
+    }
+
+    /// The picture in the box at `at` as it is stored.
+    fn box_picture(&self, at: usize) -> Option<&[u8]> {
+        let pid = self.box_at(at)?.image_pid;
+        let prefix = self.wpd_prefix.as_ref()?;
+        prefix.graphics_data_bytes(prefix.graphics_ref_data_pid(pid)?)
+    }
+
+    /// The formula WP has set for an equation box, if the document has it.
+    pub fn formula(&self, b: &crate::native_graphics::BoxSpec) -> Option<Vec<crate::equation::EqItem>> {
+        let packet = self.wpd_prefix.as_ref()?.packet_by_id(b.equation_pid)?;
+        if packet.packet_type != 0x64 {
+            return None;
+        }
+        crate::equation::read_formula(&packet.data)
+    }
+
     /// Insert a graphics box as WP 8.1 stores it, and number the captions again.
     fn insert_box(
         &mut self,

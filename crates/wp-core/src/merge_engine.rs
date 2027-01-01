@@ -2,7 +2,7 @@
 //!
 //! The rules follow live WP 8.1 merges; see `docs/re/24-native-merge.md`.
 
-use crate::codes::{RawVariableFunction, Token};
+use crate::codes::Token;
 use crate::document::Document;
 use crate::merge::{MergeDataSource, MergeError, MergeOptions, MergeRecord, MergeReport};
 use crate::merge_codes::{
@@ -765,7 +765,7 @@ impl Merge<'_> {
                 }
                 cmd::POSTNET => {
                     let zip = plain(&self.params(prog, on, depth));
-                    self.push(out, Token::RawVariable(postnet_code(&zip)));
+                    self.push(out, Token::RawVariable(crate::bar_code::bar_code(&zip)));
                 }
                 cmd::ASSIGN | cmd::ASSIGNLOCAL => {
                     let mut args = split_params(self.params(prog, on, depth)).into_iter();
@@ -1196,18 +1196,6 @@ fn string_function(command: u8, args: &[Vec<Token>]) -> Option<Vec<Token>> {
         ))],
         _ => return None,
     })
-}
-
-/// WP's code for a POSTNET bar code.
-fn postnet_code(zip: &str) -> RawVariableFunction {
-    let digits: String = zip.chars().filter(char::is_ascii_digit).take(11).collect();
-    let mut nd = vec![0x00, 0x0A, 0x00, 0xDC, 0x06, 0x98, 0x00];
-    nd.extend_from_slice(digits.as_bytes());
-    nd.push(0);
-    let mut body = vec![0x00, nd.len() as u8, 0x00];
-    body.extend_from_slice(&nd);
-    body.extend_from_slice(&[0xDD, 0x0A]);
-    RawVariableFunction::new(0xD4, 0x30, body)
 }
 
 /// Value of an expression in `IF`, `WHILE`, `ASSIGN` and the like.

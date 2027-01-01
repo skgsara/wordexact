@@ -240,6 +240,11 @@ pub const FILL_STYLES: [FillStyle; 31] = [
 ];
 
 impl FillStyle {
+    /// WP's pattern number, if the style is a pattern.
+    pub fn pattern_number(&self) -> Option<u8> {
+        if let Painted::Pattern(n) = self.painted { Some(n) } else { None }
+    }
+
     pub fn by_name(name: &str) -> Option<&'static Self> {
         FILL_STYLES.iter().find(|s| s.name.eq_ignore_ascii_case(name.trim()))
     }

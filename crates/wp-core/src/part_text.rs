@@ -189,6 +189,10 @@ impl Document {
 
     /// Make `new` the tokens of the part `pid` that the code at `at` shows.
     fn store_part(&mut self, at: usize, kind: PartKind, pid: u16, new: &[Token]) -> bool {
+        // WP sets the formula of a changed equation again.
+        if kind == PartKind::BoxText {
+            self.forget_formula(at);
+        }
         // A copied code shares its packet with the original.
         let shared = (0..self.tokens().len())
             .any(|i| i != at && [false, true].iter().any(|&c| self.part_packet(i, c).is_some_and(|p| p.1 == pid)));

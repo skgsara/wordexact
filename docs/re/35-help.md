@@ -59,7 +59,7 @@ the start of that paragraph, and the cursor stayed where it was.
   both can be used.
 - **PerfectExpert** (`expert.rs`) has WP's pages and WP's order. Left out, because wordexact has
   no such command: New Window, Turn Outline Off, Change Outline to Headings, Change Document Font,
-  Page Width, the nine shapes, drop cap and reversed text, column borders, sound clips,
+  Page Width, drop cap and reversed text, column borders, sound clips,
   the two note conversions, Publish and Email. Guidelines switches on and off with
   one button. Print opens the Print dialog. The tips are ours. The panel opens beside the
   program's window if there is room, else over its left side.

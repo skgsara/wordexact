@@ -85,8 +85,8 @@ the subject of the other notes.
 | Select > Tabular Column |  | working | see [note 39](39-editing-selections.md) |
 | Select > Rectangle |  | working | see note 39 |
 | Select > Table |  | working | whole cells, see note 39 |
-| Edit Graphic Box... | Shift+F11 | working |  |
-| Edit Graphic Line... |  | missing |  |
+| Edit Graphic Box... | Shift+F11 | working | with WP's box commands on the box (note 38) |
+| Edit Graphic Line... |  | working |  |
 | Find and Replace... | Ctrl+F2 | working | F2 opens it too in WP |
 | Go To... | Ctrl+G | working |  |
 
@@ -128,25 +128,25 @@ the subject of the other notes.
 | Endnote > Placement... |  | working |  |
 | Watermark... |  | working | WP's dialog and an editing window of its own, as in WP; an image as watermark is not offered |
 | Graphics > From File... | F11 | working |  |
-| Graphics > Draw Picture |  | shallow | own vector format |
-| Graphics > Chart... |  | shallow | own chart format |
-| Graphics > Custom Box... |  | shallow |  |
-| Shape > Draw Line |  | missing |  |
+| Graphics > Draw Picture |  | working | editor in the manner of WP Draw; no curves, arcs, turning or groups (note 38) |
+| Graphics > Chart... |  | working | opens and writes WP's charts; its own picture is flat, no options for axes and looks (note 38) |
+| Graphics > Custom Box... |  | working |  |
+| Shape > Draw Line |  | working |  |
 | Shape > Horizontal Line | Ctrl+F11 | working |  |
 | Shape > Vertical Line |  | working |  |
-| Shape > Custom Line... |  | missing |  |
-| Shape > Polyline |  | missing |  |
-| Shape > Polygon |  | missing |  |
-| Shape > Rectangle |  | missing |  |
-| Shape > Rounded Rectangle |  | missing |  |
-| Shape > Circle |  | missing |  |
-| Shape > Ellipse |  | missing |  |
-| Shape > Arrow |  | missing |  |
+| Shape > Custom Line... |  | working |  |
+| Shape > Polyline |  | working |  |
+| Shape > Polygon |  | working |  |
+| Shape > Rectangle |  | working |  |
+| Shape > Rounded Rectangle |  | working |  |
+| Shape > Circle |  | working |  |
+| Shape > Ellipse |  | working |  |
+| Shape > Arrow |  | working |  |
 | Text Box |  | working | an empty box with the cursor in it, as in WP; Alt+F11 and Shift+Ctrl+F11 in WP |
 | Comment > Create |  | working | a window of its own, as in WP |
 | Comment > Edit |  | working | the comment before the cursor; also a double click on the comment mark |
 | Comment > Convert to Text |  | working | the comment before the cursor |
-| Equation... |  | shallow | own equation format |
+| Equation... |  | working | formulas as WP sets them, its palettes; differences in note 38 |
 | Spreadsheet/Database > Import... |  | working | CSV, WK1, XLS, XLSX; see note 41 |
 | Spreadsheet/Database > Create Link... |  | working | see note 41 |
 | Spreadsheet/Database > Edit Link... |  | working | see note 41 |
@@ -155,7 +155,7 @@ the subject of the other notes.
 | Other > Filename |  | working | WP's code, see note 31 |
 | Other > Path and Filename |  | working | WP's code, see note 31 |
 | Other > Counter... |  | working |  |
-| Other > Bar Code... |  | missing |  |
+| Other > Bar Code... |  | working |  |
 | File... |  | working |  |
 | New Page |  | working | Ctrl+Enter |
 
@@ -212,7 +212,7 @@ the subject of the other notes.
 | Envelope... |  | working |  |
 | Labels... |  | working |  |
 | QuickFormat... |  | working | see note 37 |
-| Graphics Styles... |  | missing | not started, see note 37 |
+| Graphics Styles... |  | working | box, line, border and fill styles |
 | Styles... | Shift+Ctrl+F8 | working | Alt+F8 too |
 
 ### Tools

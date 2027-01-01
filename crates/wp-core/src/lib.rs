@@ -7,6 +7,7 @@
 pub mod address_book;
 pub mod afm;
 pub mod atomic_file;
+pub mod bar_code;
 pub mod border_styles;
 pub mod chart;
 pub mod codes;
@@ -15,6 +16,7 @@ pub mod convert;
 pub mod dates;
 pub mod document;
 pub mod document_settings;
+pub mod draw_object;
 pub mod drop_cap;
 pub mod equation;
 pub mod exchange;
@@ -28,6 +30,7 @@ pub mod token_buffer;
 pub mod generate;
 pub mod grammar;
 pub mod graphics;
+pub mod graphics_styles;
 pub mod hash;
 pub mod hyphen;
 pub mod language;
@@ -58,6 +61,7 @@ pub mod native_graphics;
 pub mod native_table;
 pub mod note_options;
 pub mod outline;
+pub mod picture_change;
 mod portable_math;
 pub mod part_text;
 pub mod prefs;
@@ -84,6 +88,7 @@ pub mod fill;
 mod wmf;
 mod wp5_import;
 pub use wp5_import::set_import_date;
+mod wp_chart;
 mod wpg2;
 pub mod wp_charsets;
 pub mod wpd;
@@ -168,7 +173,7 @@ pub use layout::{
     CrossRefTargetValue, DocumentCursor, DocumentLayout, FallbackMetrics, FontLineMetrics,
     FontMetricsProvider, FontName, FontStyle, IndexMarkEntry, Justification, LayoutBoxContent,
     LayoutComment, LayoutCursor, LayoutGraphicsBox, LayoutHyperlink, LayoutIndexData, LayoutLine,
-    LayoutOptions, LayoutRect, LayoutRule, LineBreakKind, OutputDevice, PageLayout, PagedLayout, PositionedGlyph,
+    LayoutOptions, LayoutRect, LayoutRule, RulePart, dashes, LineBreakKind, OutputDevice, PageLayout, PagedLayout, PositionedGlyph,
     SelectionRectWpu, ToaMarkEntry, TocIndexEntry, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT,
     DEFAULT_HEADER_FOOTER_DISTANCE_WPU, DEFAULT_TAB_INTERVAL_WPU,
 };
@@ -179,7 +184,7 @@ pub use macro_engine::{
 };
 pub use merge::{
     append_envelope_to_document, build_envelope_document, build_labels_document, labels_document,
-    detect_mailing_address, encode_postnet_wpg2, execute_mail_merge, execute_mail_merge_with_host,
+    detect_mailing_address, execute_mail_merge, execute_mail_merge_with_host,
     extract_zip_digits,
     sort_document, EnvelopeSize, EnvelopeSpec, LabelPreset, LabelSpec, MergeDataSource,
     MergeError, MergeOptions, MergeRecord, MergeReport, SortKey, SortKeyType, SortOptions,

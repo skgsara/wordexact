@@ -12,6 +12,13 @@ pub struct PixelBuffer {
     data: Vec<u8>,
 }
 
+/// Corners of the polygon that stands for an ellipse on the screen. Either number is no more than a quarter of a
+/// pixel off at these sizes. Which one has more pixels in common with WP's window was seen for circles and
+/// ellipses of 11, 27, 42 and 50 to 100 pixels; the differences are a dozen pixels.
+fn ellipse_corners(rx: i32, ry: i32) -> usize {
+    if matches!(rx.max(ry), 20..32 | 50..) { 72 } else { 36 }
+}
+
 impl PixelBuffer {
     /// Fallibly allocate a new RGBA8 pixel buffer initialized to opaque white.
     ///
@@ -574,7 +581,7 @@ impl PixelBuffer {
         y1: i32,
         thickness: i32,
         rgba: [u8; 4],
-        dashed: bool,
+        open_end: bool,
         clip: [i32; 4],
     ) {
         let th = thickness.max(1);
@@ -586,12 +593,11 @@ impl PixelBuffer {
         let sx = if x0 < x1 { 1 } else { -1 };
         let sy = if y0 < y1 { 1 } else { -1 };
         let mut err = dx + dy;
-        let mut step = 0i32;
         let mut guard = (dx.saturating_add(dy.abs()).saturating_add(4)).min(65_536);
 
         loop {
-            let draw_here = !dashed || (step % 10) < 6;
-            if draw_here {
+            let at_end = cx == x1 && cy == y1;
+            if !open_end || !at_end || (x0, y0) == (x1, y1) {
                 if th == 1 {
                     if cx >= clip[0] && cx < clip[2] && cy >= clip[1] && cy < clip[3] {
                         self.blend_pixel(cx, cy, rgba, rgba[3]);
@@ -600,7 +606,7 @@ impl PixelBuffer {
                     self.fill_rect_clipped(cx - half_lo, cy - half_lo, th, th, rgba, clip);
                 }
             }
-            if (cx == x1 && cy == y1) || guard <= 0 {
+            if at_end || guard <= 0 {
                 break;
             }
             guard -= 1;
@@ -613,8 +619,27 @@ impl PixelBuffer {
                 err += dx;
                 cy += sy;
             }
-            step = step.wrapping_add(1);
         }
+    }
+
+    /// A thick line that ends flat at its two points, as WP draws one.
+    pub fn draw_flat_line_clipped(&mut self, from: [i32; 2], to: [i32; 2], thickness: i32, rgba: [u8; 4], clip: [i32; 4]) {
+        let (dx, dy) = (i64::from(to[0] - from[0]), i64::from(to[1] - from[1]));
+        let length = ((dx * dx + dy * dy) as u64).isqrt() as i64;
+        if thickness < 2 || length == 0 {
+            return self.draw_line_thick_clipped(from[0], from[1], to[0], to[1], thickness, rgba, false, clip);
+        }
+        let t = i64::from(thickness);
+        // Half the thickness beside the line, rounded to the left and to the right of it.
+        let beside = |d: i64, low: i64| (d * (t + low) / (2 * length)) as i32;
+        let (lx, ly, hx, hy) = (beside(-dy, 0), beside(dx, 0), beside(dy, 1), beside(-dx, 1));
+        let points = [
+            [from[0] + lx, from[1] + ly],
+            [to[0] + lx, to[1] + ly],
+            [to[0] + hx, to[1] + hy],
+            [from[0] + hx, from[1] + hy],
+        ];
+        self.fill_polygon_clipped(&points, rgba, clip);
     }
 
     /// Stroke an open or closed polyline using pure-integer thick Bresenham segments.
@@ -651,6 +676,24 @@ impl PixelBuffer {
         rgba: [u8; 4],
         clip: [i32; 4],
     ) {
+        self.polygon_runs(points, clip, |buf, x, y, w| buf.fill_rect_clipped(x, y, w, 1, rgba, clip));
+    }
+
+    /// Like [`fill_polygon_clipped`](Self::fill_polygon_clipped), with a color for each pixel.
+    pub fn paint_polygon_clipped(
+        &mut self,
+        points: &[[i32; 2]],
+        clip: [i32; 4],
+        color: impl Fn(i32, i32) -> [u8; 4],
+    ) {
+        self.polygon_runs(points, clip, |buf, x, y, w| {
+            for x in x..x + w {
+                buf.fill_rect_clipped(x, y, 1, 1, color(x, y), clip);
+            }
+        });
+    }
+
+    fn polygon_runs(&mut self, points: &[[i32; 2]], clip: [i32; 4], mut run: impl FnMut(&mut Self, i32, i32, i32)) {
         if points.len() < 3 {
             return;
         }
@@ -691,7 +734,7 @@ impl PixelBuffer {
                 let x_start = pair[0].max(clip[0]).max(0);
                 let x_end = pair[1].min(clip[2]).min(self.width as i32);
                 if x_end > x_start {
-                    self.fill_rect_clipped(x_start, py, x_end - x_start, 1, rgba, clip);
+                    run(self, x_start, py, x_end - x_start);
                 }
             }
         }
@@ -710,7 +753,7 @@ impl PixelBuffer {
         if rx <= 0 || ry <= 0 {
             return;
         }
-        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, 36);
+        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, ellipse_corners(rx, ry));
         self.fill_polygon_clipped(&pts, rgba, clip);
     }
 
@@ -728,7 +771,7 @@ impl PixelBuffer {
         if rx <= 0 || ry <= 0 {
             return;
         }
-        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, 36);
+        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, ellipse_corners(rx, ry));
         self.stroke_polyline_clipped(&pts, true, thickness, rgba, false, clip);
     }
 }

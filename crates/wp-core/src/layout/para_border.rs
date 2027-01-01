@@ -2,7 +2,7 @@
 //! border. Measured in WP 8.1; see `docs/re/37-format-commands.md`.
 
 use super::boxes::style_rules;
-use super::{LayoutBoxContent, LayoutGraphicsBox, LineBreakKind, LayoutLine, LayoutRect, LayoutRule, LayoutState};
+use super::{LayoutBoxContent, LayoutGraphicsBox, LineBreakKind, LayoutLine, LayoutRect, LayoutRule, LayoutState, RulePart};
 use crate::codes::{BoxAnchor, BoxWrapType, GraphicsBoxKind, RawVariableFunction};
 use crate::document::Document;
 use crate::border_styles::{own_colors, own_spacing};
@@ -347,7 +347,13 @@ pub(super) fn border_rules(rules: &mut Vec<LayoutRule>, border: &Border, area: &
                 let ends = if vertical { [TOP, BOTTOM] } else { [LEFT, RIGHT] };
                 let [inset, last] = ends.map(|e| if border.edges[e].is_some() { room } else { 0 });
                 let (x, y) = if vertical { (x + at, y + inset) } else { (x + inset, y + at) };
+                let first_rule = rules.len();
                 style_rules(rules, &own, vertical, x, y, length - inset - last);
+                if n > 1 {
+                    let far = matches!(edge, BOTTOM | RIGHT);
+                    let part = RulePart { offset_wpu: from_outside, total_wpu: thick(edge), far, insets: [inset, last] };
+                    rules[first_rule..].iter_mut().for_each(|r| r.part = Some(part));
+                }
                 from_inside += t + if i + 1 < n { i32::from(line.gap) } else { 0 };
             }
         }
@@ -391,6 +397,9 @@ pub(super) fn painted(area: LayoutRect, pattern: Option<FillPattern>, rules: Vec
         caption_lines: Vec::new(),
         content: LayoutBoxContent::TextBox { lines: Vec::new() },
         text_turns: 0,
+        layer: 0,
+        frame: None,
+        turned_caption: None,
         inline_origin: (0, 0),
     }
 }

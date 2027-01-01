@@ -117,9 +117,11 @@ def compiler_error(display: int) -> bool:
                                env=dict(os.environ, DISPLAY=f":{display}"), capture_output=True).stdout)
 
 
-def run(cases, display: int, name: str, out: Path, cli: Path, stall: float) -> dict[str, bytes | None]:
+def run(cases, display: int, name: str, out: Path, cli: Path, stall: float, extra: list[Path] = ()) -> dict[str, bytes | None]:
     batch = out / "batch"
     G.prepare_batch(batch)
+    for f in extra:
+        shutil.copyfile(f, batch / "in" / f.name)
     found: dict[str, bytes | None] = {}
     names = [c[0] for c in cases]
     for k, (_, source, _) in enumerate(cases, 1):
@@ -186,6 +188,7 @@ def main() -> int:
     ap.add_argument("--name", default="wp_code_probe")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--stall", type=float, default=15)
+    ap.add_argument("--extra", type=Path, nargs="*", default=[], help="files the macros find in /batch/in")
     ap.add_argument("--only", help="regular expression on the case names")
     ap.add_argument("--ours", action="store_true")
     ap.add_argument("--full", action="store_true", help="all bytes of every code")
@@ -197,7 +200,7 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     cli = a.wp_cli.resolve()
     cases = [c for c in read_cases(a.cases.read_text()) if not a.only or re.search(a.only, c[0])]
-    got = run(cases, a.display, a.name, out, cli, a.stall)
+    got = run(cases, a.display, a.name, out, cli, a.stall, a.extra)
     mine = ours(cases, out, cli) if a.ours else {}
     equal = 0
     for label, _, _ in cases:

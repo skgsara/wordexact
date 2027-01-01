@@ -14,9 +14,12 @@ mod block_format;
 mod border_forms;
 mod box_edit;
 mod canvas;
+mod chart_editor;
 mod console;
 mod dialogs;
 mod edit_actions;
+mod draw_editor;
+mod equation_editor;
 mod expert;
 mod file_lock;
 mod file_actions;
@@ -26,6 +29,8 @@ mod file_tools;
 mod format_actions;
 mod format_dialogs;
 mod format_forms;
+mod graphics_actions;
+mod graphics_forms;
 mod help;
 mod icons;
 mod mdi;
@@ -597,6 +602,7 @@ struct ChromeHandles {
     ch_style: Choice,
     ch_zoom: Choice,
     prompt: fltk::menu::MenuButton,
+    graphics_bar: graphics_actions::GraphicsBar,
     bar_vis: Rc<Cell<(bool, bool, bool, bool)>>,
     syncing_chrome: Rc<Cell<bool>>,
     last_styles_sig: Rc<RefCell<Vec<String>>>,
@@ -803,6 +809,7 @@ impl ChromeHandles {
         if let Ok(st) = shared_state.try_borrow() {
             let (face, size, ..) = st.font_and_layout_at_cursor();
             self.more_bars.show_font(&face, size);
+            self.graphics_bar.sync(&st);
         }
         let snapshot = shared_state.try_borrow().ok().map(|st| {
             let doc = st.document();
@@ -2626,59 +2633,24 @@ fn main() {
                     need_full_redraw = true;
                 }
                 UiAction::EditBox(at) => {
-                    need_full_redraw |= box_edit::edit_box(&st_rc, at);
+                    use graphics_actions::{BoxCommand, GraphicsAction};
+                    if at.is_some() {
+                        st_rc.borrow_mut().select_box(at);
+                    }
+                    let edit = at.is_some() || st_rc.borrow().selected_box().is_some();
+                    let action = if edit { GraphicsAction::Box(BoxCommand::Edit) } else { GraphicsAction::FindBox };
+                    need_full_redraw |= graphics_actions::run(action, &st_rc);
+                }
+                UiAction::Graphics(action) => {
+                    need_full_redraw |= graphics_actions::run(action, &st_rc);
                 }
                 UiAction::DeleteSelectedBox => {
                     st_rc.borrow_mut().delete_selected_box();
                     need_full_redraw = true;
                 }
-                UiAction::ShowVectorDrawDialog => {
-                    let st_p = st_rc.clone();
-                    let render_cb = Rc::new(move |d: &wp_core::Document, w: u32, h: u32| {
-                        let st = st_p.borrow();
-                        dialogs::render_box_preview_rgba(st.renderer(), d, w, h)
-                    });
-                    if let Some(res) = dialogs::show_vector_draw_dialog(render_cb) {
-                        st_rc.borrow_mut().insert_vector_box(
-                            &res.scene,
-                            res.def,
-                            res.caption.as_deref(),
-                        );
-                        need_full_redraw = true;
-                    }
-                }
-                UiAction::ShowChartDialog => {
-                    let table_grid = st_rc.borrow().document().current_table_grid_text();
-                    let st_p = st_rc.clone();
-                    let render_cb = Rc::new(move |d: &wp_core::Document, w: u32, h: u32| {
-                        let st = st_p.borrow();
-                        dialogs::render_box_preview_rgba(st.renderer(), d, w, h)
-                    });
-                    if let Some(res) = dialogs::show_chart_dialog(render_cb, table_grid) {
-                        st_rc.borrow_mut().insert_chart_box(
-                            &res.chart,
-                            res.def,
-                            res.caption.as_deref(),
-                        );
-                        need_full_redraw = true;
-                    }
-                }
-                UiAction::ShowEquationDialog => {
-                    let st_p = st_rc.clone();
-                    let render_cb = Rc::new(move |d: &wp_core::Document, w: u32, h: u32| {
-                        let st = st_p.borrow();
-                        dialogs::render_box_preview_rgba(st.renderer(), d, w, h)
-                    });
-                    if let Some(res) = dialogs::show_equation_dialog(render_cb) {
-                        st_rc.borrow_mut().insert_equation_box(
-                            &res.source,
-                            res.def,
-                            res.inline,
-                            res.caption.as_deref(),
-                        );
-                        need_full_redraw = true;
-                    }
-                }
+                UiAction::ShowVectorDrawDialog => need_full_redraw |= draw_editor::insert(&st_rc),
+                UiAction::ShowChartDialog => need_full_redraw |= chart_editor::insert(&st_rc),
+                UiAction::ShowEquationDialog => need_full_redraw |= equation_editor::insert(&st_rc),
                 UiAction::TableNextCell => {
                     st_rc.borrow_mut().table_next_cell();
                     need_full_redraw = true;
@@ -3751,6 +3723,7 @@ fn main() {
     prompt.set_align(Align::Left | Align::Inside | Align::Clip);
     prompt.visible_focus(false);
     prompt.set_tooltip("Prompt-As-You-Go");
+    let graphics_bar = graphics_actions::GraphicsBar::new(0, prop_y, win_w, PROPBAR_H, Rc::clone(&dispatch));
     propbar.end();
     root_col.fixed(&propbar, PROPBAR_H);
 
@@ -4109,6 +4082,7 @@ fn main() {
         ch_style,
         ch_zoom,
         prompt,
+        graphics_bar,
         bar_vis,
         syncing_chrome,
         last_styles_sig,

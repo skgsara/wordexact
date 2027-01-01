@@ -11,8 +11,8 @@ use crate::native_graphics::{BoxSpec, LineSpec, LineStyle, CONTENT_EQUATION, STY
 /// Automatic space around a box with a border, and between the border and text.
 const AUTO_OUTSIDE_WPU: i32 = 200;
 const AUTO_INSIDE_WPU: i32 = 100;
-/// Space between a box and the caption above or below it, measured in WP's PostScript.
-const CAPTION_GAP_WPU: i32 = 22;
+/// Space between a box and the caption beside, above or below it, measured in WP's PostScript.
+const CAPTION_GAP_WPU: i32 = 21;
 /// Boxes laid out inside the text of one box. A damaged file can make boxes contain each other.
 const MAX_NESTED_BOXES: usize = 8;
 /// `inline_origin` of a graphics line, which the text line only moves vertically.
@@ -20,13 +20,17 @@ const FIXED_X: i32 = i32::MIN;
 /// Unprintable edge of the page (left, right, top, bottom) of WP's PostScript printers. A box
 /// that is fixed to the page is kept inside it.
 const PAGE_EDGE: [i32; 4] = [348, 300, 300, 264];
-/// Longest dashed line drawn as single dashes.
-const MAX_DASHES: i32 = 400;
 
 /// A graphics code met in the text.
 pub(super) enum Graphics {
     Box(Box<BoxSpec>),
     Line(LineSpec),
+    BarCode(String),
+}
+
+/// Codes that [`Graphics::read`] reads.
+pub(super) fn is_drawn(rv: &RawVariableFunction) -> bool {
+    crate::native_graphics::is_graphics_code(rv) || (rv.group, rv.subgroup) == (0xD4, 0x30)
 }
 
 /// Where a graphics code stands.
@@ -81,8 +85,11 @@ impl Graphics {
             spec.caption_pid = caption;
             return Some(Self::Box(Box::new(spec)));
         }
-        if !crate::native_graphics::is_graphics_code(rv) {
+        if !is_drawn(rv) {
             return None;
+        }
+        if let Some(digits) = crate::bar_code::digits(rv) {
+            return Some(Self::BarCode(digits));
         }
         let prefix = doc.wpd_prefix()?;
         LineSpec::read(rv, prefix)
@@ -94,6 +101,7 @@ impl Graphics {
         match self {
             Self::Box(spec) => place_box(spec, at),
             Self::Line(spec) => place_line(spec, at),
+            Self::BarCode(digits) => place_bar_code(digits, at),
         }
     }
 }
@@ -233,16 +241,19 @@ pub(super) fn collect_boxes(lines: &mut [LayoutLine], out: &mut Vec<LayoutGraphi
 }
 
 pub(super) fn push_box(mut b: LayoutGraphicsBox, out: &mut Vec<LayoutGraphicsBox>) {
-    let token = b.token_index;
+    let (token, layer) = (b.token_index, b.layer);
     let start = out.len();
+    out.extend(b.frame.take().map(|f| *f));
     let mut inner = Vec::new();
     if let LayoutBoxContent::TextBox { lines } = &mut b.content {
         collect_boxes(lines, &mut inner);
     }
     collect_boxes(&mut b.caption_lines, &mut inner);
+    let turned_caption = b.turned_caption.take();
     out.push(b);
+    out.extend(turned_caption.map(|c| *c));
     out.extend(inner);
-    out[start..].iter_mut().for_each(|b| b.token_index = token);
+    out[start..].iter_mut().for_each(|b| (b.token_index, b.layer) = (token, layer));
 }
 
 /// The boxes of a table cell, a column, a header or any other text that is laid out apart.
@@ -413,35 +424,13 @@ fn line_right(l: &LayoutLine) -> i32 {
 
 /// Draw the parallel lines of a style, starting at `y0` (horizontal) or `x0` (vertical).
 pub(super) fn style_rules(out: &mut Vec<LayoutRule>, style: &LineStyle, vertical: bool, x: i32, y: i32, length: i32) {
-    let mut at = 0;
+    let (mut at, total_wpu) = (0, style.thickness());
     for l in &style.lines {
-        let t = i32::from(l.width).max(1);
-        let (dash, gap) = match l.dash {
-            0 => (length, 0),
-            4 => ((t * 6).max(60), (t * 4).max(40)),
-            _ => (t.max(12), (t * 2).max(24)),
-        };
-        let (dash, gap) = if length / (dash + gap).max(1) > MAX_DASHES { (length, 0) } else { (dash, gap) };
-        let mut from = 0;
-        while from < length {
-            let to = (from + dash).min(length);
-            let end = (to - t).max(from);
-            let (p0, p1) = if vertical {
-                ([x + at, y + from], [x + at, y + end])
-            } else {
-                ([x + from, y + at], [x + end, y + at])
-            };
-            out.push(LayoutRule {
-                x0_wpu: p0[0],
-                y0_wpu: p0[1],
-                x1_wpu: p1[0],
-                y1_wpu: p1[1],
-                thickness_wpu: t,
-                rgb: l.rgb,
-            });
-            from = to + gap;
-        }
-        at += t + i32::from(l.gap);
+        let (x, y) = if vertical { (x + at, y) } else { (x, y + at) };
+        let part = (style.lines.len() > 1).then_some(RulePart { offset_wpu: at, total_wpu, far: false, insets: [0; 2] });
+        let rule = LayoutRule::new(vertical, x, y, length, i32::from(l.width).max(1), l.rgb);
+        out.push(LayoutRule { dash: l.dash, part, ..rule });
+        at += i32::from(l.width).max(1) + i32::from(l.gap);
     }
 }
 
@@ -508,7 +497,7 @@ fn place_line(s: &LineSpec, at: &Place) -> Placed {
         // WP counts one unit less than the line is thick: 0, 1, 2, 4, 11, 23 and 59 for lines of 1, 2, 3, 5,
         // 12, 24 and 60 (print, 2027-01-01).
         let (above, below) = (thickness - 1 + space(0), space(1));
-        (lm.ascender_wpu, lm.descender_wpu, lm.line_height_wpu) = (above, below, above + below);
+        (lm.ascender_wpu, lm.descender_wpu, lm.line_height_wpu) = (above, -below, above + below);
     }
     Placed {
         flow: None,
@@ -533,9 +522,49 @@ fn place_line(s: &LineSpec, at: &Place) -> Placed {
             caption_lines: Vec::new(),
             content: LayoutBoxContent::TextBox { lines: Vec::new() },
             text_turns: 0,
+            layer: 0,
+            frame: None,
+            turned_caption: None,
             inline_origin: (FIXED_X, 0),
         },
         inline: in_text.then_some((lm, 0)),
+    }
+}
+
+/// A bar code stands on the baseline like a letter.
+fn place_bar_code(digits: &str, at: &Place) -> Placed {
+    let (w, h) = (crate::bar_code::width_wpu(digits), crate::bar_code::HEIGHT_WPU);
+    let mut lm = default_metrics_for(at.state, at.metrics);
+    let more = (h - lm.ascender_wpu).max(0);
+    (lm.ascender_wpu, lm.line_height_wpu) = (lm.ascender_wpu + more, lm.line_height_wpu + more);
+    Placed {
+        flow: None,
+        exclusion: None,
+        layout: LayoutGraphicsBox {
+            token_index: at.token,
+            kind: GraphicsBoxKind::Image,
+            wrap: BoxWrapType::NoWrapInFront,
+            anchor: BoxAnchor::Character,
+            x_wpu: 0,
+            y_wpu: -h,
+            width_wpu: w,
+            height_wpu: h,
+            content_x_wpu: 0,
+            content_y_wpu: -h,
+            content_w_wpu: w,
+            content_h_wpu: h,
+            fill_rect: None,
+            fill_pattern: None,
+            border_rules: Vec::new(),
+            caption_lines: Vec::new(),
+            content: LayoutBoxContent::Graphic(crate::bar_code::picture(digits)),
+            text_turns: 0,
+            layer: 0,
+            frame: None,
+            turned_caption: None,
+            inline_origin: (0, 0),
+        },
+        inline: Some((lm, w)),
     }
 }
 
@@ -576,7 +605,8 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
     let border = s.border.as_ref().unwrap_or(&empty);
     let text = s.text_pid != 0 && s.content != CONTENT_EQUATION;
     let auto = |given: [u16; 4], value: i32| {
-        if border.exact_spacing || s.border.is_none() || given != [0; 4] {
+        // Without its flag WP 8.1 does not use the spacing a border style stores.
+        if border.exact_spacing || s.border.is_none() {
             given.map(i32::from)
         } else {
             [value; 4]
@@ -587,6 +617,11 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
     let mut pad = auto(border.inside, if text { AUTO_INSIDE_WPU } else { 0 });
     for (p, e) in pad.iter_mut().zip(&border.edges) {
         *p += e.as_ref().map_or(0, LineStyle::thickness);
+    }
+    // The shadow takes its room from the box.
+    let shadow = shadow_room(border);
+    for (p, s) in pad.iter_mut().zip(shadow) {
+        *p += s;
     }
     if s.style == STYLE_EQUATION && border.inside == [0; 4] {
         pad[0] += AUTO_INSIDE_WPU;
@@ -612,14 +647,19 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
     let mut ascent = None;
     let turns = if text { s.text_turns & 3 } else { 0 };
     let mut content = if s.content == CONTENT_EQUATION {
-        let eq = crate::equation::layout_equation_wpu(
-            &equation_source(at.doc, s),
-            &equation_style(at),
-            at.metrics,
-        );
-        w = if auto_w || inline { eq.width_wpu + pad_w } else { w };
-        h = if auto_h || inline { eq.height_wpu + pad_h } else { h };
-        ascent = Some(eq.baseline_y_wpu + pad[2]);
+        let (source, style) = (equation_source(at.doc, s), equation_style(at, s));
+        // WP keeps the formula it has set, and so its places are used where there is one.
+        let kept = at.doc.formula(s);
+        let mut eq = match kept {
+            Some(items) => crate::equation::layout_formula_wpu(&source, &items, &style, at.metrics),
+            None => crate::equation::layout_equation_wpu(&source, &style, at.metrics),
+        };
+        if let Some([r, g, b, shade]) = s.equation_color {
+            eq.set_color(crate::native_graphics::tint([r, g, b], shade));
+        }
+        w = if auto_w { eq.width_wpu + pad_w } else { w };
+        h = if auto_h { eq.height_wpu + pad_h } else { h };
+        ascent = Some(eq.baseline_y_wpu + pad[2] + (h - pad_h - eq.height_wpu) / 2);
         LayoutBoxContent::Equation(eq)
     } else if text {
         let tokens = subdocument(at.doc, s.text_pid);
@@ -641,14 +681,25 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
             out = box_text(at, subdocument(at.doc, s.text_pid), along);
         }
         let deep = if sideways { w - pad_w } else { h - pad_h };
+        if !(if sideways { auto_w } else { auto_h }) {
+            // Lines for which there is no room are not shown, and do not count, but for the first
+            // (live WP 8.1).
+            let first = out.lines.first().map_or(0, |l| l.y_top_wpu);
+            out.lines.retain(|l| l.y_top_wpu == first || l.y_top_wpu + l.line_height_wpu <= deep);
+            out.end_y_wpu = out.lines.iter().map(|l| l.y_top_wpu + l.line_height_wpu).max().unwrap_or(0);
+        }
         let free = deep - out.end_y_wpu;
-        let dy = match s.content_align >> 2 & 3 {
-            1 => free.max(0),
-            // Text that is higher than its room is in the middle of the box too.
-            2 => free / 2,
+        // The place is that in the box as it stands on the page, however the text is turned.
+        let place = if sideways { s.content_align & 3 } else { s.content_align >> 2 & 3 };
+        let dy = match (place, turns) {
+            (2, _) => free / 2,
+            (1, 0 | 1) | (0 | 3, 2 | 3) => free,
             _ => 0,
         };
         shift_lines_y(&mut out.lines, dy);
+        if let Some(first) = out.lines.first().filter(|_| turns == 0) {
+            ascent = Some(pad[2] + first.baseline_y_wpu);
+        }
         super::on_page::belong_to(&mut out.lines, s.text_pid);
         LayoutBoxContent::TextBox { lines: out.lines }
     } else {
@@ -677,7 +728,7 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
                     let high = fit(iw, nh, nw);
                     size = Some(if high <= ih { (iw, high) } else { (fit(ih, nw, nh), ih) });
                 }
-                LayoutBoxContent::Graphic(g)
+                LayoutBoxContent::Graphic(g.changed(s.picture_change()))
             }
             None => LayoutBoxContent::TextBox { lines: Vec::new() },
         }
@@ -686,30 +737,43 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
 
     // The caption.
     let mut caption = Vec::new();
+    // Its area on the page, and how far it goes along the side of the box.
     let (mut cap_w, mut cap_h) = (0, 0);
     let side = s.caption_flags & 3;
     let beside = side < 2;
+    let cap_turns = s.caption_turns & 3;
     if s.caption_pid != 0 {
-        let share = i64::from(s.caption_width.1);
-        let base = if beside { room } else { w };
-        cap_w = match s.caption_width.0 & 3 {
-            0 => i32::from(s.caption_width.1),
-            _ => (i64::from(base) * share / 0xFFFF) as i32,
+        let sideways = cap_turns & 1 == 1;
+        let own = if sideways { h } else { w };
+        // A length, a share of the side of the box its lines run along, or that side.
+        let (kind, width) = (s.caption_width.0 & 3, i32::from(s.caption_width.1));
+        let limit = match kind {
+            0 if beside != sideways => width,
+            0 => width.min(own),
+            1 => (i64::from(own) * i64::from(width) / 0xFFFF) as i32,
+            _ => own,
         }
-        .clamp(300, room.max(300));
-        let mut out = box_text(at, subdocument(at.doc, s.caption_pid), cap_w);
-        if beside && s.caption_width.0 & 3 != 0 {
-            cap_w = out.lines.iter().map(line_right).max().unwrap_or(0).clamp(1, cap_w);
+        .max(120);
+        let mut out = box_text(at, subdocument(at.doc, s.caption_pid), limit);
+        if beside && !sideways {
+            // What is below the end of the box is not shown.
+            out.lines.retain(|l| l.y_top_wpu + l.line_height_wpu <= h || l.y_top_wpu == 0);
+            out.end_y_wpu = out.end_y_wpu.min(h);
         }
-        cap_h = out.end_y_wpu;
+        // An automatic width is no more than the text needs.
+        let used = match kind {
+            0 | 1 => limit,
+            _ => out.lines.iter().map(line_right).max().unwrap_or(0).clamp(1, limit),
+        };
         caption = std::mem::take(&mut out.lines);
         super::on_page::belong_to(&mut caption, s.caption_pid);
+        (cap_w, cap_h) = if sideways { (out.end_y_wpu, used) } else { (used, out.end_y_wpu) };
     }
     let outer = s.caption_flags >> 2 & 3 == 0 && s.caption_pid != 0;
     // How far the caption reaches out of the box: left, right, top, bottom.
     let mut reach = [0; 4];
     if outer {
-        reach[usize::from(side)] = if beside { cap_w + 100 } else { cap_h + CAPTION_GAP_WPU };
+        reach[usize::from(side)] = if beside { cap_w } else { cap_h } + CAPTION_GAP_WPU;
     }
 
     let (total_w, total_h) = (w + reach[0] + reach[1], h + reach[2] + reach[3]);
@@ -765,17 +829,21 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
 
     // Beside the box the caption is aligned vertically, else horizontally.
     let align = s.caption_flags >> 4 & 3;
-    let align = if s.caption_flags & 0x40 != 0 { 0 } else { align };
-    let caption_used = caption.iter().map(line_right).max().unwrap_or(0).min(cap_w);
-    let off = i32::from(s.caption_offset);
+    // The offset is a length, or a share of the side. WP keeps the caption along the side.
+    let along = |side: i32, caption: i32| {
+        let free = (side - caption).max(0);
+        let offset = i32::from(s.caption_offset);
+        let place = if s.caption_flags & 0x40 != 0 { (side * offset + 0x4000) >> 15 } else { gap(free, align) + offset };
+        place.clamp(0, free)
+    };
     let position = s.caption_flags >> 2 & 3;
     let (cap_x, cap_y) = if beside {
-        let y = y + gap(h - cap_h, align) + off;
+        let y = y + along(h, cap_h);
         let x = match (side, position) {
-            (0, 0) => x - cap_w - 100,
+            (0, 0) => x - cap_w - CAPTION_GAP_WPU,
             (0, 1) => x + pad[0],
             (0, _) => x - cap_w / 2,
-            (_, 0) => x + w + 100,
+            (_, 0) => x + w + CAPTION_GAP_WPU,
             (_, 1) => x + w - pad[1] - cap_w,
             _ => x + w - cap_w / 2,
         };
@@ -789,23 +857,42 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
             (_, 1) => y + h - pad[3] - cap_h,
             _ => y + h - cap_h / 2,
         };
-        (x + gap(w - caption_used, align) + off, y)
+        (x + along(w, cap_w), y)
     };
     for (k, l) in caption.iter_mut().enumerate() {
         shift_line_xy(l, cap_x, cap_y, k);
     }
+    // A turned caption is a box of its own with turned text.
+    let turned_caption = (cap_turns != 0 && !caption.is_empty()).then(|| {
+        let area = LayoutRect { x_wpu: cap_x, y_wpu: cap_y, width_wpu: cap_w, height_wpu: cap_h, rgb: [0xFF; 3] };
+        Box::new(LayoutGraphicsBox {
+            token_index: at.token,
+            wrap: s.wrap_type(),
+            anchor,
+            layer: s.layer.1,
+            content: LayoutBoxContent::TextBox { lines: std::mem::take(&mut caption) },
+            text_turns: cap_turns,
+            ..super::para_border::painted(area, None, Vec::new())
+        })
+    });
 
     let mut rules = Vec::new();
-    if border.shadow.0 == 3 {
-        let (d, rgb) = (i32::from(border.shadow.1).clamp(1, 1200), border.shadow.2);
-        let rule = |x0, y0, x1, y1| LayoutRule { x0_wpu: x0, y0_wpu: y0, x1_wpu: x1, y1_wpu: y1, thickness_wpu: d, rgb };
-        rules.push(rule(x + d, y + h, x + w, y + h));
-        rules.push(rule(x + w, y + d, x + w, y + h));
+    let area = LayoutRect {
+        x_wpu: x + shadow[0],
+        y_wpu: y + shadow[2],
+        width_wpu: (w - shadow[0] - shadow[1]).max(1),
+        height_wpu: (h - shadow[2] - shadow[3]).max(1),
+        rgb: [0; 3],
+    };
+    let round = border.radius > 0 && border.has_lines();
+    if !round {
+        super::para_border::border_rules(&mut rules, border, &area);
     }
-    let frame = LayoutRect { x_wpu: x, y_wpu: y, width_wpu: w, height_wpu: h, rgb: [0; 3] };
-    super::para_border::border_rules(&mut rules, &border, &frame);
-
     let wrap = s.wrap_type();
+    let frame = frame_box(border, &area, s, round).map(|f| {
+        Box::new(LayoutGraphicsBox { token_index: at.token, wrap, anchor, layer: s.layer.1, ..f })
+    });
+
     let through = matches!(wrap, BoxWrapType::NoWrapBehind | BoxWrapType::NoWrapInFront);
     let mut inline_size = None;
     let mut origin = (0, 0);
@@ -815,8 +902,9 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
             (Some(a), 3) => a,
             (None, 3) => h,
             (_, 0) => font.ascender_wpu,
-            (_, 1) => h - font.descender_wpu,
-            _ => (h + font.ascender_wpu) / 2,
+            // The lower edge, or the middle, is on the baseline (live WP 8.1, note 38).
+            (_, 1) => h,
+            _ => h / 2,
         } + reach[2] + outside[2]
             - dy;
         let down = total_h + outside[2] + outside[3] - up;
@@ -824,7 +912,7 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
         let mut lm = font;
         if s.v_flags & 0x20 == 0 {
             lm.ascender_wpu = up.max(0);
-            lm.descender_wpu = down.max(0);
+            lm.descender_wpu = -down.max(0);
             lm.line_height_wpu = (up.max(0) + down.max(0)).max(120);
         }
         inline_size = Some((lm, (total_w + outside[0] + outside[1]).max(60)));
@@ -862,23 +950,106 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
             content_y_wpu: cy,
             content_w_wpu: cw.max(1),
             content_h_wpu: ch.max(1),
-            fill_rect: s.fill.map(|rgb| LayoutRect { x_wpu: x, y_wpu: y, width_wpu: w, height_wpu: h, rgb }),
+            fill_rect: s.fill.filter(|_| !round).map(|rgb| LayoutRect { rgb, ..area }),
             fill_pattern: s.fill.and(s.fill_pattern),
             border_rules: rules,
             caption_lines: caption,
             content,
             text_turns: turns,
+            layer: s.layer.1,
+            frame,
+            turned_caption,
             inline_origin: origin,
         },
         inline: inline_size,
     }
 }
 
+/// Room the shadow of a border takes: left, right, top, bottom.
+fn shadow_room(border: &crate::native_graphics::Border) -> [i32; 4] {
+    let depth = i32::from(border.shadow.1).min(1200);
+    match border.shadow.0 {
+        1 => [depth, 0, depth, 0],
+        2 => [depth, 0, 0, depth],
+        3 => [0, depth, 0, depth],
+        4 => [0, depth, depth, 0],
+        _ => [0; 4],
+    }
+}
+
+/// The shadow of a box and, if its corners are round, its fill and its lines, as a picture.
+fn frame_box(border: &crate::native_graphics::Border, area: &LayoutRect, s: &BoxSpec, round: bool) -> Option<LayoutGraphicsBox> {
+    use crate::graphics::{rounded_rect_polygon_points, VectorGraphic, VectorPrimitive};
+    let (corner, depth) = (border.shadow.0, i32::from(border.shadow.1).min(1200));
+    let shadow = (1..=4).contains(&corner) && depth > 0;
+    if !shadow && !round {
+        return None;
+    }
+    let (w, h) = (area.width_wpu, area.height_wpu);
+    let edge = if shadow { depth } else { 0 };
+    let rect = |x: i32, y: i32, w: i32, h: i32, radius: i32, fill_rgb, stroke_rgb, stroke_wpu| VectorPrimitive::Rect {
+        x, y, w: w.max(1), h: h.max(1), radius_wpu: radius.max(0), fill_rgb, stroke_rgb, stroke_wpu,
+    };
+    let radius = if round { i32::from(border.radius) } else { 0 };
+    let mut primitives = Vec::new();
+    if shadow {
+        let x = if matches!(corner, 3 | 4) { 2 * edge } else { 0 };
+        let y = if matches!(corner, 2 | 3) { 2 * edge } else { 0 };
+        primitives.push(rect(x, y, w, h, radius, Some(border.shadow.2), None, 1));
+        if s.fill.is_none() {
+            // The shadow does not show through the box.
+            primitives.push(rect(edge, edge, w, h, radius, Some([0xFF; 3]), None, 1));
+        }
+    }
+    if round {
+        match (s.fill, s.fill_pattern) {
+            (Some(_), Some(pattern)) => primitives.push(VectorPrimitive::Shaded {
+                points: rounded_rect_polygon_points(edge, edge, w, h, radius),
+                x: edge,
+                y: edge,
+                w,
+                h,
+                pattern,
+                raster: pattern.raster((w, h)),
+            }),
+            (Some(rgb), None) => primitives.push(rect(edge, edge, w, h, radius, Some(rgb), None, 1)),
+            _ => {}
+        }
+        // Round corners need all four sides; the lines are those of the first side there is.
+        let style = border.edges.iter().flatten().next()?;
+        let mut from_outside = style.thickness();
+        for l in &style.lines {
+            let t = i32::from(l.width).max(1);
+            from_outside -= t;
+            let inset = edge + from_outside + t / 2;
+            let less = 2 * (from_outside + t / 2);
+            primitives.push(rect(inset, inset, w - less, h - less, radius - less / 2, None, Some(l.rgb), t));
+            from_outside -= i32::from(l.gap);
+        }
+    }
+    let size = LayoutRect {
+        x_wpu: area.x_wpu - edge,
+        y_wpu: area.y_wpu - edge,
+        width_wpu: w + 2 * edge,
+        height_wpu: h + 2 * edge,
+        rgb: [0xFF; 3],
+    };
+    let picture = VectorGraphic {
+        width_wpu: size.width_wpu, height_wpu: size.height_wpu, bg_rgb: None, primitives, meta_json: None,
+    };
+    Some(LayoutGraphicsBox {
+        content: LayoutBoxContent::Graphic(picture.into()),
+        ..super::para_border::painted(size, None, Vec::new())
+    })
+}
+
 /// Equations have the document's initial font, whatever font is in use where they stand.
-fn equation_style(at: &Place) -> FontStyle {
+fn equation_style(at: &Place, b: &BoxSpec) -> FontStyle {
     let (family, size) = at.doc.wpd_prefix().and_then(|p| p.initial_layout_face()).unwrap_or_else(|| {
         (at.options.default_font_family.as_str().into(), at.options.default_size_50pt)
     });
+    let family = at.doc.equation_face(b).map_or(family, |face| face.as_str().into());
+    let size = if b.equation_size > 0 { b.equation_size.into() } else { size };
     FontStyle { family, size_50pt: size.max(50), bold: false, italic: false }
 }
 

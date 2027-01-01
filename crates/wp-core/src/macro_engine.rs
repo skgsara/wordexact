@@ -4895,6 +4895,7 @@ impl Interpreter {
                     }],
                     width_wpu: 4800,
                     height_wpu: 2800,
+                    wp_settings: Vec::new(),
                 };
                 host.document_mut()
                     .insert_chart_box(&chart, GraphicsBoxDef::default(), None);

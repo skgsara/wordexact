@@ -10,6 +10,7 @@ use fltk::enums::{Align, Color, Event, Font, FrameType, Key};
 use fltk::frame::Frame;
 use fltk::group::Group;
 use fltk::input::{Input, IntInput};
+use fltk::browser::HoldBrowser;
 use fltk::menu::Choice;
 use fltk::prelude::*;
 use fltk::window::Window;
@@ -197,6 +198,29 @@ impl Form {
         self.win.clone()
     }
 
+    /// A list of which one line is chosen.
+    pub(crate) fn list<S: AsRef<str>>(&self, x: i32, y: i32, w: i32, h: i32, items: &[S], chosen: usize) -> HoldBrowser {
+        let mut b = HoldBrowser::new(x, y, w, h, None);
+        b.set_text_size(PX);
+        items.iter().for_each(|i| b.add(i.as_ref()));
+        b.select(chosen as i32 + 1);
+        b
+    }
+
+    /// The same with Close in place of OK and Cancel, for a window whose buttons act at once.
+    pub(crate) fn run_close(mut self, y: i32) {
+        let w = self.width;
+        self.win.set_size(w, y + 43);
+        let mut sep = Frame::new(0, y, w, 2, "");
+        sep.set_frame(FrameType::EngravedFrame);
+        let ok = ReturnButton::new(8, y + 9, 66, 26, "Close");
+        *self.ok.borrow_mut() = Some(ok.clone());
+        let mut cancel = Button::new(0, 0, 0, 0, "");
+        cancel.hide();
+        let _help = help_button(w - 58, y + 9, 50, 26);
+        run_modal(self.win, ok, cancel);
+    }
+
     /// The line above the buttons, then OK, Cancel and Help. Shows the dialog; `true` for OK.
     pub(crate) fn run(self, y: i32) -> bool {
         self.run_as(y, Some("OK"), "Cancel")
@@ -237,6 +261,14 @@ impl Form {
 pub(crate) struct Radios(Vec<RadioRoundButton>);
 
 impl Radios {
+    /// Call `done` with the button that is chosen.
+    pub(crate) fn on_choose(&self, done: impl FnMut(usize) + Clone + 'static) {
+        for (i, b) in self.0.iter().enumerate() {
+            let mut done = done.clone();
+            b.clone().set_callback(move |_| done(i));
+        }
+    }
+
     pub(crate) fn choose(&self, which: usize) {
         for (i, b) in self.0.iter().enumerate() {
             b.clone().set_value(i == which);

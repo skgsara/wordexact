@@ -39,7 +39,7 @@ fn color(rgb: &[u8]) -> Color {
 }
 
 /// A button that shows a colour and asks for another. Returns the cell with it.
-fn swatch(mut button: Button, start: [u8; 4], changed: Rc<Cell<bool>>) -> Rc<Cell<[u8; 4]>> {
+pub(crate) fn swatch(mut button: Button, start: [u8; 4], changed: Rc<Cell<bool>>) -> Rc<Cell<[u8; 4]>> {
     let cell = Rc::new(Cell::new(start));
     button.set_color(color(&start));
     let out = cell.clone();
