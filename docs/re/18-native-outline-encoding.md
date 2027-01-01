@@ -204,7 +204,8 @@ from the end of `Name` removes it together with the Hard Return, so one key join
 (test `one_key_joins_paragraphs_over_wp_undo_text_and_the_end_of_centred_text`).
 
 **When WP writes it (2027-01-01).** Nineteen macros were played in live WP 8.1 and in
-`wp-cli play-macro`, and the codes of the two saved files compared; all nineteen are equal now
+`wp-cli play-macro`, and the codes of the two saved files compared; eighteen are equal now, the
+nineteenth (`X` typed at the end, saved at once) is explained below
 (`C` = `E0 40`, `R` = `E0 80`, `~` = `0x88`, `|` = Hard Return):
 
 | Keys | WP's codes |
@@ -214,7 +215,9 @@ from the end of `Name` removes it together with the Hard Return, so one key join
 | Flush Right, text, Hard Page | `Rmid~[HPg]` |
 | Enter in the middle of centred `abcdef` | `Cabc~|def` |
 | Enter before the last letter of `Cmid~|` | `Cmi~|d|`: the rest loses its mark |
-| `X` typed at the end of `Cmid~|` | `CmidX|`: the mark is gone |
+| `X` typed at the end of `Cmid~|`, saved at once | `CmidX|`: the mark is gone |
+| the same, then one cursor key, a Bold toggle, or text typed on another line | `CmidX~|`: the mark is back |
+| `Y` typed behind the first letter of `Cab~|`, saved at once; the same, then a cursor key | `CYab|`; `CYab~|` |
 | the same, then Enter | `CmidX~||` |
 | Backspace at the end of `Cmid~|` | `Cmi~|` |
 | Delete at the end of `plain|` in front of `Cmid~|` | `plainCmid~|` |
@@ -228,8 +231,12 @@ from the end of `Name` removes it together with the Hard Return, so one key join
 | Center three times, Flush Right three times | `E0 40`, `E0 80` again |
 
 So the mark is written by the key that ends the aligned text (a line end, or the next tab or
-alignment code), not by the formatter: text typed behind it removes it and it stays away until
-the line ends again. That explains the 133 places in the corpus where aligned text has none.
+alignment code). A letter typed anywhere in the aligned text takes it away, and WP writes it
+again with the next cursor key or attribute, not when it saves (second review, eleven more
+macros). A file lacks it only where a letter of that text was the last key before the save, which
+fits the 133 places in the corpus where aligned text has none. wordexact therefore keeps the
+mark: text typed at the end of aligned text goes in front of it. The one difference left is a
+file saved straight after such a letter, where WP has no mark and wordexact has one.
 Counted over the 148 files as WP saved them (one file with runs of `88` left out): 6,781 of
 6,914 pieces of text behind `E0 40`, `42`, `48`, `80`, `82`, `90`-`93` and `C0` end with `0x88`;
 behind `E0 80/82` none of 26 has one in front of another `E0` code. Behind a decimal tab
@@ -277,6 +284,11 @@ and no block, `AttributeAppearanceToggle (Bold!)` and a typed `X` gave
 became `[Bold Off]beXta[Bold On]`. At the start or the end of a word the pair stands at the
 cursor (`alpha [Bold On]X[Bold Off]beta`, `alpha[Bold On]X[Bold Off] beta`).
 `Document::toggle_attribute` does the same.
+
+The word runs from space to space and ends with its first and last letter (second review, ten
+macros): the toggle made all of `ab,cd` bold in `ab,cd.` (the full stop stayed outside), all of
+`ab/cd=ef`, `don't` and `well-known`, only `cd` of `(cd)`, and all of `abcdef` where `cd` was bold
+before. With a comma or a full stop on one side of the cursor the pair stands at the cursor.
 
 **Inside a heading (measured again on 2027-01-01).** Two cases, which differ in the style:
 

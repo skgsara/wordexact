@@ -1129,13 +1129,18 @@ impl Document {
                 None => false,
             };
             if !marked && wanted {
-                self.insert_token_raw(pos, end_mark);
+                // The cursor may stand in front of the mark, behind text typed at the end.
+                if self.tokens.get(pos) != Some(&end_mark) {
+                    self.insert_token_raw(pos, end_mark);
+                }
                 return pos + 1;
             }
         } else if marked && !token.is_line_break() && self.in_aligned_text(pos - 1) {
+            // What is typed at the end of aligned text stands in front of the mark. WP takes
+            // the mark away while a letter is typed and writes it again with the next cursor
+            // key, attribute or line end; only a file saved straight after the letter lacks it.
             // Only behind text that an alignment code of this line governs: the mark also
             // stands alone in table cells, and what WP does with text typed there is not known.
-            self.remove_token_raw(pos - 1);
             return pos - 1;
         }
         pos
@@ -2126,8 +2131,27 @@ impl Document {
         let in_word = |t: Option<&Token>| matches!(t, Some(Token::Char(c)) if c.is_alphanumeric());
         let min = self.min_cursor();
         if self.cursor > min && in_word(self.tokens.get(self.cursor - 1)) && in_word(self.tokens.get(self.cursor)) {
-            let lo = (min..self.cursor).rev().find(|&i| !in_word(self.tokens.get(i))).map_or(min, |i| i + 1);
-            let hi = (self.cursor..self.tokens.len()).find(|&i| !in_word(self.tokens.get(i))).unwrap_or(self.tokens.len());
+            // The word runs from space to space, over punctuation, hyphens and attribute codes
+            // inside it, and ends with its first and last letter: live WP 8.1 made all of
+            // `ab,cd` bold in `ab,cd.`, all of `ab/cd=ef`, `don't` and `well-known`, and
+            // all of `abcdef` where `cd` was bold already.
+            let letter = |t: Option<&Token>| match t {
+                Some(Token::Char(c)) => c.is_alphanumeric(),
+                Some(Token::ExtendedChar { set, char_num }) => {
+                    crate::wp_extended_char_to_unicode(*set, *char_num).is_some_and(char::is_alphanumeric)
+                }
+                _ => false,
+            };
+            let inside = |t: Option<&Token>| match t {
+                Some(Token::Char(c)) => !c.is_whitespace(),
+                Some(Token::ExtendedChar { .. } | Token::AttrOn(_) | Token::AttrOff(_)) => true,
+                Some(Token::RawSingleByte(b)) => matches!(*b, crate::codes::HYPH_SOFT | crate::codes::HYPH_HARD),
+                _ => false,
+            };
+            let lo = (min..self.cursor).rev().find(|&i| !inside(self.tokens.get(i))).map_or(min, |i| i + 1);
+            let hi = (self.cursor..self.tokens.len()).find(|&i| !inside(self.tokens.get(i))).unwrap_or(self.tokens.len());
+            let lo = (lo..self.cursor).find(|&i| letter(self.tokens.get(i))).unwrap_or(self.cursor - 1);
+            let hi = (self.cursor..hi).rev().find(|&i| letter(self.tokens.get(i))).map_or(self.cursor + 1, |i| i + 1);
             self.toggle_attribute_over(attr, lo, hi);
             return;
         }

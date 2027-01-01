@@ -69,10 +69,18 @@ fn the_line_end_and_the_next_alignment_code_end_aligned_text() {
     assert_eq!(after("RaCbCc|"), "RaCbCc~|");
 }
 
+/// WP takes the mark away while a letter is typed and writes it again with the next cursor key
+/// or attribute (seen: `X` at the end and save gave `CmidX|`; the same followed by one cursor
+/// key, by a Bold toggle or by typing elsewhere gave `CmidX~|`). wordexact keeps it at the end.
 #[test]
-fn text_typed_behind_the_mark_takes_it_away_until_the_line_ends_again() {
-    assert_eq!(after(&format!("{BASE}^v$X")), "plain|CmidX|Rright~|leftCmid~Rright~|last|");
+fn text_typed_at_the_end_of_aligned_text_stands_in_front_of_the_mark() {
+    assert_eq!(after(&format!("{BASE}^v$X")), "plain|CmidX~|Rright~|leftCmid~Rright~|last|");
+    assert_eq!(after(&format!("{BASE}^v$XY<<Z")), "plain|CmidZXY~|Rright~|leftCmid~Rright~|last|");
     assert_eq!(after(&format!("{BASE}^v$X|")), "plain|CmidX~||Rright~|leftCmid~Rright~|last|");
+    assert_eq!(after(&format!("{BASE}^v$XB")), "plain|Cmid~|Rright~|leftCmid~Rright~|last|");
+    assert_eq!(after(&format!("{BASE}^v$XD")), "plain|CmidX~Rright~|leftCmid~Rright~|last|");
+    // A second alignment code behind the typed text.
+    assert_eq!(after("Cmid|^$XRr"), "CmidX~Rr|");
     // Backspace at the end of the line leaves it.
     assert_eq!(after(&format!("{BASE}^v$B")), "plain|Cmi~|Rright~|leftCmid~Rright~|last|");
 }

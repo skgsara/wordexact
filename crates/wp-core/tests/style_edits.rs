@@ -690,6 +690,37 @@ fn an_attribute_toggled_inside_a_word_goes_to_the_whole_word() {
     assert!(doc.reveal_codes_string().contains("[Bold Off]Title[Bold On] words"), "{}", doc.reveal_codes_string());
 }
 
+/// The word WP 8.1 takes runs from space to space and ends with its first and last letter:
+/// `ab,cd` of `ab,cd.`, all of `ab/cd=ef`, `cd` of `(cd)`, and all of `abcdef` where `cd` was
+/// bold before. Beside a comma or a full stop the cursor is not inside a word.
+#[test]
+fn a_word_runs_over_punctuation_and_attribute_codes_inside_it() {
+    let toggled = |text: &str, before: char| {
+        let mut doc = Document::new();
+        doc.insert_str(text);
+        doc.set_cursor(at(&doc, before));
+        doc.toggle_attribute(Attribute::Bold);
+        doc.reveal_codes_string()
+    };
+    let ends = |codes: String, tail: &str| assert!(codes.ends_with(tail), "{codes}");
+    ends(toggled("zz ab,cd. xx", 'b'), "zz [Bold On]ab,cd[Bold Off]. xx");
+    ends(toggled("zz ab,cd. xx", 'd'), "zz [Bold On]ab,cd[Bold Off]. xx");
+    ends(toggled("zz ab,cd. xx", 'c'), "zz ab,[Bold On][Bold Off]cd. xx");
+    ends(toggled("zz ab,cd. xx", '.'), "zz ab,cd[Bold On][Bold Off]. xx");
+    ends(toggled("zz ab/cd=ef xx", 'f'), "zz [Bold On]ab/cd=ef[Bold Off] xx");
+    ends(toggled("zz a1b2 (cd) xx", 'd'), "zz a1b2 ([Bold On]cd[Bold Off]) xx");
+    // `cd` bold already, cursor between `e` and `f`.
+    let mut doc = Document::new();
+    doc.insert_str("zz ab");
+    doc.toggle_attribute(Attribute::Bold);
+    doc.insert_str("cd");
+    doc.toggle_attribute(Attribute::Bold);
+    doc.insert_str("ef xx");
+    doc.set_cursor(at(&doc, 'f'));
+    doc.toggle_attribute(Attribute::Bold);
+    ends(doc.reveal_codes_string(), "zz [Bold On]abcdef[Bold Off] xx");
+}
+
 /// A document in the state WP 8.1 leaves after it changed its automatic Heading 1 by itself:
 /// the style packet with other codes and another hash, a `0x7B` packet with the style as it
 /// was, and a `D4 54` code that names both (docs/re/18). Returns it with the document before.
