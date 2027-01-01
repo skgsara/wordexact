@@ -172,6 +172,11 @@ format of the cell before. Type 3 has no sign, so negative numbers are written a
 
 WP Draw shows a text only from a `1D` record with flags `8002` and a pen and brush set before it.
 
+Live, 2027-01-01: bar, stacked, line and pie charts made here open in WP's chart editor with their names,
+values (also -5 and 40.5), titles and colors. A drawing made here (rectangle, ellipse, arrow, polygon,
+text) was opened in WP Draw, a shape moved and another drawn, and saved from WP; read back here it has the
+five old shapes with their numbers and the new one.
+
 What wordexact keeps: settings it has no name for stay as they are. What it does not: its own picture of a
 chart is flat and has no negative bars, so a chart of WP that is three-dimensional, horizontal or percent
 becomes flat in the picture once it is changed here. In WP's editor it is as before.
