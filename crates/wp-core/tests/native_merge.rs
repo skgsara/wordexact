@@ -568,3 +568,40 @@ fn skipped_merge_commands_warn() {
     let (_, report) = execute_mail_merge(&reload(&form), &data, &MergeOptions::default()).unwrap();
     assert_eq!(report.warnings, Vec::<String>::new());
 }
+
+/// Live WP 8.1 (docs/re/24): a form `Top`, a table with a header row, a row `FIELD(Name)` |
+/// `FIELD(City)REPEATROW` and a last row gave one table: the header, one row for each record,
+/// the last row, and no page break between the records.
+#[test]
+fn repeatrow_writes_its_row_once_for_each_record() {
+    let build = |repeat: bool| {
+        let mut form = Document::new();
+        form.insert_str("Top\n");
+        let text = |s: &str| s.chars().map(Token::Char).collect::<Vec<_>>();
+        let mut city = merge_command_from_text(cmd::FIELD, "City");
+        if repeat {
+            city.extend(merge_command_from_text(0x20, ""));
+        }
+        let cells =
+            [text("Name"), text("City"), merge_command_from_text(cmd::FIELD, "Name"), city, text("last"), text("row")];
+        form.insert_table(2, 3, None, &cells, None);
+        form
+    };
+    let data = people(&[["Ann", "Oslo"], ["Bob", "Rome"], ["Cy", "Bern"]]);
+    let source = MergeDataSource::from_wpd_data_doc(&reload(&data));
+    let (merged, report) = execute_mail_merge(&reload(&build(true)), &source, &MergeOptions::default()).unwrap();
+    let rows = merged.tokens().iter().filter(|t| matches!(t, Token::RawVariable(v) if v.is_table_row())).count();
+    assert_eq!(rows, 5, "{}", merged.reveal_codes_string());
+    assert_eq!(text_of(&merged.tokens().iter().cloned().collect::<Vec<_>>()).matches("Top").count(), 1);
+    let text = merged.plain_text();
+    for word in ["Ann", "Oslo", "Bob", "Rome", "Cy", "Bern", "last", "row"] {
+        assert_eq!(text.matches(word).count(), 1, "{word} in {text:?}");
+    }
+    assert!(text.find("Bern").unwrap() < text.find("last").unwrap());
+    assert!(!merged.tokens().iter().any(|t| matches!(*t.typed(), Token::HardPage)), "no page for each record");
+    assert_eq!(report.records_merged, 3);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    // Without the command every record gets the whole form on a page of its own.
+    let (merged, _) = execute_mail_merge(&reload(&build(false)), &source, &MergeOptions::default()).unwrap();
+    assert_eq!(merged.plain_text().matches("Top").count(), 3);
+}

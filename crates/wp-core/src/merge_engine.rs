@@ -213,6 +213,8 @@ struct Merge<'a> {
     made: usize,
     warnings: BTreeSet<String>,
     report: MergeReport,
+    /// The form has a REPEATROW in a table row, which `run_merge` repeats.
+    repeats_row: bool,
 }
 
 /// Make the codes in the fields of `data` refer to packets of `doc`.
@@ -263,11 +265,34 @@ pub fn run_merge(
         made: 0,
         warnings: BTreeSet::new(),
         report: MergeReport { total_records, ..MergeReport::default() },
+        repeats_row: false,
     };
     let mut program = Program::new(live_tokens(form.tokens().iter().skip(form.min_cursor())));
     let mut out = Output::default();
     let mut emitted = false;
-    'forms: for _ in 0..MAX_DEPTH {
+    // REPEATROW in a table row: the form is written once, and that row once for each record.
+    let repeated = repeated_row(&program.tokens);
+    if let Some(row) = repeated.clone() {
+        merge.repeats_row = true;
+        merge.record_steps = merge.steps;
+        let records = merge.sources[0].selected.len();
+        let mut flow = merge.run(&program, 0..row.start, &mut out, 0);
+        for record in 0..records {
+            if flow == Flow::Stop {
+                break;
+            }
+            merge.sources[0].record = record;
+            merge.record_steps = merge.steps;
+            flow = merge.run(&program, row.clone(), &mut out, 0);
+            merge.report.records_merged += 1;
+        }
+        if flow != Flow::Stop {
+            merge.run(&program, row.end..program.tokens.len(), &mut out, 0);
+        }
+        merge.sources.truncate(1);
+        merge.report.copies_emitted += 1;
+    }
+    'forms: for _ in 0..if repeated.is_some() { 0 } else { MAX_DEPTH } {
         merge.sources[0].record = 0;
         while merge.sources[0].record < merge.sources[0].selected.len() || merge.next_data_file() {
             let first = merge.sources[0].record;
@@ -305,6 +330,18 @@ pub fn run_merge(
     doc.insert_tokens(&crate::document::nested_tables_as_text(out.tokens));
     doc.move_cursor_doc_start();
     Ok((doc, report))
+}
+
+/// The table row of the form that holds a REPEATROW command: from its Row code up to the next
+/// Row code or the end of the table. Live WP 8.1 writes the form once and this row once for
+/// each record, without page breaks (docs/re/24).
+fn repeated_row(tokens: &[Token]) -> Option<std::ops::Range<usize>> {
+    let at = tokens.iter().position(|t| matches!(merge_code(t), Some(code) if matches!(code.command(), 0x20 | 0x21)))?;
+    let is_row = |t: &Token| matches!(t, Token::RawVariable(v) if v.is_table_row());
+    let ends_row = |t: &Token| matches!(t, Token::RawVariable(v) if v.is_table_row() || v.is_table_off());
+    let start = (0..at).rev().find(|&i| ends_row(&tokens[i])).filter(|&i| is_row(&tokens[i]))?;
+    let end = (at..tokens.len()).find(|&i| ends_row(&tokens[i]))?;
+    Some(start..end)
 }
 
 impl Merge<'_> {
@@ -863,8 +900,15 @@ impl Merge<'_> {
                 // CANCELON, DISPLAYSTOP, PROCESSON, PROCESSOFF, REWRITE, STEPOFF, STEPON, FEPOFF,
                 // FEPON and REPEATROW. They are skipped, and the result says so: REPEATROW at
                 // least changes what WP writes.
-                0x00 | 0x02 | 0x03 | 0x07 | 0x15 | 0x19 | 0x1A | 0x1B | 0x1D..=0x21 => {
+                0x00 | 0x02 | 0x03 | 0x07 | 0x15 | 0x19 | 0x1A | 0x1B | 0x1D..=0x1F => {
                     self.warn(command, "is skipped");
+                }
+                // REPEATROW: `run_merge` repeats its row. Outside a table row it is skipped
+                // (not compared with WP).
+                0x20 | 0x21 => {
+                    if !self.repeats_row {
+                        self.warn(command, "is skipped");
+                    }
                 }
                 cmd::BREAK | cmd::ENDIF | cmd::FIELDNAMES => {}
                 // ONCANCEL, ONERROR, PROMPT, STATUSPROMPT and WAIT concern a merge that is watched.
