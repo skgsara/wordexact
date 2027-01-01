@@ -631,3 +631,28 @@ fn kept_lines_give_way_to_what_stands_around_a_paragraph() {
     }
     assert!(kept > things.len(), "{kept} pages from kept lines");
 }
+
+/// Whether the code of a box that leaves no room below it stays on its page depends on all text up to the
+/// next page break, so a page reads that far (corpus file `fb5f0ed416f1`, seed 32, round 39).
+#[test]
+fn an_edit_far_behind_a_box_can_move_the_line_below_it() {
+    let opts = LayoutOptions::default();
+    let mut differs = 0;
+    for above in 0..6 {
+        let mut doc = Document::new();
+        doc.insert_str(&"above\n".repeat(above + 30));
+        let def = codes::GraphicsBoxDef { width_wpu: 7800, height_wpu: 3000, ..Default::default() };
+        doc.insert_text_box(&[Token::Char('b')], def, None);
+        doc.insert_str(&"\n".repeat(12));
+        let at = doc.cursor();
+        doc.insert_str("x\nend");
+        let mut paged = PagedLayout::new();
+        let first = paged.full(&doc, &FallbackMetrics, &opts);
+        doc.set_cursor(at);
+        doc.insert_token(Token::HardPage);
+        let full = layout_document_pages(&doc, &FallbackMetrics, &opts);
+        assert_eq!(paged.full(&doc, &FallbackMetrics, &opts), full, "{above}");
+        differs += usize::from(first.pages[0].lines.len() != full.pages[0].lines.len());
+    }
+    assert!(differs > 0, "the edit changes the first page in no case");
+}

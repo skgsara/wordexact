@@ -3,7 +3,6 @@
 use crate::buffer::PixelBuffer;
 use crate::renderer::{PageScreenRect, ScaleRatio, INTER_PAGE_GAP_PX};
 use wp_core::layout::{DocumentLayout, PageLayout};
-use wp_core::Wpu;
 
 /// Space around labels in WP 8.1's document window.
 pub(crate) const LABEL_SHEET: [u8; 4] = [200, 200, 200, 255];
@@ -28,7 +27,7 @@ pub(crate) fn sheet_size_wpu(page: &PageLayout) -> (i32, i32) {
 /// Pixels from the corner of the paper to `page`.
 pub(crate) fn page_offset_px(page: &PageLayout, dpi: u32, scale: ScaleRatio) -> (i32, i32) {
     page.sheet.map_or((0, 0), |s| {
-        let px = |wpu| scale.scale_i32(Wpu(wpu).to_pixels(dpi));
+        let px = |wpu| scale.wpu_to_px(wpu, dpi);
         (px(s.x_wpu), px(s.y_wpu))
     })
 }
@@ -59,7 +58,7 @@ pub(crate) fn paint_sheets(
         }
         let (dx, dy) = page_offset_px(page, dpi, scale);
         let (x, y) = (rect.x - dx, rect.y - dy);
-        let px = |wpu| scale.scale_i32(Wpu(wpu).to_pixels(dpi)).max(1);
+        let px = |wpu| scale.wpu_to_px(wpu, dpi).max(1);
         let (w, h) = (px(slot.sheet_width_wpu), px(slot.sheet_height_wpu));
         if y > clip[3] || y + h + INTER_PAGE_GAP_PX < clip[1] {
             continue;

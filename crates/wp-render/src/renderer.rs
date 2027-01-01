@@ -9,7 +9,8 @@ use wp_core::merge_codes::MergeCode;
 use std::path::PathBuf;
 use wp_core::layout::{
     equation_origin_wpu, layout_document_pages, DocumentLayout, FontMetricsProvider, FontStyle,
-    LayoutBoxContent, LayoutGraphicsBox, LayoutLine, LayoutOptions, LayoutRule, PageLayout, PagedLayout,
+    LayoutBoxContent, LayoutGraphicsBox, LayoutLine, LayoutOptions, LayoutRule, OutputDevice, PageLayout,
+    PagedLayout,
 };
 use wp_core::{
     arc_polygon_points, rounded_rect_polygon_points, subdivide_cubic_bezier, Attribute,
@@ -219,6 +220,15 @@ impl ScaleRatio {
         rounded.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
     }
 
+    /// A length or position in WPU in pixels, rounded once. WP 8.1 does not go by way of the pixels
+    /// of 100 %, which would put lines a row off at other zooms.
+    #[inline]
+    pub fn wpu_to_px(self, wpu: i32, dpi: u32) -> i32 {
+        let num = i128::from(wpu) * i128::from(self.num) * i128::from(dpi);
+        let rounded = div_round_half_away(num, 1200 * i128::from(self.den.max(1)));
+        rounded.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
+    }
+
     #[inline]
     pub fn scale_u32(self, value: u32) -> u32 {
         let den = u128::from(self.den.max(1));
@@ -337,7 +347,7 @@ impl Default for RenderConfig {
             enable_kerning: false,
             selection: None,
             show_table_gridlines: true,
-            reveal_wrap_lines: true,
+            reveal_wrap_lines: false,
             reveal_show_spaces_as_diamonds: true,
             doc_bg_rgb: [255, 255, 255],
             doc_fg_rgb: [0, 0, 0],
@@ -553,20 +563,20 @@ impl RenderedView {
                 .map(|r| (r.x, r.y, r.content_y_offset_wpu))
                 .unwrap_or((self.sheet_x_px, self.sheet_y_px, 0));
             let cur = dc.cursor;
-            let x = ox + self.scale.scale_i32(Wpu(cur.x_wpu).to_pixels(self.dpi));
-            let y = oy + self.scale.scale_i32(Wpu(cur.y_top_wpu - y_off_wpu).to_pixels(self.dpi));
+            let x = ox + self.scale.wpu_to_px(cur.x_wpu, self.dpi);
+            let y = oy + self.scale.wpu_to_px(cur.y_top_wpu - y_off_wpu, self.dpi);
             let h = self
                 .scale
-                .scale_i32(Wpu(cur.line_height_wpu).to_pixels(self.dpi))
+                .wpu_to_px(cur.line_height_wpu, self.dpi)
                 .max(8);
             return Some((x, y, 1, h));
         }
         let cur = self.layout.cursor?;
-        let x = self.sheet_x_px + self.scale.scale_i32(Wpu(cur.x_wpu).to_pixels(self.dpi));
-        let y = self.sheet_y_px + self.scale.scale_i32(Wpu(cur.y_top_wpu).to_pixels(self.dpi));
+        let x = self.sheet_x_px + self.scale.wpu_to_px(cur.x_wpu, self.dpi);
+        let y = self.sheet_y_px + self.scale.wpu_to_px(cur.y_top_wpu, self.dpi);
         let h = self
             .scale
-            .scale_i32(Wpu(cur.line_height_wpu).to_pixels(self.dpi))
+            .wpu_to_px(cur.line_height_wpu, self.dpi)
             .max(8);
         Some((x, y, 1, h))
     }
@@ -621,16 +631,16 @@ impl RenderedView {
         let rect = self.page_rect_for_point(px_x, px_y)?;
         let page = self.document_layout.pages.get(rect.page_index)?;
         for hl in &page.hyperlinks {
-            let x0 = rect.x + self.scale.scale_i32(Wpu(hl.x0_wpu).to_pixels(self.dpi));
-            let x1 = rect.x + self.scale.scale_i32(Wpu(hl.x1_wpu).to_pixels(self.dpi));
+            let x0 = rect.x + self.scale.wpu_to_px(hl.x0_wpu, self.dpi);
+            let x1 = rect.x + self.scale.wpu_to_px(hl.x1_wpu, self.dpi);
             let y0 = rect.y
                 + self
                     .scale
-                    .scale_i32(Wpu(hl.y0_wpu - rect.content_y_offset_wpu).to_pixels(self.dpi));
+                    .wpu_to_px(hl.y0_wpu - rect.content_y_offset_wpu, self.dpi);
             let y1 = rect.y
                 + self
                     .scale
-                    .scale_i32(Wpu(hl.y1_wpu - rect.content_y_offset_wpu).to_pixels(self.dpi));
+                    .wpu_to_px(hl.y1_wpu - rect.content_y_offset_wpu, self.dpi);
             if px_x >= x0 && px_x <= x1 && px_y >= y0 && px_y <= y1 {
                 return Some(hl.clone());
             }
@@ -641,7 +651,7 @@ impl RenderedView {
     /// Every graphics box of the text on the screen: its token and its place in canvas pixels, the
     /// topmost box last.
     pub fn boxes_px(&self) -> Vec<(usize, DirtyRect)> {
-        let px = |wpu: i32| self.scale.scale_i32(Wpu(wpu).to_pixels(self.dpi));
+        let px = |wpu: i32| self.scale.wpu_to_px(wpu, self.dpi);
         let on_page = |r: &PageScreenRect| {
             let page = self.document_layout.pages.get(r.page_index);
             let (x, y, top) = (r.x, r.y, r.content_y_offset_wpu);
@@ -687,10 +697,10 @@ fn comment_bubble_rect(
     dpi: u32,
     scale: ScaleRatio,
 ) -> (i32, i32, i32, i32) {
-    let ml_x = rect.x + scale.scale_i32(Wpu(margin_left_wpu).to_pixels(dpi));
+    let ml_x = rect.x + scale.wpu_to_px(margin_left_wpu, dpi);
     let bx = (ml_x - 24).max(rect.x + 2);
     let by = rect.y
-        + scale.scale_i32(Wpu(cm.y_top_wpu - rect.content_y_offset_wpu).to_pixels(dpi));
+        + scale.wpu_to_px(cm.y_top_wpu - rect.content_y_offset_wpu, dpi);
     (bx, by, 20, 14)
 }
 
@@ -814,6 +824,14 @@ impl PageRenderer {
         )
     }
 
+    /// The document as WP prints it: lines and pages end as in the window, and letters advance by
+    /// whole dots of 1/300 inch. For export and printing.
+    pub fn layout_for_print(&self, doc: &Document, enable_kerning: bool) -> DocumentLayout {
+        let options =
+            LayoutOptions { enable_kerning, device: OutputDevice::Printer, ..LayoutOptions::default() };
+        self.layout_document_with_options(doc, &options)
+    }
+
     /// Return the linked FreeType `(major, minor, patch)` version, if initialized.
     pub fn freetype_version(&self) -> Option<(i32, i32, i32)> {
         self.catalog.freetype_version()
@@ -837,7 +855,7 @@ impl PageRenderer {
         enable_kerning: bool,
         options: &wp_core::ExportOptions,
     ) -> Result<Vec<u8>, wp_core::ExportError> {
-        let layout = self.layout_document(doc, enable_kerning);
+        let layout = self.layout_for_print(doc, enable_kerning);
         let fonts: Option<&dyn wp_core::FontEmbedProvider> =
             if options.font_embed_mode == wp_core::FontEmbedMode::EmbedType1 {
                 Some(&self.catalog)
@@ -855,7 +873,7 @@ impl PageRenderer {
         enable_kerning: bool,
         options: &wp_core::ExportOptions,
     ) -> Result<Vec<u8>, wp_core::ExportError> {
-        let layout = self.layout_document(doc, enable_kerning);
+        let layout = self.layout_for_print(doc, enable_kerning);
         let fonts: Option<&dyn wp_core::FontEmbedProvider> =
             if options.font_embed_mode == wp_core::FontEmbedMode::EmbedType1 {
                 Some(&self.catalog)
@@ -939,7 +957,7 @@ impl PageRenderer {
             if want.start <= first && last < want.end && exact {
                 let caret = layout.cursor.and_then(|c| {
                     let r = rects.iter().find(|r| r.page_index == c.page_index)?;
-                    let px = |wpu: i32| scale.scale_i32(Wpu(wpu).to_pixels(config.dpi));
+                    let px = |wpu: i32| scale.wpu_to_px(wpu, config.dpi);
                     let top = r.y + px(c.cursor.y_top_wpu - r.content_y_offset_wpu);
                     Some((top, top + px(c.cursor.line_height_wpu).max(8)))
                 });
@@ -1194,7 +1212,7 @@ impl PageRenderer {
             }
 
             if reveal_active {
-                let (dh, hits) = self.render_reveal_codes_pane(&mut rv.buffer, doc, split_y, config);
+                let (dh, hits) = self.render_reveal_codes_pane(&mut rv.buffer, doc, doc_layout, split_y, config);
                 divider_height_px = dh;
                 reveal_hits = hits;
                 then[3] = DirtyRect { x: 0, y: split_y as i32, w, h: (h - split_y as i32).max(0) };
@@ -1275,7 +1293,7 @@ impl PageRenderer {
         );
 
         if reveal_active {
-            let (dh, hits) = self.render_reveal_codes_pane(&mut buf, doc, split_y, config);
+            let (dh, hits) = self.render_reveal_codes_pane(&mut buf, doc, doc_layout, split_y, config);
             divider_height_px = dh;
             reveal_hits = hits;
         }
@@ -1468,10 +1486,10 @@ impl PageRenderer {
             }
 
             let wpu_to_screen_x = |wpu: i32| -> i32 {
-                sheet_x + scale.scale_i32(Wpu(wpu).to_pixels(config.dpi))
+                sheet_x + scale.wpu_to_px(wpu, config.dpi)
             };
             let wpu_to_screen_y = |wpu: i32| -> i32 {
-                sheet_y + scale.scale_i32(Wpu(wpu - y_off_wpu).to_pixels(config.dpi))
+                sheet_y + scale.wpu_to_px(wpu - y_off_wpu, config.dpi)
             };
 
             // Subtle #CCCCCC margin guidelines (left/right only in Draft View).
@@ -1556,10 +1574,10 @@ impl PageRenderer {
                 let fx = wpu_to_screen_x(fill.x_wpu);
                 let fy = wpu_to_screen_y(fill.y_wpu);
                 let fw = scale
-                    .scale_i32(Wpu(fill.width_wpu).to_pixels(config.dpi))
+                    .wpu_to_px(fill.width_wpu, config.dpi)
                     .max(1);
                 let fh = scale
-                    .scale_i32(Wpu(fill.height_wpu).to_pixels(config.dpi))
+                    .wpu_to_px(fill.height_wpu, config.dpi)
                     .max(1);
                 buf.fill_rect_clipped(
                     fx,
@@ -1590,7 +1608,7 @@ impl PageRenderer {
             // Footnote separator rules (always drawn when present).
             for rule in &page.footnote_rules {
                 let thick = scale
-                    .scale_i32(Wpu(rule.thickness_wpu.max(12)).to_pixels(config.dpi))
+                    .wpu_to_px(rule.thickness_wpu.max(12), config.dpi)
                     .max(1);
                 let rgba = [rule.rgb[0], rule.rgb[1], rule.rgb[2], 255];
                 if rule.y0_wpu == rule.y1_wpu {
@@ -1636,7 +1654,7 @@ impl PageRenderer {
                     let rx1 = wpu_to_screen_x(srect.x_end_wpu);
                     let ry0 = wpu_to_screen_y(srect.y_top_wpu);
                     let rh = scale
-                        .scale_i32(Wpu(srect.line_height_wpu).to_pixels(config.dpi))
+                        .wpu_to_px(srect.line_height_wpu, config.dpi)
                         .max(1);
                     buf.fill_rect_clipped(rx0, ry0, (rx1 - rx0).max(1), rh, ink, doc_clip);
                 }
@@ -1679,6 +1697,7 @@ impl PageRenderer {
                 if !spans.is_empty() {
                     draw_spell_squiggles(
                         buf,
+                        &self.catalog,
                         &page.lines,
                         &page.table_rules,
                         spans,
@@ -1847,10 +1866,10 @@ impl PageRenderer {
         redline_ink: [u8; 4],
     ) {
         let wpu_to_screen_x = |wpu: i32| -> i32 {
-            sheet_x + scale.scale_i32(Wpu(wpu).to_pixels(dpi))
+            sheet_x + scale.wpu_to_px(wpu, dpi)
         };
         let wpu_to_screen_y = |wpu: i32| -> i32 {
-            sheet_y + scale.scale_i32(Wpu(wpu - content_y_offset_wpu).to_pixels(dpi))
+            sheet_y + scale.wpu_to_px(wpu - content_y_offset_wpu, dpi)
         };
 
         // Quick vertical cull against dirty clip rect.
@@ -1859,7 +1878,7 @@ impl PageRenderer {
         let cap_pad = if gbox.caption_lines.is_empty() {
             16
         } else {
-            scale.scale_i32(Wpu(900).to_pixels(dpi)).max(64)
+            scale.wpu_to_px(900, dpi).max(64)
         };
         if by1 + cap_pad < doc_clip[1] || by0 - cap_pad > doc_clip[3] {
             return;
@@ -2195,7 +2214,7 @@ impl PageRenderer {
                             let base_y = my(*y);
                             for ch_t in text.chars() {
                                 let adv_wpu = self.catalog.char_advance_wpu(&style, ch_t);
-                                let adv_px = scale.scale_i32(Wpu(adv_wpu).to_pixels(dpi)).max(1);
+                                let adv_px = scale.wpu_to_px(adv_wpu, dpi).max(1);
                                 if ch_t != ' ' {
                                     let drawn = self
                                         .catalog
@@ -2267,7 +2286,7 @@ impl PageRenderer {
                     lines,
                     &[],
                     None,
-                    -scale.scale_i32(Wpu(gbox.content_x_wpu).to_pixels(dpi)),
+                    -scale.wpu_to_px(gbox.content_x_wpu, dpi),
                     0,
                     gbox.content_y_wpu,
                     scale,
@@ -2316,7 +2335,7 @@ impl PageRenderer {
                 let (ox, oy) = equation_origin_wpu(gbox, eq);
                 for rule in &eq.rules {
                     let thick = scale
-                        .scale_i32(Wpu(rule.thickness_wpu.max(12)).to_pixels(dpi))
+                        .wpu_to_px(rule.thickness_wpu.max(12), dpi)
                         .max(1);
                     let rgba = [rule.rgb[0], rule.rgb[1], rule.rgb[2], 255];
                     if rule.y0_wpu == rule.y1_wpu {
@@ -2333,7 +2352,7 @@ impl PageRenderer {
                 }
                 for seg in &eq.segments {
                     let thick = scale
-                        .scale_i32(Wpu(seg.thickness_wpu.max(12)).to_pixels(dpi))
+                        .wpu_to_px(seg.thickness_wpu.max(12), dpi)
                         .max(1);
                     buf.draw_line_thick_clipped(
                         wpu_to_screen_x(ox + seg.x0_wpu),
@@ -2349,7 +2368,7 @@ impl PageRenderer {
                 for g in &eq.glyphs {
                     let gx = wpu_to_screen_x(ox + g.x_wpu);
                     let gy = wpu_to_screen_y(oy + g.baseline_y_wpu);
-                    let adv_px = scale.scale_i32(Wpu(g.advance_wpu).to_pixels(dpi)).max(1);
+                    let adv_px = scale.wpu_to_px(g.advance_wpu, dpi).max(1);
                     let fg = if g.color_rgb != [0, 0, 0] {
                         [g.color_rgb[0], g.color_rgb[1], g.color_rgb[2], 255]
                     } else {
@@ -2375,10 +2394,10 @@ impl PageRenderer {
                     if g.underline || g.double_underline {
                         let ul_y = gy
                             + scale
-                                .scale_i32(Wpu(g.underline_offset_wpu).to_pixels(dpi))
+                                .wpu_to_px(g.underline_offset_wpu, dpi)
                                 .max(1);
                         let thick = scale
-                            .scale_i32(Wpu(g.underline_thickness_wpu).to_pixels(dpi))
+                            .wpu_to_px(g.underline_thickness_wpu, dpi)
                             .max(1);
                         buf.fill_rect_clipped(gx, ul_y, adv_px, thick, fg, doc_clip);
                         if g.double_underline {
@@ -2388,7 +2407,7 @@ impl PageRenderer {
                     if g.strikeout {
                         let st_y = gy
                             - scale
-                                .scale_i32(Wpu(g.strikeout_offset_wpu).to_pixels(dpi))
+                                .wpu_to_px(g.strikeout_offset_wpu, dpi)
                                 .max(2);
                         buf.fill_rect_clipped(gx, st_y, adv_px, 1, fg, doc_clip);
                     }
@@ -2399,7 +2418,7 @@ impl PageRenderer {
         // 4. Box border rules.
         for rule in &gbox.border_rules {
             let thick = scale
-                .scale_i32(Wpu(rule.thickness_wpu.max(12)).to_pixels(dpi))
+                .wpu_to_px(rule.thickness_wpu.max(12), dpi)
                 .max(1);
             let rgba = [rule.rgb[0], rule.rgb[1], rule.rgb[2], 255];
             if rule.y0_wpu == rule.y1_wpu {
@@ -2457,15 +2476,15 @@ impl PageRenderer {
         redline_ink: [u8; 4],
     ) {
         let wpu_to_screen_y = |wpu: i32| -> i32 {
-            sheet_y + scale.scale_i32(Wpu(wpu - content_y_offset_wpu).to_pixels(dpi))
+            sheet_y + scale.wpu_to_px(wpu - content_y_offset_wpu, dpi)
         };
         // Screen placement as WP 8.1 does it (note 29, section 6.3): whole pixels by run, at
         // the whole pixels per inch the glyphs are made for (section 6.1).
         let px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, i128::from(render_dpi), 1200) };
         let mut columns: Vec<i32> = Vec::new();
-        let len_px = |wpu: i32| -> i32 { scale.scale_i32(Wpu(wpu).to_pixels(dpi)) };
+        let len_px = |wpu: i32| -> i32 { scale.wpu_to_px(wpu, dpi) };
         for line in lines {
-            let rows = line_rows(line, table_rules, &wpu_to_screen_y, &len_px);
+            let rows = line_rows(&self.catalog, line, table_rules, &wpu_to_screen_y, &len_px);
             let line_top_px = rows.top;
             let line_h_px = len_px(line.line_height_wpu);
             let line_bot_px = line_top_px + line_h_px;
@@ -2474,46 +2493,23 @@ impl PageRenderer {
                 continue;
             }
             // Rows below the line are not drawn: descenders and rules under the text end there.
-            let text_clip = [doc_clip[0], doc_clip[1], doc_clip[2], doc_clip[3].min(rows.cut)];
-            run_columns(&line.glyphs, &px, &mut columns);
-            for (gi, g) in line.glyphs.iter().enumerate() {
-                let gx = sheet_x.saturating_add(columns[gi]);
-                // The start of the next glyph, for lines under the text.
-                let next_gx = match line.glyphs.get(gi + 1) {
-                    Some(n) if n.x_wpu == g.x_wpu.saturating_add(g.advance_wpu) => sheet_x.saturating_add(columns[gi + 1]),
-                    _ => gx.saturating_add(px(i64::from(g.advance_wpu))),
-                };
-                let gy = wpu_to_screen_y(g.baseline_y_wpu) + rows.shift;
-                let adv_px = scale.scale_i32(Wpu(g.advance_wpu).to_pixels(dpi)).max(1);
-
-                let in_sel = sel.is_some_and(|(lo, hi)| g.token_index >= lo && g.token_index < hi);
-                if let Some([r, g_, b]) = g.highlight_rgb.filter(|_| !in_sel && !g.reverse_video) {
-                    let height = (line_bot_px - line_top_px).max(1);
-                    buf.fill_rect_clipped(gx, line_top_px, adv_px, height, [r, g_, b, 255], doc_clip);
+            // Nor is the pixel column at the left margin, where WP puts its text cursor.
+            let left = match line.glyphs.first() {
+                Some(g) if g.x_wpu >= line.margin_left_wpu => {
+                    sheet_x.saturating_add(px(i64::from(line.margin_left_wpu))).saturating_add(1)
                 }
-                let fg = if in_sel {
-                    if g.reverse_video {
-                        buf.fill_rect_clipped(
-                            gx,
-                            line_top_px,
-                            adv_px,
-                            (line_bot_px - line_top_px).max(1),
-                            paper,
-                            doc_clip,
-                        );
-                        ink
-                    } else {
-                        paper
-                    }
-                } else if g.reverse_video {
-                    buf.fill_rect_clipped(
-                        gx,
-                        line_top_px,
-                        adv_px,
-                        (line_bot_px - line_top_px).max(1),
-                        ink,
-                        doc_clip,
-                    );
+                _ => i32::MIN,
+            };
+            let text_clip = [doc_clip[0].max(left), doc_clip[1], doc_clip[2], doc_clip[3].min(rows.cut)];
+            run_columns(&line.glyphs, &px, &mut columns);
+            // Raised and lowered letters stand a whole number of rows from the baseline of the line.
+            let base = line.baseline_y_wpu;
+            let row_of = |y: i32| {
+                let off = len_px(y.abs_diff(base) as i32);
+                wpu_to_screen_y(base) + rows.shift + if y < base { -off } else { off }
+            };
+            let ink_of = |g: &wp_core::layout::PositionedGlyph| {
+                if sel.is_some_and(|(lo, hi)| g.token_index >= lo && g.token_index < hi) {
                     paper
                 } else if g.redline {
                     redline_ink
@@ -2521,18 +2517,49 @@ impl PageRenderer {
                     [g.color_rgb[0], g.color_rgb[1], g.color_rgb[2], 255]
                 } else {
                     ink
-                };
+                }
+            };
+            // Shadow: two grey copies up and to the left, under the letters of the whole line.
+            for (share, grey) in [(2, 192u8), (1, 128u8)] {
+                for (gi, g) in line.glyphs.iter().enumerate().filter(|(_, g)| g.shadow && !g.is_space) {
+                    let pixels_per_em = (u64::from(g.style.size_50pt) * u64::from(render_dpi) + 600) / 3600;
+                    let off = if pixels_per_em < 18 { share } else { 2 * share };
+                    let gx = sheet_x.saturating_add(columns[gi]) - off;
+                    let gy = row_of(g.baseline_y_wpu) - off;
+                    self.catalog.with_cached_glyph(&drawn_style(&g.style, g.ch), render_dpi, raster_mode, g.ch, |bmp| {
+                        let (x, y) = (gx + i32::from(bmp.bitmap_left), gy - i32::from(bmp.bitmap_top));
+                        buf.blit_cached_glyph(x, y, bmp, [grey, grey, grey, 255], Some(text_clip));
+                    });
+                }
+            }
+            for (gi, g) in line.glyphs.iter().enumerate() {
+                let gx = sheet_x.saturating_add(columns[gi]);
+                let gy = row_of(g.baseline_y_wpu);
+                let adv_px = scale.wpu_to_px(g.advance_wpu, dpi).max(1);
 
-                if !g.is_space {
+                let in_sel = sel.is_some_and(|(lo, hi)| g.token_index >= lo && g.token_index < hi);
+                if let Some([r, g_, b]) = g.highlight_rgb.filter(|_| !in_sel) {
+                    let height = (line_bot_px - line_top_px).max(1);
+                    buf.fill_rect_clipped(gx, line_top_px, adv_px, height, [r, g_, b, 255], doc_clip);
+                }
+                // WP 8.1 shows reverse video text, which its menus do not offer, like other text.
+                let fg = ink_of(g);
+                let contour = (g.outline && !g.is_space && raster_mode == RasterMode::Monochrome)
+                    .then(|| self.catalog.contour_glyph(&drawn_style(&g.style, g.ch), render_dpi, g.ch))
+                    .flatten();
+                if let Some(bmp) = contour {
+                    let (x, y) = (gx + i32::from(bmp.bitmap_left), gy - i32::from(bmp.bitmap_top));
+                    buf.blit_cached_glyph(x, y, &bmp, fg, Some(text_clip));
+                } else if !g.is_space {
                     let drawn = self
                         .catalog
-                        .with_cached_glyph(&g.style, render_dpi, raster_mode, g.ch, |bmp| {
-                            buf.blit_cached_glyph(
+                        .with_cached_glyph(&drawn_style(&g.style, g.ch), render_dpi, raster_mode, g.ch, |bmp| {
+                            buf.blit_glyph_over_neighbor(
                                 gx + bmp.bitmap_left as i32,
                                 gy - bmp.bitmap_top as i32,
                                 bmp,
                                 fg,
-                                Some(text_clip),
+                                text_clip,
                             );
                         })
                         .is_some();
@@ -2540,8 +2567,20 @@ impl PageRenderer {
                         draw_missing_glyph_box(buf, gx, gy, adv_px - 1, 8, fg, doc_clip);
                     }
                 }
-
-                // Underline, Double Underline, and Strikeout decorations.
+            }
+            // Underline, double underline and strikeout.
+            for (gi, g) in line.glyphs.iter().enumerate() {
+                if !(g.underline || g.double_underline || g.strikeout) {
+                    continue;
+                }
+                let gx = sheet_x.saturating_add(columns[gi]);
+                // The start of the next glyph, for lines under the text.
+                let next_gx = match line.glyphs.get(gi + 1) {
+                    Some(n) if n.x_wpu == g.x_wpu.saturating_add(g.advance_wpu) => sheet_x.saturating_add(columns[gi + 1]),
+                    _ => gx.saturating_add(px(i64::from(g.advance_wpu))),
+                };
+                let gy = row_of(g.baseline_y_wpu);
+                let fg = ink_of(g);
                 if g.underline || g.double_underline {
                     // One pixel thick in the second row below the baseline, from the start of
                     // the glyph to the start of the next one inclusive; double: also the fourth
@@ -2553,13 +2592,9 @@ impl PageRenderer {
                     }
                 }
                 if g.strikeout {
-                    // One row through the letters, as long as the underline would be. Its height
-                    // is not WP's yet (note 29, section 6.4).
-                    let st_y = gy
-                        - scale
-                            .scale_i32(Wpu(g.strikeout_offset_wpu).to_pixels(dpi))
-                            .max(2);
-                    buf.fill_rect_clipped(gx, st_y, (next_gx - gx + 1).max(1), 1, fg, doc_clip);
+                    // One row through the letters, as long as the underline would be.
+                    let st_y = gy - strikeout_rows(&g.style, render_dpi, self.catalog.is_fixed_pitch(&g.style));
+                    buf.fill_rect_clipped(gx, st_y, (next_gx - gx + 1).max(1), 1, fg, text_clip);
                 }
             }
         }
@@ -2569,6 +2604,7 @@ impl PageRenderer {
         &self,
         buf: &mut PixelBuffer,
         doc: &Document,
+        doc_layout: &DocumentLayout,
         split_y: u32,
         config: &RenderConfig,
     ) -> (u32, Vec<RevealHitBox>) {
@@ -2606,11 +2642,13 @@ impl PageRenderer {
         buf.fill_rect_clipped(0, pane_top, w, h - pane_top, reveal_bg, pane_clip);
 
         let text_style = self.catalog.reveal_codes_style();
-        let chip_style = self.catalog.chip_label_style();
+        let chip_style = text_style.clone();
         let dpi = config.dpi.max(72);
-        let row_h = 20i32;
+        // Measured in WP's window: rows of 19, codes 18 high. A code has a free column on both sides; its
+        // name begins 2 behind its border, 5 at a pointed side.
+        let row_h = 19i32;
         let chip_h = 18i32;
-        let pad_x = 4i32;
+        let pad_x = 0i32;
         let ink = [
             config.reveal_fg_rgb[0],
             config.reveal_fg_rgb[1],
@@ -2664,7 +2702,7 @@ impl PageRenderer {
         }
 
         let mut rows: Vec<Vec<PlacedRevealItem>> = Vec::new();
-        let visible_rows = ((h - pane_top - 4) / row_h).max(1) as usize;
+        let visible_rows = ((h - pane_top - 1) / row_h).max(1) as usize;
         let mut cur_row: Vec<PlacedRevealItem> = Vec::new();
         let mut cx = pad_x;
         let mut cursor_row_idx = 0usize;
@@ -2694,12 +2732,27 @@ impl PageRenderer {
             *cx = pad_x;
         };
 
+        // Where the lines of the pages laid out around the caret end: WP shows each line of the text as one
+        // row, with the soft return at its end.
+        let mut soft_ends: Vec<(usize, &'static str)> = Vec::new();
+        let mut laid_out = usize::MAX..0;
+        for page in &doc_layout.pages {
+            for (i, line) in page.lines.iter().enumerate() {
+                laid_out = laid_out.start.min(line.start_token)..laid_out.end.max(line.end_token);
+                if line.ended_by == wp_core::LineBreakKind::SoftReturn && line.end_token > line.start_token {
+                    soft_ends.push((line.end_token, if i + 1 == page.lines.len() { "SRt-SPg" } else { "SRt" }));
+                }
+            }
+        }
+        soft_ends.sort_unstable();
+        soft_ends.dedup_by_key(|e| e.0);
+
         let mut after_date = 0;
         let mut hidden = wp_core::refs::HiddenCodes::default();
         for idx in win_start..=tokens.len() {
             if let Some((anchor, _)) = sel_pair {
                 if idx == anchor {
-                    let iw = measure_text_px(&chip_style, "Select") + 8;
+                    let iw = measure_text_px(&chip_style, "Select") + 6;
                     if config.reveal_wrap_lines && cx + iw + pad_x >= w && !cur_row.is_empty() {
                         push_row(&mut rows, &mut cur_row, &mut cx);
                     }
@@ -2828,7 +2881,7 @@ impl PageRenderer {
             };
 
             let item = if let Some((label, left_pointed, right_pointed)) = style_chip {
-                let iw = measure_text_px(&chip_style, &label) + 12;
+                let iw = measure_text_px(&chip_style, &label) + 9;
                 (
                     iw,
                     RevealItem::Chip {
@@ -2842,7 +2895,7 @@ impl PageRenderer {
                 match tok {
                     Token::Char(' ') => {
                         if config.reveal_show_spaces_as_diamonds {
-                            let iw = 12;
+                            let iw = 13;
                             (iw, RevealItem::SpaceDiamond, false)
                         } else {
                             let iw = Wpu(self.catalog.char_advance_wpu(&text_style, ' '))
@@ -2853,7 +2906,7 @@ impl PageRenderer {
                     }
                     Token::HardSpace => {
                         let label = "HSpace".to_string();
-                        let iw = measure_text_px(&chip_style, &label) + 8;
+                        let iw = measure_text_px(&chip_style, &label) + 6;
                         (
                             iw,
                             RevealItem::Chip {
@@ -2878,7 +2931,7 @@ impl PageRenderer {
                             (iw, RevealItem::Char(ch), false)
                         } else {
                             let label = format!("WP:{set},{char_num}");
-                            let iw = measure_text_px(&chip_style, &label) + 8;
+                            let iw = measure_text_px(&chip_style, &label) + 6;
                             (
                                 iw,
                                 RevealItem::Chip {
@@ -2892,7 +2945,7 @@ impl PageRenderer {
                     }
                     Token::AttrOn(attr) => {
                         let label = short_reveal_attr_name(*attr).to_string();
-                        let iw = measure_text_px(&chip_style, &label) + 12;
+                        let iw = measure_text_px(&chip_style, &label) + 9;
                         (
                             iw,
                             RevealItem::Chip {
@@ -2905,7 +2958,7 @@ impl PageRenderer {
                     }
                     Token::AttrOff(attr) => {
                         let label = short_reveal_attr_name(*attr).to_string();
-                        let iw = measure_text_px(&chip_style, &label) + 12;
+                        let iw = measure_text_px(&chip_style, &label) + 9;
                         (
                             iw,
                             RevealItem::Chip {
@@ -2918,7 +2971,7 @@ impl PageRenderer {
                     }
                     other => {
                         let (label, breaks) = unpaired_reveal_label(doc, other);
-                        let iw = measure_text_px(&chip_style, &label) + 8;
+                        let iw = measure_text_px(&chip_style, &label) + 6;
                         (
                             iw,
                             RevealItem::Chip {
@@ -2937,14 +2990,30 @@ impl PageRenderer {
                 push_row(&mut rows, &mut cur_row, &mut cx);
             }
             let selected = sel_range.is_some_and(|(lo, hi)| idx >= lo && idx < hi);
-            cur_row.push(PlacedRevealItem {
-                x: cx,
-                w: iw,
-                token_index: Some(idx),
-                selected,
-                item: rev_item,
-            });
-            cx += iw + 1;
+            let place = |item: RevealItem, iw: i32, cx: &mut i32, cur_row: &mut Vec<PlacedRevealItem>| {
+                let gap = i32::from(matches!(item, RevealItem::Chip { .. }));
+                let x = if cur_row.is_empty() { *cx } else { *cx + gap };
+                cur_row.push(PlacedRevealItem { x, w: iw, token_index: Some(idx), selected, item });
+                *cx = x + iw + gap;
+            };
+            let ends = soft_ends.binary_search_by_key(&(idx + 1), |e| e.0).ok().map(|i| soft_ends[i].1);
+            // The space at the end of a line is the soft return.
+            let space = matches!(tok, Token::Char(' ')) || is_soft_return(tok);
+            if ends.is_none() || !space {
+                let (rev_item, iw) = if is_soft_return(tok) && laid_out.contains(&idx) {
+                    // A return stored where no line ends now.
+                    (RevealItem::SpaceDiamond, 13)
+                } else {
+                    (rev_item, iw)
+                };
+                place(rev_item, iw, &mut cx, &mut cur_row);
+            }
+            if let Some(label) = ends {
+                let iw = measure_text_px(&chip_style, label) + 6;
+                let chip = RevealItem::Chip { label: label.to_string(), left_pointed: false, right_pointed: false };
+                place(chip, iw, &mut cx, &mut cur_row);
+            }
+            let breaks_after = ends.is_some() || breaks_after && !(is_soft_return(tok) && laid_out.contains(&idx));
             if breaks_after {
                 push_row(&mut rows, &mut cur_row, &mut cx);
             }
@@ -2962,11 +3031,18 @@ impl PageRenderer {
             0
         };
 
+        // Without wrapping the rows go on beyond the window and the pane follows the caret.
+        let caret_x = rows.get(cursor_row_idx).and_then(|r| r.iter().find(|p| matches!(p.item, RevealItem::Cursor)));
+        let side = caret_x.map_or(0, |p| if p.x + p.w > w { p.x - w / 2 } else { 0 });
+        if side > 0 {
+            rows.iter_mut().flatten().for_each(|p| p.x -= side);
+        }
+
         let mut hit_boxes = Vec::new();
         for (vrow, row_items) in rows.iter().skip(first_row).take(visible_rows).enumerate() {
-            let ry = pane_top + 2 + (vrow as i32) * row_h;
-            let text_baseline = ry + 13;
-            let chip_baseline = ry + 12;
+            let ry = pane_top + 1 + (vrow as i32) * row_h;
+            let text_baseline = ry + 14;
+            let chip_baseline = ry + 14;
 
             for placed in row_items {
                 if let Some(tok_idx) = placed.token_index {
@@ -2994,7 +3070,7 @@ impl PageRenderer {
                     RevealItem::Char(ch) => {
                         let drawn = self
                             .catalog
-                            .with_cached_glyph(&text_style, dpi, RasterMode::Monochrome, *ch, |bmp| {
+                            .with_cached_glyph(&drawn_style(&text_style, *ch), dpi, RasterMode::Monochrome, *ch, |bmp| {
                                 buf.blit_cached_glyph(
                                     placed.x + bmp.bitmap_left as i32,
                                     text_baseline - bmp.bitmap_top as i32,
@@ -3033,7 +3109,7 @@ impl PageRenderer {
                             *right_pointed,
                             pane_clip,
                         );
-                        let mut lx = placed.x + if *left_pointed { 8 } else { 4 };
+                        let mut lx = placed.x + if *left_pointed { 5 } else { 2 };
                         for ch in label.chars() {
                             let adv_px = Wpu(self.catalog.char_advance_wpu(&chip_style, ch))
                                 .to_pixels(dpi)
@@ -3096,7 +3172,7 @@ impl PageRenderer {
                             select_red,
                             pane_clip,
                         );
-                        let mut lx = placed.x + 4;
+                        let mut lx = placed.x + 2;
                         for ch in "Select".chars() {
                             let adv_px = Wpu(self.catalog.char_advance_wpu(&chip_style, ch))
                                 .to_pixels(dpi)
@@ -3152,7 +3228,7 @@ fn wpu_to_px_half_up(wpu: i64, num: i128, den: i128) -> i32 {
 /// pixel, 2 at 8, 7 and 6, then 3, 4 and 5 at 5, 4 and 3 WPU per pixel, as measured on WP 8.1
 /// (note 29, section 6.5); other rules and scales are rounded.
 fn table_rule_px(thickness_wpu: i32, scale: ScaleRatio, dpi: u32) -> i32 {
-    let rounded = scale.scale_i32(Wpu(thickness_wpu.max(12)).to_pixels(dpi)).max(1);
+    let rounded = scale.wpu_to_px(thickness_wpu.max(12), dpi).max(1);
     // WPU per pixel, when it is a whole number.
     let (num, den) = (u64::from(dpi) * u64::from(scale.num), 1200 * u64::from(scale.den.max(1)));
     if thickness_wpu > 12 || num == 0 || den % num != 0 {
@@ -3182,12 +3258,23 @@ struct LineRows {
 /// cut. The first line of a table cell does not start at round(Y) but below the rule over the
 /// cell: the rule's row, its thickness in pixels, then the rounded distance (section 6.5).
 fn line_rows(
+    catalog: &FontCatalog,
     line: &LayoutLine,
     table_rules: &[LayoutRule],
     y_px: &impl Fn(i32) -> i32,
     len_px: &impl Fn(i32) -> i32,
 ) -> LineRows {
-    rows_of(&LineBox::of(line), table_rules, y_px, len_px)
+    rows_of(&LineBox { rows: measured_rows(catalog, line, len_px), ..LineBox::of(line) }, table_rules, y_px, len_px)
+}
+
+/// Rows from the top of `line` to its baseline where they were measured: the largest text of the line
+/// decides, in single spacing.
+fn measured_rows(catalog: &FontCatalog, line: &LayoutLine, len_px: &impl Fn(i32) -> i32) -> Option<i32> {
+    let style = &line.glyphs.iter().max_by_key(|g| g.style.size_50pt)?.style;
+    let rows = crate::baseline::rows_to_baseline(style, len_px(1200))?;
+    let upright = FontStyle { bold: false, italic: false, ..*style };
+    let ascent = catalog.line_metrics_wpu(&upright).ascender_wpu;
+    (line.baseline_y_wpu - line.y_top_wpu == ascent).then_some(rows)
 }
 
 /// What `rows_of` needs of a line, in WPU.
@@ -3197,6 +3284,8 @@ struct LineBox {
     line_height_wpu: i32,
     baseline_y_wpu: i32,
     x_start_wpu: i32,
+    /// Rows from the top to the baseline, if they are known.
+    rows: Option<i32>,
 }
 
 impl LineBox {
@@ -3206,6 +3295,7 @@ impl LineBox {
             line_height_wpu: line.line_height_wpu,
             baseline_y_wpu: line.baseline_y_wpu,
             x_start_wpu: line.x_start_wpu,
+            rows: None,
         }
     }
 }
@@ -3229,7 +3319,19 @@ fn rows_of(
         None => plain_top,
     };
     let descent = line.y_top_wpu.saturating_add(line.line_height_wpu).saturating_sub(line.baseline_y_wpu);
-    let row = top + len_px(line.line_height_wpu) - len_px(descent);
+    let row = if let Some(rows) = line.rows {
+        top + rows
+    } else if matches!(len_px(3600), 300 | 400 | 600) {
+        // 100, 130 and 200 %.
+        top + len_px(line.line_height_wpu) - len_px(descent)
+    } else {
+        // At other zooms the ascent without half the leading, and that half, rounded apart, come nearer
+        // to WP: 9 of 10 lines instead of 6 at 75 %, 3 of 4 instead of 6 of 10 at 150 %. The rule
+        // itself was not found (note 29, section 9.12).
+        let half = wp_core::afm::WP81_AUTO_LEADING_WPU / 2;
+        let ascent = line.baseline_y_wpu.saturating_sub(line.y_top_wpu);
+        top + len_px(ascent.saturating_sub(half)) + len_px(half - 1)
+    };
     LineRows {
         top,
         shift: row - y_px(line.baseline_y_wpu),
@@ -3282,18 +3384,56 @@ fn column_at(glyphs: &[wp_core::layout::PositionedGlyph], columns: &[i32], px: &
     Some(columns.get(first)?.saturating_add(px(i64::from(x_wpu) - i64::from(glyphs[first].x_wpu))))
 }
 
-/// Whether two neighbouring glyphs are drawn in one run: same font and same attributes.
+/// The size at which WP 8.1's window draws a character that is not in its character set 0: 85 % of that of the
+/// text, for the bitmap only, not for the space it takes (note 29, section 9.12).
+fn drawn_style(style: &FontStyle, ch: char) -> std::borrow::Cow<'_, FontStyle> {
+    use std::borrow::Cow;
+    let style = crate::font::screen_style(style).map_or(Cow::Borrowed(style), Cow::Owned);
+    if ch.is_ascii() {
+        return style;
+    }
+    Cow::Owned(FontStyle { size_50pt: style.size_50pt * 85 / 100, ..*style })
+}
+
+/// Whether two neighbouring glyphs are drawn in one run: same font and same attributes, and neither a
+/// character of WP's sets 1 to 14 (`é`, the em dash), which stands in a run of its own.
 fn same_run(a: &wp_core::layout::PositionedGlyph, b: &wp_core::layout::PositionedGlyph) -> bool {
-    a.style == b.style
+    a.ch.is_ascii() && b.ch.is_ascii()
+        && a.style == b.style
         && a.underline == b.underline
         && a.double_underline == b.double_underline
         && a.strikeout == b.strikeout
         && a.redline == b.redline
-        && a.reverse_video == b.reverse_video
         && a.outline == b.outline
         && a.shadow == b.shadow
         && a.color_rgb == b.color_rgb
         && a.highlight_rgb == b.highlight_rgb
+}
+
+/// Rows from the baseline up to the strikeout, by pixels per em. Measured in WP 8.1's window; no rule
+/// was found (note 29, section 6.4). Serif faces as Roman-WP, others as Helve-WP, fixed-pitch ones
+/// as Courier-WP; a few sizes of other faces are one row off.
+fn strikeout_rows(style: &FontStyle, dpi: u32, fixed: bool) -> i32 {
+    const SERIF: [(i32, i32); 15] = [
+        (9, 3), (11, 4), (18, 5), (21, 6), (25, 7), (27, 8), (33, 9), (36, 10), (39, 12), (50, 14), (55, 16),
+        (61, 17), (66, 19), (72, 20), (77, 22),
+    ];
+    const SANS: [(i32, i32); 19] = [
+        (8, 3), (11, 4), (16, 5), (19, 6), (22, 7), (24, 8), (30, 9), (33, 10), (36, 11), (39, 12), (44, 13),
+        (50, 15), (55, 16), (61, 18), (66, 19), (72, 21), (77, 22), (83, 24), (100, 29),
+    ];
+    const FIXED: [(i32, i32); 17] = [
+        (9, 3), (12, 4), (19, 5), (22, 6), (25, 7), (30, 8), (36, 9), (39, 10), (41, 11), (44, 12), (50, 13),
+        (55, 14), (61, 16), (66, 17), (72, 18), (77, 20), (83, 21),
+    ];
+    let em = i32::try_from((u64::from(style.size_50pt) * u64::from(dpi) + 600) / 3600).unwrap_or(i32::MAX);
+    let sans = wp_core::base14_font_name(style).starts_with("Helvetica");
+    let table: &[(i32, i32)] = if fixed { &FIXED } else if sans { &SANS } else { &SERIF };
+    match table.iter().rev().find(|&&(from, _)| from <= em) {
+        Some(&(from, rows)) if em - from < 6 => rows,
+        // Beyond the sizes measured, in proportion.
+        _ => (em / 100 * 29 + em % 100 * 29 / 100).max(2),
+    }
 }
 
 /// Outline a hollow box standing on `baseline` for a character no available font can draw.
@@ -3368,7 +3508,7 @@ fn draw_show_symbols(
     let mut columns_of = usize::MAX;
     for m in place_marks(lines, marks) {
         // The lowest row of letters on the baseline is the one above the baseline row.
-        let base_row = sheet_y + scale.scale_i32(Wpu(m.baseline_wpu - content_y_offset_wpu).to_pixels(dpi)) - 1;
+        let base_row = sheet_y + scale.wpu_to_px(m.baseline_wpu - content_y_offset_wpu, dpi) - 1;
         if base_row + 2 < doc_clip[1] || base_row - 10 > doc_clip[3] {
             continue;
         }
@@ -3397,6 +3537,7 @@ fn draw_show_symbols(
 #[allow(clippy::too_many_arguments)]
 fn draw_spell_squiggles(
     buf: &mut PixelBuffer,
+    catalog: &FontCatalog,
     lines: &[LayoutLine],
     table_rules: &[LayoutRule],
     spans: &[(usize, usize)],
@@ -3409,15 +3550,15 @@ fn draw_spell_squiggles(
 ) {
     const SPELL_RED: [u8; 4] = [220, 20, 20, 255];
     let wpu_to_screen_y = |wpu: i32| -> i32 {
-        sheet_y + scale.scale_i32(Wpu(wpu - content_y_offset_wpu).to_pixels(dpi))
+        sheet_y + scale.wpu_to_px(wpu - content_y_offset_wpu, dpi)
     };
-    let len_px = |wpu: i32| -> i32 { scale.scale_i32(Wpu(wpu).to_pixels(dpi)) };
+    let len_px = |wpu: i32| -> i32 { scale.wpu_to_px(wpu, dpi) };
     // The marks stand under the letters: same columns and same rows (note 29, section 6).
     let text_dpi = i128::from(scale.text_dpi(dpi));
     let px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, text_dpi, 1200) };
     let mut columns: Vec<i32> = Vec::new();
     for line in lines {
-        let rows = line_rows(line, table_rules, &wpu_to_screen_y, &len_px);
+        let rows = line_rows(catalog, line, table_rules, &wpu_to_screen_y, &len_px);
         let line_h_px = len_px(line.line_height_wpu);
         let pad = 24.max(line_h_px);
         if rows.top + line_h_px + pad < doc_clip[1] || rows.top - pad > doc_clip[3] {
@@ -3809,8 +3950,8 @@ fn page_diff_vertical_band(
     let common = old_p.lines.len().min(new_p.lines.len());
     let mut record = |line: &LayoutLine| {
         let ly0 = rect.y
-            + scale.scale_i32(Wpu(line.y_top_wpu - rect.content_y_offset_wpu).to_pixels(dpi));
-        let lh = scale.scale_i32(Wpu(line.line_height_wpu).to_pixels(dpi));
+            + scale.wpu_to_px(line.y_top_wpu - rect.content_y_offset_wpu, dpi);
+        let lh = scale.wpu_to_px(line.line_height_wpu, dpi);
         min_y = min_y.min(ly0);
         max_y = max_y.max(ly0 + lh);
         max_lh = max_lh.max(lh);
@@ -3867,12 +4008,11 @@ fn build_caret_overlay(
             run_columns(&line.glyphs, &px, &mut columns);
             column_at(&line.glyphs, &columns, &px, cur.x_wpu)
         });
-    let cx = page_rect.x + in_line.unwrap_or_else(|| scale.scale_i32(Wpu(cur.x_wpu).to_pixels(config.dpi)));
+    let cx = page_rect.x + in_line.unwrap_or_else(|| scale.wpu_to_px(cur.x_wpu, config.dpi));
     let cy = page_rect.y
-        + scale.scale_i32(Wpu(cur.y_top_wpu - page_rect.content_y_offset_wpu).to_pixels(config.dpi));
-    let ch = scale
-        .scale_i32(Wpu(cur.line_height_wpu).to_pixels(config.dpi))
-        .max(8);
+        + scale.wpu_to_px(cur.y_top_wpu - page_rect.content_y_offset_wpu, config.dpi);
+    // The rows of the line and one more: 20 at 12 point, as in WP (14 carets, 8 to 36 point, 100 and 150 %).
+    let ch = (scale.wpu_to_px(cur.line_height_wpu, config.dpi) + 1).max(8);
     let rect = DirtyRect {
         x: cx,
         y: cy,
@@ -3917,6 +4057,10 @@ fn is_reveal_hard_break(tok: &Token) -> bool {
         }
         _ => false,
     }
+}
+
+fn is_soft_return(tok: &Token) -> bool {
+    matches!(tok, Token::SoftReturn) || matches!(tok, Token::RawVariable(v) if v.is_soft_eol() || v.is_soft_eol_soft_page())
 }
 
 /// Draw WP 8.1's 11x11 hollow black diamond representing a space (`0x80`).
@@ -4009,6 +4153,22 @@ fn unpaired_reveal_label(doc: &Document, tok: &Token) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Live WP 8.1: bitmaps of `é` and the em dash at 8 to 48 point are those of 85 % of the size, and the
+    /// letters behind them stand where the run after them begins.
+    #[test]
+    fn characters_outside_ascii_are_drawn_smaller_and_in_runs_of_their_own() {
+        let style = FontStyle { family: "Roman-WP".into(), bold: false, italic: false, size_50pt: 600 };
+        assert_eq!(drawn_style(&style, 'e').size_50pt, 600);
+        assert_eq!(drawn_style(&style, 'é').size_50pt, 510);
+        assert_eq!(drawn_style(&style, '—').size_50pt, 510);
+        let mut doc = Document::new();
+        doc.insert_str("ab é—cd");
+        let layout = wp_core::layout_document(&doc, &wp_core::FallbackMetrics, &wp_core::LayoutOptions::default());
+        let g = &layout.lines[0].glyphs;
+        let runs: Vec<bool> = g.windows(2).map(|p| same_run(&p[0], &p[1])).collect();
+        assert_eq!(runs, [true, true, false, false, false, true]);
+    }
 
     /// Looking for the pages in the window began with a layout of the first page.
     #[test]
@@ -4284,7 +4444,7 @@ mod tests {
     fn rows(y_top: i32, height: i32, ascent: i32, rules: &[LayoutRule]) -> LineRows {
         // 100 % at 100 pixels per inch: 12 WPU per pixel.
         let px = |v: i32| Wpu(v).to_pixels(100);
-        let line = LineBox { y_top_wpu: y_top, line_height_wpu: height, baseline_y_wpu: y_top + ascent, x_start_wpu: 1300 };
+        let line = LineBox { y_top_wpu: y_top, line_height_wpu: height, baseline_y_wpu: y_top + ascent, x_start_wpu: 1300, rows: None };
         rows_of(&line, rules, &px, &px)
     }
 

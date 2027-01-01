@@ -429,6 +429,103 @@ Screen, two new documents (12 pt lines, a blank line, double underline, strikeou
   So the form in use is right at 100, 130 and 200 %, one row low for all three at 150 % and one row high for the 12 pt line at 75 %; the first form is right for the 12 pt line everywhere and wrong for the fixed-pitch line. Rounding the baseline as one position (the drawing before 9.10) gives the same rows as the form in use in fourteen of these fifteen cases (35 for the 14 pt line at 200 %), so nothing here got worse with 9.10. No form that fits all fifteen was found.
 - At 130, 150 and 200 % the lines under which WP had drawn spelling marks (and both 9 pt lines, which had marks) stood one to three rows higher than their neighbours of the same kind; at 75 and 100 % they did not. Whether that is the second drawing of such a line or the face was not separated.
 
+### 9.12 Third round, 2027-01-01 (canvas of phase 13)
+Measured with `scripts/wp_window.py` (whole pages of WP's window, two pictures with the cursor in two
+places, so that it is in neither) and made with `WORDEXACT_METRICS=/nonexistent` or Corel's fonts as stated.
+
+- **Spaces of justified lines** (56 lines, about 4,000 letters, no mismatch). With `T` = round(room / 12) - round(text
+  / 12) pixels to give to `n` spaces, each gets `each = trunc(T * 256 / n)` 1/256 pixels, and the letters
+  after `k` spaces stand `trunc(k * each * 12 / 256)` WPU further right. Only spaces after the last tab count. The last
+  line of a paragraph with full justification is only ever made narrower. Paper has other rules (note 09, 1.6).
+- **Bitmaps are copied with their background**: a letter covers what the letter before it left in its box.
+  The pixel column at the left margin belongs to the guide line there; text, underlines and strikeout leave it out.
+- **Strikeout rows** were measured for five faces at 100 and 200% and are in use as a table by pixels per em; other
+  faces use the one of the same kind. No formula was found.
+- **Shadow**: the glyph in gray 192 at (-2k, -2k), in gray 128 at (-k, -k), then in black; k = 1 up to 16 and 2 from 19
+  pixels per em (17 and 18 were not measured).
+- **Outline**: a line of one pixel along the hinted contour, column `round(x) + 1`, row `floor(y)`. Single pixels differ
+  where the pen stands between two pixels.
+- **Superscript and subscript** stand 39 and 21% of the size from the baseline, less the difference of the depths of the
+  line and of the small letter: 5 and 2 pixels at 12 point. WP draws an underline of such text on the row of
+  the line's baseline; wordexact draws it under the small letters. Open.
+- **Characters that are not in WP's set 0** (accented letters, curly quotes, dashes, signs; everything outside ASCII) are
+  drawn smaller than the text: with 85% of its size, on the same baseline, but they take the room of their full
+  width. Each stands in a run of its own (6.3). The bitmaps of `é`, the em dash, `©`, `ß` and `ñ` at 14 sizes from 8 to 48
+  point allow factors from 0.8475 to 0.85 only, and 70 of 70 bitmaps of 14 other characters in Roman-WP, its bold,
+  Helve-WP, Courier-WP and Bitstream Arrus at 24 point are those of 28 pixels per em, where the text has 33.
+  Characters from WP's symbol fonts were not looked at; they are drawn in the same way.
+- **Reverse video** is shown as plain text and does not break a run.
+- **Cursor**: as high as the line in pixels plus one row (14 lines of 8 to 36 point, 100 and 150%).
+- **Baseline at other zooms.** WP's row is `round(Y / q) + a`, and `a` depends only on the font size and `q` (155 pairs, no
+  contradiction; 18 lines of 6 to 48 point at 12 zooms). No formula for `a` was found. In use: 100, 130 and 200%
+  as in 9.10; at other zooms the ascent without half the leading and that half are rounded apart. Of the 18
+  lines stand in WP's row, with Corel's fonts: 50%: 18, 60%: 12, 70%: 7, 75%: 16, 80%: 12, 90%: 15, 110%: 9, 130%: 14,
+  150%: 14, 170%: 13, 200%: 17. All lengths are now rounded once, not by way of the pixels of 100%.
+- **Reveal Codes.** Rows are 19 pixels apart and begin one below the divider; each line of the text is one row, with
+  `SRt` in place of its last space; rows are not wrapped at the window. Letters and code names have 16 pixels an
+  em, with whole pixels for each letter; a space is 13 wide. A code is 18 high, with one free column on both
+  sides; its name begins 2 behind the border (5 at a pointed side); a pointed side is 6 wide at 45 degrees. On the
+  picture measured (12 rows of `phase2_gate`, without the two rows of the cursor) 13,492 of WP's 15,002 dark
+  pixels coincide; most of the rest is one row with accented letters, which take less room in WP. How far WP
+  scrolls the pane to the side for a cursor beyond the window was not measured: wordexact puts it in the middle.
+- **Result** on the first three pages of the 14 fixtures with Corel's fonts: 77.6% of WP's dark pixels. Text is nearly
+  exact: `minimal_hello` has all 632 and nothing else, `margins_and_attrs` all 1,658 and one pixel more, `phase2_gate` 9,589
+  of 9,594, `phase5_m2` 17,855 of 17,898, `phase5_multipage` 8,865 of 8,883. What is left is nearly all in the two fixtures
+  with boxes, pictures, fills and tables, and page 3 of `phase5_m3`, where WP's window was scrolled to the side.
+  Without Corel's fonts the letters have other shapes, so no fixture can be exact.
+- **Gate**: `scripts/gate_phase13_canvas.py` compares pages, line ends, pixel rows and dark pixels of every fixture, with
+  no tolerance, against floors in `tests/data/canvas_floors.json` that only rise. It replaces the `f1_1px >= 0.70` of
+  the phase scripts.
+
+### 9.13 Fonts of the printer and their letters on the screen (reviewer, 2027-01-01)
+Most real files name a font of the printer they were written for. WP lays such text out with widths of its own
+(`Printer Times`, `Printer Univers`, [note 27](27-line-breaking.md) section 6), and `?Position` counts these. Its
+window draws the letters of an *installed* face, and each letter takes the width of that face. So a line ends
+elsewhere on the screen than the cursor position says: in `1a03c8ba7ca2` a line of 49 capitals is 16 pixels longer.
+
+- **Which face** was read from the letters in the window (ten letters, 20 of each in a row, for 90 descriptors of the test
+  files; the sums of the widths agree within 10 WPU with one face, the next best is 50 or more off):
+
+| layout face | descriptor | regular | bold | italic | bold italic |
+|---|---|---|---|---|---|
+| Printer Times | `Times New Roman`; average width below 0x27; byte 12 = 1 | Roman-WP | Roman-WP Bold | Roman-WP Italic | Dutch 801 Semi-Bold Italic |
+| Printer Times | others (`CG Times`, `Dutch Roman`, `TmsRmn`) | Dutch 766 | as above | as above | as above |
+| Roman-WP for `CG Times Regular` | height of x (bytes 4, 5) 0x1000 or more; 0x0F00 or more; less | Dutch 766; Dutch 823; Roman-WP | not read | not read | not read |
+| Printer Univers | all | Humanist 521 | Humanist 521 Bold | Helve-WP Italic | Humanist 521 Bold Italic |
+| Helve-WP for `Arial Regular` | depth (bytes 6, 7) below 0x07B0 | Zurich | not read | not read | not read |
+| Printer Courier | all | Courier-WP | | | |
+
+  The limits between the faces are fitted to the descriptors seen; WP most likely takes the nearest face by its numbers. One
+  `CG Times Regular` came out in Goudy Catalogue and two `Univers Bold` in Murray Hill Bold; these are not imitated.
+- **Places**: within a line the letters follow each other by the widths of the screen face, each rounded to WPU, also over an
+  attribute change. A space keeps the width of the layout. Centered, flush right and justified lines are placed by
+  the width on the screen (flush right lines of both end at the margin). A tab goes to its place in the layout.
+- wordexact does this in `layout/drawn.rs` and keeps the places of the layout for the position in the
+  application bar. Files save the tab positions of the layout. The widths of the five screen faces were measured in WP's
+  print. Bold italic Times is drawn with the widths of Roman-WP BoldItalic: WP did not print Dutch 801 Semi-Bold
+  Italic under that name.
+
+Ink of WP that coincides, first three pages, with Corel's fonts: `1a03c8ba7ca2` 33% before, 98.7% now; `336216fd04e5` 39% and
+92.9%; `97a76ace5645` 40% and 94%; `0efea9fd4d5f` 48% and 69%. Two pages of test lines (left, centered, flush right, justified, with
+bold) in Times and in Univers are equal to WP's window in every pixel. As users get it, with other letters at the same places: 37% and 69%,
+40% and 65%, 40% and 67%, 47% and 58%. The 14 fixtures use no such font and had not shown it.
+
+### 9.14 Baseline row by size (reviewer, 2027-01-01)
+The rows from the top of a line to its baseline were read for 42 to 47 sizes from 6 to 36 point, at 100 and 150%, for Roman-WP,
+Helve-WP, Courier-WP, Bitstream Arrus, and for fonts of a printer with the letters of 9.13. With the top of the line rounded to
+pixels they depend on nothing but the size and the two faces: that of the layout and that of the letters (they never go down as
+the size grows, but for one size of Courier-WP). The formula of 9.10 gives 31, 33, 22 and 39 of 47 right at 100% for the first four and 29, 29
+and 16 for Times with letters of Dutch 766 and Roman-WP and for Univers; at 150% 18, 22, 6, 22 and 30, 20, 19 of 43. It had only been tried at the
+sizes of the fixtures. Sums of two rounded terms give all 46 for Roman-WP at 100%, `floor(ascent / 12)` and one more from 30 point on,
+but at most 38 to 42 for others. Until the rule is found the rows are a table (`wp-render/src/baseline.rs`), used in
+single spacing. A page of justified text in four sizes, not used for the table, went from 26 to 35 of 35 lines in WP's row
+and from 89% to 99.6% of its ink (Corel's fonts). Bold and italic text takes the row of the upright face.
+At 75% the rows of the first four faces are not in order by size even with the best rounding of the top, so something else
+enters there; not solved.
+
+Raised and lowered text in the window does *not* go by the face as it does in print (note 9): 0.30 of the size above the
+line in Roman-WP, Helve-WP and Courier-WP alike.
+
 ## 10. The fill stage as the program does it
 
 Found by reading the reference binary after the bitmap study had left 20 glyphs open; checked by the tables of section 0.1. Rules and numbers only. It replaces 4.2 (in part), 4.3, 4.4, 9.4 to 9.7.

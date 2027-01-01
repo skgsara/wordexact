@@ -106,6 +106,7 @@ impl Placed {
             token_index: self.layout.token_index,
             kind: PendingKind::HardSpace,
             sub_wpu_width: i64::from(advance) * SUB_WPU_PER_WPU,
+            drawn_less_sub: 0,
             advance_wpu: advance,
             y_shift_wpu: 0,
             line_metrics,
@@ -137,31 +138,38 @@ impl Placed {
                 return;
             }
             if end - start >= MIN_BOX_ROOM_WPU {
-                if align == 3 {
+                let full = align == 3;
+                let shrunk = b.width_wpu + reach[0] + reach[1] > end - start;
+                if full || shrunk {
+                    // A box that is too wide gets the width of the room.
                     let y = b.y_wpu;
                     *self = g.place(&Place { room: Some((start, end)), ..*at });
                     self.shift_y(y - self.layout.y_wpu);
-                    return;
+                    if full {
+                        return;
+                    }
                 }
+                let b = &self.layout;
                 let width = b.width_wpu + reach[0] + reach[1];
-                let x = match align {
+                // The center of a room is half a unit to the right, and halves go up.
+                let aligned = match align {
                     1 => end - width,
-                    2 => start + (end - start - width) / 2,
+                    2 => start + (end - start - width).div_euclid(2) + 1,
                     _ => start,
-                } + offset;
-                // A box wider than a room at the left margin reaches into that margin: the space
-                // at its right stays inside the room, and an offset can take it further left.
-                let outside = self.exclusion.as_ref().map_or(0, |e| e.x1_wpu - (b.x_wpu - reach[0] + width));
-                let x = if width > end - start && start == sides.0 && end < sides.1 {
-                    x.min(end - width - outside.max(0))
-                } else {
-                    x.min(end - width).max(start)
                 };
+                // An offset takes a box into the margins of the text, but not to other boxes.
+                let most = if end == sides.1 { i32::MAX } else { (end - width).max(start) };
+                let least = if start == sides.0 { PAGE_EDGE[0].min(start) } else { start };
+                let x = (aligned + offset).min(most).max(least);
                 let dx = x + reach[0] - b.x_wpu;
                 self.layout.shift(dx, 0);
                 if let Some(e) = &mut self.exclusion {
                     e.x0_wpu += dx;
                     e.x1_wpu += dx;
+                    if shrunk && end < sides.1 {
+                        // Its own space stays in the room too.
+                        e.x1_wpu = e.x1_wpu.min(end);
+                    }
                 }
                 return;
             }
@@ -304,6 +312,22 @@ impl RegionBoxes {
         )
     }
 
+    /// Margins of the next line in the font in force.
+    pub(super) fn line_margins(
+        &mut self,
+        state: &LayoutState,
+        metrics: &dyn FontMetricsProvider,
+        lines: &[LayoutLine],
+        y_top: &mut i32,
+    ) -> (i32, i32) {
+        let (left, right) = state.line_margins();
+        if self.is_empty() {
+            return (left, right);
+        }
+        let height = default_metrics_for(state, metrics).line_height_wpu;
+        self.margins(y_top, height, state.page_width_wpu, left, right, lines, min_room_wpu(state, metrics))
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.exclusions.is_empty()
     }
@@ -395,6 +419,42 @@ pub(super) fn style_rules(out: &mut Vec<LayoutRule>, style: &LineStyle, vertical
     }
 }
 
+/// The four sides of a frame (left, right, top, bottom), all inside `x`, `y`, `width`, `height`. With
+/// several parallel lines each ends at the line of the same number of the side it meets, counted from
+/// outside, as in WP's print.
+pub(super) fn frame_rules(
+    out: &mut Vec<LayoutRule>,
+    edges: &[Option<LineStyle>; 4],
+    (x, y): (i32, i32),
+    (width, height): (i32, i32),
+) {
+    // Distance of line `i` of a side from the outer edge. Lines are stored from the outside in.
+    let inset = |side: usize, i: usize| {
+        edges[side].as_ref().map_or(0, |s| {
+            let i = i.min(s.lines.len().saturating_sub(1));
+            s.lines[..i].iter().map(|l| i32::from(l.width).max(1) + i32::from(l.gap)).sum::<i32>()
+        })
+    };
+    for side in [2usize, 3, 0, 1] {
+        let Some(style) = &edges[side] else { continue };
+        let vertical = side < 2;
+        let crossing = if vertical { [2, 3] } else { [0, 1] };
+        for (i, line) in style.lines.iter().enumerate() {
+            let (from, to) = (inset(crossing[0], i), inset(crossing[1], i));
+            let depth = inset(side, i);
+            let (long, wide) = if vertical { (height, width) } else { (width, height) };
+            let along = long - from - to;
+            let across = match side {
+                0 | 2 => depth,
+                _ => wide - depth - i32::from(line.width).max(1),
+            };
+            let one = LineStyle { lines: vec![line.clone()] };
+            let (lx, ly) = if vertical { (x + across, y + from) } else { (x + from, y + across) };
+            style_rules(out, &one, vertical, lx, ly, along.max(1));
+        }
+    }
+}
+
 fn place_line(s: &LineSpec, at: &Place) -> Placed {
     let state = at.state;
     let (left, right) = page_sides(at, s.h_flags, [s.column, s.column.saturating_add(1)]);
@@ -455,7 +515,9 @@ fn place_line(s: &LineSpec, at: &Place) -> Placed {
     // A row with nothing but the line is as high as the line.
     let mut lm = default_metrics_for(state, at.metrics);
     if !s.vertical {
-        let (above, below) = (thickness + space(0), space(1));
+        // WP counts one unit less than the line is thick: 0, 1, 2, 4, 11, 23 and 59 for lines of 1, 2, 3, 5,
+        // 12, 24 and 60 (print, 2027-01-01).
+        let (above, below) = (thickness - 1 + space(0), space(1));
         (lm.ascender_wpu, lm.descender_wpu, lm.line_height_wpu) = (above, below, above + below);
     }
     Placed {
@@ -666,6 +728,8 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
             match (s.h_flags & 3, s.h_flags >> 2 & 3) {
                 (0, 0) => dx,
                 (_, 1) => right - total_w + dx,
+                // As in `avoid`, seen in WP's print.
+                (_, 2) if anchor == BoxAnchor::Paragraph => left + (room - total_w).div_euclid(2) + 1 + dx,
                 (_, 2) => left + (room - total_w) / 2 + dx,
                 _ => left + dx,
             }
@@ -745,25 +809,7 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
         rules.push(rule(x + d, y + h, x + w, y + h));
         rules.push(rule(x + w, y + d, x + w, y + h));
     }
-    let [el, er, et, eb] = &border.edges;
-    let mut edge = |e: &Option<LineStyle>, vertical: bool, far: bool| {
-        let Some(style) = e else { return };
-        let mut style = style.clone();
-        let at = if far {
-            style.lines.reverse();
-            let gaps: Vec<u16> = style.lines.iter().map(|l| l.gap).skip(1).chain([0]).collect();
-            style.lines.iter_mut().zip(gaps).for_each(|(l, g)| l.gap = g);
-            (if vertical { w } else { h }) - style.thickness()
-        } else {
-            0
-        };
-        let (ex, ey, len) = if vertical { (x + at, y, h) } else { (x, y + at, w) };
-        style_rules(&mut rules, &style, vertical, ex, ey, len);
-    };
-    edge(et, false, false);
-    edge(eb, false, true);
-    edge(el, true, false);
-    edge(er, true, true);
+    frame_rules(&mut rules, &border.edges, (x, y), (w, h));
 
     let wrap = s.wrap_type();
     let through = matches!(wrap, BoxWrapType::NoWrapBehind | BoxWrapType::NoWrapInFront);
@@ -837,9 +883,9 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
 /// Equations have the document's initial font, whatever font is in use where they stand.
 fn equation_style(at: &Place) -> FontStyle {
     let (family, size) = at.doc.wpd_prefix().and_then(|p| p.initial_layout_face()).unwrap_or_else(|| {
-        (at.options.default_font_family.clone(), at.options.default_size_50pt)
+        (at.options.default_font_family.as_str().into(), at.options.default_size_50pt)
     });
-    FontStyle { family: family.into(), size_50pt: size.max(50), bold: false, italic: false }
+    FontStyle { family, size_50pt: size.max(50), bold: false, italic: false }
 }
 
 /// Source text of an equation box.

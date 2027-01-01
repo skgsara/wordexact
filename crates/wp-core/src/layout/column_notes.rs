@@ -85,7 +85,7 @@ impl ColumnNotes {
             self.rules.push(LayoutRule {
                 x0_wpu: x,
                 y0_wpu: rule_y,
-                x1_wpu: x + options.separator_width_wpu.min(width),
+                x1_wpu: x + options.separator_width_wpu.min(width) - NOTE_LINE_THICKNESS_WPU,
                 y1_wpu: rule_y,
                 thickness_wpu: NOTE_LINE_THICKNESS_WPU,
                 rgb: [0; 3],

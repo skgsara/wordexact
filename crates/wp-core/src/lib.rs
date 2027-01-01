@@ -44,6 +44,7 @@ pub mod print;
 pub mod proofing;
 pub mod refs;
 mod table_edit;
+pub mod stroke_signs;
 pub mod table_formula;
 pub mod sheet;
 pub mod undo;
@@ -135,7 +136,7 @@ pub use layout::{
     CrossRefTargetValue, DocumentCursor, DocumentLayout, FallbackMetrics, FontLineMetrics,
     FontMetricsProvider, FontName, FontStyle, IndexMarkEntry, Justification, LayoutBoxContent,
     LayoutComment, LayoutCursor, LayoutGraphicsBox, LayoutHyperlink, LayoutIndexData, LayoutLine,
-    LayoutOptions, LayoutRect, LayoutRule, LineBreakKind, PageLayout, PagedLayout, PositionedGlyph,
+    LayoutOptions, LayoutRect, LayoutRule, LineBreakKind, OutputDevice, PageLayout, PagedLayout, PositionedGlyph,
     SelectionRectWpu, ToaMarkEntry, TocIndexEntry, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT,
     DEFAULT_HEADER_FOOTER_DISTANCE_WPU, DEFAULT_TAB_INTERVAL_WPU,
 };

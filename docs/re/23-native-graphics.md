@@ -140,9 +140,13 @@ The page counts of 26 files changed; 12 are closer to WP, 1 is as far and 13 are
 Measured in 88 documents with two or three paragraph boxes, all placed alike by wordexact now:
 
 - A box is aligned, with its offset, within the first room from the left that the boxes before it
-  leave in its column over its whole height. Offsets do not take it out of that room, but a box wider
-  than the room starts at its left and reaches into the margin. A box of full width gets the width of
-  the room.
+  leave in its column over its whole height. A box wider than the room, whatever its alignment, and a
+  box of full width get the width of the room.
+- An offset can take it out of the room only where the room ends at the margin of the text: to the left as
+  far as the printer reaches (348 from the edge of the paper, 360 in WP's print of these documents), to
+  the right by at least 700. It never takes it to another box.
+- A centered box stands 1 further right than half the difference (width 500 in a room from 2320 to 9000: 5411).
+  So does a centered box with nothing beside it.
 - Space around the boxes before it counts, that around the box itself does not.
 - The space above a paragraph box keeps text away like the box itself, from the top of the paragraph
   down: a box lowered by 330 with 120 around it takes the first line of 224 beside it, one lowered by
@@ -153,11 +157,13 @@ Measured in 88 documents with two or three paragraph boxes, all placed alike by 
   all of it. Boxes over or behind the text are moved too, but take no room themselves.
 - A box at a fixed distance from the edge of the page is not moved.
 - Text that finds no room also goes down by whole lines.
-- A box wider than a first room that begins at the left margin reaches into that margin: its own space
-  at the right stays inside the room, whatever its alignment, and a negative offset takes it further left
-  (second box 1500 wide in a room of 880: right-aligned, centered and left-aligned alike, the text right of
-  it starts where the room ends; with offsets of -300 and -800 it starts 180 and 680 further left). A box
-  wider than a room that ends at the right margin starts at the left of the room, as before.
+- The space at the right of a box that was made narrower ends with the room: the text right of it starts where
+  the room ends (at 2080 for a room from 1200 to 2080).
+
+These rules were measured again on 2027-01-01 in WP's print of 360 pages with two boxes (six first boxes; the
+second 500, 1500, 3200 or 6000 wide, three alignments, offsets of 0, -300, -900, -2000 and 700). The sides of
+all boxes and the text beside them are WP's, up to the 12 WPU between 348 and 360. An earlier reading, that a
+box wider than its room reaches into the margin with its full width, was made from the text only and was wrong.
 
 ## Text beside boxes
 
@@ -197,6 +203,13 @@ right edge; the second pair has the indent in it):
 
 `BC` stands where a word was cut at the end of a room. wordexact does not write these codes; WP adds
 them when it lays the file out.
+
+- A word wider than the room is cut where the room ends, in table cells, headers and notes as on a page.
+  Text that stands before the code on the same line, such as the number of a note, moves beside the box.
+  Checked 2027-01-01 against WP's print of 16 documents (boxes 2500 to 7200 wide, rooms of 600 to 1700).
+  Where the box code begins the paragraph, all lines on the page, in cells and in headers are equal (six
+  documents). Two habits of WP are not imitated: in a footnote, and in every place when text stands before
+  the code, the lines *below* the box keep the ends they have without the box.
 
 ### Tables beside a box
 

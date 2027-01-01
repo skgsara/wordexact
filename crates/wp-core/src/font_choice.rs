@@ -5,6 +5,8 @@
 //! descriptor in the test files; see `docs/re/27-line-breaking.md`. The scores WP gives the faces are not known, so
 //! the choice for other names is a guess by kind of font.
 
+use crate::layout::OutputDevice;
+
 /// Fonts built into a printer. WP lays them out with widths of its own, and with these names it
 /// does not matter which font draws them. A name can end in ` Bold`, ` Italic` or ` Bold Italic`.
 pub const PRINTER_TIMES: &str = "Printer Times";
@@ -20,6 +22,9 @@ pub const LINE_PRINTER: &str = "Line Printer";
 /// point and from 4.1 to 4.72 point, and the 12 point one from 11.1 point on and up to 3.96 point;
 /// between these the descriptors differ, and the sizes here are those of the first one.
 pub fn printer_size(family: &str, size_50pt: u32) -> u32 {
+    if OutputDevice::postscript_fonts() {
+        return size_50pt;
+    }
     match family {
         PRINTER_COURIER if matches!(size_50pt, 199..=236 | 296..=527) => 500,
         PRINTER_COURIER => 600,
@@ -46,6 +51,18 @@ pub fn layout_face(data: &[u8], name: Option<&str>) -> Option<String> {
     if data[20..22] == [0x00, 0x10] {
         // One group of fonts 0.39 em wide on average is called bold but has the regular widths.
         let bold = bold && !(data[0] == 0x27 && data[10] != 0);
+        if OutputDevice::postscript_fonts() {
+            // Seen in WP's print: one font of class 5 (`Clarendon Cd Bold`) comes out in Courier Bold.
+            let face = match (fixed || kind & 0x0F == 5, sans) {
+                (true, _) => PRINTER_COURIER,
+                (false, true) => PRINTER_UNIVERS,
+                (false, false) => PRINTER_TIMES,
+            };
+            // Bold of the descriptor alone is not printed (`Univers` and others with weight 0x90 and 0xA0), but
+            // for one without a name (`c4ad052906d7`). Italic is.
+            let nameless = name.is_none_or(|name| name.trim().is_empty());
+            return Some(styled(face, bold && nameless, italic));
+        }
         return Some(match (fixed, sans) {
             // Average width of 16.67 letters to the inch; Courier has 0x3C.
             (true, true) if data[0] < 0x3C => LINE_PRINTER.to_owned(),
@@ -61,6 +78,52 @@ pub fn layout_face(data: &[u8], name: Option<&str>) -> Option<String> {
         return Some("Bank Gothic Medium".to_owned());
     }
     Some(known.map_or_else(|| name.to_owned(), str::to_owned))
+}
+
+/// The installed face in which WP's window draws text with the descriptor `data`, when that is not the face
+/// `layout` by which it lays the text out. Read from the letters WP drew for the 90
+/// descriptors that the test files use most; the limits between faces are fitted to these (note 29, section 9.13).
+pub fn screen_face(data: &[u8], name: Option<&str>, layout: &str) -> Option<&'static str> {
+    let name = name.unwrap_or("").to_ascii_lowercase();
+    let word = |at: usize| data.get(at..at + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+    let bold = data.get(15).is_some_and(|&weight| weight >= 0x90);
+    if layout.starts_with(PRINTER_UNIVERS) {
+        return Some(if bold { "Humanist 521 Bold" } else { "Humanist 521" });
+    }
+    if layout.starts_with(PRINTER_TIMES) || name.starts_with("cg times") {
+        let roman = name.starts_with("times new roman")
+            || data.first().is_some_and(|&b| b < 0x27)
+            || data.get(12) == Some(&1)
+            || word(4) < 0x0F00;
+        if bold {
+            return Some("Roman-WP Bold");
+        }
+        return Some(match (roman, word(4) < 0x1000) {
+            (true, _) => "Roman-WP",
+            (false, true) => "Dutch 823",
+            (false, false) => "Dutch 766",
+        });
+    }
+    // Arial of one printer driver after the other: in the window it depends on the depth of its letters.
+    (name.starts_with("arial") && layout == "Helve-WP" && word(6) < 0x07B0).then_some("Zurich")
+}
+
+/// The face WP's window takes for bold or italic text when it draws upright text in `face`.
+pub fn screen_variant(face: &str, bold: bool, italic: bool) -> Option<&'static str> {
+    let faces = match face {
+        // Bold italic text is drawn in Dutch 801 Semi-Bold Italic, whose widths were not measured.
+        "Dutch 766" => ["Dutch 766", "Roman-WP Bold", "Roman-WP Italic", "Roman-WP BoldItalic"],
+        "Dutch 823" => ["Dutch 823", "Roman-WP Bold", "Roman-WP Italic", "Roman-WP BoldItalic"],
+        "Roman-WP" => ["Roman-WP", "Roman-WP Bold", "Roman-WP Italic", "Roman-WP BoldItalic"],
+        "Roman-WP Bold" => ["Roman-WP Bold", "Roman-WP Bold", "Roman-WP BoldItalic", "Roman-WP BoldItalic"],
+        "Humanist 521 Bold" => {
+            ["Humanist 521 Bold", "Humanist 521 Bold", "Humanist 521 Bold Italic", "Humanist 521 Bold Italic"]
+        }
+        "Humanist 521" => ["Humanist 521", "Humanist 521 Bold", "Helve-WP Italic", "Humanist 521 Bold Italic"],
+        "Zurich" if !bold && !italic => return Some("Zurich"),
+        _ => return None,
+    };
+    Some(faces[usize::from(bold) + 2 * usize::from(italic)])
 }
 
 fn styled(face: &str, bold: bool, italic: bool) -> String {
@@ -161,5 +224,33 @@ mod tests {
         let empty = [0u8; 24];
         assert_eq!(layout_face(&empty, Some("Roman Regular")).as_deref(), Some("Bank Gothic Medium"));
         assert_eq!(layout_face(&empty, Some("Arrus BT Roman")).as_deref(), Some("Bitstream Arrus"));
+    }
+    /// Descriptors of the test files and the face whose letters were on WP's screen.
+    #[test]
+    fn letters_come_from_the_face_wp_shows() {
+        let screen = |hex: &str, name: &str| {
+            let d: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+            let layout = layout_face(&d, Some(name)).unwrap();
+            screen_face(&d, Some(name), &layout).map(|f| screen_variant(f, layout.contains("Bold"), layout.contains("Italic")))
+        };
+        for (hex, name, face) in [
+            ("2a00cf19be10a60800001109000000600018110000102800", "CG Times", "Dutch 766"),
+            ("1b00f41a5c121a0900001109000000600018110000102400", "Times New", "Roman-WP"),
+            ("2700091b5b12000a00001109000000600018110000102800", "Times New", "Dutch 766"),
+            ("2800c8196810480d000011090000005a001b010000103600", "Times New Roman Regular", "Roman-WP"),
+            ("2c00611db212ae0900001109000000a0001b010000102200", "CG Times Bold", "Roman-WP Bold"),
+            ("2900821a26125f08e2041109000000600118110000103400", "CG Times", "Roman-WP Italic"),
+            ("27007e1a08123e0900001109000000900018110000103200", "Times New", "Roman-WP Bold"),
+            ("2c007819d011f00500001641000000600014100000102600", "Univers", "Humanist 521"),
+            ("2c00901ac012080700001641000000900014100000102e00", "Univers", "Humanist 521 Bold"),
+            ("2800c8196810480d000011090000005a000b01008b142800", "CG Times Regular", "Dutch 766"),
+            ("2900921eb80e7d08000011090000005a000b01008b142800", "CG Times Regular", "Roman-WP"),
+            ("2a00741e3a0f9b08000011090000005a000b01008b142800", "CG Times Regular", "Dutch 823"),
+            ("2c00861f72108907000016410000005a000708008b142200", "Arial Regular", "Zurich"),
+        ] {
+            assert_eq!(screen(hex, name), Some(Some(face)), "{hex} {name}");
+        }
+        assert_eq!(screen("2c005a1ffd10b507000016410000005a000708008b142200", "Arial Regular"), None);
+        assert_eq!(screen("3c00fe153610580700000139000000600028150000102200", "Courier 12cpi"), None);
     }
 }

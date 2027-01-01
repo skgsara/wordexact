@@ -20,6 +20,8 @@ struct LineEnd {
     tab: Option<(TabTarget, crate::codes::TabAlign, char, i64)>,
     /// A Flush Right was seen: what follows is flush right whatever tabs come.
     flush: bool,
+    /// How much text after the open tab stays on the line, if that is known (`center_tab.rs`).
+    room_sub: Option<i64>,
     /// Width of the text after the open tab, and of its part before the decimal character.
     text_sub: i64,
     decimal_sub: Option<i64>,
@@ -42,6 +44,7 @@ impl LineEnd {
         let end = self.end();
         self.before_sub = end;
         self.tab = None;
+        self.room_sub = None;
         self.text_sub = 0;
         self.decimal_sub = None;
         self.flush = it.tab_meta.as_ref().is_some_and(|tm| tm.target == TabTarget::MarginRight);
@@ -53,6 +56,7 @@ impl LineEnd {
         if tm.align != TabAlign::Left {
             self.aligned = true;
             self.tab = Some((tm.target, tm.align, tm.decimal_align_char, tm.floor_sub()));
+            self.room_sub = tm.room_sub;
         } else if matches!(tm.target, TabTarget::FixedWpu(_)) && self.aligned {
             self.before_sub += (target - end).max(0);
         } else {
@@ -72,7 +76,12 @@ impl LineEnd {
             let start = resolve_tab_target_sub(target, self.avail_sub) - left_of_target;
             target.aligned_start_sub(start, self.before_sub, floor)
         });
-        start + self.text_sub
+        let end = start + self.text_sub;
+        match self.room_sub {
+            Some(room) if self.text_sub <= room => end.min(self.avail_sub),
+            Some(_) => end.max(self.avail_sub + 1),
+            None => end,
+        }
     }
 }
 
@@ -108,6 +117,11 @@ impl PendingLine {
         for it in &self.items {
             self.end.add(it);
         }
+    }
+
+    /// The items of a line that is complete: changes are not taken into its measures.
+    pub(super) fn items_mut(&mut self) -> &mut [PendingItem] {
+        &mut self.items
     }
 
     pub(super) fn push(&mut self, item: PendingItem) {

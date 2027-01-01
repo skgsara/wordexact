@@ -61,6 +61,15 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
   right or decimal tab stop goes back to 348 from the left edge of the paper, the leftmost place WP's
   printer reaches, then grows to the right and wraps at the right margin (stop at 7000, words of 189
   with spaces of 67: 26 words end at 7000, 28 at 7449, 32 at 8473, and of 36 the first 34 end at 8985).
+- Text at a center tab stop that is too wide. WP places all the text up to the next tab or the end of the
+  paragraph as if it were centered on the stop, but not left of 348, and ends the line at the last word
+  that ends at or before the right margin. Then it does the same with the line it has just made, and
+  stops as soon as the last word of the line, centered again, *begins* before the margin, or after three
+  rounds. Cutting text that is wider than the room from 348 to the margin counts as the first round. So a
+  line can end beyond the margin, and a longer paragraph can have a shorter first line. Checked 2027-01-01
+  in live WP with two words (245 and 512 wide, space 67), 4 to 61 of them, and center stops at 2500, 3500,
+  4300, 5000, 7000 and 8000: all 713 line ends are equal. Not tried: text before the tab, several fonts in the text.
+  In headers made of one line the rule is not applied.
 - Dot leaders: the dots stand on a grid that starts at the left edge of the paper. Its step is one dot
   and one space of the font (50 + 67 = 117 in 12 point Times), whatever the left margin. A dot is set at
   every grid place from the end of the text before the tab on (no gap is needed: `alpha` ends at 1634 and
@@ -261,25 +270,21 @@ window or that of WP's print (`printed_pages` in the cache; for the legacy files
 is there). Counted the same way, the state before these three lines was 238, 121,328 legacy; 46, 19,583
 native; 93, 266 shipped; and with Corel's faces 238, 121,443; 46, 19,883; 99, 296.
 
+With the widths and baselines of 41 faces and the characters of sets 1 to 10 measured from WP's own print
+(`scripts/measure_print_faces.py`, table `print-faces.txt`), a build as users get it gives on 2027-01-01: line ends
+127,723 of 133,383 old files, 20,061 of 20,306 native, 296 of 404 shipped; page counts 257 of 283, 47 of 49, 99 of 99.
+The native figures are the same with Corel's fonts.
+
 ### Known differences
 
 - `packing`, `qcashflw` and `sign4`: WP's print has 1 page as here; only the page count in WP's window is 2.
 - Four long WP 5.x files (`a155`, `8a07`, `698f`, `1fb0`) make up most of the unequal line ends. For the
   two that were printed, WP's print agrees with wordexact and not with the view WP saved.
-- Imported equations are 5 to 15% too high.
+- Imported equations are no longer too high. In WP's print of `448901` (49 pages, as here) 108 of 127 gaps of
+  more than a line and a half between lines of text have exactly WP's height; the others are 83 to 498
+  too high or too low, in sum 1.4% over WP's. In `190550` WP gives most rows of the tables and some displayed
+  lines more height than wordexact (152 to 312 WPU each); not explained.
 - One file (`2be9`) has footnotes that WP prints as a single line running off the page. This is not imitated.
-- Text at a center tab that runs over the right margin. Measured 2027-01-01 with paragraphs of `n`
-  equal words (189 wide, space 67) after a center tab at 5000, 7000 and 8000, right margin at 9000,
-  given to WP without stored line ends. WP places the text as if it began at `stop - T / 2`, where `T`
-  is the width of all the text up to the next tab or the end of the line as the file has it, and ends
-  the line at the last word that ends at or before the margin. Then it does the same again with the
-  shorter line it has just made, and again: with the stop at 7000 the first line has 15, 16, 17 words for
-  16, 18, 20 words in all (one such step), 16, 17, 17 for 22, 24, 26 (two steps), 16, 16, 17 for 28, 30,
-  32 (three steps) and 19 for 36 to 70. The steps lead towards the line that fits when it is centered
-  on the stop (15 words), which is what wordexact sets at once, but WP stops before it and the line then
-  reaches beyond the margin (17 words end at 9143). How many steps WP takes, and what it does when
-  the text is longer than a line (19 words), was not found; a file that is opened with its line ends
-  stored is not laid out again (three rounds through WP gave the same lines). Not imitated.
 - Bullets and symbols of sets 4, 5 and 6 come from fonts of other widths.
 - `planweek`: 2 pages here without Corel's faces, 1 with them; WP's window has 1 and its print 2.
 - Lines below 2.6 point were too high here (63 against 57 at 2 point); repaired 2027-01-01. WP's
@@ -314,8 +319,11 @@ native; 93, 266 shipped; and with Corel's faces 238, 121,443; 46, 19,883; 99, 29
     14 point again, and a second `86` does nothing, also when a plain 18 point code stands
     between them (it stays 18 point).
     Other low flag bits were not understood (`81`/`82` set the whole line in the last size).
-  Not explained: with the 18 point code and no second line the footer is 666 to 676 high, about 24
-  more than 2 x 324; wordexact gives 648.
+  Checked again on 2027-01-01 in WP's print with 44 such footers (codes for 11.46, 14, 18 and 24 point; with
+  and without a second line, Flush Right or text behind it; 24 sizes of body text with lines 57 to 111
+  high): the baselines of the footer, the last line of the page and the number of lines are WP's in all
+  44. The earlier reading of a footer 24 higher with an 18 point code came from the 10 WPU high lines
+  used to measure it, not from the footer.
 - `d822`, pages with a header that holds a paragraph box 243 below its top: WP's text starts at 1945,
   here it started at 1420. The header is a box with 200 WPU of space around it and a hard return. WP
   keeps text out of the space above a box too, as soon as the box is lower than the top of its
@@ -437,7 +445,8 @@ code and a face code both carrying the size:
 | the same, 150, 190, 200, 201, 203, 245, 555 to 601, 700, 1000 | 120, 200 |
 | Line printer (`LinePrinter Regular` of `2ad3`) 100, 200, 1000, 1600; 350 and 600 in bold | 72, 149 |
 
-A face code alone (`D4 1A`) with another size in it does not change the size in WP.
+A face code alone (`D4 1A`) with another size in it does not change the size in WP. Since 2027-01-01 wordexact does not
+either, but for face codes with flags 0x87, whose effect alone was not tried.
 
 Real files after this rule (soft line ends equal to WP's): `eeb3` 123 of 123 (before 38), `dfca` 211 of 211
 (before 127), `2ad3` 365 of 381 (before 364); their page counts are now those of WP's window.

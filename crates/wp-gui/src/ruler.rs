@@ -12,7 +12,7 @@ use fltk::prelude::*;
 use fltk::widget::Widget;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use wp_core::{MeasureUnit, TabAlign, TabSetDef, TabStop, Wpu};
+use wp_core::{MeasureUnit, TabAlign, TabSetDef, TabStop};
 use wp_render::ScaleRatio;
 
 /// Height of the horizontal Motif Ruler Bar in pixels.
@@ -46,7 +46,7 @@ enum DragState {
 
 /// Convert a paper-relative WPU coordinate to a ruler-local X pixel coordinate.
 pub fn wpu_to_ruler_x(sheet_x: i32, wpu: i32, dpi: u32, scale: ScaleRatio) -> i32 {
-    sheet_x + scale.scale_i32(Wpu(wpu).to_pixels(dpi.max(1)))
+    sheet_x + scale.wpu_to_px(wpu, dpi.max(1))
 }
 
 /// Convert a ruler-local X pixel coordinate to a snapped paper-relative WPU value (`1/8"` = `150 WPU`).

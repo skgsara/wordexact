@@ -12,6 +12,8 @@
 //! face Printer Times Bold      full name of the face
 //! vertical 674 217             cap height and descender depth, 1/1000 em
 //! fixed                        all characters are equally wide
+//! raise 389                    how far superscript is raised, 1/1000 em
+//! dash -2 990                  left and right edge of the printed em dash, 1/1000 em
 //! like Printer Times           face to take the widths from that are missing in this one
 //! 0,65 722 630                 WP character set and number (or U+0041), and the widths in 1/1000 em
 //!                              of this character and those that follow it
@@ -27,14 +29,19 @@ use wp_core::wp_charsets::wp_extended_char_to_unicode;
 type Faces = HashMap<String, Rc<FaceWidths>>;
 
 const PRINTER_FACES: &str = include_str!("../assets/metrics/printer-faces.txt");
-/// Faces that come with WP 8.1, measured in the same way.
-const WP_FACES: &str = include_str!("../assets/metrics/wp-faces.txt");
+/// Faces that come with WP 8.1, measured in the same way: first from its window, then, for more
+/// characters and faces and for the baselines, from its print.
+const WP_FACES: &str =
+    concat!(include_str!("../assets/metrics/wp-faces.txt"), "\n", include_str!("../assets/metrics/print-faces.txt"), "\n",
+        include_str!("../assets/metrics/print-marks.txt"));
 
 /// Widths of one face.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FaceWidths {
     pub(crate) vertical: Option<(i32, i32)>,
     pub(crate) fixed: bool,
+    pub(crate) raise: Option<i32>,
+    pub(crate) dash: Option<(i32, i32)>,
     widths: HashMap<char, i32>,
 }
 
@@ -134,6 +141,8 @@ fn parse_faces(text: &str) -> Faces {
         match (key, numbers.as_slice()) {
             ("fixed", _) => face.fixed = true,
             ("vertical", &[cap, depth]) => face.vertical = Some((cap, depth)),
+            ("raise", &[em]) => face.raise = Some(em),
+            ("dash", &[left, right]) => face.dash = Some((left, right)),
             (_, widths) => {
                 for (offset, &width) in widths.iter().enumerate() {
                     if let Some(ch) = character(key, offset) {
@@ -271,6 +280,8 @@ mod tests {
         assert_eq!(widths("Humanist 521 Condensed", false, false)[..3], [370, 488, 343]);
         assert_eq!(widths("Humanist 521 Condensed", true, false)[..3], [493, 699, 450]);
         assert_eq!(widths("Helve-WP", false, true)[..3], [667, 833, 556]);
+        // WP 8.1 has no italic Zurich and takes another font by that name: the upright one has to do.
+        assert_eq!(widths("Zurich", false, true), widths("Zurich", false, false));
         assert_eq!(widths("Helve-WP", true, false)[..3], [711, 821, 548]);
         // A table without the project's faces has none of them.
         assert!(MetricsTable::parse("face X\n0,65 1\n").face(&FontStyle { family: "Roman-WP".into(), ..FontStyle::default() }).is_none());

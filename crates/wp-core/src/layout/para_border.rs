@@ -1,7 +1,7 @@
 //! Paragraph borders (`0xD3 0x0F`). One frame goes around all paragraphs in a row that have the same
 //! border. Measured in WP 8.1; see `docs/re/27-line-breaking.md`.
 
-use super::boxes::style_rules;
+use super::boxes::frame_rules;
 use super::{LayoutLine, LayoutRect, LayoutRule, LayoutState};
 use crate::codes::RawVariableFunction;
 use crate::document::Document;
@@ -100,7 +100,8 @@ pub(super) fn draw(frames: Vec<Frame>, lines: &[LayoutLine], fills: &mut Vec<Lay
     let end = lines.last().map_or(0, |l| l.y_top_wpu + l.line_height_wpu);
     for f in frames {
         let b = &f.border;
-        let bottom = f.bottom.unwrap_or(i32::MAX).min(end + b.foot());
+        // Where the frame goes on on the next page there is no inner space below the last line.
+        let bottom = f.bottom.unwrap_or(end + b.line(BOTTOM)).min(end + b.foot());
         if end <= f.top {
             continue;
         }
@@ -110,15 +111,6 @@ pub(super) fn draw(frames: Vec<Frame>, lines: &[LayoutLine], fills: &mut Vec<Lay
         if let Some(rgb) = b.fill {
             fills.push(LayoutRect { x_wpu: x0, y_wpu: f.top, width_wpu: width, height_wpu: height, rgb });
         }
-        for (edge, vertical, x, y, length) in [
-            (TOP, false, x0, f.top, width),
-            (BOTTOM, false, x0, bottom - b.line(BOTTOM), width),
-            (LEFT, true, x0, f.top, height),
-            (RIGHT, true, x1 - b.line(RIGHT), f.top, height),
-        ] {
-            if let Some(style) = &b.border.edges[edge] {
-                style_rules(rules, style, vertical, x, y, length);
-            }
-        }
+        frame_rules(rules, &b.border.edges, (x0, f.top), (width, height));
     }
 }

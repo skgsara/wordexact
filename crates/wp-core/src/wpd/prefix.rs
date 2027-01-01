@@ -6,6 +6,7 @@ pub const FORMAT_PARTS: [char; 3] = ['\u{F921}', '\u{F922}', '\u{F923}'];
 /// Stand for the number of pages. Early versions of this program wrote the second one.
 pub const FORMAT_TOTAL_PAGES: [char; 2] = ['\u{F926}', '\u{F924}'];
 
+use crate::layout::FontName;
 use super::header::{
     parse_header, write_header, WpdHeader, WPD_DEFAULT_INDEX_AREA_PTR, WPD_FILE_SIZE_OFFSET,
     WPD_HEADER_LEN,
@@ -607,11 +608,13 @@ impl PrefixPacket {
     }
 
     /// Full name of the installed face that WP 8.1 lays text out with for a Desired Font (`0x55`).
-    pub fn layout_face(&self) -> Option<String> {
+    pub fn layout_face(&self) -> Option<FontName> {
         if self.packet_type != PACKET_DESIRED_FONT {
             return None;
         }
-        crate::font_choice::layout_face(&self.data, self.desired_font_name().as_deref())
+        let name = self.desired_font_name();
+        let face = crate::font_choice::layout_face(&self.data, name.as_deref())?;
+        Some(FontName::drawn_in(&face, crate::font_choice::screen_face(&self.data, name.as_deref(), &face)))
     }
 }
 
@@ -899,7 +902,7 @@ impl WpdPrefix {
     }
 
     /// The face that WP 8.1 lays out the initial font with, and its size.
-    pub fn initial_layout_face(&self) -> Option<(String, u32)> {
+    pub fn initial_layout_face(&self) -> Option<(FontName, u32)> {
         let (font_pkt, size_50pt) = self.initial_font_packet()?;
         Some((font_pkt.layout_face()?, size_50pt))
     }

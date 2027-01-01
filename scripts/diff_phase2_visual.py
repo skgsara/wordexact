@@ -486,7 +486,11 @@ def main() -> int:
         )
         for m in res["wrap_mismatches"]:
             print(f"  MISMATCH L{m['line']}: wp81={m['wp81']!r} vs we={m['wordexact']!r}")
-    return 0
+    # The figures above describe; this decides: exact line ends, rows and dark pixels against WP's
+    # window, none below its floor.
+    import gate_phase13_canvas as canvas_gate
+
+    return 0 if canvas_gate.check_files(args.fixtures, WP_CLI, args.display) else 1
 
 
 if __name__ == "__main__":

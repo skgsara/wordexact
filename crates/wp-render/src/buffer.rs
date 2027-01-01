@@ -298,6 +298,44 @@ impl PixelBuffer {
         }
     }
 
+    /// Draws a glyph as WP 8.1 does: its whole box is copied, so that it takes away what the glyph
+    /// before it left there. The background comes back in the color found in the box.
+    pub(crate) fn blit_glyph_over_neighbor(
+        &mut self,
+        x: i32,
+        y: i32,
+        glyph: &CachedGlyph,
+        rgba: [u8; 4],
+        clip: [i32; 4],
+    ) {
+        if matches!(glyph.pixels, GlyphPixels::Mono1Bit { .. }) {
+            let (x0, y0) = (x.max(clip[0]).max(0), y.max(clip[1]).max(0));
+            let x1 = (x + i32::from(glyph.width)).min(clip[2]).min(self.width as i32);
+            let y1 = (y + i32::from(glyph.height)).min(clip[3]).min(self.height as i32);
+            if x0 < x1 && y0 < y1 {
+                let at = |px: i32, py: i32| ((py as usize) * (self.width as usize) + px as usize) * 4;
+                // What is left of the glyph before stands at the left side of the box.
+                let mut taken = Vec::new();
+                for py in y0..y1 {
+                    let row = &self.data[at(x0, py)..at(x1 - 1, py) + 4];
+                    taken.extend(row.chunks_exact(4).enumerate().filter(|(_, p)| **p == rgba).map(|(i, _)| (x0 + i as i32, py)));
+                }
+                if !taken.is_empty() {
+                    let ground = (y0..y1)
+                        .flat_map(|py| (x0..x1).rev().map(move |px| (px, py)))
+                        .map(|(px, py)| self.get_pixel(px as u32, py as u32))
+                        .find(|p| *p != rgba);
+                    if let Some(ground) = ground {
+                        for (px, py) in taken {
+                            self.blend_pixel(px, py, ground, 255);
+                        }
+                    }
+                }
+            }
+        }
+        self.blit_cached_glyph(x, y, glyph, rgba, Some(clip));
+    }
+
     /// Fill an axis-aligned rectangle clipped to buffer bounds.
     pub fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, rgba: [u8; 4]) {
         let x0 = x.min(self.width);
@@ -430,72 +468,28 @@ impl PixelBuffer {
         let face = [193, 193, 193, 255];
         let shadow = [127, 127, 127, 255];
 
-        let tip_w = (h / 3).min(w / 2);
-
         for row in 0..h {
             let py = y + row;
             if py < clip[1] || py >= clip[3] {
                 continue;
             }
-
-            // Narrow polygon row only on the pointed side(s).
-            // WP 8.1 chips keep full height near the body and taper smoothly over the tip rows.
-            let tip_inset = reveal_chip_tip_inset(row, h, tip_w);
-            let row_l = if left_pointed {
-                x + tip_inset
-            } else {
-                x
-            };
-            let row_r = if right_pointed {
-                x + w - 1 - tip_inset
-            } else {
-                x + w - 1
-            };
-
-            // Compute left/right edges for outer border and fill.
-            let is_top = row == 0;
-            let is_bottom = row == h - 1;
-            if is_top || is_bottom {
-                let color = border;
-                self.fill_rect_clipped(row_l, py, row_r - row_l + 1, 1, color, clip);
+            let inset = reveal_chip_tip_inset(row, h).min(w / 2);
+            let row_l = if left_pointed { x + inset } else { x };
+            let row_r = x + w - 1 - if right_pointed { inset } else { 0 };
+            self.fill_rect_clipped(row_l, py, row_r - row_l + 1, 1, border, clip);
+            if row == 0 || row == h - 1 {
                 continue;
             }
-
-            // Inner fill first, then bevel edges, then outer black outline.
-            self.fill_rect_clipped(row_l + 1, py, row_r - row_l - 1, 1, face, clip);
-            if row == 1 {
-                self.fill_rect_clipped(row_l + 1, py, row_r - row_l - 1, 1, hi, clip);
-            } else if row == h - 2 {
-                self.fill_rect_clipped(row_l + 1, py, row_r - row_l - 1, 1, shadow, clip);
+            let (from, width) = (row_l + 1, row_r - row_l - 1);
+            let inside = if row == 1 { hi } else if row == h - 2 { shadow } else { face };
+            self.fill_rect_clipped(from, py, width, 1, inside, clip);
+            if row == 1 || row == h - 2 {
+                continue;
             }
-
-            if row_l + 1 < row_r {
-                self.fill_rect_clipped(row_l + 1, py, 1, 1, hi, clip);
-                self.fill_rect_clipped(row_r - 1, py, 1, 1, shadow, clip);
-            }
-
-            // Outer black vertical/sloped edges.
-            self.fill_rect_clipped(row_l, py, 1, 1, border, clip);
-            self.fill_rect_clipped(row_r, py, 1, 1, border, clip);
-
-            // Seal diagonal step gaps on pointed tips with outer black pixels.
-            let prev_inset = reveal_chip_tip_inset((row - 1).max(0), h, tip_w);
-            if left_pointed {
-                let prev_l = x + prev_inset;
-                let lo = row_l.min(prev_l);
-                let hi_x = row_l.max(prev_l);
-                if hi_x > lo {
-                    self.fill_rect_clipped(lo, py, hi_x - lo + 1, 1, border, clip);
-                }
-            }
-            if right_pointed {
-                let prev_r = x + w - 1 - prev_inset;
-                let lo = row_r.min(prev_r);
-                let hi_x = row_r.max(prev_r);
-                if hi_x > lo {
-                    self.fill_rect_clipped(lo, py, hi_x - lo + 1, 1, border, clip);
-                }
-            }
+            // Light falls on the slopes that look up.
+            let (upper, lower) = (inset > 0 && row < h / 2, inset > 0 && row > h / 2);
+            self.fill_rect_clipped(from, py, 1, 1, if left_pointed && lower { shadow } else { hi }, clip);
+            self.fill_rect_clipped(row_r - 1, py, 1, 1, if right_pointed && upper { hi } else { shadow }, clip);
         }
     }
 
@@ -750,16 +744,11 @@ fn checked_rgba_len(width: u32, height: u32) -> Option<usize> {
     Some(len)
 }
 
+/// How far the pointed side of a chip of `h` rows is drawn in at `row`: 6 at the first and last row, one
+/// less for each row towards the middle (WP 8.1, 18 rows).
 #[inline]
-pub(crate) fn reveal_chip_tip_inset(row: i32, h: i32, tip_w: i32) -> i32 {
-    let d100 = (i64::from((row - h / 2).abs()) * 100 - i64::from(h) * 12).max(0);
-    let denom = i64::from(h) * 38;
-    if denom <= 0 {
-        return 0;
-    }
-    let clamped = d100.min(denom);
-    // denom = h * 38 is always even, so (clamped * tip_w + denom / 2) / denom is exact half-away-from-zero.
-    ((clamped * i64::from(tip_w) + denom / 2) / denom) as i32
+pub(crate) fn reveal_chip_tip_inset(row: i32, h: i32) -> i32 {
+    (h / 3 - row.min(h - 1 - row)).max(0)
 }
 
 #[cfg(test)]

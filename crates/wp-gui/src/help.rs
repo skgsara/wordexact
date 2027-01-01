@@ -754,7 +754,9 @@ mod tests {
                 let mut host = wp_core::HeadlessMacroHost::new(&mut doc);
                 // A command without its values may fail; it must not be unknown.
                 if let Ok(run) = wp_core::execute_macro(&format!("{name} ()\n"), &mut host, 1000) {
-                    assert!(run.unknown_commands.is_empty(), "{name}");
+                    // `StyleOn ()` in the list means a style that is not known, not the command.
+                    let unknown = run.unknown_commands.iter().any(|c| c.eq_ignore_ascii_case(name));
+                    assert!(!unknown, "{name}");
                 }
                 count += 1;
             }

@@ -26,22 +26,26 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod center_tab;
 mod reuse;
 use reuse::{LayoutScratch, LineTops, PendingLine, WatermarkText};
 
 mod boxes;
 mod column_notes;
+mod drawn;
 mod indent;
 mod kept_lines;
 mod measure;
 mod page_end;
 mod paged;
 mod para_border;
+mod printed;
 mod style_end;
 use column_notes::ColumnNotes;
 use indent::{Indents, ParagraphFormat};
 use page_end::LineStart;
 pub use paged::{CaretFormat, PagedLayout};
+pub use printed::OutputDevice;
 use style_end::OpenStyle;
 use measure::{
     advance_sub, overflows, space_sub, spacing_extra, spaced, spaces_end_line, tab_starts_line, DEFAULT_HZONE_RIGHT_256,
@@ -104,37 +108,54 @@ impl Justification {
 
 /// A font family name. Interned, so a glyph or a layout state copies a pointer, not the text.
 #[derive(Clone, Copy)]
-pub struct FontName(&'static str);
+pub struct FontName(&'static FontEntry);
+
+#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct FontEntry {
+    name: &'static str,
+    /// Face in which WP's window draws it, if that is another one (`font_choice::screen_face`).
+    screen: Option<&'static str>,
+}
 
 impl FontName {
     pub fn new(name: &str) -> Self {
-        use std::cell::RefCell;
-        use std::collections::BTreeSet;
-        use std::sync::Mutex;
-        static ALL: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
-        thread_local!(static LAST: RefCell<&'static str> = const { RefCell::new("") });
-        LAST.with(|last| {
-            if *last.borrow() == name {
-                return Self(*last.borrow());
-            }
-            let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
-            let found = all.get(name).copied().unwrap_or_else(|| {
-                let s: &'static str = Box::leak(name.into());
-                all.insert(s);
-                s
-            });
-            *last.borrow_mut() = found;
-            Self(found)
-        })
+        Self::drawn_in(name, None)
     }
+
+    /// The face `name` for the layout, drawn in the window with the letters of `screen`.
+    pub fn drawn_in(name: &str, screen: Option<&'static str>) -> Self {
+        use std::cell::Cell;
+        use std::sync::Mutex;
+        static ALL: Mutex<BTreeMap<&'static str, Vec<&'static FontEntry>>> = Mutex::new(BTreeMap::new());
+        thread_local!(static LAST: Cell<Option<FontName>> = const { Cell::new(None) });
+        let screen = screen.filter(|s| *s != name);
+        if let Some(last) = LAST.get().filter(|l| l.0.name == name && l.0.screen == screen) {
+            return last;
+        }
+        let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+        let known = all.get(name).and_then(|entries| entries.iter().find(|e| e.screen == screen).copied());
+        let found = Self(known.unwrap_or_else(|| {
+            let entry: &'static FontEntry = Box::leak(Box::new(FontEntry { name: Box::leak(name.into()), screen }));
+            all.entry(entry.name).or_default().push(entry);
+            entry
+        }));
+        LAST.set(Some(found));
+        found
+    }
+
     pub fn as_str(&self) -> &'static str {
-        self.0
+        self.0.name
+    }
+
+    /// Face in which WP's window draws the letters, if that is not this one.
+    pub fn screen(&self) -> Option<&'static str> {
+        self.0.screen
     }
 }
 impl std::ops::Deref for FontName {
     type Target = str;
     fn deref(&self) -> &str {
-        self.0
+        self.0.name
     }
 }
 impl PartialEq for FontName {
@@ -161,12 +182,12 @@ impl std::hash::Hash for FontName {
 }
 impl std::fmt::Debug for FontName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        self.0.name.fmt(f)
     }
 }
 impl std::fmt::Display for FontName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(self.0.name)
     }
 }
 impl From<&str> for FontName {
@@ -181,12 +202,12 @@ impl From<String> for FontName {
 }
 impl From<FontName> for String {
     fn from(n: FontName) -> Self {
-        n.0.to_string()
+        n.0.name.to_string()
     }
 }
 impl Serialize for FontName {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(self.0)
+        s.serialize_str(self.0.name)
     }
 }
 impl<'de> Deserialize<'de> for FontName {
@@ -227,8 +248,37 @@ pub struct FontLineMetrics {
     pub strikeout_offset_wpu: i32,
 }
 
+/// What WP does with a face besides its widths and its baseline, in 1/1000 em. Measured in WP's print
+/// (`scripts/measure_print_faces.py --only marks`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FaceMarks {
+    /// How far superscript is raised.
+    pub raise_em: i32,
+    /// Left and right edge of the em dash as it is printed.
+    pub dash_em: (i32, i32),
+}
+
+impl Default for FaceMarks {
+    /// Roman-WP, and the dash of WP's symbol font, which most faces have.
+    fn default() -> Self {
+        Self { raise_em: 389, dash_em: (-2, 990) }
+    }
+}
+
 /// Font metric source decoupled from FreeType/OS libraries.
 pub trait FontMetricsProvider {
+    fn face_marks(&self, style: &FontStyle) -> FaceMarks {
+        let _ = style;
+        FaceMarks::default()
+    }
+
+    /// Width of a character in the face in which WP's window draws it, in 1/1000 em, if that is not the
+    /// face whose widths the layout uses. So it is with the fonts of a printer.
+    fn drawn_width_em(&self, style: &FontStyle, ch: char) -> Option<i32> {
+        let _ = (style, ch);
+        None
+    }
+
     /// Character advance width in 1000-units-per-em (used for exact `sub_wpu` accumulation).
     fn char_width_em(&self, style: &FontStyle, ch: char) -> i32 {
         let _ = (style, ch);
@@ -446,6 +496,9 @@ pub struct LayoutOptions {
     /// Relative size attribute ratios (`Preferences -> Font`, defaults match live WP 8.1).
     #[serde(default)]
     pub size_ratios: crate::prefs::SizeAttributeRatios,
+    /// Window or print: the letters of a line stand at slightly different places.
+    #[serde(default)]
+    pub device: OutputDevice,
 }
 
 impl Default for LayoutOptions {
@@ -456,6 +509,7 @@ impl Default for LayoutOptions {
             tab_interval_wpu: DEFAULT_TAB_INTERVAL_WPU,
             enable_kerning: false,
             size_ratios: crate::prefs::SizeAttributeRatios::default(),
+            device: OutputDevice::default(),
         }
     }
 }
@@ -531,6 +585,9 @@ pub struct LayoutLine {
     /// (`boxes::Boxes::finish`). A caret on the line keeps the height without it.
     #[serde(skip)]
     pub(crate) grown_wpu: i32,
+    /// Places by the widths of the layout where the window draws with others (`drawn.rs`).
+    #[serde(skip)]
+    pub(crate) measured: Vec<i32>,
 }
 
 impl LayoutLine {
@@ -1377,7 +1434,7 @@ struct LayoutState {
     headers_footers: [Option<(HeaderFooterOccurrence, u16)>; 4],
     page_number_pos: PageNumberPosition,
     page_number_size_50pt: u32,
-    page_number_font_family: Option<String>,
+    page_number_font_family: Option<FontName>,
     page_number_method: PageNumberMethod,
     page_number_format: Option<String>,
     displayed_page_number: u32,
@@ -1552,7 +1609,7 @@ impl LayoutState {
             .and_then(|p| p.initial_layout_face())
             .unwrap_or_else(|| {
                 (
-                    options.default_font_family.clone(),
+                    options.default_font_family.as_str().into(),
                     options.default_size_50pt,
                 )
             });
@@ -1653,6 +1710,7 @@ impl LayoutState {
         self.attr_counts[attr.to_wpd_code() as usize] > 0
     }
 
+    /// The third value is -1 for superscript, 1 for subscript and 0 for other text.
     fn effective_style_and_offset(&self, ch: char) -> (char, FontStyle, i32) {
         if self.attr_counts == [0; 18] {
             let size_50pt = crate::font_choice::printer_size(&self.base_family, self.base_size_50pt.max(50));
@@ -1669,7 +1727,7 @@ impl LayoutState {
         }
         let mut draw_ch = ch;
         let mut pct = 100u32;
-        let mut y_shift_wpu = 0i32;
+        let mut moved = 0i32;
 
         // WP 8.1 empirical size ratios (defaults: ExtraLarge=200%, VeryLarge=150%,
         // Large=120%, Small=80%, Fine=60%, Super/Sub=60%), configurable via Preferences -> Font.
@@ -1685,21 +1743,20 @@ impl LayoutState {
             pct = self.size_ratios.fine_pct.clamp(25, 400) as u32;
         }
 
-        if self.has(Attribute::SmallCaps) && ch.is_lowercase() {
+        // A space is narrower too: 160 in place of 200 WPU at 36 point.
+        if self.has(Attribute::SmallCaps) && (ch.is_lowercase() || ch == ' ') {
             let upper = ch.to_uppercase().next().unwrap_or(ch);
             draw_ch = upper;
             pct = (pct * 80) / 100;
         }
 
-        // WP 8.1 raises by 39 and lowers by 21 percent of the font size (Roman-WP, 10 to 48 pt).
-        let base_wpu = div_round_i64(self.base_size_50pt as i64, 3) as i32;
         let super_sub = self.size_ratios.super_sub_pct.clamp(25, 400) as u32;
         if self.has(Attribute::Superscript) {
             pct = (pct * super_sub) / 100;
-            y_shift_wpu = -div_round_i64(base_wpu as i64 * 39, 100) as i32;
+            moved = -1;
         } else if self.has(Attribute::Subscript) {
             pct = (pct * super_sub) / 100;
-            y_shift_wpu = div_round_i64(base_wpu as i64 * 21, 100) as i32;
+            moved = 1;
         }
 
         let size_50pt = ((self.base_size_50pt as u64 * pct as u64 + 50) / 100).max(50) as u32;
@@ -1710,7 +1767,23 @@ impl LayoutState {
             italic: self.has(Attribute::Italic),
             size_50pt,
         };
-        (draw_ch, style, y_shift_wpu)
+        (draw_ch, style, moved)
+    }
+
+    /// How far raised (`moved` = -1) or lowered (1) text stands below the baseline of its line. WP 8.1 raises
+    /// it by a share of the font size that depends on the face, and lowers it by 0.543 of that.
+    fn shift_wpu(&self, metrics: &dyn FontMetricsProvider, style: &FontStyle, moved: i32) -> i32 {
+        if moved == 0 {
+            return 0;
+        }
+        // The window does not go by the face (18 sizes of three faces); see `raised`.
+        let marks = if printed::active() { metrics.face_marks(style) } else { FaceMarks::default() };
+        let raise = i64::from(marks.raise_em) * i64::from(self.base_size_50pt);
+        if moved < 0 {
+            -div_round_i64(raise, SUB_WPU_PER_WPU) as i32
+        } else {
+            div_round_i64(raise * 543, SUB_WPU_PER_WPU * 1000) as i32
+        }
     }
 
     /// Add the binding offset to the margin of its edge, on even pages of the opposite one.
@@ -2029,11 +2102,15 @@ impl LayoutState {
                         .and_then(|p| p.packet_by_id(pid))
                         .and_then(|pkt| pkt.layout_face())
                     {
-                        self.base_family = name.into();
+                        self.base_family = name;
                         handled = true;
                     }
                 }
-                if let Some(sz) = raw.font_size_50pt() {
+                // A code for the face holds a size too. WP does not go by it (live: a file whose face code says
+                // 10 point and that has no size code is shown in 12 point), but for the one with flags 0x87:
+                // `336216fd04e5` has a size code of 10 point before such a one of 11 and goes on in 11.
+                let by_face = raw.subgroup == 0x1A && raw.flags() != Some(0x87);
+                if let Some(sz) = raw.font_size_50pt().filter(|_| !by_face) {
                     // WP 8.1 writes some size changes as a pair with flags 0x87 and 0x86. The
                     // second one brings back the size from before the first, whatever size it
                     // holds, and does nothing without a first one. Pairs do not nest: after
@@ -2168,7 +2245,7 @@ impl TabTarget {
     /// Where text begins that would have to begin at `start_sub` to be aligned, on a line filled up to
     /// `before_sub`. Text that is too wide goes back over the text before it, at the margins no
     /// further than the left one.
-    /// `floor_sub` is the leftmost place of text at a right or decimal tab stop.
+    /// `floor_sub` is the leftmost place of text at such a tab stop.
     fn aligned_start_sub(self, start_sub: i64, before_sub: i64, floor_sub: i64) -> i64 {
         match self {
             Self::FixedWpu(_) => start_sub.max(floor_sub),
@@ -2206,9 +2283,11 @@ struct TabMeta {
     /// A Flush Right in a header or footer: it counts in the height of a line that ends with it
     /// and a hard return.
     high_at_line_end: bool,
-    /// Leftmost place of the text at a right or decimal tab stop, from the start of the line:
+    /// Leftmost place of the text at a center, right or decimal tab stop, from the start of the line:
     /// the left edge of what WP's printer reaches. `i32::MIN` for other tabs.
     floor_wpu: i32,
+    /// At a center tab, how much of the text after it stays on the line if not all (`center_tab.rs`).
+    room_sub: Option<i64>,
 }
 
 impl TabMeta {
@@ -2222,6 +2301,8 @@ struct PendingItem {
     token_index: usize,
     kind: PendingKind,
     sub_wpu_width: i64,
+    /// How much narrower WP's window draws it (`drawn.rs`).
+    drawn_less_sub: i32,
     advance_wpu: i32,
     y_shift_wpu: i32,
     line_metrics: FontLineMetrics,
@@ -2238,6 +2319,11 @@ impl PendingItem {
     /// move it to the right margin do not.
     fn has_height(&self) -> bool {
         !matches!(self.kind, PendingKind::Tab | PendingKind::Gap)
+    }
+
+    /// Whether the item is only room on the line: a tab, or a gap without a letter.
+    fn is_room(&self) -> bool {
+        !self.has_height()
     }
 
     /// Whether the item is a letter or a space, and not the blank that underlines a tab.
@@ -2382,9 +2468,16 @@ fn line_height_and_baseline(
     if max_below != i32::MIN {
         max_lh = max_lh.max(max_asc + max_below);
     }
+    // A row with nothing but a hairline has no height at all (`boxes::place_line`).
+    if max_below == 0 && max_lh == 0 {
+        return (0, 0, 0);
+    }
     if max_lh == 0 {
         max_asc = fallback_metrics.ascender_wpu;
         max_lh = fallback_metrics.line_height_wpu;
+        if max_lh == 0 {
+            return (0, 0, 0);
+        }
     }
     let line_height_wpu = spaced(max_lh, spacing_fp16);
     // Line spacing adds its space below the text.
@@ -2464,7 +2557,10 @@ fn compute_tab_widths_override(
                 }
                 crate::codes::TabAlign::Left => 0,
             };
-            let w = tm.target.aligned_start_sub(target_sub - seg_w_sub, prefix_sub, tm.floor_sub()) - prefix_sub;
+            // WP's window moves text that would begin left of the paper to the printer's edge. Its print
+            // does not, and the text runs off the paper.
+            let floor = if printed::active() { i64::MIN } else { tm.floor_sub() };
+            let w = tm.target.aligned_start_sub(target_sub - seg_w_sub, prefix_sub, floor) - prefix_sub;
             overrides[i] = Some(w);
             had_override = true;
             prefix_sub += w;
@@ -2511,6 +2607,18 @@ fn finalize_line_into(
     );
 }
 
+/// How far a raised (negative) or lowered letter stands from the baseline of a line that reaches
+/// `depth_wpu` below it. WP's print uses the full share of the size. Its window is nearer to the baseline by
+/// what the small letter itself needs less below it: 60 in place of 78 WPU for a superscript in 12
+/// point Roman-WP.
+fn raised(item: &PendingItem, depth_wpu: i32) -> i32 {
+    if item.y_shift_wpu == 0 || printed::active() {
+        return item.y_shift_wpu;
+    }
+    let less = (depth_wpu + item.line_metrics.descender_wpu).max(0);
+    item.y_shift_wpu.signum() * (item.y_shift_wpu.abs() - less).max(0)
+}
+
 /// Justifying widens the spaces of a line by up to this much. What is left then goes between all
 /// characters. Measured in WP's PostScript: 400 (Courier) to 427 (24-point Times).
 const MAX_SPACE_STRETCH_WPU: i64 = 415;
@@ -2520,7 +2628,7 @@ fn finalize_line_core(
     lines: &mut Vec<LayoutLine>,
     y_top_wpu: &mut i32,
     page_width_wpu: i32,
-    items: PendingLine,
+    mut items: PendingLine,
     start_tok: usize,
     end_tok: usize,
     ml: i32,
@@ -2533,9 +2641,24 @@ fn finalize_line_core(
     cursor_pos: &mut Option<LayoutCursor>,
     mut hyperlinks_out: Option<(&mut Vec<LayoutHyperlink>, &[crate::codes::HyperlinkDef])>,
 ) {
+    let mut plain = None;
+    let mut measured = Vec::new();
+    if !printed::active() && drawn::differs(&items) {
+        measured = drawn::places(&items, ml, (page_width_wpu - ml - mr).max(0), just, ended_by);
+        if measured.is_empty() {
+            let mut lines = Vec::new();
+            finalize_line_core(
+                &mut lines, &mut y_top_wpu.clone(), page_width_wpu, drawn::by_layout(&items), start_tok, end_tok, ml, mr,
+                just, spacing_fp16, ended_by, fallback_metrics, None, &mut None, None,
+            );
+            plain = lines.pop();
+        }
+        drawn::swap_widths(items.items_mut());
+    }
     let hard_end = matches!(ended_by, LineBreakKind::HardReturn);
-    let (line_height_wpu, baseline_rel_wpu, _) =
+    let (line_height_wpu, baseline_rel_wpu, plain_height_wpu) =
         line_height_and_baseline(&items, spacing_fp16, fallback_metrics, hard_end);
+    let depth_wpu = plain_height_wpu - baseline_rel_wpu;
     // WP 8.1 places the line's leading above the baseline (baseline sits descender height
     // above the bottom of the line box), verified within < 0.7 px across all 3 gate fixtures.
     let baseline_y_wpu = *y_top_wpu + baseline_rel_wpu;
@@ -2581,10 +2704,11 @@ fn finalize_line_core(
     };
 
     let mut x_offset_wpu = 0i32;
-    let mut extra_per_space_sub = 0i64;
     let mut extra_per_letter_sub = 0i64;
-    let mut extra_space_rem = 0i64;
-    let space_count = items[..vis_end]
+    let mut space_extra = measure::SpaceExtra::default();
+    // Only what stands behind the last tab is justified.
+    let just_from = items[..vis_end].iter().rposition(PendingItem::is_room).map_or(0, |i| i + 1);
+    let space_count = items[just_from..vis_end]
         .iter()
         .filter(|it| it.kind == PendingKind::Space)
         .count() as i64;
@@ -2594,19 +2718,23 @@ fn finalize_line_core(
             Justification::Left => {}
             Justification::Center => x_offset_wpu = slack_wpu / 2,
             Justification::Right => x_offset_wpu = slack_wpu,
-            Justification::Full if !matches!(ended_by, LineBreakKind::SoftReturn | LineBreakKind::SoftPage) => {}
+            // The last line of a paragraph is only ever pushed together, when it is too wide.
+            Justification::Full
+                if !matches!(ended_by, LineBreakKind::SoftReturn | LineBreakKind::SoftPage)
+                    && vis_w_wpu <= avail_w_wpu => {}
             Justification::Full | Justification::All => {
                 let mut slack_sub = just_slack_sub;
-                let between = items[..vis_end].iter().filter(|it| it.has_letter()).count().saturating_sub(1) as i64;
+                let between = items[just_from..vis_end].iter().filter(|it| it.has_letter()).count().saturating_sub(1) as i64;
                 let over = slack_sub - space_count * MAX_SPACE_STRETCH_WPU * SUB_WPU_PER_WPU;
                 if over > 0 && between > 0 {
                     extra_per_letter_sub = over / between;
                     slack_sub -= extra_per_letter_sub * between;
                 }
-                if space_count > 0 {
-                    extra_per_space_sub = slack_sub.div_euclid(space_count);
-                    extra_space_rem = slack_sub.rem_euclid(space_count);
-                }
+                space_extra = if extra_per_letter_sub > 0 {
+                    measure::SpaceExtra::exact(slack_sub, space_count)
+                } else {
+                    measure::SpaceExtra::of_line(avail_w_wpu, vis_w_wpu, space_count)
+                };
             }
         }
     }
@@ -2623,6 +2751,19 @@ fn finalize_line_core(
     } else {
         vec![None; items.len()]
     };
+    let in_print = printed::active().then(|| {
+        let natural: Vec<i64> = (0..vis_end)
+            .map(|i| tab_widths_override[i].unwrap_or(items[i].sub_wpu_width))
+            .map(|sub| div_round_i64(sub, SUB_WPU_PER_WPU))
+            .collect();
+        let stretch = just == Justification::All
+            || matches!(ended_by, LineBreakKind::SoftReturn | LineBreakKind::SoftPage);
+        printed::place(&items[..vis_end], &natural, i64::from(avail_w_wpu), just, stretch)
+    });
+    if let Some(p) = &in_print {
+        x_offset_wpu = (p.offset / SUB_WPU_PER_WPU) as i32;
+        run_sub = p.offset;
+    }
 
     for (i, it) in items.iter().enumerate() {
         let gx = ml + div_round_i64(run_sub, SUB_WPU_PER_WPU) as i32;
@@ -2653,16 +2794,17 @@ fn finalize_line_core(
             it.sub_wpu_width
         };
         let mut stretched = false;
-        if i < vis_end && it.kind == PendingKind::Space && extra_per_space_sub != 0 {
-            step += extra_per_space_sub;
-            if seen_spaces < extra_space_rem {
-                step += 1;
-            }
+        if (just_from..vis_end).contains(&i) && it.kind == PendingKind::Space && !space_extra.is_none() {
+            step += space_extra.of_space(seen_spaces);
             seen_spaces += 1;
             stretched = true;
         }
-        if i + 1 < vis_end && extra_per_letter_sub > 0 && it.has_letter() {
+        if i >= just_from && i + 1 < vis_end && extra_per_letter_sub > 0 && it.has_letter() {
             step += extra_per_letter_sub;
+            stretched = true;
+        }
+        if let Some(&sub) = in_print.as_ref().and_then(|p| p.steps.get(i)) {
+            step = sub;
             stretched = true;
         }
 
@@ -2674,7 +2816,19 @@ fn finalize_line_core(
                     // WP 8.1 sets the dots on a grid that starts at the left edge of the paper:
                     // every place from the end of the text on that has room for a dot.
                     let mut dx = gx + (tm.dot_step_wpu - gx.rem_euclid(tm.dot_step_wpu)) % tm.dot_step_wpu;
-                    while dx + tm.dot_adv_wpu <= end_gx {
+                    let (mut dot_step, mut dot_room) = (tm.dot_step_wpu, tm.dot_adv_wpu);
+                    if in_print.is_some() {
+                        // In print the grid starts at the left margin, and there is a space before the
+                        // first dot and room for one more behind the last.
+                        let natural = div_round_i64(i64::from(tm.dot_style.size_50pt), 9).max(1);
+                        let gaps = div_round_i64(i64::from(tm.dot_step_wpu - tm.dot_adv_wpu), natural);
+                        let (dot, space) = printed::leader(&tm.dot_style, i64::from(tm.dot_adv_wpu), natural);
+                        dot_step = (dot + gaps * space).max(1) as i32;
+                        // A dot can reach into the one in which the text begins.
+                        dot_room = 2 * dot as i32 - 3;
+                        dx = ml + (gx + space as i32 - ml + dot_step - 1).div_euclid(dot_step) * dot_step;
+                    }
+                    while dx + dot_room <= end_gx {
                         glyphs.push(PositionedGlyph {
                             token_index: it.token_index,
                             ch: tm.dot_leader_char,
@@ -2696,11 +2850,17 @@ fn finalize_line_core(
                             color_rgb: tm.dot_dec.color_rgb,
                             highlight_rgb: tm.dot_dec.highlight_rgb,
                         });
-                        dx += tm.dot_step_wpu;
+                        dx += dot_step;
                     }
                 }
             }
             if let Some((ch, ref style, dec)) = it.glyph {
+                let lm = &it.line_metrics;
+                let bars = if in_print.is_some() {
+                    printed::bars(style.size_50pt)
+                } else {
+                    (lm.underline_offset_wpu, lm.underline_thickness_wpu, lm.strikeout_offset_wpu)
+                };
                 // The blank of an underlined tab is as wide as the tab, to either side.
                 let advance_wpu = if it.kind == PendingKind::Tab {
                     (div_round_i64(run_sub + step, SUB_WPU_PER_WPU) as i32 + ml - gx).max(0)
@@ -2715,7 +2875,7 @@ fn finalize_line_core(
                     ch,
                     style: style.clone(),
                     x_wpu: gx,
-                    baseline_y_wpu: baseline_y_wpu + it.y_shift_wpu,
+                    baseline_y_wpu: baseline_y_wpu + raised(it, depth_wpu),
                     advance_wpu,
                     is_space: matches!(it.kind, PendingKind::Space | PendingKind::HardSpace),
                     underline: dec.underline,
@@ -2725,9 +2885,9 @@ fn finalize_line_core(
                     reverse_video: dec.reverse_video,
                     outline: dec.outline,
                     shadow: dec.shadow,
-                    underline_offset_wpu: it.line_metrics.underline_offset_wpu,
-                    underline_thickness_wpu: it.line_metrics.underline_thickness_wpu,
-                    strikeout_offset_wpu: it.line_metrics.strikeout_offset_wpu,
+                    underline_offset_wpu: bars.0,
+                    underline_thickness_wpu: bars.1,
+                    strikeout_offset_wpu: bars.2,
                     color_rgb: dec.color_rgb,
                     highlight_rgb: dec.highlight_rgb,
                 });
@@ -2760,7 +2920,7 @@ fn finalize_line_core(
         }
     }
 
-    let final_w_wpu = if has_tab_meta {
+    let final_w_wpu = if has_tab_meta || in_print.is_some() {
         div_round_i64(run_sub - x_offset_wpu as i64 * SUB_WPU_PER_WPU, SUB_WPU_PER_WPU) as i32
     } else {
         vis_w_wpu
@@ -2781,11 +2941,10 @@ fn finalize_line_core(
             } else {
                 it.sub_wpu_width
             };
-            if it.kind == PendingKind::Space && extra_per_space_sub != 0 {
-                step += extra_per_space_sub;
-                if hseen < extra_space_rem {
-                    step += 1;
-                }
+            if let Some(p) = &in_print {
+                step = p.steps[i];
+            } else if i >= just_from && it.kind == PendingKind::Space && !space_extra.is_none() {
+                step += space_extra.of_space(hseen);
                 hseen += 1;
             }
             let gx1 = ml + div_round_i64(hx_sub + step, SUB_WPU_PER_WPU) as i32;
@@ -2849,8 +3008,19 @@ fn finalize_line_core(
         boxes: Vec::new(),
         end_x_wpu: ml + div_round_i64(run_sub, SUB_WPU_PER_WPU) as i32,
         grown_wpu: 0,
+        measured: Vec::new(),
     });
 
+    if let Some(line) = lines.last_mut() {
+        if let Some(plain) = plain {
+            // The dots of a leader fill the room that is left: there can be one more or less.
+            if plain.glyphs.len() == line.glyphs.len() {
+                measured = plain.glyphs.iter().map(|g| g.x_wpu).chain([plain.end_x_wpu]).collect();
+            }
+            line.tab_ends = plain.tab_ends;
+        }
+        line.measured = measured;
+    }
     *y_top_wpu += line_height_wpu;
 }
 
@@ -2888,6 +3058,7 @@ fn overstrike_items(
         token_index,
         kind: PendingKind::Gap,
         sub_wpu_width: sub,
+        drawn_less_sub: 0,
         advance_wpu: div_round_i64(sub, SUB_WPU_PER_WPU) as i32,
         y_shift_wpu: 0,
         line_metrics: lm,
@@ -2924,7 +3095,8 @@ fn make_char_pending_item(
     options: &LayoutOptions,
     last_char: Option<&(char, FontStyle)>,
 ) -> PendingItem {
-    let (draw_ch, style, y_shift_wpu) = state.effective_style_and_offset(ch);
+    let (draw_ch, style, moved) = state.effective_style_and_offset(ch);
+    let y_shift_wpu = state.shift_wpu(metrics, &style, moved);
     // Live WP 8.1 measures bold spaces using the regular face width.
     let is_space = draw_ch == ' ';
     let metric_style = if is_space && style.bold {
@@ -2948,7 +3120,11 @@ fn make_char_pending_item(
     } else {
         advance_sub(em, style.size_50pt)
     };
-    let lm = state.line_metrics(metrics, &style);
+    printed::note_width(metrics, &style, draw_ch, em);
+    // Small capitals do not make a line lower: it is as high as one with full letters.
+    let small_caps = state.has(Attribute::SmallCaps);
+    let line_style = if small_caps { state.effective_style_and_offset('M').1 } else { style };
+    let lm = state.line_metrics(metrics, &line_style);
     let dec = Decorations::from_state(state);
     PendingItem {
         token_index,
@@ -2958,6 +3134,7 @@ fn make_char_pending_item(
             PendingKind::Glyph
         },
         sub_wpu_width: sub_w,
+        drawn_less_sub: if is_space { 0 } else { drawn::narrower_by(metrics, &style, draw_ch, sub_w) },
         advance_wpu: div_round_i64(sub_w, SUB_WPU_PER_WPU) as i32,
         y_shift_wpu,
         line_metrics: lm,
@@ -3050,6 +3227,7 @@ fn build_tab_meta(
         dot_lm,
         decimal_align_char: state.decimal_align_char,
         floor_wpu: i32::MIN,
+        room_sub: None,
         high_at_line_end: false,
     }
 }
@@ -3073,6 +3251,7 @@ fn make_margin_align_pending_item(
         token_index,
         kind: PendingKind::Tab,
         sub_wpu_width: 0,
+        drawn_less_sub: 0,
         advance_wpu: 0,
         y_shift_wpu: 0,
         line_metrics: lm,
@@ -3120,7 +3299,7 @@ fn make_tab_pending_item_with_action(
             state,
             metrics,
         );
-        if matches!(align, crate::codes::TabAlign::Right | crate::codes::TabAlign::Decimal) {
+        if align != crate::codes::TabAlign::Left {
             meta.floor_wpu = (PRINTER_LEFT_EDGE_WPU - line_left_wpu).min(0);
         }
         Some(Box::new(meta))
@@ -3131,6 +3310,7 @@ fn make_tab_pending_item_with_action(
         token_index,
         kind: PendingKind::Tab,
         sub_wpu_width: tab_sub,
+        drawn_less_sub: 0,
         advance_wpu: div_round_i64(tab_sub, SUB_WPU_PER_WPU) as i32,
         y_shift_wpu: 0,
         line_metrics: lm,
@@ -3308,7 +3488,8 @@ fn unspaced_token_item(
             _ => None,
         },
         Token::HardSpace => {
-            let (draw_ch, style, y_shift_wpu) = state.effective_style_and_offset(' ');
+            let (draw_ch, style, moved) = state.effective_style_and_offset(' ');
+            let y_shift_wpu = state.shift_wpu(metrics, &style, moved);
             let metric_style = FontStyle {
                 bold: false,
                 ..style.clone()
@@ -3320,6 +3501,7 @@ fn unspaced_token_item(
                 token_index,
                 kind: PendingKind::HardSpace,
                 sub_wpu_width: sub_w,
+                drawn_less_sub: 0,
                 advance_wpu: div_round_i64(sub_w, SUB_WPU_PER_WPU) as i32,
                 y_shift_wpu,
                 line_metrics: lm,
@@ -3331,7 +3513,8 @@ fn unspaced_token_item(
             })
         }
         Token::SoftReturn => {
-            let (draw_ch, style, y_shift_wpu) = state.effective_style_and_offset(' ');
+            let (draw_ch, style, moved) = state.effective_style_and_offset(' ');
+            let y_shift_wpu = state.shift_wpu(metrics, &style, moved);
             let metric_style = FontStyle {
                 bold: false,
                 ..style.clone()
@@ -3343,6 +3526,7 @@ fn unspaced_token_item(
                 token_index,
                 kind: PendingKind::Space,
                 sub_wpu_width: sub_w,
+                drawn_less_sub: 0,
                 advance_wpu: div_round_i64(sub_w, SUB_WPU_PER_WPU) as i32,
                 y_shift_wpu,
                 line_metrics: lm,
@@ -3355,7 +3539,8 @@ fn unspaced_token_item(
         }
         Token::RawVariable(raw) if raw.is_soft_eol_without_space() => None,
         Token::RawVariable(raw) if raw.is_soft_eol() || raw.is_soft_eol_soft_page() => {
-            let (draw_ch, style, y_shift_wpu) = state.effective_style_and_offset(' ');
+            let (draw_ch, style, moved) = state.effective_style_and_offset(' ');
+            let y_shift_wpu = state.shift_wpu(metrics, &style, moved);
             let metric_style = FontStyle {
                 bold: false,
                 ..style.clone()
@@ -3367,6 +3552,7 @@ fn unspaced_token_item(
                 token_index,
                 kind: PendingKind::Space,
                 sub_wpu_width: sub_w,
+                drawn_less_sub: 0,
                 advance_wpu: div_round_i64(sub_w, SUB_WPU_PER_WPU) as i32,
                 y_shift_wpu,
                 line_metrics: lm,
@@ -3379,7 +3565,8 @@ fn unspaced_token_item(
         }
         Token::RawSingleByte(crate::codes::HYPH_HARD) => {
             // WP 6/7/8 breakable hyphen (`- Hyphen`); ASCII 0x2D is non-breaking (`[-]`).
-            let (draw_ch, style, y_shift_wpu) = state.effective_style_and_offset('-');
+            let (draw_ch, style, moved) = state.effective_style_and_offset('-');
+            let y_shift_wpu = state.shift_wpu(metrics, &style, moved);
             let mut em = metrics.char_width_em(&style, draw_ch);
             if options.enable_kerning {
                 if let Some((prev_ch, prev_style)) = last_char {
@@ -3395,6 +3582,7 @@ fn unspaced_token_item(
                 token_index,
                 kind: PendingKind::Glyph,
                 sub_wpu_width: sub_w,
+                drawn_less_sub: 0,
                 advance_wpu: div_round_i64(sub_w, SUB_WPU_PER_WPU) as i32,
                 y_shift_wpu,
                 line_metrics: lm,
@@ -3410,6 +3598,7 @@ fn unspaced_token_item(
             token_index,
             kind: PendingKind::Tab,
             sub_wpu_width: 0,
+            drawn_less_sub: 0,
             advance_wpu: 0,
             y_shift_wpu: 0,
             line_metrics: default_metrics_for(state, metrics),
@@ -3427,6 +3616,7 @@ fn unspaced_token_item(
                 token_index,
                 kind: PendingKind::Gap,
                 sub_wpu_width: 0,
+                drawn_less_sub: 0,
                 advance_wpu: 0,
                 y_shift_wpu: 0,
                 line_metrics: lm,
@@ -3645,8 +3835,9 @@ fn layout_subdocument(
                         line_just: &mut Justification,
                         line_spacing_fp16: &mut u32,
                         state: &mut LayoutState,
-                        dummy_cursor: &mut Option<LayoutCursor>| {
-        if matches!(item.kind, PendingKind::Tab | PendingKind::Gap) {
+                        dummy_cursor: &mut Option<LayoutCursor>,
+                        boxes: &mut boxes::RegionBoxes| {
+        if item.is_room() {
             *last_char = None;
         } else if let Some((ch, ref st, _)) = item.glyph {
             *last_char = Some((ch, st.clone()));
@@ -3654,6 +3845,7 @@ fn layout_subdocument(
         if current.ignores(&item) {
             return;
         }
+        let line_count = lines.len();
         let max_sub = (state.page_width_wpu - *line_margin_left - *line_margin_right).max(MIN_LINE_WPU) as i64
             * SUB_WPU_PER_WPU;
         let would_overflow = overflows(
@@ -3696,7 +3888,7 @@ fn layout_subdocument(
                     None,
                     dummy_cursor,
                 );
-                (*line_margin_left, *line_margin_right) = state.line_margins();
+                (*line_margin_left, *line_margin_right) = boxes.line_margins(state, metrics, lines, y_top_wpu);
                 *line_just = state.justification;
                 *line_spacing_fp16 = state.line_spacing_fp16;
                 *current = tail;
@@ -3721,10 +3913,38 @@ fn layout_subdocument(
                 );
                 *cur_sub_wpu = 0;
                 *last_break_after = None;
-                (*line_margin_left, *line_margin_right) = state.line_margins();
+                (*line_margin_left, *line_margin_right) = boxes.line_margins(state, metrics, lines, y_top_wpu);
                 *line_just = state.justification;
                 *line_spacing_fp16 = state.line_spacing_fp16;
             }
+        }
+        // A room beside a box that is narrower than the word cuts it, as on a page.
+        while !boxes.is_empty() && lines.len() != line_count && !current.is_empty() {
+            let max_sub = max_sub_of(state.page_width_wpu, *line_margin_left, *line_margin_right);
+            if current.end_sub(None, max_sub) + item.sub_wpu_width <= max_sub {
+                break;
+            }
+            let rest = current.split_off(items_that_fit(current, max_sub));
+            finalize_line_into(
+                lines,
+                y_top_wpu,
+                state.page_width_wpu,
+                std::mem::take(current),
+                0,
+                0,
+                *line_margin_left,
+                *line_margin_right,
+                *line_just,
+                *line_spacing_fp16,
+                LineBreakKind::SoftReturn,
+                default_metrics_for(state, metrics),
+                None,
+                dummy_cursor,
+            );
+            (*line_margin_left, *line_margin_right) = boxes.line_margins(state, metrics, lines, y_top_wpu);
+            *current = rest;
+            *cur_sub_wpu = current.iter().map(|it| it.sub_wpu_width).sum();
+            *last_break_after = None;
         }
         if ends_line {
             return;
@@ -3778,7 +3998,8 @@ fn layout_subdocument(
                         &mut line_spacing_fp16,
                         &mut state,
                         &mut dummy_cursor,
-                    );
+                &mut boxes,
+            );
                 }
                 continue;
             }
@@ -3838,17 +4059,9 @@ fn layout_subdocument(
                     cur_sub_wpu += item.sub_wpu_width;
                     current.push(item);
                 }
-                if !boxes.is_empty() && current.is_empty() {
-                    let h = default_metrics_for(&state, metrics).line_height_wpu;
-                    (line_margin_left, line_margin_right) = boxes.margins(
-                        &mut y_top_wpu,
-                        h,
-                        state.page_width_wpu,
-                        state.margin_left_wpu,
-                        state.margin_right_wpu,
-                        &lines,
-                        min_room_wpu(&state, metrics),
-                    );
+                // Text before the code on its line, such as the number of a note, moves beside the box.
+                if !boxes.is_empty() {
+                    (line_margin_left, line_margin_right) = boxes.line_margins(&state, metrics, &lines, &mut y_top_wpu);
                 }
                 continue;
             }
@@ -3902,7 +4115,8 @@ fn layout_subdocument(
                         &mut line_spacing_fp16,
                         &mut state,
                         &mut dummy_cursor,
-                    );
+                &mut boxes,
+            );
                 }
                 skip_inline_number = Some(on_kind);
                 continue;
@@ -3936,7 +4150,7 @@ fn layout_subdocument(
             last_char = None;
             last_break_after = None;
             state.start_paragraph();
-            (line_margin_left, line_margin_right) = state.line_margins();
+            (line_margin_left, line_margin_right) = boxes.line_margins(&state, metrics, &lines, &mut y_top_wpu);
             line_just = state.justification;
             line_spacing_fp16 = state.line_spacing_fp16;
             continue;
@@ -3969,7 +4183,7 @@ fn layout_subdocument(
                     cur_sub_wpu = 0;
                     last_char = None;
                     last_break_after = None;
-                    (line_margin_left, line_margin_right) = state.line_margins();
+                    (line_margin_left, line_margin_right) = boxes.line_margins(&state, metrics, &lines, &mut y_top_wpu);
                     line_spacing_fp16 = state.line_spacing_fp16;
                 }
             }
@@ -3979,7 +4193,7 @@ fn layout_subdocument(
             if current.is_empty() {
                 state.before_line();
                 line_just = state.justification;
-                (line_margin_left, line_margin_right) = state.line_margins();
+                (line_margin_left, line_margin_right) = boxes.line_margins(&state, metrics, &lines, &mut y_top_wpu);
                 line_spacing_fp16 = state.line_spacing_fp16;
             }
             continue;
@@ -4035,6 +4249,7 @@ fn layout_subdocument(
                 &mut line_spacing_fp16,
                 &mut state,
                 &mut dummy_cursor,
+                &mut boxes,
             );
         }
     }
@@ -4998,6 +5213,8 @@ fn layout_region_lines(
                 if let Some(item) = boxes.add(&g, &at, &lines, current.is_empty(), y_top_wpu) {
                     current.push(item);
                 }
+                // Text before the code on its line moves beside the box.
+                margins_line = usize::MAX;
                 idx += 1;
                 continue;
             }
@@ -5298,7 +5515,9 @@ fn layout_region_lines(
             if current.ignores(&item) {
                 continue;
             }
-            if matches!(item.kind, PendingKind::Tab | PendingKind::Gap) {
+            if item.is_room() {
+                let at = (tokens, idx);
+                center_tab::limit(&mut item, at, line_margin_left, max_sub, &state, doc, metrics, options);
                 last_char = None;
             } else if let Some((ch, ref st, _)) = item.glyph {
                 last_char = Some((ch, st.clone()));
@@ -5418,6 +5637,51 @@ fn layout_region_lines(
                 max_sub = (state.page_width_wpu - line_margin_right - line_margin_left).max(120)
                     as i64
                     * SUB_WPU_PER_WPU;
+            }
+            // Beside a box the next room can be narrower than the word that was taken along: WP cuts
+            // it where the room ends, as on a page.
+            while !boxes.is_empty() && current_line != lines.len() && !current.is_empty() {
+                if current.end_sub(None, max_sub) + item.sub_wpu_width <= max_sub {
+                    break;
+                }
+                let fits = items_that_fit(&current, max_sub);
+                let fb = default_metrics_for(&state, metrics);
+                let (_, _, lh) = compute_line_height_and_baseline(&current[..fits], line_spacing_fp16, fb);
+                if stop_at_y.is_some_and(|max_y| !lines.is_empty() && y_top_wpu + lh > max_y) {
+                    break;
+                }
+                let rest = current.split_off(fits);
+                let end_tok = current.last().map_or(idx, |it| it.token_index + 1);
+                finalize_line_into(
+                    &mut lines,
+                    &mut y_top_wpu,
+                    state.page_width_wpu,
+                    std::mem::take(&mut current),
+                    line_start_tok,
+                    end_tok,
+                    line_margin_left,
+                    line_margin_right,
+                    line_just,
+                    line_spacing_fp16,
+                    LineBreakKind::SoftReturn,
+                    fb,
+                    cursor_tok,
+                    &mut cursor_pos,
+                );
+                line_start_tok = rest.first().map_or(item.token_index, |it| it.token_index);
+                margins_line = lines.len();
+                (line_margin_left, line_margin_right) = boxes.margins(
+                    &mut y_top_wpu,
+                    fb.line_height_wpu,
+                    state.page_width_wpu,
+                    state.line_margins().0,
+                    state.line_margins().1,
+                    &lines,
+                    min_room_wpu(&state, metrics),
+                );
+                max_sub = max_sub_of(state.page_width_wpu, line_margin_left, line_margin_right);
+                current = rest;
+                last_break_after = None;
             }
             if ends_line {
                 continue;
@@ -7503,7 +7767,9 @@ fn layout_single_page(
         let mut next_page_f1 = f1_skip_depth;
         let mut deferred_page_tokens: Vec<usize> = Vec::new();
         // Start of the line where Block Protect was turned on: token, state and skip depth.
-        let mut block_protect_start: Option<(usize, LayoutState, usize)> = None;
+        // Number of lines up to a row in which an advance up or down stands.
+    let mut rest_of_row: Option<usize> = None;
+    let mut block_protect_start: Option<(usize, LayoutState, usize)> = None;
         let mut block_protect_end: Option<usize> = None;
         // Paragraph borders on this page.
         let mut frames: Vec<para_border::Frame> = Vec::new();
@@ -8015,6 +8281,9 @@ fn layout_single_page(
                         .take_while(|&i| !tokens[i].is_line_break())
                         .find(|&i| matches!(&tokens[i], Token::RawVariable(r) if r.is_endnote_placement_off()))
                         .map_or(idx + 1, |off| off + 1);
+                    max_inspected_tok = max_inspected_tok.max(
+                        (after_place..tokens.len()).find(|&i| tokens[i].is_line_break()).unwrap_or(tokens.len()),
+                    );
                     let page_full = lines.is_empty()
                         && !endnote_lines.is_empty()
                         && after_place < tokens.len()
@@ -8035,6 +8304,9 @@ fn layout_single_page(
                     state.outline.apply(rv);
                     state.last_outline_marker =
                         state.outline.marker_text(tokens.iter_range(idx + 1..tokens.len()));
+                    max_inspected_tok = max_inspected_tok.max(
+                        (idx + 1..tokens.len()).find(|&i| tokens[i].is_line_break()).unwrap_or(tokens.len()),
+                    );
                     idx += 1;
                     continue;
                 }
@@ -8218,7 +8490,7 @@ fn layout_single_page(
                             state.line_margins().0,
                             state.line_margins().1,
                             chrome.body_bottom_wpu,
-                            (tokens, idx + 1),
+                            (tokens, idx + 1, &mut max_inspected_tok),
                             &lines,
                             &mut box_row,
                             min_room_wpu(&state, metrics),
@@ -8664,6 +8936,7 @@ fn layout_single_page(
                                 token_index: idx,
                                 kind: PendingKind::Gap,
                                 sub_wpu_width: delta_sub,
+                                drawn_less_sub: 0,
                                 advance_wpu: div_round_i64(delta_sub, SUB_WPU_PER_WPU) as i32,
                                 y_shift_wpu: 0,
                                 line_metrics: lm,
@@ -8684,6 +8957,12 @@ fn layout_single_page(
                             if !current.is_empty() {
                                 let avail = (page_width_wpu - line_margin_left - line_margin_right).max(MIN_LINE_WPU);
                                 text_end_sub = current.end_sub(None, i64::from(avail) * SUB_WPU_PER_WPU);
+                                // The row goes on behind the code: if nothing follows, the rest of it has no
+                                // height. A row sent to a place on the page is as high as any other (shipped
+                                // templates, print).
+                                if adv_kind != crate::codes::AdvanceKind::FromTopEdge {
+                                    rest_of_row = Some(lines.len() + 1);
+                                }
                                 let fb = default_metrics_for(&state, metrics);
                                 finalize_line_core(
                                     &mut lines,
@@ -8728,6 +9007,7 @@ fn layout_single_page(
                                     token_index: idx,
                                     kind: PendingKind::Gap,
                                     sub_wpu_width: text_end_sub,
+                                    drawn_less_sub: 0,
                                     advance_wpu: div_round_i64(text_end_sub, SUB_WPU_PER_WPU) as i32,
                                     y_shift_wpu: 0,
                                     line_metrics: default_metrics_for(&state, metrics),
@@ -8782,7 +9062,7 @@ fn layout_single_page(
                     base.0,
                     base.1,
                     chrome.body_bottom_wpu,
-                    (tokens, idx),
+                    (tokens, idx, &mut max_inspected_tok),
                     &lines,
                     &mut box_row,
                     min_room_wpu(&state, metrics),
@@ -8793,7 +9073,15 @@ fn layout_single_page(
             }
             match tok {
                 Token::HardReturn => {
-                    let fb = default_metrics_for(&state, metrics);
+                    let fb = match rest_of_row.take() {
+                        Some(row) if row == lines.len() && current.is_empty() => FontLineMetrics {
+                            line_height_wpu: 0,
+                            ascender_wpu: 0,
+                            descender_wpu: 0,
+                            ..default_metrics_for(&state, metrics)
+                        },
+                        _ => default_metrics_for(&state, metrics),
+                    };
                     if check_overflow(
                         lines.is_empty(),
                         y_top_wpu,
@@ -8862,7 +9150,15 @@ fn layout_single_page(
                     continue;
                 }
                 Token::RawVariable(raw) if raw.is_hard_eol() || raw.is_hard_eol_soft_page() => {
-                    let fb = default_metrics_for(&state, metrics);
+                    let fb = match rest_of_row.take() {
+                        Some(row) if row == lines.len() && current.is_empty() => FontLineMetrics {
+                            line_height_wpu: 0,
+                            ascender_wpu: 0,
+                            descender_wpu: 0,
+                            ..default_metrics_for(&state, metrics)
+                        },
+                        _ => default_metrics_for(&state, metrics),
+                    };
                     if check_overflow(
                         lines.is_empty(),
                         y_top_wpu,
@@ -9143,6 +9439,7 @@ fn layout_single_page(
                             boxes: Vec::new(),
                             end_x_wpu: line_margin_left,
                             grown_wpu: 0,
+            measured: Vec::new(),
                         });
                         y_top_wpu += l.height_wpu;
                         sparse = true;
@@ -9225,7 +9522,10 @@ fn layout_single_page(
             }
             item.hyperlink_slot = active_hyperlink_slot;
 
-            if matches!(item.kind, PendingKind::Tab | PendingKind::Gap) {
+            if item.is_room() {
+                let at = (tokens, idx);
+                let read = center_tab::limit(&mut item, at, line_margin_left, max_sub, &state, doc, metrics, options);
+                max_inspected_tok = max_inspected_tok.max(read);
                 last_char = None;
             } else if let Some((ch, ref st, _)) = item.glyph {
                 last_char = Some((ch, st.clone()));
@@ -9448,15 +9748,7 @@ fn layout_single_page(
                         if cur_sub_wpu + item.sub_wpu_width <= max_sub {
                             break;
                         }
-                        let mut fits = 0usize;
-                        let mut sub = 0i64;
-                        for it in current.iter() {
-                            if sub + it.sub_wpu_width > max_sub && fits > 0 {
-                                break;
-                            }
-                            sub += it.sub_wpu_width;
-                            fits += 1;
-                        }
+                        let fits = items_that_fit(&current, max_sub);
                         if check_overflow(
                             lines.is_empty(),
                             y_top_wpu,
@@ -9939,7 +10231,8 @@ fn layout_single_page(
                 footnote_rules.push(LayoutRule {
                     x0_wpu: page_margin_left,
                     y0_wpu: sep_y,
-                    x1_wpu: page_margin_left + state.footnote_options.separator_width_wpu,
+                    // A rule is drawn as long as it is, and its thickness more.
+                    x1_wpu: page_margin_left + state.footnote_options.separator_width_wpu - 12,
                     y1_wpu: sep_y,
                     thickness_wpu: 12,
                     rgb: [0, 0, 0],
@@ -10148,6 +10441,7 @@ fn layout_all_pages_pass(
     options: &LayoutOptions,
     estimated_total_pages: usize,
 ) -> (DocumentLayout, bool) {
+    printed::start_document();
     let tokens = doc.tokens();
     let cursor_tok = doc.cursor();
     let mut state = LayoutState::from_document(doc, options);
@@ -10225,6 +10519,7 @@ pub fn layout_document_pages(
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
 ) -> DocumentLayout {
+    let _device = printed::DeviceScope::new(options.device);
     let mut printed = 1;
     let (mut layout, uses_total_pages) = layout_all_pages_pass(doc, metrics, options, printed);
     for _ in 0..MAX_TOTAL_PAGE_PASSES {
@@ -10234,7 +10529,26 @@ pub fn layout_document_pages(
         printed = shown_total_pages(&layout.pages);
         layout = layout_all_pages_pass(doc, metrics, options, printed).0;
     }
+    if options.device != OutputDevice::Screen && layout.pages.len() > 1 && layout.pages.last().is_some_and(|p| is_bare(p)) {
+        layout.pages.pop();
+    }
     layout
+}
+
+/// Nothing at all stands on `page`: WP 8.1 does not print a last page like that. One with a header or a
+/// footer it prints, and its window shows both.
+fn is_bare(page: &PageLayout) -> bool {
+    let empty = |lines: &[LayoutLine]| lines.iter().all(|l| l.glyphs.is_empty() && l.boxes.is_empty());
+    empty(&page.lines)
+        && empty(&page.header_lines)
+        && empty(&page.footer_lines)
+        && empty(&page.footnote_lines)
+        && empty(&page.endnote_lines)
+        && empty(&page.watermark_lines)
+        && page.page_number_line.is_none()
+        && page.graphics_boxes.is_empty()
+        && page.table_rules.is_empty()
+        && page.table_fills.is_empty()
 }
 
 /// Collect TOC, Index, Table of Authorities, and Cross-Reference target metadata mapped onto
@@ -10508,6 +10822,16 @@ fn min_room_wpu(state: &LayoutState, metrics: &dyn FontMetricsProvider) -> i32 {
     2 * measure::average_advance_wpu(metrics, &style)
 }
 
+/// How many of `items` fit in a room: at least one.
+fn items_that_fit(items: &[PendingItem], room_sub: i64) -> usize {
+    let mut sub = 0i64;
+    let over = items.iter().position(|it| {
+        sub += it.sub_wpu_width;
+        sub > room_sub
+    });
+    over.unwrap_or(items.len()).max(1)
+}
+
 /// The rooms that boxes leave in a line from `y0` to `y1` between `left` and `right`, from the
 /// left, and the foot to go below when a box allows no text beside it.
 fn rooms_beside_boxes(exclusions: &[BoxExclusion], y0: i32, y1: i32, left: i32, right: i32) -> (Vec<(i32, i32)>, Option<i32>) {
@@ -10626,7 +10950,7 @@ fn constrain_margins_for_exclusions(
 
 /// `constrain_margins_for_exclusions` for a new line, or `None` if there is no room below the boxes
 /// and only empty lines follow on the page, from token `next.1` on. WP 8.1 leaves those lines where
-/// they are.
+/// they are. `next.2` grows to the last token read, so that an edit there lays this page out again.
 #[allow(clippy::too_many_arguments)]
 fn line_start_beside_boxes(
     exclusions: &[BoxExclusion],
@@ -10636,7 +10960,7 @@ fn line_start_beside_boxes(
     base_ml: i32,
     base_mr: i32,
     bottom_wpu: i32,
-    next: (&TokenBuffer, usize),
+    next: (&TokenBuffer, usize, &mut usize),
     lines: &[LayoutLine],
     row: &mut BoxRow,
     min_room_wpu: i32,
@@ -10646,21 +10970,23 @@ fn line_start_beside_boxes(
     let margins = constrain_margins_for_exclusions(
         exclusions, y_top_wpu, line_h_wpu, page_w_wpu, base_ml, base_mr, lines, row, min_room_wpu,
     );
-    if *y_top_wpu > top
-        && *y_top_wpu + line_h_wpu > bottom_wpu
-        && only_empty_lines_follow(next.0, next.1)
-    {
-        *y_top_wpu = top;
-        *row = before;
-        return None;
+    if *y_top_wpu > top && *y_top_wpu + line_h_wpu > bottom_wpu {
+        let (empty, read) = only_empty_lines_follow(next.0, next.1);
+        *next.2 = (*next.2).max(read);
+        if empty {
+            *y_top_wpu = top;
+            *row = before;
+            return None;
+        }
     }
     Some(margins)
 }
 
-/// `true` if nothing is shown between token `from` and the next hard page or the end.
-fn only_empty_lines_follow(tokens: &TokenBuffer, from: usize) -> bool {
+/// Whether nothing is shown between token `from` and the next hard page or the end, and the last
+/// token that tells.
+fn only_empty_lines_follow(tokens: &TokenBuffer, from: usize) -> (bool, usize) {
     let mut deleted = 0usize;
-    for t in tokens.iter_range(from..tokens.len()) {
+    for (at, t) in (from..).zip(tokens.iter_range(from..tokens.len())) {
         match t {
             Token::RawFixed { code: 0xF1, payload } => match payload.first() {
                 Some(0) => deleted += 1,
@@ -10668,15 +10994,15 @@ fn only_empty_lines_follow(tokens: &TokenBuffer, from: usize) -> bool {
                 _ => {}
             },
             _ if deleted > 0 => {}
-            Token::HardPage => return true,
-            Token::RawVariable(rv) if rv.is_hard_page() => return true,
-            Token::RawVariable(rv) if rv.is_table_def_on() => return false,
+            Token::HardPage => return (true, at),
+            Token::RawVariable(rv) if rv.is_hard_page() => return (true, at),
+            Token::RawVariable(rv) if rv.is_table_def_on() => return (false, at),
             t if t.is_line_break() => {}
-            t if t.is_tab() || t.to_plain_text().is_some() => return false,
+            t if t.is_tab() || t.to_plain_text().is_some() => return (false, at),
             _ => {}
         }
     }
-    true
+    (true, tokens.len())
 }
 
 /// Shared pure-integer origin `(x_wpu, y_wpu)` for an equation inside its `LayoutGraphicsBox` content rect.

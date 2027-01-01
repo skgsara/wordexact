@@ -21,6 +21,51 @@ pub(super) fn space_sub(metrics: &dyn FontMetricsProvider, style: &FontStyle) ->
     div_round_i64(i64::from(style.size_50pt), 9) * SUB_WPU_PER_WPU
 }
 
+/// What justification adds to the spaces of a line.
+///
+/// WP counts it in pixels of its window at 100 % (12 WPU): the width of the line less that of its
+/// text, each rounded to whole pixels, divided among the spaces in 1/256 pixel, rounded towards 0.
+/// The spaces before a letter then move it by whole WPU, rounded towards 0. Found from the columns of 4,000
+/// letters in 56 justified lines of WP's window, all of which it gives.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct SpaceExtra {
+    /// For one space, in 1/`unit` WPU.
+    each: i64,
+    /// Spaces that get 1/3000 WPU more, when `unit` is that.
+    more: i64,
+    in_pixels: bool,
+}
+
+impl SpaceExtra {
+    /// For text `text` WPU wide with `spaces` spaces in a line `room` WPU wide.
+    pub(super) fn of_line(room: i32, text: i32, spaces: i64) -> Self {
+        let pixels = |wpu: i32| (i64::from(wpu) + 6).div_euclid(12);
+        let missing = pixels(room) - pixels(text);
+        Self { each: if spaces > 0 { missing * 256 / spaces } else { 0 }, more: 0, in_pixels: true }
+    }
+
+    /// Exactly `total_sub` in all.
+    pub(super) fn exact(total_sub: i64, spaces: i64) -> Self {
+        if spaces == 0 {
+            return Self::default();
+        }
+        Self { each: total_sub.div_euclid(spaces), more: total_sub.rem_euclid(spaces), in_pixels: false }
+    }
+
+    pub(super) fn is_none(&self) -> bool {
+        self.each == 0 && self.more == 0
+    }
+
+    /// For the space number `index` of the line, counted from 0.
+    pub(super) fn of_space(&self, index: i64) -> i64 {
+        if self.in_pixels {
+            let before = |spaces: i64| spaces * self.each * 12 / 256;
+            return (before(index + 1) - before(index)) * SUB_WPU_PER_WPU;
+        }
+        self.each + i64::from(index < self.more)
+    }
+}
+
 /// Average width of small letters and spaces in English text, in 1/1000 em. The weights are those
 /// of the average width in TrueType fonts; WP's own figures differ from it by 3% at most.
 fn average_width_em(metrics: &dyn FontMetricsProvider, style: &FontStyle) -> i32 {
@@ -57,18 +102,20 @@ pub(super) fn spacing_extra(
 }
 
 /// Space above the baseline and below it for a face with cap height `cap_em` and descender depth
-/// `desc_em` (both positive, in 1/1000 em).
+/// `desc_em` (both positive, in 1/1000 em). WP's window puts the baseline of every fixed-pitch face at
+/// 11/16 of the line; its print goes by the face, as with others.
 pub(super) fn line_split(size_50pt: u32, cap_em: i32, desc_em: i32, fixed_pitch: bool) -> (i32, i32) {
     let em = (size_50pt / 3) as i32;
-    if fixed_pitch {
+    if fixed_pitch && !printed::active() {
         let below = (em * 5 + 8) / 16;
         return (em - below, below);
     }
     let wpu = |v: i32| div_round_i64(i64::from(v) * i64::from(size_50pt), SUB_WPU_PER_WPU) as i32;
     let (cap, desc) = (wpu(cap_em), wpu(desc_em));
     let rest = em - cap - desc;
-    let below = desc + rest.div_euclid(2) + rest.rem_euclid(2) - WP81_AUTO_LEADING_WPU / 2;
-    (em + WP81_AUTO_LEADING_WPU - below, below)
+    let leading = if fixed_pitch { 0 } else { WP81_AUTO_LEADING_WPU };
+    let below = desc + rest.div_euclid(2) + rest.rem_euclid(2) - leading / 2;
+    (em + leading - below, below)
 }
 
 /// How far bold, italic and bold italic text of the printer's Times reaches below that of the
@@ -81,7 +128,7 @@ const PRINTER_TIMES_DEPTH: [(u32, [i32; 3]); 18] = [
 ];
 
 /// See [`PRINTER_TIMES_DEPTH`]. Other faces are measured like their regular one; only the bold
-/// italic of Roman-WP is a little lower.
+/// italic of Roman-WP stands a little higher (in WP's print: 1, 2, 4 WPU at 12, 24 and 48 point).
 fn style_depth(style: &FontStyle) -> i32 {
     // Asked for every character, and nearly always for the style of the one before.
     thread_local!(static LAST: Cell<Option<(FontStyle, i32)>> = const { Cell::new(None) });
@@ -109,7 +156,7 @@ fn style_depth_of(style: &FontStyle) -> i32 {
         return div_round_i64(scaled, i64::from(size.max(1))) as i32;
     }
     if column == 2 && style.family.starts_with("Roman-WP") {
-        return (style.size_50pt / 600) as i32;
+        return -((style.size_50pt / 600) as i32);
     }
     0
 }
@@ -120,6 +167,8 @@ pub(super) struct CachedMetrics<'a> {
     inner: &'a dyn FontMetricsProvider,
     /// Widths of ASCII characters in the two styles asked for last; `i32::MIN` is "not yet".
     widths: RefCell<[Option<(FontStyle, [i32; 128])>; 2]>,
+    /// The same of the widths in the window, where they are others (`i32::MAX`: they are not).
+    drawn: RefCell<Option<(FontStyle, [i32; 128])>>,
     lines: Cell<[Option<(FontStyle, FontLineMetrics)>; 2]>,
     fixed: Cell<[Option<(FontStyle, bool)>; 2]>,
 }
@@ -129,6 +178,7 @@ impl<'a> CachedMetrics<'a> {
         Self {
             inner,
             widths: RefCell::new([None; 2]),
+            drawn: RefCell::new(None),
             lines: Cell::new([None; 2]),
             fixed: Cell::new([None; 2]),
         }
@@ -154,6 +204,26 @@ fn two_styles<T: Copy>(
 }
 
 impl FontMetricsProvider for CachedMetrics<'_> {
+    fn face_marks(&self, style: &FontStyle) -> super::FaceMarks {
+        self.inner.face_marks(style)
+    }
+
+    fn drawn_width_em(&self, style: &FontStyle, ch: char) -> Option<i32> {
+        let at = ch as usize;
+        if at >= 128 {
+            return self.inner.drawn_width_em(style, ch);
+        }
+        let mut drawn = self.drawn.borrow_mut();
+        let (_, table) = match &mut *drawn {
+            Some(kept) if kept.0 == *style => kept,
+            other => other.insert((*style, [i32::MIN; 128])),
+        };
+        if table[at] == i32::MIN {
+            table[at] = self.inner.drawn_width_em(style, ch).unwrap_or(i32::MAX);
+        }
+        Some(table[at]).filter(|&em| em != i32::MAX)
+    }
+
     fn char_width_em(&self, style: &FontStyle, ch: char) -> i32 {
         let at = ch as usize;
         if at >= 128 {
@@ -199,6 +269,11 @@ impl FontMetricsProvider for CachedMetrics<'_> {
 /// Line metrics of a style. Bold and italic do not change the height of a line.
 fn line_metrics(metrics: &dyn FontMetricsProvider, style: &FontStyle) -> FontLineMetrics {
     let mut lm = metrics.line_metrics_wpu(style);
+    if OutputDevice::postscript_fonts() && style.family.starts_with("Printer ") {
+        // These have a baseline of their own in each style: 12 point Times Italic stands 2 WPU higher in
+        // its line, so that a line which mixes it with upright text is 226 high, not 224.
+        return lm;
+    }
     if style.bold || style.italic {
         let regular = FontStyle { bold: false, italic: false, ..style.clone() };
         let plain = metrics.line_metrics_wpu(&regular);

@@ -198,6 +198,7 @@ fn back_tab(
         token_index,
         kind: PendingKind::Tab,
         sub_wpu_width: back_sub,
+        drawn_less_sub: 0,
         advance_wpu: (target - pen) as i32,
         y_shift_wpu: 0,
         line_metrics: super::default_metrics_for(state, metrics),

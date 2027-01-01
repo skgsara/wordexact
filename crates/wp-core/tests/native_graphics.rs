@@ -114,7 +114,8 @@ fn lines_at_a_set_position_do_not_move_text() {
     assert!(ruled.pages.iter().all(|p| p.graphics_boxes.len() == 3 && p.graphics_boxes.iter().all(|b| b.y_wpu == 0)));
 }
 
-/// A text line that holds nothing but a graphics line is as high as that line.
+/// A text line that holds nothing but a graphics line is one unit lower than that line is thick: in WP's print the
+/// texts above and below a line of 16 stand 239 apart (`row_heights.rs` has other thicknesses).
 #[test]
 fn line_on_the_baseline_takes_only_its_own_height() {
     let mut doc = Document::new();
@@ -125,8 +126,8 @@ fn line_on_the_baseline_takes_only_its_own_height() {
     doc.insert_str("Below");
     let out = layout(&doc);
     let lines = &out.pages[0].lines;
-    assert_eq!(lines[1].line_height_wpu, 16);
-    assert_eq!(lines[2].y_top_wpu, lines[1].y_top_wpu + 16);
+    assert_eq!(lines[1].line_height_wpu, 15);
+    assert_eq!(lines[2].baseline_y_wpu, lines[0].baseline_y_wpu + 239);
 }
 
 /// WP writes only what differs from the box style, in the order of the flag bits.
@@ -944,7 +945,8 @@ fn text_fills_every_room_beside_a_box_from_the_left() {
     doc.insert_str(&WORDS.repeat(8));
     let out = layout(&doc);
     let (b, lines) = (&out.pages[0].graphics_boxes[0], &out.pages[0].lines);
-    assert_eq!((b.x_wpu, b.y_wpu), (4100, 1200));
+    // WP's print has it at 4101: a center is half a unit to the right.
+    assert_eq!((b.x_wpu, b.y_wpu), (4101, 1200));
     let mut rows = 0;
     for pair in lines.chunks(2).take_while(|p| p[0].y_top_wpu < b.y_wpu + b.height_wpu) {
         let (left, right) = (&pair[0], &pair[1]);
@@ -1040,22 +1042,49 @@ fn an_indent_beside_a_box_is_counted_once() {
     assert_eq!(first_letter(1), Some(1800));
 }
 
-/// A box wider than the room left for it reaches into the margin, its own space inside the room;
-/// an offset takes it further (`w1` to `w4`, `b_2`: text right of it starts at 2080, 1900, 1400).
+/// A box wider than the room left for it gets the width of the room, whatever its alignment. An offset
+/// takes it into the margin, up to the edge of the printer. Live WP 8.1: the text right of it starts at
+/// 2080, 1900 and 1400 (`w1` to `w4`, `b_2`), and the sides of 360 boxes in WP's print agree.
 #[test]
-fn a_box_wider_than_its_room_reaches_into_the_margin() {
+fn a_box_wider_than_its_room_gets_the_width_of_the_room() {
     use BoxHorizAlign::{Center, Left, Right};
-    for (align, offset, x) in [(Right, 0, 460), (Center, 0, 460), (Left, 0, 460), (Right, -300, 280), (Right, -800, -220)] {
+    for (align, offset, x, text) in [
+        (Right, 0, 1200, 2080),
+        (Center, 0, 1200, 2080),
+        (Left, 0, 1200, 2080),
+        (Right, -300, 900, 1900),
+        (Right, -800, 400, 1400),
+        (Right, -2000, 348, 1348),
+    ] {
         let mut doc = Document::new();
         doc.insert_text_box(&chars("b"), side_box(Left, 1500, 1000), None);
         doc.insert_text_box(&chars("b"), GraphicsBoxDef { height_wpu: 1500, ..side_box(align, 1500, offset) }, None);
         doc.insert_str(&WORDS.repeat(6));
         let out = layout(&doc);
         let b = &out.pages[0].graphics_boxes[1];
-        assert_eq!((b.x_wpu, b.y_wpu), (x, 1200), "{align:?} {offset}");
+        assert_eq!((b.x_wpu, b.width_wpu), (x, 880), "{align:?} {offset}");
         let beside = out.pages[0].lines.iter().find(|l| l.y_top_wpu >= 2320).expect("line below the first box");
-        assert_eq!(beside.x_start_wpu, x + 1500 + 120);
+        assert_eq!(beside.x_start_wpu, text, "{align:?} {offset}");
     }
+}
+
+/// An offset to the right takes a box out of its room only where the room ends at the margin.
+#[test]
+fn an_offset_moves_a_box_over_the_right_margin_but_not_over_another_box() {
+    use BoxHorizAlign::{Left, Right};
+    let second = |first: GraphicsBoxDef, align, offset| {
+        let mut doc = Document::new();
+        doc.insert_text_box(&chars("a"), first, None);
+        doc.insert_text_box(&chars("b"), side_box(align, 500, offset), None);
+        let out = layout(&doc);
+        out.pages[0].graphics_boxes[1].x_wpu
+    };
+    // WP's print: a box of 1000 at the left, the second at the right margin and 700 further right.
+    assert_eq!(second(side_box(Left, 1000, 0), Right, 0), 8500);
+    assert_eq!(second(side_box(Left, 1000, 0), Right, 700), 9200);
+    assert_eq!(second(side_box(Left, 1000, 0), Left, -900), 2320);
+    // A box of 2000 at the right margin: the room ends at 6880.
+    assert_eq!(second(side_box(Right, 2000, 0), Right, 700), 6380);
 }
 
 /// The caret goes from a row beside a box to the next row, not to the next room of the same row,

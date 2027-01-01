@@ -7,7 +7,8 @@ Supports:
   Newspaper/Balanced/Parallel columns, multi-page table split, Page 1/2/Reveal PNG
   digests, deterministic PS/PDF export, multi-page Ghostscript PS<->PDF parity).
 - Default (live probes): also validates all 7 Stage 1 live WP 8.1 probe `.wpd` files
-  in `reference/phase5_m2_probes/out/{t1,t2,c1,c2,s1,s2}` with visual ink/gridline metrics.
+  in `reference/phase5_m2_probes/out/{t1,t2,c1,c2,s1,s2}` and the fixture's first pages
+  with WP's window, exactly (`gate_phase13_canvas.py`).
 - `--cross-open-check`: opens `tests/fixtures/phase5_m2_tables_cols_styles.wpd` inside
   live WP 8.1 (`xwp`) under Docker `--tmpfs` + `Xvfb` and captures Page 1, Page 2,
   and Reveal Codes screenshots into a gitignored directory.
@@ -187,57 +188,6 @@ def verify_fixture(
     return ok, rec
 
 
-def compare_visual_probe(
-    wp_cli: Path,
-    wpd_path: Path,
-    live_png: Path,
-    out_dir: Path,
-    font_dirs: list[Path],
-    tag: str,
-    y_lo: int = 90,
-    y_hi: int = 360,
-    page: int = 1,
-    page_origin_y: int = 0,
-) -> dict:
-    crop_path = out_dir / f"{tag}_live_crop.png"
-    subprocess.run(
-        [
-            "convert", str(live_png),
-            "-crop", f"{p4.CROP_W}x{p4.CROP_H}+{p4.CROP_X}+{p4.CROP_Y}",
-            "+repage", str(crop_path),
-        ],
-        check=True,
-    )
-    rw, rh, ref_rgb = p4.read_rgb(crop_path)
-    got_png = out_dir / f"{tag}_wordexact.png"
-    render_page_png_sha(
-        wp_cli,
-        wpd_path,
-        got_png,
-        font_dirs,
-        page=page,
-        width=rw,
-        height=rh,
-        page_origin_x=0,
-        page_origin_y=page_origin_y,
-    )
-    _, _, got_rgb = p4.read_rgb(got_png)
-    y0 = max(0, y_lo)
-    y1 = min(rh, y_hi)
-    s0 = y0 * rw * 3
-    s1 = y1 * rw * 3
-    metrics = p4.black_ink_metrics(rw, max(0, y1 - y0), ref_rgb[s0:s1], got_rgb[s0:s1])
-    return {
-        "tag": tag,
-        "f1_1px": metrics["f1_1px"],
-        "precision_1px": metrics["precision_1px"],
-        "recall_1px": metrics["recall_1px"],
-        "ref_dark": metrics["ref_ink_px"],
-        "got_dark": metrics["got_ink_px"],
-        "passed": metrics["f1_1px"] >= 0.70,
-    }
-
-
 def verify_live_probes(
     wp_cli: Path, out_dir: Path, font_dirs: list[Path]
 ) -> tuple[bool, dict]:
@@ -318,24 +268,7 @@ def verify_live_probes(
             "page_count": lay["page_count"],
         }
 
-    visual = {}
-    if shutil.which("identify") and shutil.which("convert"):
-        vis_dir = out_dir / "visual_probes"
-        vis_dir.mkdir(parents=True, exist_ok=True)
-        vis_specs = [
-            ("t1", PROBE_OUT / "t1" / "t1_basic_table.wpd", PROBE_OUT / "t1" / "t1_page.png", 95, 290, 1, 0),
-            ("c1", PROBE_OUT / "c1" / "c1_newspaper_cols.wpd", PROBE_OUT / "c1" / "c1_page.png", 95, 250, 1, 0),
-            ("c2a", PROBE_OUT / "c2" / "c2a_balanced.wpd", PROBE_OUT / "c2" / "c2a_page.png", 95, 160, 1, 0),
-            ("c2b", PROBE_OUT / "c2" / "c2b_parallel.wpd", PROBE_OUT / "c2" / "c2b_page.png", 95, 195, 1, 0),
-            ("s1", PROBE_OUT / "s1" / "s1_builtin_styles.wpd", PROBE_OUT / "s1" / "s1_page.png", 95, 190, 1, 0),
-            ("s2", PROBE_OUT / "s2" / "s2_custom_styles.wpd", PROBE_OUT / "s2" / "s2_page.png", 95, 160, 1, 0),
-        ]
-        for tag, wpd_p, shot_p, y_lo, y_hi, pg, oy in vis_specs:
-            if wpd_p.is_file() and shot_p.is_file():
-                visual[tag] = compare_visual_probe(
-                    wp_cli, wpd_p, shot_p, vis_dir, font_dirs, tag, y_lo, y_hi, pg, oy
-                )
-    return all_ok, {"layout_probes": results, "visual_probes": visual}
+    return all_ok, {"layout_probes": results}
 
 
 def run_cross_open_check(fixture: Path, out_dir: Path, display_num: int = 96) -> dict:
@@ -413,12 +346,13 @@ def main() -> int:
         summary["all_passed"] = summary["all_passed"] and probes_ok
         for name, rec in probes_rec["layout_probes"].items():
             print(f"  [{'PASS' if rec.get('passed') else 'FAIL'}] probe:{name} checks={rec.get('checks')}")
-        for tag, vrec in probes_rec["visual_probes"].items():
-            print(
-                f"  [VIS] {tag}: f1_1px={vrec['f1_1px']} "
-                f"prec={vrec['precision_1px']} rec={vrec['recall_1px']} "
-                f"dark={vrec['ref_dark']}/{vrec['got_dark']}"
-            )
+
+    if not args.wp_cli_only:
+        # Exact line ends, rows and dark pixels against WP's window; no figure below its floor.
+        import gate_phase13_canvas as canvas_gate
+
+        summary["canvas_gate"] = canvas_gate.check_files([fixture], wp_cli)
+        summary["all_passed"] = summary["all_passed"] and summary["canvas_gate"]
 
     if args.cross_open_check and not args.wp_cli_only:
         xrec = run_cross_open_check(fixture, out_dir)

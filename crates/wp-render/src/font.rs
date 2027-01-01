@@ -17,10 +17,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wp_core::afm::{unicode_to_adobe_glyph_name, AfmHeader, AfmMetrics};
 use wp_core::export::{EmbeddedType1Font, FontEmbedProvider};
-use wp_core::font_choice::{LINE_PRINTER, PRINTER_TIMES, PRINTER_UNIVERS};
+use wp_core::font_choice::{LINE_PRINTER, PRINTER_COURIER, PRINTER_TIMES, PRINTER_UNIVERS};
 use wp_core::layout::{
-    line_metrics_from_afm, line_metrics_from_em, FallbackMetrics, FontLineMetrics,
-    FontMetricsProvider, FontName, FontStyle,
+    line_metrics_from_afm, line_metrics_from_em, FaceMarks, FallbackMetrics, FontLineMetrics,
+    FontMetricsProvider, FontName, FontStyle, OutputDevice,
 };
 
 /// Deterministic monochrome load flags matching live WP 8.1 X11 1-bit rendering.
@@ -437,7 +437,9 @@ pub struct FontCatalog {
     uses_bundled: bool,
     /// Single-entry MRU lookup cache for consecutive identical `FontStyle` queries.
     last_resolve: RefCell<Option<(FontName, bool, bool, Option<usize>)>>,
-    last_line: std::cell::Cell<Option<(FontStyle, FontLineMetrics)>>,
+    last_line: std::cell::Cell<Option<(FontStyle, OutputDevice, FontLineMetrics)>>,
+    /// Metrics of the fonts of a PostScript printer, by index in `bundled_fonts::FACES`.
+    core_fonts: RefCell<HashMap<usize, Option<Rc<AfmMetrics>>>>,
     /// Bounded `(family, bold, italic) -> Option<slot_id>` cache.
     resolve_cache: RefCell<HashMap<(FontName, bool, bool), Option<usize>>>,
     /// Bounded `O(1)` packed glyph bitmap LRU cache.
@@ -486,6 +488,7 @@ impl FontCatalog {
             uses_bundled: false,
             last_resolve: RefCell::new(None),
             last_line: Default::default(),
+            core_fonts: Default::default(),
             resolve_cache: RefCell::new(HashMap::new()),
             glyph_cache: RefCell::new(BoundedGlyphLru::new(
                 DEFAULT_GLYPH_CACHE_MAX_ENTRIES,
@@ -515,6 +518,22 @@ impl FontCatalog {
     /// The glyph from `crate::t1`, or `None` where that rasterizer does not apply: the font is
     /// not Type 1, has no such glyph, or the size is above 400 pixels per em.
     fn rasterize_t1(&self, slot_id: usize, size_50pt: u32, dpi: u32, slanted: bool, ch: char) -> Option<CachedGlyph> {
+        let (font, name, ppem) = self.t1_glyph(slot_id, size_50pt, dpi, ch)?;
+        mono_glyph(&crate::t1::SizedFont::new(&font, ppem, slanted)?.rasterize(name)?)
+    }
+
+    /// The glyph of text with the Outline attribute: a line one pixel thick along its contours, as in
+    /// WP 8.1's window. `None` where `crate::t1` does not apply.
+    pub(crate) fn contour_glyph(&self, style: &FontStyle, dpi: u32, ch: char) -> Option<CachedGlyph> {
+        let slot_id = self.resolve_slot(style)?;
+        let (font, name, ppem) = self.t1_glyph(slot_id, style.size_50pt, dpi, ch)?;
+        let polygons =
+            crate::t1::SizedFont::new(&font, ppem, self.is_slanted(slot_id, style))?.polygons(name)?;
+        mono_glyph(&crate::t1::contour::draw(&polygons)?)
+    }
+
+    /// What `crate::t1` needs for a character: the font, the name of the glyph and the pixels per em.
+    fn t1_glyph(&self, slot_id: usize, size_50pt: u32, dpi: u32, ch: char) -> Option<(Rc<crate::t1::Font>, &'static str, u32)> {
         use crate::t1;
         let ppem = t1::hints::Scale::ppem_for(size_50pt, dpi);
         if ppem == 0 || ppem > t1::MAX_PPEM {
@@ -541,15 +560,7 @@ impl FontCatalog {
             .filter(|n| font.charstrings.contains_key(*n))
             .or_else(|| unicode_to_adobe_glyph_name(ch).filter(|n| font.charstrings.contains_key(*n)))
             .or_else(|| bundled_fonts::extra_glyph_name(ch).filter(|n| font.charstrings.contains_key(*n)))?;
-        let bm = t1::SizedFont::new(&font, ppem, slanted)?.rasterize(name)?;
-        let row_stride = u16::try_from(bm.stride()).ok()?;
-        Some(CachedGlyph {
-            width: u16::try_from(bm.width).ok()?,
-            height: u16::try_from(bm.height).ok()?,
-            bitmap_left: i16::try_from(bm.left).ok()?,
-            bitmap_top: i16::try_from(bm.top).ok()?,
-            pixels: GlyphPixels::Mono1Bit { row_stride, bits: bm.bits.into_boxed_slice() },
-        })
+        Some((font, name, ppem))
     }
 
     /// Return the linked FreeType `(major, minor, patch)` version, if initialized.
@@ -665,7 +676,7 @@ impl FontCatalog {
                 family: bundled_fonts::SANS_FAMILY.into(),
                 bold: false,
                 italic: false,
-                size_50pt: 525,
+                size_50pt: REVEAL_CODES_SIZE_50PT,
             };
         }
         for cand in ["helve-wp", "bitstream charter", "courier-wp", "courier"] {
@@ -674,8 +685,7 @@ impl FontCatalog {
                     family: cand.into(),
                     bold: false,
                     italic: false,
-                    // 10.5pt -> ~13-14px tall at 100 DPI, matching live WP 8.1 Reveal Codes.
-                    size_50pt: 525,
+                    size_50pt: REVEAL_CODES_SIZE_50PT,
                 };
             }
         }
@@ -687,15 +697,8 @@ impl FontCatalog {
                 .into(),
             bold: false,
             italic: false,
-            size_50pt: 525,
+            size_50pt: REVEAL_CODES_SIZE_50PT,
         }
-    }
-
-    /// Recommended font style for text labels inside Reveal Codes 3D beveled chips.
-    pub fn chip_label_style(&self) -> FontStyle {
-        let mut st = self.reveal_codes_style();
-        st.size_50pt = 450; // 9pt crisp label fitting comfortably inside 18px chip height
-        st
     }
 
     fn scan_dir(&mut self, dir: &Path) {
@@ -920,6 +923,11 @@ impl FontCatalog {
     }
 
     fn metrics_for(&self, style: &FontStyle) -> Option<Rc<AfmMetrics>> {
+        if is_postscript_font(style) {
+            let index = bundled_fonts::face_index(style);
+            let mut fonts = self.core_fonts.borrow_mut();
+            return fonts.entry(index).or_insert_with(|| bundled_fonts::FACES[index].metrics().map(Rc::new)).clone();
+        }
         let slot_id = self.resolve_slot(style)?;
         self.slots[slot_id].metrics()
     }
@@ -928,7 +936,8 @@ impl FontCatalog {
         let Some(afm) = self.metrics_for(style) else {
             return FallbackMetrics.line_metrics_wpu(style);
         };
-        let table = self.table_face(style);
+        // Attributes do not move the baseline of a face: only its own measures count.
+        let table = self.table_face(&FontStyle { bold: false, italic: false, ..*style });
         let vertical = printer_vertical(style).or_else(|| table.as_ref().and_then(|face| face.vertical));
         if vertical.is_none() && table.is_none() {
             return line_metrics_from_afm(&afm, style.size_50pt);
@@ -947,6 +956,9 @@ impl FontCatalog {
 
     /// Widths and line height of a style that do not come from the font it is drawn with.
     fn table_face(&self, style: &FontStyle) -> Option<Rc<FaceWidths>> {
+        if is_postscript_font(style) {
+            return None;
+        }
         self.metrics_table.face(style)
     }
 
@@ -1185,7 +1197,7 @@ impl FontCatalog {
                 }
             }
         }
-        if let Some(latin) = crate::fallback_glyphs::latin_look_alike(ch) {
+        if let Some(latin) = wp_core::stroke_signs::latin_look_alike(ch) {
             return self.rasterize_uncached_compact(slot_id, style, dpi, mode, latin);
         }
         if !ch.is_ascii() {
@@ -1235,6 +1247,30 @@ fn procedural_to_cached(
     })
 }
 
+fn mono_glyph(bm: &crate::t1::Bitmap) -> Option<CachedGlyph> {
+    Some(CachedGlyph {
+        width: u16::try_from(bm.width).ok()?,
+        height: u16::try_from(bm.height).ok()?,
+        bitmap_left: i16::try_from(bm.left).ok()?,
+        bitmap_top: i16::try_from(bm.top).ok()?,
+        pixels: GlyphPixels::Mono1Bit {
+            row_stride: u16::try_from(bm.stride()).ok()?,
+            bits: bm.bits.clone().into_boxed_slice(),
+        },
+    })
+}
+
+/// Width of the em dash in every proportional face of WP 8.1, whatever the font says: measured in its
+/// window in 37 faces.
+const WP_EM_DASH_EM: i32 = 754;
+
+/// Text and code names in Reveal Codes are 16 pixels per em at 100 dpi in WP 8.1.
+const REVEAL_CODES_SIZE_50PT: u32 = 576;
+
+fn is_printer_family(style: &FontStyle) -> bool {
+    style.family.starts_with("Printer ") || is_line_printer(style)
+}
+
 /// Width of all characters of a line printer: 16.67 to the inch (72 WPU) at its size of 8.5 pt.
 const LINE_PRINTER_WIDTH_EM: i32 = 508;
 
@@ -1242,8 +1278,47 @@ fn is_line_printer(style: &FontStyle) -> bool {
     &*style.family == LINE_PRINTER
 }
 
+/// The style in which WP's window draws text whose letters are not those of the face it is laid out with.
+pub(crate) fn screen_style(style: &FontStyle) -> Option<FontStyle> {
+    thread_local!(static LAST: std::cell::Cell<Option<(FontStyle, Option<FontStyle>)>> = const { std::cell::Cell::new(None) });
+    let face = style.family.screen()?;
+    if let Some((_, drawn)) = LAST.get().filter(|(s, _)| s == style) {
+        return drawn;
+    }
+    let bold = style.bold || style.family.contains("Bold");
+    let italic = style.italic || style.family.contains("Italic");
+    let face = wp_core::font_choice::screen_variant(face, bold, italic);
+    let drawn = face.map(|face| FontStyle { family: face.into(), bold: false, italic: false, ..*style });
+    LAST.set(Some((*style, drawn)));
+    drawn
+}
+
+/// Whether the style is a font of the PostScript printer that the present layout is for. Times,
+/// Helvetica and Courier have the widths of the bundled fonts.
+fn is_postscript_font(style: &FontStyle) -> bool {
+    OutputDevice::postscript_fonts()
+        && [PRINTER_TIMES, PRINTER_UNIVERS, PRINTER_COURIER].iter().any(|face| style.family.starts_with(face))
+}
+
 /// Cap height and descender depth that give the baselines WP uses for the fonts of a printer.
 fn printer_vertical(style: &FontStyle) -> Option<(i32, i32)> {
+    if is_postscript_font(style) {
+        // Found from the first baseline of pages WP printed in 18 sizes from 6 to 48 point; they
+        // give all 216 of them.
+        let bold = style.bold || style.family.contains("Bold");
+        let italic = style.italic || style.family.contains("Italic");
+        return Some(if style.family.starts_with(PRINTER_TIMES) {
+            match (bold, italic) {
+                (_, false) => (691, 233),
+                (false, true) => (750, 275),
+                (true, true) => (690, 228),
+            }
+        } else if style.family.starts_with(PRINTER_UNIVERS) {
+            if bold { (718, 186) } else { (714, 198) }
+        } else {
+            (633, 258)
+        });
+    }
     if style.family.starts_with(PRINTER_TIMES) {
         Some((674, 217))
     } else if style.family.starts_with(PRINTER_UNIVERS) {
@@ -1258,8 +1333,24 @@ impl FontMetricsProvider for FontCatalog {
         if let Some(width) = self.table_face(style).and_then(|face| face.width(ch)) {
             return width;
         }
+        let lacks = || wp_core::export::unicode_to_winansi_opt(ch).is_none() && wp_core::export::unicode_to_adobe_symbol(ch).is_none();
+        if is_postscript_font(style) && !ch.is_ascii() && lacks() {
+            // In no font of the printer, its Symbol included: WP prints such a character from its own symbol fonts.
+            let family = match wp_core::base14_font_name(style).as_bytes()[0] {
+                b'H' => "Helve-WP",
+                b'C' => "Courier-WP",
+                _ => "Roman-WP",
+            };
+            let face = self.metrics_table.face(&FontStyle { family: family.into(), ..*style });
+            if let Some(width) = face.and_then(|face| face.width(ch)) {
+                return width;
+            }
+        }
         if is_line_printer(style) {
             return LINE_PRINTER_WIDTH_EM;
+        }
+        if ch == '—' && !is_printer_family(style) && !self.is_fixed_pitch(style) {
+            return WP_EM_DASH_EM;
         }
         match self.metrics_for(style) {
             Some(afm) => afm.char_width_em(ch),
@@ -1287,7 +1378,8 @@ impl FontMetricsProvider for FontCatalog {
     }
 
     fn line_metrics_wpu(&self, style: &FontStyle) -> FontLineMetrics {
-        if let Some((_, lm)) = self.last_line.get().filter(|(s, _)| s == style) {
+        let device = OutputDevice::current();
+        if let Some((.., lm)) = self.last_line.get().filter(|(s, d, _)| s == style && *d == device) {
             return lm;
         }
         let mut lm = self.line_metrics_uncached(style);
@@ -1297,8 +1389,31 @@ impl FontMetricsProvider for FontCatalog {
             lm.ascender_wpu += more;
             lm.line_height_wpu += more;
         }
-        self.last_line.set(Some((*style, lm)));
+        self.last_line.set(Some((*style, device, lm)));
         lm
+    }
+
+    fn drawn_width_em(&self, style: &FontStyle, ch: char) -> Option<i32> {
+        self.table_face(&screen_style(style)?)?.width(ch)
+    }
+
+    fn face_marks(&self, style: &FontStyle) -> FaceMarks {
+        let face = self.table_face(style);
+        // The printer's own fonts at 12 point in WP's print; the others by kind.
+        let raise = || match wp_core::base14_font_name(style) {
+            name if is_postscript_font(style) => match name.as_bytes()[0] {
+                b'H' => 450,
+                b'C' => 365,
+                _ => 410,
+            },
+            name if name.starts_with("Helvetica") => 458,
+            name if name.starts_with("Courier") => 380,
+            _ => FaceMarks::default().raise_em,
+        };
+        FaceMarks {
+            raise_em: face.as_ref().and_then(|f| f.raise).unwrap_or_else(raise),
+            dash_em: face.and_then(|f| f.dash).unwrap_or(FaceMarks::default().dash_em),
+        }
     }
 
     fn is_fixed_pitch(&self, style: &FontStyle) -> bool {

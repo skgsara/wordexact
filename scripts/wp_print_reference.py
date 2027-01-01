@@ -368,7 +368,7 @@ def parse_ps(data: bytes) -> dict:
                     width += int(nums[-3] * raw.count(bytes([int(nums[-1])])))
                 elif kind == b"AW" and len(nums) >= 5:
                     width += int(nums[-5] * raw.count(bytes([int(nums[-3])])) + nums[-2] * len(raw))
-                runs.append({"x": x, "y": height - y, "text": raw.decode("cp1252", "replace"),
+                runs.append({"x": x, "y": height - y, "text": raw.decode("cp1252", "replace"), "codes": list(raw),
                              "font": font, "size": size, "width": width})
                 x += width
             hm = re.fullmatch(rb"(-?\d+) h", rest)
