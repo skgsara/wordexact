@@ -428,11 +428,35 @@ HardReturn ()
 ''')
 
 
+def blocks(s):
+    """Cells, rows and columns cut, copied and pasted, their look, and lines cut as a rectangle (docs/re/39)."""
+    s.text("Lines one\nLines two\nLines six")
+    at = cursor(s)
+    s.send(cmd="select_block", kind="rectangle", anchor=at - 27, cursor=at - 2)
+    s.send(cmd="cut_block")
+    s.send(cmd="press_key", key="ctrl+End")
+    s.send(cmd="paste_block")
+    s.send(cmd="press_key", key="ctrl+End")
+    s.enter()
+    s.send(cmd="insert_table", cols=3, rows=3, cells=[f"{c}{r}" for r in "123" for c in "abc"])
+    s.send(cmd="press_key", key="Up")
+    b3 = cursor(s)
+    s.send(cmd="select_block", kind="cells", anchor=b3, cursor=b3)
+    s.send(cmd="format_cells", attribute=12, justify="center")
+    for cells in ("row", "column", "selection"):
+        s.send(cmd="select_block", kind="cells", anchor=b3, cursor=b3)
+        s.send(cmd="cut_block", cells=cells, copy=True)
+        s.send(cmd="set_cursor", pos=b3)
+        s.send(cmd="paste_block")
+    s.send(cmd="press_key", key="ctrl+End")
+    s.send(cmd="paste_block")
+
+
 FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
     subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps,
-    format_menu, note_options)}
+    format_menu, note_options, blocks)}
 
 
 def build(cli: Path, name: str, dest: Path) -> str | None:
