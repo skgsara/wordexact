@@ -64,7 +64,7 @@ const BUILT_IN: [(&str, &str, &str); 11] = [
     (
         "memo.wpt",
         "Memo - To, from, date and subject",
-        "{size 24}{b}Memorandum{/b}{size 12}\n\n{b}To:{/b}{tab}{ask Name;Name of recipient}\n{b}From:{/b}{tab}{my Name}\n{b}Copy:{/b}{tab}{ask CC;Copy to}\n{b}Date:{/b}{tab}{date}\n{b}Re:{/b}{tab}{ask Re;Regarding}\n{line}\n{begin}\n",
+        "{size 24}{b}Memorandum{/b}{size 12}\n\n{b}To:{/b}{tab}{tab}{ask Name;Name of recipient}\n{b}From:{/b}{tab}{my Name}\n{b}Copy:{/b}{tab}{tab}{ask CC;Copy to}\n{b}Date:{/b}{tab}{tab}{date}\n{b}Re:{/b}{tab}{tab}{ask Re;Regarding}\n{line}\n{begin}\n",
     ),
     (
         "message.wpt",
