@@ -641,6 +641,14 @@ pub struct CellPlace {
     height_wpu: i32,
 }
 
+impl CellPlace {
+    /// Left, top, right and bottom of the cell on the page, given its first line.
+    pub fn rect(&self, line: &LayoutLine) -> [i32; 4] {
+        let (x, y) = (line.margin_left_wpu + self.left_wpu, line.y_top_wpu + self.top_wpu);
+        [x, y, x + self.width_wpu, y + self.height_wpu]
+    }
+}
+
 impl LayoutLine {
     /// Plain visible text of this line (with suppressed trailing soft wrap spaces omitted).
     pub fn text(&self) -> String {
@@ -1386,8 +1394,7 @@ impl PageLayout {
     pub fn cells(&self) -> impl Iterator<Item = (usize, [i32; 4])> + '_ {
         self.lines.iter().filter_map(|l| {
             let c = l.cell.as_ref()?;
-            let (x, y) = (l.margin_left_wpu + c.left_wpu, l.y_top_wpu + c.top_wpu);
-            Some((l.start_token, [x, y, x + c.width_wpu, y + c.height_wpu]))
+            Some((l.start_token, c.rect(l)))
         })
     }
 
@@ -6498,6 +6505,26 @@ fn clip_cell(cell: &mut Rc<RegionLayoutOutput>, bottom_wpu: i32) {
 }
 
 /// The cells of the rows on one page, for finding neighbours.
+/// Top and foot of the boxes that the guidelines draw around columns. They end with their text; the room WP
+/// leaves below is not theirs. Each row of parallel columns has its own. `all`: top and foot of the whole.
+fn column_rooms(lines: &[LayoutLine], kind: crate::codes::ColumnType, all: (i32, i32)) -> Vec<(i32, i32)> {
+    use crate::codes::ColumnType;
+    let mut spans: Vec<(i32, i32)> = lines.iter().map(|l| (l.y_top_wpu, l.y_top_wpu + l.line_height_wpu)).collect();
+    let foot = spans.iter().map(|s| s.1).max().unwrap_or(all.1);
+    if !matches!(kind, ColumnType::Parallel | ColumnType::ParallelBlockProtect) {
+        return vec![(all.0, foot)];
+    }
+    spans.sort_unstable();
+    let mut rooms: Vec<(i32, i32)> = vec![(all.0, all.0)];
+    for (top, bottom) in spans {
+        match rooms.last_mut() {
+            Some(room) if top <= room.1 || room.1 == all.0 => room.1 = room.1.max(bottom),
+            _ => rooms.push((top, bottom)),
+        }
+    }
+    rooms
+}
+
 struct TableGrid {
     /// Rows from top to bottom.
     rows: Vec<usize>,
@@ -6553,6 +6580,31 @@ impl TableGrid {
             end += 1;
         }
         end
+    }
+
+    /// For both ends of each side of the cell in the rows `k..=end` and columns `c0..c1`: whether the line
+    /// across that end goes on into the neighbour behind the side.
+    fn crossings(&self, tbl: &ParsedTable, k: usize, end: usize, (c0, c1): (usize, usize), columns: usize) -> [[bool; 2]; 4] {
+        // A line between the cells of row `k` stands at the left edge of column `c`.
+        let upright = |k: Option<usize>, c: usize| {
+            k.and_then(|k| self.rows.get(k)).is_some_and(|&r| {
+                c == 0 || c == columns || tbl.rows[r].cells.iter().any(|cell| cell.col_idx == c)
+            })
+        };
+        // The cell in column `c` of row `k` begins there, or the table ends above it.
+        let level = |k: usize, c: Option<usize>| {
+            c.filter(|&c| c < columns).is_some_and(|c| {
+                self.rows.get(k).is_none_or(|&r| {
+                    k == 0 || tbl.rows[r].cells.iter().any(|x| (x.col_idx..x.col_idx + x.col_span).contains(&c) && !x.covered_from_above)
+                })
+            })
+        };
+        let mut out = [[false; 2]; 4];
+        out[TOP] = [upright(k.checked_sub(1), c0), upright(k.checked_sub(1), c1)];
+        out[BOTTOM] = [upright(Some(end + 1), c0), upright(Some(end + 1), c1)];
+        out[LEFT] = [level(k, c0.checked_sub(1)), level(end + 1, c0.checked_sub(1))];
+        out[RIGHT] = [level(k, Some(c1)), level(end + 1, Some(c1))];
+        out
     }
 
     /// The pieces of a horizontal side between the columns `c0..c1` next to grid row `k`.
@@ -6962,14 +7014,9 @@ fn layout_table_on_page(
             let by1 = row_y_pos[end_r] + row_heights[end_r];
             let rect = [x_edges[c0], ry, x_edges[c1], by1];
             let Some(look) = grid.looks.get(&origin) else { continue };
+            let mut filled = None;
             if let Some(rgb) = look.fill.unwrap_or(tbl.look.fill) {
-                sink.fills.push(LayoutRect {
-                    x_wpu: rect[0],
-                    y_wpu: ry,
-                    width_wpu: (rect[2] - rect[0]).max(1),
-                    height_wpu: (by1 - ry).max(1),
-                    rgb,
-                });
+                filled = Some(rgb);
             }
 
             let mut neighbors: [Vec<(i32, i32, Option<&Side>)>; 4] = Default::default();
@@ -6986,7 +7033,20 @@ fn layout_table_on_page(
                 neighbors[LEFT].push((y, y1, side(at.checked_sub(1), RIGHT)));
                 neighbors[RIGHT].push((y, y1, side(Some(at + 1), LEFT)));
             }
-            tbl.look.draw_lines(&CellFrame { rect, look, neighbors }, &mut sink.rules);
+            let crossed = grid.crossings(tbl, k, end, (c0, c1), num_cols);
+            let frame = CellFrame { rect, look, neighbors, crossed };
+            if let Some(rgb) = filled {
+                // The room between the strokes of a line stays free.
+                let [left, top, right, bottom] = tbl.look.inside(&frame);
+                sink.fills.push(LayoutRect {
+                    x_wpu: left,
+                    y_wpu: top,
+                    width_wpu: (right - left).max(1),
+                    height_wpu: (bottom - top).max(1),
+                    rgb,
+                });
+            }
+            tbl.look.draw_lines(&frame, &mut sink.rules);
 
             // A cell that started on an earlier page goes on where it stopped.
             let from = carried_from(origin.0, origin.1);
@@ -8503,6 +8563,8 @@ fn layout_single_page(
                 last_break_footnotes_len = page_footnotes.len();
                 state.table_resume = None;
                 state.parallel_resume.clear();
+                // The columns end with their text; the room WP leaves below is not theirs.
+                let rooms = column_rooms(&out.lines, active_col.col_type, (y_top_wpu, out.end_y_wpu));
                 let base_li = lines.len();
                 for (k, mut l) in out.lines.into_iter().enumerate() {
                     l.line_index = base_li + k;
@@ -8519,12 +8581,12 @@ fn layout_single_page(
                 column_notes.lines.extend(out.notes.lines);
                 column_notes.rules.extend(out.notes.rules);
                 column_notes.rest.extend(out.notes.rest);
-                let frame = |(x, w): (i32, i32)| [x, y_top_wpu, x + w, out.end_y_wpu];
+                let frame = |(x, w): (i32, i32)| rooms.iter().map(move |r| [x, r.0, x + w, r.1]);
                 column_frames.extend(active_col.resolve_columns(
                     state.margin_left_wpu,
                     state.margin_right_wpu,
                     state.page_width_wpu,
-                ).into_iter().map(frame));
+                ).into_iter().flat_map(frame));
                 if let Some(style) = column_border(doc, tokens, columns_tok..out.next_tok) {
                     state.column_border = style;
                 }
@@ -9314,6 +9376,8 @@ fn layout_single_page(
                     );
                     line_start_footnotes_len = page_footnotes.len();
                     last_break_footnotes_len = page_footnotes.len();
+                    // The columns end with their text; the room WP leaves below is not theirs.
+                    let rooms = column_rooms(&out.lines, col_def.col_type, (y_top_wpu, out.end_y_wpu));
                     let base_li = lines.len();
                     for (k, mut l) in out.lines.into_iter().enumerate() {
                         l.line_index = base_li + k;
@@ -9330,12 +9394,12 @@ fn layout_single_page(
                     column_notes.lines.extend(out.notes.lines);
                     column_notes.rules.extend(out.notes.rules);
                     column_notes.rest.extend(out.notes.rest);
-                    let frame = |(x, w): (i32, i32)| [x, y_top_wpu, x + w, out.end_y_wpu];
+                    let frame = |(x, w): (i32, i32)| rooms.iter().map(move |r| [x, r.0, x + w, r.1]);
                     column_frames.extend(col_def.resolve_columns(
                         state.margin_left_wpu,
                         state.margin_right_wpu,
                         state.page_width_wpu,
-                    ).into_iter().map(frame));
+                    ).into_iter().flat_map(frame));
                     if let Some(style) = column_border(doc, tokens, columns_tok..out.next_tok) {
                         state.column_border = style;
                     }

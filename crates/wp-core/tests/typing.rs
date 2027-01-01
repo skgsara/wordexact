@@ -99,12 +99,12 @@ fn random_keys() {
 #[test]
 fn tabs_in_front_of_a_bullet() {
     for (keys, codes) in [
-        ("*\t\tx", "[Para Style][Tab]●[Hd Left Ind]x[Para Style]"),
-        ("*\t\t\t\tx", "[Para Style][Hd Left Ind][Hd Left Ind][Tab]●[Hd Left Ind]x[Para Style]"),
+        ("*\t\tx", "[Para Style][Tab]∙[Hd Left Ind]x[Para Style]"),
+        ("*\t\t\t\tx", "[Para Style][Hd Left Ind][Hd Left Ind][Tab]∙[Hd Left Ind]x[Para Style]"),
         ("1.\t\t#x", "[Tab]X"),
         ("1.\t\t##x", "X"),
-        ("*\ta\n\tb\n\nc", "[Para Style]●[Hd Left Ind]a[Para Style][HRt][Para Style][Tab]●[Hd Left Ind]b[Para Style][HRt]\
-            [HRt][Para Style][Tab]●[Hd Left Ind]c[Para Style]"),
+        ("*\ta\n\tb\n\nc", "[Para Style]∙[Hd Left Ind]a[Para Style][HRt][Para Style][Tab]∙[Hd Left Ind]b[Para Style][HRt]\
+            [HRt][Para Style][Tab]∙[Hd Left Ind]c[Para Style]"),
     ] {
         assert_eq!(press(keys, |_| {}).reveal_codes_string().replace("[Open Style: InitialStyle]", ""), codes, "{keys:?}");
     }

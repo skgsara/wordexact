@@ -1179,9 +1179,24 @@ pub struct CellFrame<'a> {
     /// Pieces of the top, left, bottom and right side, in order: where each piece starts and
     /// ends, and the opposite side of the cell next to it (`None` = edge of the table or page).
     pub neighbors: [Vec<(i32, i32, Option<&'a Side>)>; 4],
+    /// For the beginning and the end of each side: the line across it goes on behind this side, into
+    /// the next cell.
+    pub crossed: [[bool; 2]; 4],
 }
 
 impl TableLook {
+    /// What a cell fills: its box up to the innermost strokes of its lines.
+    pub fn inside(&self, frame: &CellFrame) -> [i32; 4] {
+        let depth = |side: usize| {
+            let pieces = &frame.neighbors[side];
+            let lines = pieces.iter().map(|p| self.resolve(frame.look, side, p.2).map_or(0, |l| l.offset(0)));
+            let around = self.border.as_ref().filter(|_| pieces.iter().any(|p| p.2.is_none()));
+            lines.min().unwrap_or(0).max(around.and_then(|b| b[side].as_ref()).map_or(0, |l| l.offset(0)))
+        };
+        let [x0, y0, x1, y1] = frame.rect;
+        [x0 + depth(LEFT), y0 + depth(TOP), x1 - depth(RIGHT), y1 - depth(BOTTOM)]
+    }
+
     /// Draw the lines of a cell. All lines lie inside the box of their cell.
     pub fn draw_lines(&self, frame: &CellFrame, out: &mut BTreeSet<LayoutRule>) {
         let [x0, y0, x1, y1] = frame.rect;
@@ -1195,7 +1210,7 @@ impl TableLook {
             for side in 0..4 {
                 if let Some(line) = around[side] {
                     let (from, to) = if side % 2 == 0 { (x0, x1) } else { (y0, y1) };
-                    draw_side(line, side, [x0, y0, x1, y1], (from, to), corner_lines(side, &around), out);
+                    draw_side(line, side, [x0, y0, x1, y1], (from, to), corner_lines(side, &around), [false; 2], false, out);
                     inset[side] = line.total();
                 }
             }
@@ -1228,9 +1243,10 @@ impl TableLook {
                         ends[1].filter(|_| j == pieces.len()),
                     ];
                     let range = (pieces[i].0.max(lo), pieces[j - 1].1.min(hi));
+                    let crossed = frame.crossed[side];
                     match recolor {
-                        Some(_) => draw_side(&line.clone().recolored(recolor), side, rect, range, corners, out),
-                        None => draw_side(line, side, rect, range, corners, out),
+                        Some(_) => draw_side(&line.clone().recolored(recolor), side, rect, range, corners, crossed, frame.crossed[LEFT][0], out),
+                        None => draw_side(line, side, rect, range, corners, crossed, frame.crossed[LEFT][0], out),
                     }
                 }
                 i = j;
@@ -1243,18 +1259,25 @@ fn corner_lines<'a>(side: usize, around: &[Option<&'a LineLook>; 4]) -> [Option<
     if side % 2 == 0 { [around[LEFT], around[RIGHT]] } else { [around[TOP], around[BOTTOM]] }
 }
 
-/// Draw the strokes of `line` along one side of `rect`. At a corner, stroke `k` ends at stroke
-/// `k` of the crossing line, both counted from the inside.
+/// Draw the strokes of `line` along one side of `rect`. `joined`: the top line goes on to the left. At a corner, stroke `k` ends at stroke
+/// `k` of the crossing line, both counted from the inside. Where the crossing line goes on into the next
+/// cell the outermost stroke ends at its innermost one, so that the room between the strokes stays open.
 fn draw_side(
     line: &LineLook,
     side: usize,
     rect: [i32; 4],
     (from, to): (i32, i32),
     corners: [Option<&LineLook>; 2],
+    crossed: [bool; 2],
+    joined: bool,
     out: &mut BTreeSet<LayoutRule>,
 ) {
     for (k, s) in line.strokes.iter().enumerate() {
-        let insets = corners.map(|c| c.map_or(0, |l| l.offset(k)));
+        let is_outermost = k > 0 && k + 1 == line.strokes.len();
+        let insets = [0, 1].map(|i| {
+            let at = if is_outermost && crossed[i] { 0 } else { k };
+            corners[i].map_or(0, |l| l.offset(at))
+        });
         let (from, to) = (from + insets[0], to - insets[1]);
         let across = match side {
             TOP => rect[1] + line.offset(k),
@@ -1265,9 +1288,14 @@ fn draw_side(
         let (x, y) = if side % 2 == 0 { (from, across) } else { (across, from) };
         let rule = LayoutRule::new(side % 2 == 1, x, y, to - from, s.thickness, s.rgb);
         let (offset_wpu, far) = (line.offset(k), side == BOTTOM || side == RIGHT);
-        let part = (line.strokes.len() > 1).then(|| RulePart { offset_wpu, total_wpu: line.total(), far, insets });
+        let part = Some(RulePart { offset_wpu, total_wpu: line.total(), far, in_table: true, insets });
         if to > from {
             out.insert(LayoutRule { dash: s.pattern, part, ..rule });
+        }
+        if side == TOP && is_outermost && crossed[0] && joined {
+            // The corner between the lines of the cells above and beside this one.
+            let part = part.map(|p| RulePart { insets: [0; 2], ..p });
+            out.insert(LayoutRule { part, ..LayoutRule::new(false, rect[0], across, s.thickness, s.thickness, s.rgb) });
         }
     }
 }

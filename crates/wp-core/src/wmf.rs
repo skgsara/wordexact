@@ -408,7 +408,7 @@ impl Player {
         if !text.is_empty() {
             let x = self.place(x, y)[0];
             let (rgb, bold) = (self.state.text_rgb, self.state.font.bold);
-            self.out.push(VectorPrimitive::Text { x, y: baseline, text, size_50pt, rgb, bold });
+            self.out.push(VectorPrimitive::Text { x, y: baseline, text, size_50pt, rgb, outline_rgb: None, bold });
         }
     }
 

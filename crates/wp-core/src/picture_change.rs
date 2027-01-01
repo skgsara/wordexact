@@ -215,7 +215,11 @@ impl PictureChange {
                 *fill_rgb = self.fill_color(*fill_rgb);
                 *stroke_rgb = stroke_rgb.map(|c| self.color(c));
             }
-            VectorPrimitive::Line { stroke_rgb: rgb, .. } | VectorPrimitive::Text { rgb, .. } => *rgb = self.color(*rgb),
+            VectorPrimitive::Line { stroke_rgb: rgb, .. } => *rgb = self.color(*rgb),
+            VectorPrimitive::Text { rgb, outline_rgb, .. } => {
+                *rgb = self.color(*rgb);
+                *outline_rgb = outline_rgb.map(|c| self.color(c));
+            }
             VectorPrimitive::Raster { raster, .. } => *raster = self.raster_colors(raster),
             VectorPrimitive::Shaded { pattern, raster, .. } => {
                 if self.fill != 0 {
@@ -246,7 +250,7 @@ impl PictureChange {
             (least(0), least(1), (most(0) - least(0)).max(1), (most(1) - least(1)).max(1))
         };
         let new = match std::mem::replace(p, VectorPrimitive::Text {
-            x: 0, y: 0, text: String::new(), size_50pt: 1, rgb: [0; 3], bold: false,
+            x: 0, y: 0, text: String::new(), size_50pt: 1, rgb: [0; 3], outline_rgb: None, bold: false,
         }) {
             VectorPrimitive::Line { x0, y0, x1, y1, stroke_rgb, stroke_wpu, dashed } => {
                 let (a, b) = (m.apply([x0, y0]), m.apply([x1, y1]));
@@ -294,10 +298,10 @@ impl PictureChange {
                 }
             }
             // Letters stay upright.
-            VectorPrimitive::Text { x, y, text, size_50pt, rgb, bold } => {
+            VectorPrimitive::Text { x, y, text, size_50pt, rgb, outline_rgb, bold } => {
                 let [x, y] = m.apply([x, y]);
                 let size_50pt = (i64::from(size_50pt) * m.line / i64::from(ONE)).clamp(50, 36_000) as u32;
-                VectorPrimitive::Text { x, y, text, size_50pt, rgb, bold }
+                VectorPrimitive::Text { x, y, text, size_50pt, rgb, outline_rgb, bold }
             }
             VectorPrimitive::Raster { x, y, w, h, raster } => {
                 let to = area(x, y, w, h);

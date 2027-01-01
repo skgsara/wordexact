@@ -234,6 +234,8 @@ struct GlyphCacheKey {
     mode: RasterMode,
     slanted: bool,
     ch: char,
+    /// Thousandths of a pixel per em across and up, for the letters of a picture.
+    stretched: [u32; 2],
 }
 
 const LRU_NONE: usize = usize::MAX;
@@ -519,7 +521,7 @@ impl FontCatalog {
     /// not Type 1, has no such glyph, or the size is above 400 pixels per em.
     fn rasterize_t1(&self, slot_id: usize, size_50pt: u32, dpi: u32, slanted: bool, ch: char) -> Option<CachedGlyph> {
         let (font, name, ppem) = self.t1_glyph(slot_id, size_50pt, dpi, ch)?;
-        mono_glyph(&crate::t1::SizedFont::new(&font, ppem, slanted)?.rasterize(name)?)
+        mono_glyph(&crate::t1::SizedFont::new(&font, ppem, slanted)?.rasterize(&name)?)
     }
 
     /// The glyph of text with the Outline attribute: a line one pixel thick along its contours, as in
@@ -528,28 +530,47 @@ impl FontCatalog {
         let slot_id = self.resolve_slot(style)?;
         let (font, name, ppem) = self.t1_glyph(slot_id, style.size_50pt, dpi, ch)?;
         let polygons =
-            crate::t1::SizedFont::new(&font, ppem, self.is_slanted(slot_id, style))?.polygons(name)?;
+            crate::t1::SizedFont::new(&font, ppem, self.is_slanted(slot_id, style))?.polygons(&name)?;
         mono_glyph(&crate::t1::contour::draw(&polygons)?)
     }
 
+    /// A letter of a picture, which is drawn at the exact size the picture gives it: `em` thousandths of a pixel
+    /// per em across and up. `f` gets the bitmap. `None` for what only the other ways to draw can show.
+    pub(crate) fn with_picture_glyph<R>(&self, style: &FontStyle, em: [u32; 2], ch: char, f: impl FnOnce(&CachedGlyph) -> R) -> Option<R> {
+        let slot_id = self.resolve_slot(style).filter(|&id| !self.is_slanted(id, style))?;
+        let key = GlyphCacheKey {
+            slot_id: u32::try_from(slot_id).ok()?, size_50pt: 0, dpi: 0, mode: RasterMode::Monochrome, slanted: false, ch, stretched: em,
+        };
+        if let Some(hit) = self.glyph_cache.borrow_mut().get_hit(&key) {
+            return hit.map(f);
+        }
+        let draw = || {
+            let (font, name, _) = self.t1_glyph(slot_id, 600, 100, ch)?;
+            mono_glyph(&crate::t1::SizedFont::stretched(&font, em[0], em[1])?.rasterize(&name)?)
+        };
+        let drawn = draw();
+        let result = drawn.as_ref().map(f);
+        self.glyph_cache.borrow_mut().insert(key, drawn);
+        result
+    }
+
+    /// The line around such a letter.
+    pub(crate) fn picture_contour(&self, style: &FontStyle, em: [u32; 2], ch: char) -> Option<CachedGlyph> {
+        let (font, name, _) = self.t1_glyph(self.resolve_slot(style)?, 600, 100, ch)?;
+        mono_glyph(&crate::t1::contour::draw(&crate::t1::SizedFont::stretched(&font, em[0], em[1])?.polygons(&name)?)?)
+    }
+
     /// What `crate::t1` needs for a character: the font, the name of the glyph and the pixels per em.
-    fn t1_glyph(&self, slot_id: usize, size_50pt: u32, dpi: u32, ch: char) -> Option<(Rc<crate::t1::Font>, &'static str, u32)> {
+    fn t1_glyph(&self, slot_id: usize, size_50pt: u32, dpi: u32, ch: char) -> Option<(Rc<crate::t1::Font>, String, u32)> {
         use crate::t1;
         let ppem = t1::hints::Scale::ppem_for(size_50pt, dpi);
         if ppem == 0 || ppem > t1::MAX_PPEM {
             return None;
         }
-        let font = {
-            let mut fonts = self.t1_fonts.borrow_mut();
-            if !fonts.contains_key(&slot_id) {
-                if fonts.len() >= MAX_T1_FONTS {
-                    fonts.clear();
-                }
-                let parsed = self.slots[slot_id].source.pfb_bytes().and_then(|b| t1::Font::parse(&b)).map(Rc::new);
-                fonts.insert(slot_id, parsed);
-            }
-            fonts.get(&slot_id).cloned().flatten()?
-        };
+        if let Some((font, name)) = self.symbol_glyph(ch) {
+            return Some((font, name, ppem));
+        }
+        let font = self.t1_font(slot_id)?;
         // WP's names for the two ASCII quotes are those of Adobe's StandardEncoding.
         let wp_name = match ch {
             '\'' => Some("quoteright"),
@@ -560,7 +581,42 @@ impl FontCatalog {
             .filter(|n| font.charstrings.contains_key(*n))
             .or_else(|| unicode_to_adobe_glyph_name(ch).filter(|n| font.charstrings.contains_key(*n)))
             .or_else(|| bundled_fonts::extra_glyph_name(ch).filter(|n| font.charstrings.contains_key(*n)))?;
-        Some((font, name, ppem))
+        Some((font, name.to_string(), ppem))
+    }
+
+    fn t1_font(&self, slot_id: usize) -> Option<Rc<crate::t1::Font>> {
+        {
+            let mut fonts = self.t1_fonts.borrow_mut();
+            if !fonts.contains_key(&slot_id) {
+                if fonts.len() >= MAX_T1_FONTS {
+                    fonts.clear();
+                }
+                let parsed = self.slots[slot_id].source.pfb_bytes().and_then(|b| crate::t1::Font::parse(&b)).map(Rc::new);
+                fonts.insert(slot_id, parsed);
+            }
+            fonts.get(&slot_id).cloned().flatten()
+        }
+    }
+
+    /// A character from WP's own symbol fonts, where they are installed: the font and the name of the glyph.
+    /// The place in the font follows from the number in WP's set.
+    fn symbol_glyph(&self, ch: char) -> Option<(Rc<crate::t1::Font>, String)> {
+        let symbol = crate::symbols::symbol(ch)?;
+        let (name, first) = match symbol.set {
+            1 => ("wp-romanmultinational", 1),
+            2 => ("wp-phonetic", 1),
+            3 => ("wp-boxdrawing", 1),
+            4 => ("wp-typographicsymbols", 1),
+            5 => ("wp-iconicsymbols", 1),
+            6 => ("wp-math", 1),
+            7 => ("wp-mathextended", 0),
+            8 => ("wp-greekcentury", 0),
+            9 => ("wp-hebrewdavid", 0),
+            _ => ("wp-cyrillicroman", 1),
+        };
+        let font = self.t1_font(*self.by_font_name.get(name)?)?;
+        let glyph = font.encoding.get(usize::from(symbol.number) + first)?.clone()?;
+        font.charstrings.contains_key(&glyph).then_some((font, glyph))
     }
 
     /// Return the linked FreeType `(major, minor, patch)` version, if initialized.
@@ -984,6 +1040,7 @@ impl FontCatalog {
             mode,
             slanted: primary_slot.is_some_and(|slot_id| self.is_slanted(slot_id, style)),
             ch,
+            stretched: [0; 2],
         };
         {
             let mut cache = self.glyph_cache.borrow_mut();
@@ -1344,6 +1401,9 @@ impl FontMetricsProvider for FontCatalog {
     }
 
     fn char_width_em(&self, style: &FontStyle, ch: char) -> i32 {
+        if let Some(symbol) = crate::symbols::symbol(ch).filter(|_| !is_postscript_font(style)) {
+            return symbol.width;
+        }
         if let Some(width) = self.table_face(style).and_then(|face| face.width(ch)) {
             return width;
         }

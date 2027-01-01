@@ -351,7 +351,7 @@ pub(super) fn border_rules(rules: &mut Vec<LayoutRule>, border: &Border, area: &
                 style_rules(rules, &own, vertical, x, y, length - inset - last);
                 if n > 1 {
                     let far = matches!(edge, BOTTOM | RIGHT);
-                    let part = RulePart { offset_wpu: from_outside, total_wpu: thick(edge), far, insets: [inset, last] };
+                    let part = RulePart { offset_wpu: from_outside, total_wpu: thick(edge), far, in_table: false, insets: [inset, last] };
                     rules[first_rule..].iter_mut().for_each(|r| r.part = Some(part));
                 }
                 from_inside += t + if i + 1 < n { i32::from(line.gap) } else { 0 };

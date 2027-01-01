@@ -548,15 +548,16 @@ impl PixelBuffer {
         if cx1 <= cx0 || cy1 <= cy0 {
             return;
         }
+        // As WP does it, a pixel of the picture begins at its place rounded down (note 29, section 9.15).
         let sw = src_w as i64;
         let sh = src_h as i64;
         let dwi = dw as i64;
         let dhi = dh as i64;
         for py in cy0..cy1 {
-            let sy = ((((py - dy) as i64) * sh) / dhi).clamp(0, sh - 1) as usize;
+            let sy = ((((py - dy + 1) as i64) * sh - 1) / dhi).clamp(0, sh - 1) as usize;
             let row_off = sy * (src_w as usize);
             for px in cx0..cx1 {
-                let sx = ((((px - dx) as i64) * sw) / dwi).clamp(0, sw - 1) as usize;
+                let sx = ((((px - dx + 1) as i64) * sw - 1) / dwi).clamp(0, sw - 1) as usize;
                 let idx = (row_off + sx) * 4;
                 let a = src_rgba[idx + 3];
                 if a > 0 {

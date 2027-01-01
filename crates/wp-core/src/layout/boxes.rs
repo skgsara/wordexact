@@ -120,7 +120,8 @@ impl Placed {
             line_metrics,
             can_break_after: advance > 0,
             suppress_at_wrap: false,
-            glyph: Some((' ', state.effective_style_and_offset(' ').1, Decorations::default())),
+            // No plain space: the letters behind a box begin a run of their own on the screen.
+            glyph: Some((BOX_ROOM, state.effective_style_and_offset(' ').1, Decorations::default())),
             tab_meta: None,
             hyperlink_slot,
         })
@@ -212,13 +213,16 @@ pub(super) fn paragraph_top(lines: &[LayoutLine], y_top: i32) -> i32 {
         .map_or(y_top, |l| l.y_top_wpu)
 }
 
+/// The character that holds the room of a box in its line.
+const BOX_ROOM: char = '\u{a0}';
+
 /// Move boxes in the text line to where the line put them.
 pub(super) fn sync_inline_boxes(lines: &[LayoutLine], boxes: &mut [LayoutGraphicsBox]) {
     if !boxes.iter().any(|b| b.anchor == BoxAnchor::Character) {
         return;
     }
     let mut places = BTreeMap::new();
-    for g in lines.iter().flat_map(|l| &l.glyphs).filter(|g| g.ch == ' ') {
+    for g in lines.iter().flat_map(|l| &l.glyphs).filter(|g| g.ch == BOX_ROOM) {
         places.entry(g.token_index).or_insert((g.x_wpu, g.baseline_y_wpu));
     }
     for b in boxes.iter_mut().filter(|b| b.anchor == BoxAnchor::Character) {
@@ -427,7 +431,7 @@ pub(super) fn style_rules(out: &mut Vec<LayoutRule>, style: &LineStyle, vertical
     let (mut at, total_wpu) = (0, style.thickness());
     for l in &style.lines {
         let (x, y) = if vertical { (x + at, y) } else { (x, y + at) };
-        let part = (style.lines.len() > 1).then_some(RulePart { offset_wpu: at, total_wpu, far: false, insets: [0; 2] });
+        let part = (style.lines.len() > 1).then_some(RulePart { offset_wpu: at, total_wpu, far: false, in_table: false, insets: [0; 2] });
         let rule = LayoutRule::new(vertical, x, y, length, i32::from(l.width).max(1), l.rgb);
         out.push(LayoutRule { dash: l.dash, part, ..rule });
         at += i32::from(l.width).max(1) + i32::from(l.gap);

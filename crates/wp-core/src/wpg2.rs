@@ -741,7 +741,9 @@ impl Decoder {
     fn text(&mut self, rec: &[u8], x: i64, y: i64, m: &Matrix) {
         let Ok(tokens) = crate::wpd::decode_document_area(rec) else { return };
         let mut size_50pt = 600u32;
-        let (mut bold, mut rgb, mut text) = (false, [0u8; 3], String::new());
+        let (mut bold, mut text) = (false, String::new());
+        // Without a brush WP fills the letters black.
+        let (mut pen, mut brush) = ([0u8; 3], [0u8; 3]);
         let mut lines = Vec::new();
         for t in &tokens {
             match &*t.typed() {
@@ -759,7 +761,12 @@ impl Decoder {
                 }
                 Token::RawVariable(rv) if rv.group == 0xE1 && rv.subgroup == 0x0C => {
                     if let Some(c) = rv.body.get(3..6) {
-                        rgb = [c[0], c[1], c[2]];
+                        pen = [c[0], c[1], c[2]];
+                    }
+                }
+                Token::RawVariable(rv) if rv.group == 0xE1 && rv.subgroup == 0x16 => {
+                    if let Some(c) = rv.body.get(4..7) {
+                        brush = [c[0], c[1], c[2]];
                     }
                 }
                 t if t.is_line_break() => lines.push(std::mem::take(&mut text)),
@@ -767,12 +774,13 @@ impl Decoder {
             }
         }
         lines.push(text);
+        let outline_rgb = Some(pen).filter(|&pen| pen != brush);
         let top = std::mem::take(&mut self.from_top);
         let y = if top { y - i64::from(below_top(size_50pt)) * ONE } else { y };
         let [px, mut py] = self.place(m, (x, y));
         for text in lines {
             if !text.is_empty() {
-                self.out.primitives.push(VectorPrimitive::Text { x: px, y: py, text, size_50pt, rgb, bold });
+                self.out.primitives.push(VectorPrimitive::Text { x: px, y: py, text, size_50pt, rgb: brush, outline_rgb, bold });
             }
             py = py.saturating_add((size_50pt * 28 / 60) as i32);
         }
@@ -1111,7 +1119,7 @@ impl Writer {
                 self.points(&mut d, [before, at, at]);
                 self.record(4, 0x17, 0, &d);
             }
-            VectorPrimitive::Text { x, y, text, size_50pt, rgb, bold } => {
+            VectorPrimitive::Text { x, y, text, size_50pt, rgb, outline_rgb, bold } => {
                 // A block as WP Draw writes it, which it can edit: moved to its lower left corner, and its size.
                 let em = (size_50pt / 3) as i32;
                 let high = em * 105 / 100;
@@ -1126,7 +1134,7 @@ impl Writer {
                 let width = text.chars().count().min(1000) as i32 * em * 6 / 10;
                 push_words(&mut d, &[0, 0, width, high]);
                 self.record(4, 0x1D, 1, &d);
-                self.record(4, 0x0F, 0, &text_stream(text, *size_50pt, *rgb, *bold));
+                self.record(4, 0x0F, 0, &text_stream(text, *size_50pt, *rgb, outline_rgb.unwrap_or(*rgb), *bold));
             }
             VectorPrimitive::Shaded { points, pattern, .. } => {
                 self.primitive(&VectorPrimitive::Polygon {
@@ -1153,7 +1161,7 @@ impl Writer {
 }
 
 /// A WP text stream with the font, size and color codes that WPG text records carry.
-fn text_stream(text: &str, size_50pt: u32, [r, g, b]: [u8; 3], bold: bool) -> Vec<u8> {
+fn text_stream(text: &str, size_50pt: u32, [r, g, b]: [u8; 3], pen: [u8; 3], bold: bool) -> Vec<u8> {
     let size = (size_50pt.min(0xFFFF) as u16).to_le_bytes();
     let name = if bold { "Helve-WP Bold" } else { "Helve-WP" };
     let mut names: Vec<u8> = name.encode_utf16().chain([0, 0]).flat_map(u16::to_le_bytes).collect();
@@ -1175,10 +1183,10 @@ fn text_stream(text: &str, size_50pt: u32, [r, g, b]: [u8; 3], bold: bool) -> Ve
     };
     // The pen and brush of the letters, as WP Draw has them for plain text; without them it shows outlines.
     code(0xE1, 0x12, &[0, 4, 0, 1, 0, 1, 0]);
-    code(0xE1, 0x0C, &[0, 4, 0, r, g, b, 0]);
+    code(0xE1, 0x0C, &[0, 4, 0, pen[0], pen[1], pen[2], 0]);
     code(0xE1, 0x0E, &[0, 4, 0, 0, 0, 0, 0]);
     code(0xE1, 0x1A, &[0, 2, 0, 0, 0]);
-    code(0xE1, 0x16, &[0, 7, 0, 0, 0, 0, 0, 0]);
+    code(0xE1, 0x16, &[0, 7, 0, 0, r, g, b, 0]);
     code(0xE1, 0x18, &[0, 4, 0, 255, 255, 255, 0]);
     code(0xE1, 0x1B, &[0, 1, 0, 0]);
     code(0xD4, 0x1A, &font);
@@ -1386,7 +1394,7 @@ mod review {
     fn text_stands_where_wp_prints_it() {
         for (size_50pt, want) in [(200, 108), (600, 209), (1000, 309), (1500, 435), (3000, 812)] {
             assert!((below_top(size_50pt) - want).abs() <= 2, "{size_50pt}");
-            let text = VectorPrimitive::Text { x: 100, y: 1500, text: "H".into(), size_50pt, rgb: [0; 3], bold: false };
+            let text = VectorPrimitive::Text { x: 100, y: 1500, text: "H".into(), size_50pt, rgb: [0; 3], outline_rgb: None, bold: false };
             let vg = VectorGraphic { width_wpu: 3000, height_wpu: 2000, bg_rgb: None, primitives: vec![text.clone()], meta_json: None };
             assert_eq!(crate::graphics::decode_wpg2(&encode(&vg)).unwrap().primitives, [text], "{size_50pt}");
         }

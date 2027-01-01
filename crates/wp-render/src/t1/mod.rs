@@ -147,7 +147,7 @@ impl Outline<'_> {
 
     fn device(&self, p: Pt) -> DPt {
         let s = &self.hinter.fh.scale;
-        let mut x = s.dev(p.x);
+        let mut x = self.hinter.fh.across.dev(p.x);
         if s.shear != 0 {
             x = x.saturating_add(mul(p.y, s.shear));
         }
@@ -175,7 +175,7 @@ impl Outline<'_> {
 
     /// Note 29, section 3.7.
     fn flex(&mut self, reference: Pt, points: [Pt; 6], height: Fx) {
-        let s = self.hinter.fh.scale;
+        let fh = self.hinter.fh;
         let r0 = reference;
         let m0 = points[2];
         let r = self.hinted(reference);
@@ -185,6 +185,7 @@ impl Outline<'_> {
         let set = |q: &mut Pt, k: bool, v: Fx| if k { q.y = v } else { q.x = v };
         // k: true = y is the axis of the bump.
         let k = (r.y - p[2].y).abs() > (r.x - p[2].x).abs();
+        let s = if k { fh.scale } else { fh.across };
         let (ek, mk) = (get(e, k), get(p[2], k));
         if ek != mk {
             let t = div(get(r, k) - ek, mk - ek).abs();
@@ -285,8 +286,24 @@ impl<'a> SizedFont<'a> {
         if ppem > MAX_PPEM {
             return None;
         }
-        let scale = Scale::new(ppem, slanted)?;
-        Some(SizedFont { font, hints: FontHints::new(&font.private, scale), clean: true })
+        Some(Self::at(font, Scale::new(ppem, slanted)?))
+    }
+
+    /// At a scale that need not be a whole number of pixels per em.
+    pub fn at(font: &'a Font, scale: Scale) -> SizedFont<'a> {
+        SizedFont { font, hints: FontHints::new(&font.private, scale), clean: true }
+    }
+
+    /// Letters of a picture, `across` and `up` thousandths of a pixel per em. What depends on the size as a
+    /// whole goes by the larger of the two (note 29, section 9.16).
+    pub fn stretched(font: &'a Font, across: u32, up: u32) -> Option<SizedFont<'a>> {
+        if across.max(up) > MAX_PPEM * 1000 {
+            return None;
+        }
+        let larger = Scale::exact(across.max(up), false)?;
+        let at = |em: u32| Scale::exact(em, false).map(|s| Scale { m: s.m, inv_m: s.inv_m, ..larger });
+        let hints = FontHints::stretched(&font.private, at(up)?, at(across)?);
+        Some(SizedFont { font, hints, clean: true })
     }
 
     fn simple(&self, prog: &Program) -> Bitmap {
@@ -314,10 +331,10 @@ impl<'a> SizedFont<'a> {
         // Section 3.8: base and accent on their own, the accent moved by whole pixels.
         let base = Font::standard_name(seac.base).and_then(|n| charstring::interpret(self.font, n));
         let accent = Font::standard_name(seac.accent).and_then(|n| charstring::interpret(self.font, n));
-        let m = self.hints.scale.m;
+        let (mx, m) = (self.hints.across.m, self.hints.scale.m);
         let base_bm = base.filter(|p| p.seac.is_none()).map(|p| self.simple(&p)).unwrap_or_default();
         let accent_bm = accent.filter(|p| p.seac.is_none()).map(|p| self.simple(&p)).unwrap_or_default();
-        let dx = round_int(mul(seac.adx.saturating_sub(seac.asb).saturating_add(prog.sbx), m));
+        let dx = round_int(mul(seac.adx.saturating_sub(seac.asb).saturating_add(prog.sbx), mx));
         let dy = round_int(mul(seac.ady, m));
         Some(base_bm.union(&accent_bm, dx, dy))
     }

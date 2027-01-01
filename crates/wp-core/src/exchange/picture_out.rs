@@ -243,7 +243,7 @@ pub fn wmf(v: &VectorGraphic) -> Vec<u8> {
             continue;
         }
         match p {
-            VectorPrimitive::Text { x, y, text, size_50pt, rgb, bold } => {
+            VectorPrimitive::Text { x, y, text, size_50pt, rgb, bold, .. } => {
                 let [a, b] = color_words(*rgb);
                 m.words(0x0209, &[a, b]);
                 let height = -s(*size_50pt as i32 / 3);
@@ -326,7 +326,7 @@ pub fn svg(v: &VectorGraphic) -> String {
                 }
             }
             out.push_str("/>\n");
-        } else if let VectorPrimitive::Text { x, y, text, size_50pt, rgb, bold } = p {
+        } else if let VectorPrimitive::Text { x, y, text, size_50pt, rgb, bold, .. } = p {
             let weight = if *bold { " font-weight=\"bold\"" } else { "" };
             let _ = writeln!(
                 out,
@@ -406,7 +406,7 @@ mod tests {
                     stroke_rgb: Some([0, 0, 255]),
                     stroke_wpu: 12,
                 },
-                VectorPrimitive::Text { x: 100, y: 600, text: "Abc".into(), size_50pt: 600, rgb: [0; 3], bold: true },
+                VectorPrimitive::Text { x: 100, y: 600, text: "Abc".into(), size_50pt: 600, rgb: [0; 3], outline_rgb: None, bold: true },
             ],
             meta_json: None,
         };

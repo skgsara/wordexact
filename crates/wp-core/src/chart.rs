@@ -181,7 +181,7 @@ impl VectorScene {
                         text: text.clone(),
                         size_50pt: (*size_50pt).max(100),
                         rgb: *rgb,
-                        bold: *bold,
+                        outline_rgb: None, bold: *bold,
                     });
                 }
             }
@@ -244,7 +244,7 @@ impl VectorScene {
                         shapes.push(VectorShape::Line { x0, y0, x1, y1, stroke_rgb, stroke_wpu, arrow_end, dashed });
                     }
                 }
-                VectorPrimitive::Text { x, y, text, size_50pt, rgb, bold } => {
+                VectorPrimitive::Text { x, y, text, size_50pt, rgb, bold, .. } => {
                     shapes.push(VectorShape::Text { x, y, text, size_50pt, rgb, bold });
                 }
                 _ => return None,
@@ -429,7 +429,7 @@ impl ChartSpec {
                 text: self.title.clone(),
                 size_50pt: 600,
                 rgb: [0, 0, 0],
-                bold: true,
+                outline_rgb: None, bold: true,
             });
             top_pad = 400;
         }
@@ -443,7 +443,7 @@ impl ChartSpec {
                 text: self.y_label.clone(),
                 size_50pt: 400,
                 rgb: [0; 3],
-                bold: false,
+                outline_rgb: None, bold: false,
             });
         }
 
@@ -516,7 +516,7 @@ impl ChartSpec {
                         text: format!("{lbl} ({}%)", share(val, 100)),
                         size_50pt: 400,
                         rgb: [0, 0, 0],
-                        bold: false,
+                        outline_rgb: None, bold: false,
                     });
                 }
                 cur_deg10 = end_deg10;
@@ -560,7 +560,7 @@ impl ChartSpec {
                     size_50pt: 350,
                     // WP crowds the letters of text that is not black at these sizes.
                     rgb: [0; 3],
-                    bold: false,
+                    outline_rgb: None, bold: false,
                 });
             }
             // Y-axis spine.
@@ -705,7 +705,7 @@ impl ChartSpec {
                     text: cat.clone(),
                     size_50pt: 350,
                     rgb: [0, 0, 0],
-                    bold: false,
+                    outline_rgb: None, bold: false,
                 });
             }
             if !self.x_label.is_empty() {
@@ -715,7 +715,7 @@ impl ChartSpec {
                     text: self.x_label.clone(),
                     size_50pt: 400,
                     rgb: [0; 3],
-                    bold: false,
+                    outline_rgb: None, bold: false,
                 });
             }
             // Legend when multiple series.
@@ -739,7 +739,7 @@ impl ChartSpec {
                         text: ser.name.clone(),
                         size_50pt: 380,
                         rgb: [0, 0, 0],
-                        bold: false,
+                        outline_rgb: None, bold: false,
                     });
                 }
             }

@@ -35,8 +35,12 @@ enum Arm {
 fn box_arms(ch: char) -> Option<(Arm, Arm, Arm, Arm)> {
     use Arm::{Double as D, Heavy as H, None as N, Single as S};
     Some(match ch {
-        '─' | '╌' | '╴' | '╶' => (S, S, N, N),
-        '│' | '╎' | '╵' | '╷' => (N, N, S, S),
+        '─' | '╌' => (S, S, N, N),
+        '╴' => (S, N, N, N),
+        '╶' => (N, S, N, N),
+        '╵' => (N, N, S, N),
+        '╷' => (N, N, N, S),
+        '│' | '╎' => (N, N, S, S),
         '┌' | '╭' => (N, S, N, S),
         '┐' | '╮' => (S, N, N, S),
         '└' | '╰' => (N, S, S, N),
@@ -75,8 +79,12 @@ fn box_arms(ch: char) -> Option<(Arm, Arm, Arm, Arm)> {
         '╨' => (S, S, D, N),
         '╪' => (D, D, S, S),
         '╫' => (S, S, D, D),
-        '━' | '╍' | '╸' | '╺' => (H, H, N, N),
-        '┃' | '╏' | '╹' | '╻' => (N, N, H, H),
+        '━' | '╍' => (H, H, N, N),
+        '╸' => (H, N, N, N),
+        '╺' => (N, H, N, N),
+        '╹' => (N, N, H, N),
+        '╻' => (N, N, N, H),
+        '┃' | '╏' => (N, N, H, H),
         '┏' => (N, H, N, H),
         '┓' => (H, N, N, H),
         '┗' => (N, H, H, N),
@@ -91,9 +99,9 @@ fn box_arms(ch: char) -> Option<(Arm, Arm, Arm, Arm)> {
 }
 
 /// Draw strokes with a pen of about 1/16 em (never thinner than a pixel), 4 x 4 samples a pixel.
-/// Text gives these signs `FALLBACK_WIDTH`, so wider ones are narrowed to it unless `full_width`.
-fn rasterize_strokes(sign: &StrokeSign, em_px: u32) -> ProceduralGlyph {
-    const FALLBACK_WIDTH: i32 = 580;
+/// Signs wider than their `room` in 1/1000 em are narrowed to it; without a known one text gives them 580, and
+/// only those with `full_width` may be wider.
+fn rasterize_strokes(sign: &StrokeSign, em_px: u32, room: Option<i32>) -> ProceduralGlyph {
     const SUB: i64 = 4;
     // Everything below is in 1/1000 of a sample.
     let unit = i64::from(em_px) * SUB;
@@ -101,14 +109,21 @@ fn rasterize_strokes(sign: &StrokeSign, em_px: u32) -> ProceduralGlyph {
     let full_width = sign.full_width;
     let widest = sign.strokes.iter().flat_map(|s| &s.points).map(|p| p.0).max().unwrap_or(0);
     let narrow = |x: i32| {
-        if full_width || widest <= FALLBACK_WIDTH { x } else { x * (FALLBACK_WIDTH - 20) / widest }
+        match room {
+            // As much room as WP gives the character, with its own share of white at the right.
+            Some(room) if widest > room - 20 => x * (room - 40).max(1) / widest,
+            None if !full_width && widest > 580 => x * 560 / widest,
+            _ => x,
+        }
     };
     let strokes: Vec<(Vec<(i64, i64)>, i64)> = sign
         .strokes
         .iter()
         .map(|stroke| {
             let dot = stroke.dot;
-            let scaled = stroke.points.iter().map(|&(x, y)| (i64::from(narrow(x)) * unit, i64::from(y) * unit)).collect();
+            // A line on the border of two pixels goes to the upper or right one.
+            let side = SUB * 1000 / 8;
+            let scaled = stroke.points.iter().map(|&(x, y)| (i64::from(narrow(x)) * unit + side, i64::from(y) * unit + side)).collect();
             (scaled, if dot { (pen * 3 / 2).max(SUB * 900) } else { pen })
         })
         .collect();
@@ -152,14 +167,17 @@ fn rasterize_strokes(sign: &StrokeSign, em_px: u32) -> ProceduralGlyph {
 /// Rasterize a pure-integer procedural fallback glyph at `size_50pt` and `dpi`.
 pub fn rasterize_fallback_glyph(ch: char, size_50pt: u32, dpi: u32) -> Option<ProceduralGlyph> {
     // Cell width = 0.6 em, height = 1.0 em using pure integer math.
-    // em_px = round(size_50pt * dpi / 3600)
+    // Whole pixels per em as for any glyph (note 29, section 2.1).
     let em_num = (size_50pt as u64).saturating_mul(dpi as u64);
-    let em_px = ((em_num + 1800) / 3600).clamp(6, 128) as u32;
+    let em_px = ((em_num + 600) / 3600).clamp(6, 128) as u32;
     let w = ((em_px * 6 + 5) / 10).max(4);
     let h = em_px;
-    let top = ((h * 4 + 2) / 5) as i32; // ~80% above baseline
 
     if is_box_drawing_char(ch) {
+        // The cell as WP 8.1's own font fills it at 12 and 24 point (note 29, section 9.17): 0.6 em wide, one
+        // pixel more above four fifths of an em, a quarter below the baseline; lines 0.3 em above that.
+        let top = (em_px * 4 + 2) / 5 + 1;
+        let h = top + (em_px + 2) / 4;
         let mut cov = vec![0u8; (w * h) as usize];
         let set_px = |cov: &mut [u8], x: u32, y: u32| {
             if x < w && y < h {
@@ -174,54 +192,66 @@ pub fn rasterize_fallback_glyph(ch: char, size_50pt: u32, dpi: u32) -> Option<Pr
             }
         };
 
-        let cx = w / 2;
-        let cy = h / 2;
-        let thin = (em_px / 14).max(1);
-        let thick = (thin * 2).max(2);
-        let dbl_gap = (thin + 1).max(2);
+        let (cx, cy) = ((w / 2).saturating_sub(1), top.saturating_sub((em_px * 3 + 5) / 10));
+        let thin = ((em_px * 6 + 50) / 100).max(1);
+        let heavy = 2 * thin;
+        // From one line of a double one to the other.
+        let apart = ((em_px * 18 + 50) / 100).max(thin + 1);
 
         if let Some((left, right, up, down)) = box_arms(ch) {
-            let draw_h = |cov: &mut [u8], arm: Arm, x0: u32, x1: u32| match arm {
-                Arm::None => {}
-                Arm::Single => fill(cov, x0, cy.saturating_sub(thin / 2), x1, cy + (thin + 1) / 2),
-                Arm::Heavy => fill(cov, x0, cy.saturating_sub(thick / 2), x1, cy + (thick + 1) / 2),
-                Arm::Double => {
-                    let y_up = cy.saturating_sub(dbl_gap);
-                    let y_dn = (cy + dbl_gap.saturating_sub(thin / 2)).min(h.saturating_sub(thin));
-                    fill(cov, x0, y_up, x1, y_up + thin);
-                    fill(cov, x0, y_dn, x1, y_dn + thin);
+            // The lines of an arm: how far from the middle, the side they are on, and how thick.
+            let lines = |arm: Arm| -> Vec<(i32, i32, u32)> {
+                let back = -i32::try_from(apart / 2).unwrap_or(0);
+                match arm {
+                    Arm::None => vec![],
+                    Arm::Single => vec![(0, 0, thin)],
+                    Arm::Heavy => vec![(-(thin as i32 / 2), 0, heavy)],
+                    Arm::Double => vec![(back, -1, thin), (back + apart as i32, 1, thin)],
                 }
             };
-            let draw_v = |cov: &mut [u8], arm: Arm, y0: u32, y1: u32| match arm {
-                Arm::None => {}
-                Arm::Single => fill(cov, cx.saturating_sub(thin / 2), y0, cx + (thin + 1) / 2, y1),
-                Arm::Heavy => fill(cov, cx.saturating_sub(thick / 2), y0, cx + (thick + 1) / 2, y1),
-                Arm::Double => {
-                    let x_l = cx.saturating_sub(dbl_gap);
-                    let x_r = (cx + dbl_gap.saturating_sub(thin / 2)).min(w.saturating_sub(thin));
-                    fill(cov, x_l, y0, x_l + thin, y1);
-                    fill(cov, x_r, y0, x_r + thin, y1);
+            // Where a line of an arm begins at the crossing: at the near, the middle or the far line of the
+            // arms across it, seen along the arm (-1, 0, 1). `before` and `after` are those arms.
+            let begins = |side: i32, before: Arm, after: Arm, opposite: Arm| -> i32 {
+                let (b, a) = (before == Arm::Double, after == Arm::Double);
+                match side {
+                    0 if b && a => if opposite == Arm::None { 1 } else { -1 },
+                    0 => if b || a { -1 } else { 0 },
+                    _ if (if side < 0 { b } else { a }) => 1,
+                    _ => if a || b { -1 } else { 0 },
                 }
             };
-            let lx1 = if left == Arm::None { cx } else { cx + thin };
-            let rx0 = cx.saturating_sub(if right == Arm::None { 0 } else { thin / 2 });
-            let uy1 = if up == Arm::None { cy } else { cy + thin };
-            let dy0 = cy.saturating_sub(if down == Arm::None { 0 } else { thin / 2 });
-            draw_h(&mut cov, left, 0, lx1);
-            draw_h(&mut cov, right, rx0, w);
-            draw_v(&mut cov, up, 0, uy1);
-            draw_v(&mut cov, down, dy0, h);
+            let arms = [(left, false, true), (right, false, false), (up, true, true), (down, true, false)];
+            for (i, &(arm, upright, backward)) in arms.iter().enumerate() {
+                let (before, after) = if upright { (left, right) } else { (up, down) };
+                let opposite = arms[i ^ 1].0;
+                let (middle, across, end) = if upright { (cy, cx, h) } else { (cx, cy, w) };
+                for (offset, side, thick) in lines(arm) {
+                    let at = begins(side, before, after, opposite) * if backward { -1 } else { 1 };
+                    let edge = match at {
+                        -1 => middle.saturating_sub(apart / 2),
+                        0 => middle,
+                        _ => middle + apart - apart / 2,
+                    };
+                    let (from, to) = if backward { (0, edge + thin) } else { (edge, end) };
+                    let across = across.saturating_add_signed(offset);
+                    if upright {
+                        fill(&mut cov, across, from, across + thick, to);
+                    } else {
+                        fill(&mut cov, from, across, to, across + thick);
+                    }
+                }
+            }
         } else {
             match ch {
                 '█' => fill(&mut cov, 0, 0, w, h),
-                '▀' => fill(&mut cov, 0, 0, w, cy),
-                '▄' => fill(&mut cov, 0, cy, w, h),
-                '▌' => fill(&mut cov, 0, 0, cx, h),
-                '▐' => fill(&mut cov, cx, 0, w, h),
+                '▀' => fill(&mut cov, 0, 0, w, h / 2),
+                '▄' => fill(&mut cov, 0, h / 2, w, h),
+                '▌' => fill(&mut cov, 0, 0, w / 2, h),
+                '▐' => fill(&mut cov, w / 2, 0, w, h),
                 '░' => {
                     for y in 0..h {
                         for x in 0..w {
-                            if (x % 2 == 0) && (y % 2 == 0) {
+                            if y % 2 == 0 && (x + y) % 4 == 0 {
                                 set_px(&mut cov, x, y);
                             }
                         }
@@ -230,7 +260,7 @@ pub fn rasterize_fallback_glyph(ch: char, size_50pt: u32, dpi: u32) -> Option<Pr
                 '▒' => {
                     for y in 0..h {
                         for x in 0..w {
-                            if (x + y) % 2 == 0 {
+                            if x % 2 == 0 && y % 2 == 0 {
                                 set_px(&mut cov, x, y);
                             }
                         }
@@ -239,7 +269,7 @@ pub fn rasterize_fallback_glyph(ch: char, size_50pt: u32, dpi: u32) -> Option<Pr
                 '▓' => {
                     for y in 0..h {
                         for x in 0..w {
-                            if !((x % 2 == 1) && (y % 2 == 1)) {
+                            if (x + y) % 2 == 0 {
                                 set_px(&mut cov, x, y);
                             }
                         }
@@ -277,7 +307,7 @@ pub fn rasterize_fallback_glyph(ch: char, size_50pt: u32, dpi: u32) -> Option<Pr
             width: w,
             height: h,
             bitmap_left: 0,
-            bitmap_top: top,
+            bitmap_top: top as i32,
             coverage: cov,
         });
     }
@@ -287,7 +317,7 @@ pub fn rasterize_fallback_glyph(ch: char, size_50pt: u32, dpi: u32) -> Option<Pr
         return None;
     }
     if let Some(sign) = stroke_sign(ch) {
-        return Some(rasterize_strokes(&sign, em_px));
+        return Some(rasterize_strokes(&sign, em_px, crate::symbols::symbol(ch).map(|s| s.width)));
     }
     let bw = ((w * 4) / 5).max(5);
     let bh = ((h * 3) / 4).max(6);

@@ -225,13 +225,14 @@ mod tests {
                     assert!(glyph.coverage.contains(&255), "{family} {ch:?} is blank");
                 }
                 assert!(catalog.char_width_em(&st, '²') >= 300, "{family} ²");
-                // Accented letters are as wide as their base letter, not the default width.
-                for (accented, base) in [('ą', 'a'), ('ń', 'n'), ('Ő', 'O'), ('ě', 'e'), ('ū', 'u')] {
-                    assert_eq!(
-                        catalog.char_width_em(&st, accented),
-                        catalog.char_width_em(&st, base),
-                        "{family} {accented}"
-                    );
+                // Accented letters that WP's text fonts lack are as wide as in the font WP takes them from, which
+                // is the same for every face (scripts/measure_symbol_widths.py).
+                for (accented, width) in [('ą', 444), ('ń', 500), ('Ő', 722), ('ě', 444), ('ū', 500)] {
+                    assert_eq!(catalog.char_width_em(&st, accented), width, "{family} {accented}");
+                }
+                // The others are as wide as their letter.
+                for (accented, base) in [('é', 'e'), ('ü', 'u'), ('ñ', 'n')] {
+                    assert_eq!(catalog.char_width_em(&st, accented), catalog.char_width_em(&st, base), "{family} {accented}");
                 }
             }
         }

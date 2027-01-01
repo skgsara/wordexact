@@ -46,10 +46,12 @@ pub(crate) fn lines(page: &PageLayout, guides: Guides, gridlines: bool) -> Vec<(
             out.extend(sides(rect).into_iter().filter(|&(a, b)| gridlines || !is_drawn(&page.table_rules, a, b)));
         }
     }
-    if guides.columns {
-        out.extend(page.column_frames.iter().flat_map(|&frame| sides(frame)));
-    }
     out.sort_unstable();
     out.dedup();
     out
+}
+
+/// The boxes around the columns of `page`. Their right side is the last pixel column of the text.
+pub(crate) fn columns(page: &PageLayout, guides: Guides) -> &[[i32; 4]] {
+    if guides.columns { &page.column_frames } else { &[] }
 }

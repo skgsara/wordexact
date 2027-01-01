@@ -82,7 +82,7 @@ fn extreme_vector_coordinates_render_without_overflow() {
             VectorPrimitive::PolyCurve {
                 start: [a, b], segments: vec![[a, b, b, a, a, a]], closed: true, fill_rgb, stroke_rgb, stroke_wpu: 1,
             },
-            VectorPrimitive::Text { x: a, y: b, text: "x".into(), size_50pt: 7200, rgb: [0; 3], bold: false },
+            VectorPrimitive::Text { x: a, y: b, text: "x".into(), size_50pt: 7200, rgb: [0; 3], outline_rgb: None, bold: false },
         ]);
     }
     let doc = document_with_image(&encode_wpg2(&scene));

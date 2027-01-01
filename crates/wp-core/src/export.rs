@@ -2276,6 +2276,7 @@ fn render_ps_graphics_box(
                         size_50pt,
                         rgb,
                         bold,
+                        ..
                     } => {
                         let (style, _x_c, y_c, size_c, runs) =
                             vector_text_runs(gbox, vw, vh, page_height_wpu, *x, *y, text, *size_50pt, *bold);
@@ -3092,6 +3093,7 @@ fn render_pdf_graphics_box(
                         size_50pt,
                         rgb,
                         bold,
+                        ..
                     } => {
                         let (style, _x_c, y_c, size_c, runs) =
                             vector_text_runs(gbox, vw, vh, page_height_wpu, *x, *y, text, *size_50pt, *bold);
