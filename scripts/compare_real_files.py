@@ -738,11 +738,22 @@ def main() -> int:
     ap.add_argument("--stall", type=int, default=60, help="seconds without progress before xwp is restarted")
     ap.add_argument("--retry", action="store_true", help="oracle: try files again that stalled or crashed")
     ap.add_argument("--jobs", type=int, default=2)
+    ap.add_argument("--shard", metavar="I/N", help="oracle, printed: do only part I (1..N) of the files, so that N runs "
+                    "with displays of their own can share the work")
     ap.add_argument("--out", type=Path, default=CACHE / "report.json")
     args = ap.parse_args()
     files = [f for f in collect(args.sets) if not args.only or re.search(args.only, f["name"])]
     if not files:
         sys.exit("no files: run scripts/fetch_wpd_corpus.py --from-release and scripts/setup_reference.sh")
+    if args.shard:
+        if args.step == "compare":
+            ap.error("--shard is for oracle and printed")
+        part, parts = (int(x) for x in args.shard.split("/"))
+        if not 1 <= part <= parts:
+            ap.error("--shard I/N needs 1 <= I <= N")
+        # By content, so that two copies of a file are never in two parts.
+        order = {sha: i for i, sha in enumerate(sorted({f["sha"] for f in files}))}
+        files = [f for f in files if order[f["sha"]] % parts == part - 1]
     if args.step == "oracle":
         run_oracle(files, args.wp_cli.resolve(), args.display, args.batch, args.stall, args.retry)
         run_reflow(files, args.wp_cli.resolve(), args.display, args.batch, args.stall, args.retry)
