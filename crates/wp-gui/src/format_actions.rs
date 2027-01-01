@@ -16,7 +16,7 @@ use wp_core::print::DuplexMode;
 use wp_core::two_sided::TwoSided;
 use wp_core::typesetting::PrinterCommand;
 use wp_core::{line_styles, AdvanceKind, Attribute, Document, NoteKind, NoteNumbering, PageNumberMethod, RedlineMethod, Token, Wpu};
-use wp_core::codes::RawVariableFunction;
+use wp_core::codes::{RawVariableFunction, StyleMarkerKind};
 
 /// The look of text that QuickFormat gives to text selected next.
 #[derive(Debug, Clone)]
@@ -359,9 +359,9 @@ fn paragraph_style_at(doc: &Document) -> Option<u16> {
     let mut open = None;
     for i in 0..doc.cursor().min(doc.tokens().len()) {
         let Token::RawVariable(rv) = &doc.tokens()[i] else { continue };
-        match (rv.group, rv.subgroup) {
-            (0xDD, 0x04) => open = rv.prefix_ids().first().copied().filter(|p| *p != 0),
-            (0xDD, 0x06) => open = None,
+        match rv.style_marker() {
+            Some((StyleMarkerKind::ParaBeginOn1, pid)) => open = pid,
+            Some((StyleMarkerKind::ParaEndOff, _)) => open = None,
             _ => {}
         }
     }
@@ -737,6 +737,23 @@ mod tests {
         let codes = s.document().reveal_codes_string();
         assert!(codes.ends_with("[Bold On]bold[Bold Off] plain [Bold On]words[Bold Off]"), "{codes}");
         assert!(s.stop_quick_format() && !s.stop_quick_format());
+    }
+
+    #[test]
+    fn quick_format_copies_paragraph_styles() {
+        let mut s = state("heading\nplain text\nlast");
+        s.apply_m1_edit("", |doc, _| {
+            doc.set_cursor(doc.min_cursor() + 2);
+        });
+        s.apply_builtin_heading(1);
+        s.start_quick_format(QuickFormatWhat::Styles);
+        let text: Vec<usize> = (0..s.document().tokens().len())
+            .filter(|&i| s.document().tokens()[i] == Token::Char('p'))
+            .collect();
+        s.select_tokens(text[0], text[0] + 5);
+        assert!(s.apply_quick_format());
+        let codes = s.document().reveal_codes_string();
+        assert_eq!(codes.matches("[Para Style]").count(), 4, "{codes}");
     }
 
     /// What the dialogs record does the same when it is played.

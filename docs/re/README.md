@@ -90,3 +90,4 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 - [32-format-menu-codes.md](32-format-menu-codes.md) — Line Height, Force Page, Word/Letter Spacing and Paragraph Format as WP 8.1 writes them, and the bytes of Overstrike and Line Numbering.
 - [33-editing-parts.md](33-editing-parts.md) — How WP 8.1 edits headers, footers, watermarks, notes and comments (on the page or in a window of its own), its dialogs for them, and wordexact's editing windows.
 - [34-wp-dialogs.md](34-wp-dialogs.md) — WP 8.1's Font, Print, Open and Save As dialogs as captured, control by control, and what each control does in wordexact's rebuilt dialogs.
+- [35-format-commands.md](35-format-commands.md) — Line numbering, drop caps, page and paragraph borders and fills, hidden text, typesetting, redline method, two-sided printing, note options and the view switches: WP 8.1's codes, its layout rules, and what is left.

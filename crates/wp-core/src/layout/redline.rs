@@ -18,7 +18,7 @@ pub(super) struct Marker<'a> {
 }
 
 impl Marker<'_> {
-    /// One mark for each baseline that has redlined text. `margins` gives the margins in force at
+    /// One mark for each baseline and margin that has redlined text. `margins` gives the margins in force at
     /// a line, as distances from the edges of the paper.
     pub(super) fn marks<'l>(
         &self,
@@ -34,12 +34,11 @@ impl Marker<'_> {
         };
         let mut out: Vec<LayoutLine> = Vec::new();
         for line in lines.filter(|l| l.glyphs.iter().any(|g| g.redline)) {
-            if out.iter().any(|m| m.baseline_y_wpu == line.baseline_y_wpu) {
-                continue;
-            }
             let (from_left, from_right) = margins(line);
             let x = if left { from_left - FROM_MARGIN_WPU } else { self.entry.page_width_wpu - from_right + FROM_MARGIN_WPU };
-            out.extend(self.mark(mark, x, line));
+            if !out.iter().any(|m| (m.baseline_y_wpu, m.x_start_wpu) == (line.baseline_y_wpu, x)) {
+                out.extend(self.mark(mark, x, line));
+            }
         }
         out
     }

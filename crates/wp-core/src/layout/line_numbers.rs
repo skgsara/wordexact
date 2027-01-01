@@ -139,14 +139,21 @@ fn changes(doc: &Document, page: &NumberedPage) -> Vec<(usize, Change)> {
     out
 }
 
-/// Margins of the page from tokens on, as distances from the edges of the paper, for marks beside
-/// the lines. In table cells and columns these are not the margins of the line.
-pub(super) fn margins(doc: &Document, page: &NumberedPage) -> Vec<(usize, (i32, i32))> {
-    let margin = |(at, change)| match change {
-        Change::Margin(left, right) => Some((at, (left, right))),
-        _ => None,
-    };
-    changes(doc, page).into_iter().filter_map(margin).collect()
+/// Margins from tokens on, as distances from the edges of the paper, for marks beside the lines:
+/// those of the page, or `None` in columns, which have their own. In table cells they are not the
+/// margins of the line.
+pub(super) fn margins(doc: &Document, page: &NumberedPage) -> Vec<(usize, Option<(i32, i32)>)> {
+    let (mut sides, mut in_columns) = ((0, 0), false);
+    let mut out = Vec::new();
+    for (at, change) in changes(doc, page) {
+        match change {
+            Change::Margin(left, right) => sides = (left, right),
+            Change::Place(place) => in_columns = place.columns.is_some() && place.row.is_none(),
+            Change::Code(_) => continue,
+        }
+        out.push((at, (!in_columns).then_some(sides)));
+    }
+    out
 }
 
 /// A line that has nothing but codes in it.

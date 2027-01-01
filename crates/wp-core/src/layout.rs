@@ -9967,7 +9967,8 @@ fn layout_single_page(
             };
             let margins = line_numbers::margins(doc, &numbered);
             line_numbers.extend(marker.marks(lines.iter(), |line| {
-                margins.iter().rfind(|m| m.0 <= line.end_token).or(margins.first()).map_or((0, 0), |m| m.1)
+                let page = margins.iter().rfind(|m| m.0 < line.end_token.max(1)).and_then(|m| m.1);
+                page.unwrap_or((line.margin_left_wpu, line.margin_right_wpu))
             }));
             let others = [&chrome.header_lines, &chrome.footer_lines, &footnote_lines, &endnote_lines];
             let own = |line: &LayoutLine| (line.margin_left_wpu, line.margin_right_wpu);

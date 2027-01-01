@@ -141,8 +141,8 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
 
 One frame goes around all paragraphs in a row with the same border. The top line and its inner space
 stand above the first line, the inner space at the bottom below every paragraph, and the bottom line at
-the end of the frame. Automatic inner space is 17 for lines up to 16 thick and 33 for thicker or double ones. The
-last line of a page needs room for the foot of the frame, and the frame opens again on the next page.
+the end of the frame. Automatic space is 33 inside at the top and the sides; at the
+bottom it is 33 outside of the line ([note 35](35-format-commands.md)). The last line of a page needs room for the foot of the frame, and the frame opens again on the next page.
 
 ## 5. State
 

@@ -1778,7 +1778,11 @@ fn main() {
                             printer_name: req.printer_name,
                             copies: req.copies,
                             collate: req.collate,
-                            duplex: req.duplex,
+                            // The dialog decides; left off, the document does.
+                            duplex: match req.duplex {
+                                wp_core::DuplexMode::Simplex => st_rc.borrow().document().duplex(),
+                                chosen => chosen,
+                            },
                             job_title: base_name.clone(),
                             payload_format: wp_core::PrintPayloadFormat::PostScript,
                             export_options: req.options,
