@@ -36,10 +36,29 @@ entry.
 **Deleting a definition that is in the text.** WP turns its packet into type `2E` and leaves the code.
 wordexact refuses and says why.
 
-**Outline definitions.** Packet `31`: eight PIDs of level styles, a byte of flags at 18 (`20` own numbers
-and styles, `24` own numbers only, `23` WP's own definition, `27` numbers only), eight methods from 21,
-then offsets of a description and of one text for each level, and the name. `OutlineEnd` writes the same
-`D3 0E` once more and `D8 06`.
+**Outline definitions.** Packet `31`: eight PIDs of level styles, a byte of flags at 18, a number (hash), eight
+methods from 21, then offsets of a description and of one text for each level, and the name. One of WP's own has its
+system number (`AD` to `B3`) in the place of the name and again in that of the description. `OutlineEnd` writes the
+same `D3 0E` once more and `D8 06`. Flags: `20` own numbers and styles, `24` own numbers only; of WP's own `23`
+Paragraph, Outline and Bullets, `43` Legal and Legal 2, `03` Headings, `27` Numbers.
+
+**The seven outlines of WP**, each played through all eight levels in both programs with the same codes:
+
+| Outline | Styles of the items | Numbers |
+|---|---|---|
+| Paragraph, Outline, Bullets | `Level 1` to `8`, system `B4` to `BB`: an indent for each level above, number, indent | as in the dialog |
+| Legal, Legal 2 | `Legal 1` to `8`, `BC` to `C3`: number at the margin, indent | `1.1.1`, `1.01.01`, no full stop |
+| Headings | `Heading 1` to `5`, `C4` to `C8`, without numbers; `Heading 6` to `8`, `C9` to `CB` | `1.`, `a.`, `1)` |
+| Numbers | none | as Paragraph; the text follows at once |
+
+In Numbers a new line has no number; Demote then makes an item one level below the last one, Promote one of its level.
+Without any outline `OutlineParagraphNumber` makes an item of Paragraph and writes no definition.
+The older command `insert_outline_define` of `wp-cli json` and Insert > Outline/Bullets still write numbers of our
+own without styles.
+
+**Contents.** The last level, if it wraps (`ToCDefine (Yes!...)`), begins with `[Back Tab][Hd Left Ind]`, and its number
+stands behind the text, in brackets where the format would put it at the margin. Entries without a number keep the
+two codes around it (`8A`, `8B`); in lists and indexes they do not.
 
 **Number styles of notes.** The number in the text has the system style `90` (footnote) or `91` (endnote), that in
 the note `A4` or `A5`. An edited style has bit 0 of byte 27 cleared and a new hash, and WP writes all
@@ -47,8 +66,7 @@ notes anew.
 
 **Left out.** In Generate: saving subdocuments and building hypertext links. In Define Outline: Associated
 Style, Setup and Reset. In the Styles Editor: Description, Type, Enter Key, Show Off Codes and Use as
-Default; the codes are edited, the rest stays as it was. `StyleCreate (...; CreateFromCurrent!)` puts the
-font into the new style in WP; ours begins empty.
+Default; the codes are edited, the rest stays as it was.
 
 ## 2. Merge
 
@@ -168,8 +186,7 @@ before. 11 cases of `Match...` and `Search...` are equal.
 watermarks stand at the start of the paragraph.
 
 **Undo.** WP takes back a change together with the text typed after a code. Text that was typed after a move or
-at the start needs `Undo` twice; the first one does nothing. wordexact does the same in the seven macros tried. One
-difference: WP also removes an empty pair of attribute codes. Each document has its own steps: `Undo` behind a
+at the start needs `Undo` twice; the first one does nothing. wordexact does the same in the seven macros tried. Each document has its own steps: `Undo` behind a
 note or a header that the macro has just left takes the whole note back.
 
 **Deleting a block.** When a block of whole words is deleted or cut, WP takes the space in front along, or where
@@ -183,11 +200,23 @@ parameters bottom, left, right and top, and still fills the places in the order 
 **Cells.** The packet `61` of a table has the names of cells: size, name, one byte, row, column. So
 `PosTableCell ("Calendar.Month")` works.
 
-**The 28 shipped macros.** All commands they use are known, except `StyleSystemOn` for system styles that are no headings. Eight
-macros were played in both programs and gave the same codes: `capital`, `checkbox`, `edocbeg`, `filestmp`, `fontdn`,
-`fontup`, `pagexofy`, `transpos`. `endfoot` and `footend` could not be compared: their search string is a code
+**The 28 shipped macros.** Played in both programs with the same codes: `capital`, `checkbox`, `edocbeg`, `filestmp`, `fontdn`,
+`fontup`, `pagexofy`, `transpos`. Of four more the dialogs were answered in the source, and WP's `draft.wpg` stood for
+pictures that are not in our copy: `parabrk` with four of its breaks, `watermrk` with text and with a picture, `reverse` for a paragraph
+and for a table cell gave the same codes. Not the same:
+
+- `reverse` with a text box: `BoxContentEdit` with `EditPaste`, `FillColors` inside a box and `BoxEdit` are not there.
+  The text comes out wrong.
+- `pgborder` writes its box to another anchor (`DF 02`, WP `DF 01`).
+- `parabrk` with a picture as wide as the page: WP leaves `E2 00` codes that we do not write.
+
+`endfoot`, `footend` and `linenum` could not be compared: their search string is a code
 that is lost when the macro is read as text. `calfill` fills in the title of WP's calendar and then ends, because the table
 functions `DateText` and `DateValue` are not built. The others were not compared.
+
+**Blocks.** A change of font, size, color, language or border leaves the block as it is, with the new codes in it: text
+typed next takes the place of all of it. `SelectParagraph` takes the hard return along, a mark for contents or a
+list leaves it out. Sizes are tenths of a point; the size that is there already writes no code.
 
 **What a macro cannot do here.** `AppExecute` starts no program. `FontDlg` and the like open after the macro
 has ended, not in the middle of it. `MatchWithFont`, `MatchWithFontSize` and `MatchWithAttributes` know only their

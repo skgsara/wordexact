@@ -265,3 +265,40 @@ fn a_block_stays_after_a_change_of_its_looks() {
     assert_eq!(codes(&play_with(&format!("{lines}PosDocTop ()\nSelectParagraph ()\n{end}"), "[]").0), "#*one\n*#xtwo");
     assert_eq!(codes(&play_with(&format!("{lines}SelectParagraph ()\n{end}"), "[]").0), "one\n#*two*\n#x");
 }
+
+/// A style made from the text at the cursor, a number without an outline, and the codes an Undo
+/// leaves empty, as live WP 8.1 does them.
+#[test]
+fn styles_from_the_text_and_numbers_without_an_outline() {
+    use wp_core::codes::Attribute;
+    use wp_core::Token;
+    let source = "Type (\"a\")\nFontSize (20p)\nAttributeAppearanceOn (Bold!)\nType (\"b\")\nStyleCreate (\"Mine\"; ParagraphStyle!; CreateFromCurrent!; CurrentDoc!)";
+    let (doc, run) = play_with(source, "[]");
+    assert!(run.unwrap().unknown_commands.is_empty());
+    let mine = doc.styles().into_iter().find(|s| s.name == "Mine").unwrap();
+    assert!(mine.on_part1.contains(&Token::AttrOn(Attribute::Bold)));
+    assert!(mine.on_part1.iter().any(|t| matches!(t, Token::RawVariable(v) if v.font_size_50pt() == Some(1000))), "{mine:?}");
+
+    let (doc, run) = play_with("Type (\"one\")\nHardReturn ()\nOutlineParagraphNumber (2)\nType (\"two\")\nHardReturn ()\nType (\"three\")", "[]");
+    run.unwrap();
+    assert_eq!(doc.plain_text(), "one\na.two\nb.three");
+    assert!(doc.outline_definitions().is_empty());
+
+    let (doc, _) = play_with("Type (\"one\")\nAttributeAppearanceOn (Bold!)\nType (\"two\")\nUndo ()\nType (\"X\")", "[]");
+    assert_eq!(doc.plain_text(), "oneX");
+    assert!(!doc.tokens().iter().any(|t| matches!(t, Token::AttrOn(_) | Token::AttrOff(_))));
+    // A font with its size is two codes: text typed over the block takes both away.
+    let (doc, _) = play_with("Type (\"one two\")\nPosDocTop ()\nSelectWordNext ()\nFont (\"Courier\"; 20)\nType (\"x\")", "[]");
+    assert_eq!(doc.plain_text(), "xtwo");
+    assert!(!doc.tokens().iter().any(|t| matches!(t, Token::RawVariable(v) if matches!((v.group, v.subgroup), (0xD4, 0x1A | 0x1B)))));
+}
+
+/// Sizes in tenths of a point, as live WP 8.1 wrote them, and no code for the size that is there.
+#[test]
+fn font_sizes_of_macros_are_those_of_wp() {
+    for (size, want) in [("10p", Some(500)), ("11p", Some(550)), ("10.5p", Some(525)), ("14p", Some(700)), ("20p", Some(1000)), ("13.3p", Some(665)), ("0.2\"", Some(720)), ("200w", None)] {
+        let (doc, _) = play_with(&format!("FontSize ({size})\nType (\"x\")"), "[]");
+        let codes: Vec<u32> = doc.tokens().iter().filter_map(|t| match t { wp_core::Token::RawVariable(v) => v.font_size_50pt(), _ => None }).collect();
+        assert_eq!(codes, Vec::from_iter(want), "{size}");
+    }
+}

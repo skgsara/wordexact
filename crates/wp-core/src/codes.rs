@@ -2617,6 +2617,13 @@ impl RawVariableFunction {
         Some(nd.get(2)?.min(&7) + 1)
     }
 
+    /// The number of the outline definition that an item (`0xD4 0x32`) was made with.
+    pub(crate) fn outline_item_hash(&self) -> Option<u16> {
+        self.outline_item_on()?;
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        Some(u16::from_le_bytes([*nd.first()?, *nd.get(1)?]))
+    }
+
     /// Build Paragraph Number Off (`0xD4 0x33`).
     pub fn outline_item_off_code() -> Self {
         RawVariableFunction::new(0xD4, 0x33, vec![0x03, 0x00, 0x00])

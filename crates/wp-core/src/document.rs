@@ -5149,7 +5149,7 @@ impl Document {
             return self.insert_bullet_item(level);
         }
         self.leave_expansion();
-        if self.insert_level_style(level) {
+        if self.outline_pid_at_cursor().is_some() && self.insert_level_style(level) {
             return;
         }
         let pos = self.cursor.max(self.min_cursor());

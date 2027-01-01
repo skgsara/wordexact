@@ -3,6 +3,7 @@
 //! the live program (docs/re/40-tools-menu.md).
 
 use crate::codes::{ColumnDef, ColumnType, ColumnWidthSpec, HyperlinkDef, RawVariableFunction, Token};
+use crate::document::Document;
 use crate::StyleKind;
 use crate::macro_engine::{MacroHost, MacroValue};
 use crate::macro_format::Args;
@@ -57,6 +58,38 @@ pub(crate) fn define_columns(args: &[(Option<String>, MacroValue)], list: &[Macr
     host.document_mut().insert_paragraph_code(RawVariableFunction::column_define(&def));
 }
 
+/// `StyleCreate (Name; Type; Method; Library)`. `current`: the font and size of the text that the
+/// style takes over, with its color and attributes.
+pub(crate) fn create_style(args: &[(Option<String>, MacroValue)], doc: &mut Document, current: Option<(&str, u32)>) {
+    let args = Args(args);
+    let kind = match &place(&args, "type", 1)[..] {
+        "characterstyle" | "characterpairedstyle" => StyleKind::Character,
+        "documentstyle" | "openstyle" => StyleKind::Open,
+        _ => StyleKind::Paragraph,
+    };
+    let name = args.text("name", 0).unwrap_or_default();
+    if name.trim().is_empty() || doc.styles().iter().any(|s| s.name.eq_ignore_ascii_case(name.trim())) {
+        return;
+    }
+    let mut on = Vec::new();
+    if let Some((font, size)) = current {
+        let color = doc.tokens().iter_range(0..doc.cursor()).rev().find_map(|t| match t {
+            Token::RawVariable(v) => v.text_color_rgb(),
+            _ => None,
+        });
+        let [r, g, b] = color.unwrap_or_default();
+        if !font.is_empty() {
+            let pid = doc.wpd_prefix_for_edit().add_desired_font_packet(font);
+            doc.note_prefix_mutated();
+            on.push(Token::RawVariable(RawVariableFunction::font_face(pid, size)));
+        }
+        on.push(Token::RawVariable(RawVariableFunction::font_size(size)));
+        on.push(Token::RawVariable(RawVariableFunction::text_color(r, g, b)));
+        on.extend(doc.active_attributes().into_iter().map(Token::AttrOn));
+    }
+    doc.create_style(name.trim(), kind, &on, &[]);
+}
+
 pub(crate) fn run(name: &str, args: &[(Option<String>, MacroValue)], host: &mut dyn MacroHost) -> Done {
     let args = Args(args);
     match name {
@@ -101,18 +134,7 @@ pub(crate) fn run(name: &str, args: &[(Option<String>, MacroValue)], host: &mut 
                 None => return Done::NotFound,
             }
         }
-        "stylecreate" => {
-            let kind = match &place(&args, "type", 1)[..] {
-                "characterstyle" | "characterpairedstyle" => StyleKind::Character,
-                "documentstyle" | "openstyle" => StyleKind::Open,
-                _ => StyleKind::Paragraph,
-            };
-            let name = args.text("name", 0).unwrap_or_default();
-            let doc = host.document_mut();
-            if !name.trim().is_empty() && !doc.styles().iter().any(|s| s.name.eq_ignore_ascii_case(name.trim())) {
-                doc.create_style(name.trim(), kind, &[], &[]);
-            }
-        }
+        "stylecreate" => create_style(args.0, host.document_mut(), None),
         "outlineend" => {
             let doc = host.document_mut();
             let Some(pid) = doc.outline_pid_at_cursor() else { return Done::Yes };
@@ -121,7 +143,7 @@ pub(crate) fn run(name: &str, args: &[(Option<String>, MacroValue)], host: &mut 
         }
         "outlineparagraphnumber" => {
             let level = args.int("level", 0).unwrap_or(1).clamp(1, 8) as u8;
-            host.document_mut().insert_outline_item(level, false, "");
+            host.document_mut().insert_paragraph_number(level);
         }
         _ => return Done::No,
     }

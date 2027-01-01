@@ -2176,7 +2176,15 @@ impl Interpreter {
         }
         let before = undo.states.remove(at);
         host.set_selection_anchor(None);
-        host.document_mut().go_back_to(&before.doc);
+        let doc = host.document_mut();
+        doc.go_back_to(&before.doc);
+        // Attribute codes with nothing between them go too.
+        while let (Some(Token::AttrOn(on)), Some(Token::AttrOff(off))) = (doc.cursor().checked_sub(1).and_then(|i| doc.tokens().get(i)), doc.tokens().get(doc.cursor())) {
+            if on != off {
+                break;
+            }
+            doc.delete_range(doc.cursor() - 1, doc.cursor() + 1);
+        }
     }
 
     /// A search or a command found nothing.
@@ -2194,7 +2202,14 @@ impl Interpreter {
         let cursor = host.document().cursor();
         let end = host.selection_anchor().map_or(cursor, |a| a.max(cursor));
         host.document_mut().set_cursor(end);
-        let size = (self.eval_sysvar("fontsize", host).as_i64() * 3).clamp(50, 1_000_000) as u32;
+        // `?FontSize` has units of 1/1200 inch; a code in front of the cursor has the size itself.
+        let doc = host.document();
+        let code = doc.tokens().iter_range(0..doc.cursor()).rev().find_map(|t| match t {
+            Token::RawVariable(v) => v.font_size_50pt(),
+            _ => None,
+        });
+        let rough = (self.eval_sysvar("fontsize", host).as_i64() * 3).clamp(50, 1_000_000) as u32;
+        let size = code.unwrap_or((rough + 2) / 5 * 5);
         host.document_mut().set_cursor(cursor);
         size
     }
@@ -2210,13 +2225,15 @@ impl Interpreter {
         let doc = host.document_mut();
         // Counted from the end: the first font of a document puts codes in front of the text.
         let behind = doc.tokens().len() - hi;
+        let (before, front) = (doc.tokens().len(), doc.min_cursor());
         doc.set_cursor(lo);
         put(doc);
+        let codes = (doc.tokens().len() - before).saturating_sub(doc.min_cursor().saturating_sub(front));
         let end = doc.tokens().len() - behind;
         doc.set_cursor(end);
         back(doc);
         // The block stays, now with the two codes: what is typed next takes its place, as in WP.
-        let start = end - (hi - lo) - 1;
+        let start = end - (hi - lo) - codes;
         let end = doc.tokens().len() - behind;
         doc.set_cursor(end);
         host.set_selection_anchor(Some(start));
@@ -3085,6 +3102,12 @@ impl Interpreter {
         if self.run_with_variables(&lower, raw_args, &args, host)? {
             return Ok(());
         }
+        if lower == "stylecreate" && args.iter().any(|(_, v)| matches!(v, MacroValue::Enum(e) if e.to_ascii_lowercase().starts_with("createfromcurrent"))) {
+            // The style begins with the font, the color and the attributes at the cursor.
+            let (font, size) = (self.eval_sysvar("font", host).as_string(), self.font_size_here(host));
+            crate::macro_more::create_style(&args, host.document_mut(), Some((&font, size)));
+            return Ok(());
+        }
         // `FootnoteCreate ()` and the like, unless a box or a border is being made.
         if self.graphics.is_none() || lower != "substructureexit" {
             match crate::macro_parts::run(&mut self.parts, &lower, &args, host) {
@@ -3365,12 +3388,13 @@ impl Interpreter {
                 if let Some(v) = Self::arg(&args, &["fontsize", "size"], 0) {
                     let val = v.as_f64();
                     // Values > 72 are likely WPU (matching WP 8.1 ?FontSize); else points.
-                    let sz_50pt = if val > 72.0 {
-                        (val * 3.0).round() as u32
-                    } else {
-                        (val * 50.0).round() as u32
-                    };
+                    let sz_50pt = if val > 72.0 { val * 3.0 } else { val * 50.0 };
+                    // Live WP 8.1 has tenths of a point: `20p` comes as 333 units and is 20 points.
+                    let sz_50pt = (sz_50pt / 5.0).round() as u32 * 5;
                     let old = self.font_size_here(host);
+                    if sz_50pt == old && host.selection_anchor().is_none() {
+                        return Ok(()); // WP writes no code for the size that is there
+                    }
                     self.format_block(host, |doc| doc.insert_font_size(sz_50pt.max(50)), |doc| doc.insert_font_size(old));
                 }
             }

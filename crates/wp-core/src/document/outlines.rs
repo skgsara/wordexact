@@ -3,7 +3,7 @@
 
 use super::Document;
 use crate::codes::{RawVariableFunction, StyleMarkerKind, Token};
-use crate::outline::{OutlineState, OutlineStylePacket};
+use crate::outline::{OutlinePreset, OutlineState, OutlineStylePacket};
 use crate::wpd::{StyleKind, PACKET_OUTLINE_STYLE};
 
 /// System numbers of WP's paragraph styles `Level 1`, `Legal 1` and `Heading 1`; the other seven follow.
@@ -96,8 +96,22 @@ impl Document {
     /// The definition and the numbers that an item at `pos` belongs to.
     pub(super) fn outline_in_force(&self, pos: usize) -> Option<(OutlineState, OutlineStylePacket)> {
         let state = self.outline_state_at(pos);
-        let def = self.wpd_prefix()?.outline_style_by_pid(state.pid?)?;
+        let def = match state.pid {
+            Some(pid) => self.wpd_prefix()?.outline_style_by_pid(pid)?,
+            // Without a definition WP takes its own, Paragraph.
+            None => OutlineStylePacket::of_wp(OutlinePreset::Paragraph),
+        };
         Some((state, def))
+    }
+
+    /// WP's `OutlineParagraphNumber`: an item at the cursor. Without an outline it is one of WP's
+    /// Paragraph, and no definition is written.
+    pub(crate) fn insert_paragraph_number(&mut self, level: u8) {
+        self.leave_expansion();
+        self.ensure_wpd_prefix_mut();
+        if !self.insert_level_style(level) {
+            self.insert_outline_item(level, false, "");
+        }
     }
 
     /// The codes of an item in WP's style `Level n`, and its end codes; `None` where the
@@ -230,6 +244,7 @@ impl Document {
         let Some(prefix) = self.wpd_prefix() else { return };
         let definitions: std::collections::BTreeMap<u16, OutlineStylePacket> =
             prefix.packets.iter().filter_map(|p| Some((p.id, p.parse_outline_style()?))).collect();
+        let standard = OutlineStylePacket::of_wp(OutlinePreset::Paragraph);
         let mut state = OutlineState::default();
         let mut changed: Vec<(usize, usize, Vec<Token>)> = Vec::new();
         for i in 0..self.tokens.len() {
@@ -238,7 +253,11 @@ impl Document {
             if !state.apply(v) {
                 continue;
             }
-            let (Some(level), Some(def)) = (level, state.pid.and_then(|pid| definitions.get(&pid))) else { continue };
+            let def = match state.pid {
+                Some(pid) => definitions.get(&pid),
+                None => Some(&standard).filter(|d| v.outline_item_hash() == Some(d.hash)),
+            };
+            let (Some(level), Some(def)) = (level, def) else { continue };
             let off = |t: &Token| matches!(t, Token::RawVariable(v) if v.is_outline_item_off());
             let Some(len) = self.tokens.iter_range(i..self.tokens.len()).take(64).position(off) else { continue };
             let new = crate::outline::outline_item_tokens(&state, def, level);
