@@ -277,7 +277,7 @@ pub(super) fn overflows(
 /// The text before it stays on the line, also if it ends right at the margin.
 pub(super) fn tab_starts_line(item: &PendingItem, line: &mut PendingLine, avail_sub: i64) -> bool {
     use crate::codes::TabAlign;
-    if item.kind != PendingKind::Tab || line.is_empty() || line.end_sub(None, avail_sub) > avail_sub {
+    if !matches!(item.kind, PendingKind::Tab | PendingKind::Gap) || line.is_empty() || line.end_sub(None, avail_sub) > avail_sub {
         return false;
     }
     match item.tab_meta.as_deref() {

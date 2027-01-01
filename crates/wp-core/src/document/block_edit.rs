@@ -173,6 +173,14 @@ pub(crate) fn nested_tables_as_text(tokens: Vec<Token>) -> Vec<Token> {
 }
 
 /// Text that was typed between style codes, rather than a code or the paragraph's Hard Return.
+/// The style that a style code names.
+fn style_pid(tok: &Token) -> Option<u16> {
+    match tok {
+        Token::RawVariable(v) => v.style_marker()?.1,
+        _ => None,
+    }
+}
+
 fn is_typed_text(token: &Token) -> bool {
     token.to_plain_text().is_some() && !token.is_paragraph_end()
 }
@@ -356,7 +364,7 @@ impl Document {
     }
 
     /// Style codes with token boundary `pos` inside them, unless text was typed there.
-    fn style_codes_around(&self, pos: usize) -> Option<Range<usize>> {
+    pub(super) fn style_codes_around(&self, pos: usize) -> Option<Range<usize>> {
         const MAX_CODES: usize = 256;
         let limit = self.min_cursor().max(pos.saturating_sub(MAX_CODES));
         let start = (limit..pos).rev().find(|&i| self.style_kind(i).is_some())?;
@@ -367,12 +375,36 @@ impl Document {
     }
 
     /// Where text typed at `pos` belongs: not inside style codes, which WP 8.1 regenerates.
+    /// The end of a heading's line stands behind its end codes; text typed there is in the heading.
     pub(super) fn leave_style_codes(&self, pos: usize) -> usize {
-        let Some(codes) = self.style_codes_around(pos) else { return pos };
+        let Some(codes) = self.style_codes_around(pos) else { return self.end_of_styled_text(pos) };
         match codes.clone().find(|&i| self.tokens[i].is_paragraph_end()) {
             Some(end) if pos <= end => codes.start,
             _ => codes.end,
         }
+    }
+
+    /// `pos`, or the place in front of the end codes of a paragraph style if only those, and marks
+    /// WP does not show, stand between that place and `pos` and the paragraph ends there.
+    pub(super) fn end_of_styled_text(&self, pos: usize) -> usize {
+        let seen = |i: &usize| !self.tokens[*i].is_unseen_mark();
+        let Some(last) = (self.min_cursor()..pos).rev().find(seen) else { return pos };
+        if self.style_kind(last) != Some(StyleMarkerKind::ParaEndOff) {
+            return pos;
+        }
+        let ends = (pos..self.tokens.len()).find(seen).is_none_or(|i| self.tokens[i].is_paragraph_end());
+        // The Hard Return inside the codes of a file of WP's ends the paragraph: `pos` is in the next.
+        let codes = self.style_codes_around(last).filter(|c| !c.clone().any(|i| self.tokens[i].is_paragraph_end()));
+        codes.filter(|_| ends).map_or(pos, |codes| codes.start)
+    }
+
+    /// Flag of a style whose next paragraph has it too after Enter, at offset 27 of its packet.
+    /// WP 8.1 sets it for its headings 4 and 5 and for styles of the user, not for headings 1 to 3.
+    fn goes_on_after_enter(&self, start: usize) -> bool {
+        const GOES_ON: u8 = 0x08;
+        let pid = style_pid(&self.tokens[start]);
+        let packet = pid.and_then(|pid| self.wpd_prefix.as_ref()?.packet_by_id(pid));
+        packet.and_then(|p| p.data.get(27)).is_none_or(|flags| flags & GOES_ON != 0)
     }
 
     /// First token of the paragraph style that is open at `pos`, seen from inside its paragraph.
@@ -395,15 +427,19 @@ impl Document {
     }
 
     /// Give every paragraph its own style codes after `inserted` tokens came into a paragraph
-    /// with a style. As in WP 8.1, Enter or a hard page in a heading makes two headings, and a
-    /// paragraph never has two styles. An empty paragraph loses the style.
+    /// with a style. As in WP 8.1, Enter or a hard page in such a paragraph ends the style, and
+    /// the text behind it has it too only if the style goes on after Enter (`goes_on_after_enter`).
+    /// Enter at the very start of the paragraph moves the style down with the text. A paragraph
+    /// never has two styles.
     pub(super) fn settle_paragraph_style(&mut self, inserted: Range<usize>) {
-        let is_begin = |i: usize| self.style_kind(i) == Some(StyleMarkerKind::ParaBeginOn1);
-        let disturbs = |i: usize| self.tokens[i].is_paragraph_end() || is_begin(i);
-        if !inserted.clone().any(disturbs) {
+        let begins = |i: usize| self.style_kind(i) == Some(StyleMarkerKind::ParaBeginOn1);
+        if !inserted.clone().any(|i| self.tokens[i].is_paragraph_end() || begins(i)) {
             return;
         }
         let Some(start) = self.open_paragraph_style(inserted.start) else { return };
+        self.finish_paragraph_style(start, inserted.end);
+        let goes_on = self.goes_on_after_enter(start);
+        let is_begin = |i: usize| self.style_kind(i) == Some(StyleMarkerKind::ParaBeginOn1);
         /// `None` stands for the cursor.
         type Item = Option<Token>;
         #[derive(Default)]
@@ -467,6 +503,17 @@ impl Document {
         }
         let end = i;
         let begin: Vec<Item> = items(start..begin_end).collect();
+        // A start of a style that was pasted without its end has met the end of the one around it.
+        let pid = |codes: &[Item]| codes.first().and_then(|t| style_pid(t.as_ref()?));
+        for own in paragraphs.iter_mut().filter_map(|par| par.style.as_mut()) {
+            if pid(&own.1) != pid(&own.0) {
+                let at = (begin_end..end).find(|&i| is_begin(i) && style_pid(&self.tokens[i]) == pid(&own.0));
+                own.1 = at.map(|at| self.end_codes_of_style(at)).unwrap_or_default().into_iter().map(Some).collect();
+            }
+        }
+        if outer_close.is_empty() {
+            outer_close = self.end_codes_of_style(start).into_iter().map(Some).collect();
+        }
         let has_text = |t: &[Item]| t.iter().flatten().any(is_typed_text);
         let is_bullet = has_text(&begin);
         let mut new: Vec<Item> = Vec::with_capacity(end - start);
@@ -483,10 +530,26 @@ impl Document {
             depths.retain(|&(_, n)| n != 0);
         }
         let (mut flow, mut actual) = (Depths::new(), Depths::new());
+        let is_empty = |par: &Paragraph| par.style.is_none() && par.content.iter().flatten().next().is_none();
+        // WP's tabs can stand between the two pairs of start codes: a paragraph without the second gets both anew.
+        let style = self.style_of_code(start);
+        let next_begin: Vec<Item> = match style {
+            Some(style) => RawVariableFunction::para_style_on_tokens(&style).into_iter().map(Some).collect(),
+            None => begin.clone(),
+        };
+        let moves_down = count > 1 && !is_bullet && is_empty(&paragraphs[0]);
+        let first = usize::from(moves_down);
         for (k, par) in paragraphs.into_iter().enumerate() {
+            let goes_on = goes_on && !is_bullet && (has_text(&par.content) || k + 1 == count);
             let (open, close) = match par.style {
-                Some(own) if k > 0 => own,
-                _ if k == 0 || has_text(&par.content) && !is_bullet => (begin.clone(), outer_close.clone()),
+                Some(own) if k > first => own,
+                _ if k == first => (begin.clone(), outer_close.clone()),
+                _ if k > first && goes_on => {
+                    let has_second_pair = par.content.iter().flatten().any(|t| {
+                        matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (0xDD, 0x06))
+                    });
+                    (if has_second_pair { begin.clone() } else { next_begin.clone() }, outer_close.clone())
+                }
                 _ => Default::default(),
             };
             // Codes that end or define columns stay with the break in front of them.
@@ -552,12 +615,99 @@ impl Document {
         };
         // A paragraph that lost the style has no use for pairs that switched its attributes off.
         self.drop_orphan_attribute_codes(start, start + len);
+        self.hold_returns(start, start + len);
+    }
+
+    /// WP 8.1 writes the Hard Return of a paragraph with a style inside the end codes: `DD 08`,
+    /// the first end part, `8C`, the return, `8C`, the second end part, `DD 09`. Brings the end
+    /// codes in `[lo, hi)` into this form. The codes of table cells stay outside.
+    pub(super) fn hold_returns(&mut self, lo: usize, hi: usize) {
+        let ends = (lo..hi.min(self.tokens.len())).rev();
+        let ends: Vec<usize> = ends.filter(|&i| self.style_kind(i) == Some(StyleMarkerKind::ParaEndOn)).collect();
+        for on in ends {
+            self.hold_return(on);
+        }
+    }
+
+    fn hold_return(&mut self, on: usize) -> Option<()> {
+        const BESIDE_RETURN: Token = Token::RawSingleByte(0x8C);
+        let end = self.para_style_codes_end(on)?;
+        if self.tokens.iter_range(on..end).any(|t| t.is_paragraph_end() || Self::undo_mark(t).is_some()) {
+            return None;
+        }
+        let Token::RawVariable(marker) = &self.tokens[on] else { return None };
+        let packet = self.wpd_prefix.as_ref()?.packet_by_id(marker.style_marker()?.1?)?;
+        let first_part = on + 1 + packet.parse_style_data()?.off_part1.len();
+        if first_part >= end {
+            return None;
+        }
+        let is_mark = |t: &Token| *t == Token::RawSingleByte(crate::refs::END_OF_ALIGNED_TEXT);
+        let ret = (end..self.tokens.len()).find(|&i| !is_mark(&self.tokens[i]))?;
+        if !self.tokens[ret].is_line_break() || !self.tokens[ret].is_paragraph_end() {
+            return None;
+        }
+        let mut new: Vec<Token> = self.tokens.iter_range(on..first_part).cloned().collect();
+        new.push(BESIDE_RETURN);
+        new.extend(self.tokens.iter_range(end..ret + 1).cloned());
+        new.push(BESIDE_RETURN);
+        new.extend(self.tokens.iter_range(first_part..end).cloned());
+        self.splice_tokens_raw(on, ret + 1, new);
+        if self.cursor > ret {
+            self.cursor += 2;
+        } else if self.cursor > on {
+            self.cursor = on;
+        }
+        Some(())
+    }
+
+    /// [`Self::hold_returns`] for the paragraph with the cursor.
+    pub(super) fn hold_return_here(&mut self) {
+        if let Some(start) = self.open_paragraph_style(self.leave_style_codes(self.cursor)) {
+            if let Some(end) = self.next_style_end(start + 1, true) {
+                self.hold_returns(end, end + 1);
+            }
+        }
+    }
+
+    /// WP 8.1 saves the heading that is being typed at the end of a text without its end codes and
+    /// writes them with the next paragraph end. Writes them for the style that begins at `start`,
+    /// if they are missing, at the end of the paragraph that holds `from`.
+    fn finish_paragraph_style(&mut self, start: usize, from: usize) {
+        if self.next_style_end(from, true).is_some() {
+            return;
+        }
+        let close = self.end_codes_of_style(start);
+        let mut at = from;
+        while at < self.tokens.len() && !self.tokens[at].is_paragraph_end() {
+            at = self.undo_text_end(at).unwrap_or(at + 1);
+        }
+        let len = close.len();
+        self.splice_tokens_raw(at, at, close);
+        if self.cursor > at {
+            self.cursor += len;
+        }
+    }
+
+    /// The style that the code at `at` names.
+    fn style_of_code(&self, at: usize) -> Option<crate::wpd::StyleDefinition> {
+        self.wpd_prefix.as_ref()?.packet_by_id(style_pid(&self.tokens[at])?)?.parse_style_data()
+    }
+
+    /// The end codes, from its packet, of the style that begins at `start`. None for a bullet: it
+    /// has nothing to switch off, and its paragraph end is enough.
+    fn end_codes_of_style(&self, start: usize) -> Vec<Token> {
+        let is_bullet = self
+            .para_style_codes_end(start)
+            .is_some_and(|end| self.tokens.iter_range(start..end).any(is_typed_text));
+        let style = self.style_of_code(start).filter(|_| !is_bullet);
+        style.map(|style| RawVariableFunction::para_style_off_tokens(&style)).unwrap_or_default()
     }
 
     /// End the paragraph style that is open at the cursor and take it from the rest of its
     /// paragraph, as WP 8.1 does when a table is inserted there.
     pub(super) fn end_paragraph_style_here(&mut self) {
         let Some(start) = self.open_paragraph_style(self.cursor) else { return };
+        self.finish_paragraph_style(start, self.cursor);
         let Some(end) = self.next_style_end(self.cursor, true) else { return };
         let Some(after) = self.para_style_codes_end(end) else { return };
         let text_start = self.para_style_codes_end(start).unwrap_or(start).min(self.cursor);
@@ -569,9 +719,10 @@ impl Document {
             self.tokens.iter_range(end..after).filter(|t| t.is_paragraph_end()).cloned().collect();
         self.splice_tokens_raw(end, after, ret);
         close.push(Token::HardReturn);
-        let len = close.len();
-        self.splice_tokens_raw(self.cursor, self.cursor, close);
+        let (at, len) = (self.cursor, close.len());
+        self.splice_tokens_raw(at, at, close);
         self.cursor += len;
+        self.hold_returns(at, at + 1);
     }
 
     /// Extend or shrink `[lo, hi)` so that it does not split style codes. WP 8.1 may keep the
@@ -772,21 +923,31 @@ impl Document {
             .collect()
     }
 
-    /// Where the paragraph that continues at `from` ends, or its text meets a table or a style.
+    /// Where the paragraph that continues at `from` ends, or its text meets a table or a style. A
+    /// style that begins at `from` itself is that of a paragraph which loses it.
     fn joined_paragraph_end(&self, from: usize) -> Range<usize> {
         let mut i = from;
+        let (mut second, mut text) = (false, false);
         while let Some(tok) = self.tokens.get(i) {
             if let Some(after) = self.undo_text_end(i) {
                 i = after;
-            } else if tok.is_paragraph_end()
-                || is_table_code(tok)
-                || *tok == TABLE_HARD_RETURN
-                || self.style_kind(i) == Some(StyleMarkerKind::ParaBeginOn1)
-            {
-                break;
-            } else {
-                i += 1;
+                continue;
             }
+            match self.style_kind(i) {
+                Some(StyleMarkerKind::ParaBeginOn1) if !second && !text => {
+                    second = true;
+                    i = self.para_style_codes_end(i).unwrap_or(i + 1);
+                    continue;
+                }
+                Some(StyleMarkerKind::ParaBeginOn1) => break,
+                Some(StyleMarkerKind::ParaEndOn) if second => break,
+                _ => {}
+            }
+            if tok.is_paragraph_end() || is_table_code(tok) || *tok == TABLE_HARD_RETURN {
+                break;
+            }
+            text |= is_typed_text(tok);
+            i += 1;
         }
         i..i
     }
@@ -1060,10 +1221,15 @@ impl Document {
     /// completed.
     pub(super) fn tokens_without_split_groups(&self, lo: usize, hi: usize, out: &mut impl FnMut(Token)) {
         let mut styles = self.split_styles(lo, hi);
-        styles.retain(|half| !half.is_start || self.next_style_end(hi, half.is_para).is_some());
+        // A bullet can lack its end codes; the heading that WP saved without them gives attributes only.
+        let is_bullet = |half: &StyleHalf| half.is_para && self.tokens.iter_range(half.range.clone()).any(is_typed_text);
+        styles.retain(|half| !half.is_start || !is_bullet(half) || self.next_style_end(hi, half.is_para).is_some());
         let pairs = self.split_code_pairs(lo, hi);
         let (completed, dropped): (Vec<_>, Vec<_>) =
-            pairs.iter().partition(|p| p.completes && lo <= p.on.start && p.on.end <= hi);
+            // The marks of a style go with its codes.
+            pairs.iter().partition(|p| {
+                p.completes && lo <= p.on.start && p.on.end <= hi && !styles.iter().any(|h| h.range.contains(&p.on.start))
+            });
         let left_out: BTreeSet<usize> = completed
             .iter()
             .flat_map(|p| p.off.clone())

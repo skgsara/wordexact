@@ -22,6 +22,14 @@ pub(crate) fn unpaired_expansion_codes_at<'a>(tokens: impl Iterator<Item = (usiz
     let mut unpaired = Vec::new();
     let mut links = LinkPairs::default();
     let mut undo_depth = 0usize;
+    // The start codes of a paragraph style, and the list marks in them while it has no end codes.
+    // WP 8.1 saves the heading that is typed last without end codes, so its mark has no other
+    // half either (docs/re/18, section 9). A table made inside a heading leaves the reverse: end
+    // codes without a start (section 10).
+    let mut in_begin = false;
+    let (mut para_open, mut lone_end) = (false, false);
+    let mut unfinished: Vec<usize> = Vec::new();
+    let mut kept: Vec<usize> = Vec::new();
     tokens.for_each(|(i, tok)| {
         // Nearly all tokens are text, and only an open link looks at text.
         if matches!(tok, Token::Char(_)) && links.current.is_none() {
@@ -53,6 +61,23 @@ pub(crate) fn unpaired_expansion_codes_at<'a>(tokens: impl Iterator<Item = (usiz
             }
             _ => return,
         };
+        match (v.group, v.subgroup) {
+            (0xDD, sub @ 0x04..=0x07) => {
+                if sub == 0x04 {
+                    kept.append(&mut unfinished);
+                }
+                in_begin = sub & 1 == 0;
+                para_open = true;
+            }
+            (0xDD, 0x08) => {
+                unfinished.clear();
+                lone_end = !std::mem::take(&mut para_open);
+            }
+            (0xDD, 0x09) => lone_end = false,
+            (0xD4, 0x0B) if lone_end => kept.push(i),
+            (0xD4, 0x0A) if in_begin => unfinished.push(i),
+            _ => {}
+        }
         match v.expansion_pair().or(v.mark_pair()) {
             Some((g, s, true)) => unpaired.extend(open.insert((g, s), i)),
             Some((g, s, false)) if open.remove(&(g, s)).is_none() => unpaired.push(i),
@@ -61,6 +86,9 @@ pub(crate) fn unpaired_expansion_codes_at<'a>(tokens: impl Iterator<Item = (usiz
     });
     unpaired.extend(open.into_values());
     unpaired.extend(links.finish());
+    kept.append(&mut unfinished);
+    kept.sort_unstable();
+    unpaired.retain(|i| kept.binary_search(i).is_err());
     unpaired.sort_unstable();
     unpaired.dedup();
     unpaired

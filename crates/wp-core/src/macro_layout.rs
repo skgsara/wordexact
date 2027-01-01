@@ -1,0 +1,138 @@
+//! The lines of the document a macro works on. Commands such as `PosLineBeg` and the Tab key
+//! depend on where the lines end, which only a program with fonts knows.
+
+use crate::codes::Token;
+use crate::document::{Document, TabKeyPlace};
+use crate::layout::DocumentLayout;
+use std::cell::RefCell;
+use std::sync::Arc;
+
+/// Lays out the document of a macro when a command asks for it, and keeps the result until the
+/// document changes.
+pub struct MacroLayout<'a> {
+    make: &'a dyn Fn(&Document) -> DocumentLayout,
+    last: RefCell<Option<(u64, u64, Arc<DocumentLayout>)>>,
+}
+
+impl<'a> MacroLayout<'a> {
+    pub fn new(make: &'a dyn Fn(&Document) -> DocumentLayout) -> Self {
+        Self { make, last: RefCell::new(None) }
+    }
+
+    pub fn of(&self, doc: &Document) -> Arc<DocumentLayout> {
+        let mut last = self.last.borrow_mut();
+        match &*last {
+            Some((id, revision, layout)) if (*id, *revision) == (doc.doc_id(), doc.revision()) => layout.clone(),
+            _ => {
+                let layout = Arc::new((self.make)(doc));
+                *last = Some((doc.doc_id(), doc.revision(), layout.clone()));
+                layout
+            }
+        }
+    }
+}
+
+/// Where a cursor command for lines goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LineMove {
+    Start,
+    End,
+    Up,
+    Down,
+}
+
+/// Move the cursor of `doc` by lines. Without a layout every paragraph counts as one line.
+/// `goal` is the place across the page that Up and Down keep, with the cursor it belongs to.
+pub(crate) fn move_by_line(
+    doc: &mut Document,
+    layout: Option<&DocumentLayout>,
+    by: LineMove,
+    goal: &mut Option<(usize, i32)>,
+) {
+    let Some(layout) = layout else {
+        match by {
+            LineMove::Start => doc.move_cursor_line_start(),
+            LineMove::End => doc.move_cursor_line_end(),
+            LineMove::Up => drop(doc.move_cursor_up()),
+            LineMove::Down => drop(doc.move_cursor_down()),
+        }
+        return;
+    };
+    let (at, min) = (doc.cursor(), doc.min_cursor());
+    let delta = match by {
+        LineMove::Start => {
+            doc.set_cursor(layout.visual_line_bounds(at, min).0);
+            return;
+        }
+        LineMove::End => {
+            doc.set_cursor(layout.visual_line_bounds(at, min).1);
+            return;
+        }
+        LineMove::Up => -1,
+        LineMove::Down => 1,
+    };
+    let x = goal.filter(|(cursor, _)| *cursor == at).map(|(_, x)| x);
+    if let Some((to, x)) = layout.move_cursor_vertical(at, delta, x, min) {
+        doc.set_cursor(to);
+        *goal = Some((doc.cursor(), x));
+    }
+}
+
+/// What the cursor and the delete keys pass while Reveal Codes is closed.
+fn is_code(t: &Token) -> bool {
+    match t {
+        Token::AttrOn(_) | Token::AttrOff(_) => true,
+        Token::MarginLeft(_) | Token::MarginRight(_) | Token::MarginTop(_) | Token::MarginBottom(_) => true,
+        Token::RawFixed { code: 0xF1, .. } => true,
+        Token::RawVariable(v) => match v.group {
+            0xD1..=0xD3 | 0xDD => true,
+            // Not the codes of tables.
+            0xD4 => v.subgroup <= 0x29 || v.subgroup >= 0x3E,
+            _ => false,
+        },
+        t => t.is_unseen_mark(),
+    }
+}
+
+/// Put the cursor right behind the last letter in front of it. `false` if there is none.
+fn step_behind_letter(doc: &mut Document) -> bool {
+    let letter = (doc.min_cursor()..doc.cursor()).rev().find(|&i| !is_code(&doc.tokens()[i]));
+    if let Some(at) = letter {
+        doc.set_cursor(at + 1);
+    }
+    letter.is_some()
+}
+
+/// `PosCharNext ()` and `PosCharPrevious ()` with Reveal Codes closed, as live WP 8.1 does them:
+/// codes are no places (with Reveal Codes open each of them is one). To the right the cursor passes the codes in front of the next letter and
+/// that letter, to the left the letter and the codes in front of it, so it always stands right
+/// behind a letter.
+pub fn move_by_character(doc: &mut Document, forward: bool) {
+    let only_codes = |doc: &Document, from: usize, to: usize| doc.tokens().iter_range(from..to).all(is_code);
+    loop {
+        let from = doc.cursor();
+        let moved = if forward { doc.move_cursor_right() } else { doc.move_cursor_left() };
+        if !moved || !only_codes(doc, from.min(doc.cursor()), from.max(doc.cursor())) {
+            break;
+        }
+    }
+    if !forward {
+        // Codes that begin the document stay in front.
+        step_behind_letter(doc);
+    }
+}
+
+/// Delete (`forward`) and Backspace with Reveal Codes closed take the next letter on that side, and
+/// the codes between stay. Puts the cursor beside that letter; `false` if there is none.
+pub fn step_to_letter(doc: &mut Document, forward: bool) -> bool {
+    if !forward {
+        return step_behind_letter(doc);
+    }
+    while doc.tokens().get(doc.cursor()).is_some_and(is_code) && doc.move_cursor_right() {}
+    doc.cursor() < doc.tokens().len()
+}
+
+/// The place of the Tab key for `doc`.
+pub(crate) fn tab_key_place(doc: &Document, layout: Option<&DocumentLayout>) -> TabKeyPlace {
+    layout.map_or_else(TabKeyPlace::default, |layout| TabKeyPlace::of(doc, layout))
+}

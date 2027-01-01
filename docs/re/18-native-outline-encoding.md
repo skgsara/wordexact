@@ -167,12 +167,12 @@ character. Therefore:
   already there, including a bullet (WP dropped a bullet nested in a heading);
 - paragraph, page and outline setting codes at the start of the paragraph stay before the style. With
   an outline definition (`D3 0E`, `D8 06`) inside, WP dropped the last character or hung;
-- saving splits a style that was stretched by editing, e.g. by Enter inside a heading.
+- saving splits a style that was stretched by editing.
 
 While editing:
 
-- Enter, a hard page or pasted paragraphs inside a heading give each paragraph its own codes at once.
-  A table in a heading ends the heading before it.
+- Enter, a hard page or pasted paragraphs inside a heading: see section 10. A table in a heading ends
+  the heading before it.
 - WP keeps tabs, indents and fonts at the start of a heading between `DD 05` and `DD 06`. A break there
   leaves one heading without `DD 06`/`DD 07`; saving adds an empty pair (none of WP's own files that
   were checked lacks it).
@@ -231,22 +231,77 @@ nineteenth (`X` typed at the end, saved at once) is explained below
 | Center three times, Flush Right three times | `E0 40`, `E0 80` again |
 
 So the mark is written by the key that ends the aligned text (a line end, or the next tab or
-alignment code). A letter typed anywhere in the aligned text takes it away, and WP writes it
-again with the next cursor key or attribute, not when it saves (second review, eleven more
-macros). A file lacks it only where a letter of that text was the last key before the save, which
-fits the 133 places in the corpus where aligned text has none. wordexact therefore keeps the
-mark: text typed at the end of aligned text goes in front of it. The one difference left is a
-file saved straight after such a letter, where WP has no mark and wordexact has one.
-Counted over the 148 files as WP saved them (one file with runs of `88` left out): 6,781 of
-6,914 pieces of text behind `E0 40`, `42`, `48`, `80`, `82`, `90`-`93` and `C0` end with `0x88`;
-behind `E0 80/82` none of 26 has one in front of another `E0` code. Behind a decimal tab
-(`E0 D0`-`D3`) the mark stands in the middle of the text 43 times (not examined).
+alignment code), and it always stands where that text ends.
 
-wordexact does this in `Document::insert_token` (`end_aligned_text_for`), in Delete and
-Backspace (`settle_aligned_text_end`) and in `insert_tab_action` (dot leader); tests
-`crates/wp-core/tests/aligned_text_end.rs`. Not covered: text that is pasted or replaced, a
-Heading whose style centres it (WP ends such a line with `0x88` too), decimal tabs, and tabs
-that wordexact writes in the short form.
+**More cases (2027-01-01, third round).** 68 macros played in live WP 8.1 and with
+`wp-cli play-macro` (`scripts/wp_code_probe.py --ours`); 67 give the same codes, the other
+differs in something else (see the end of this section). `D` is a decimal tab (`E0 D0`):
+
+| Keys | WP's codes |
+|---|---|
+| `D`, `12.50`, Enter | `D12~.50|`: in front of the first decimal character, none at the line end |
+| `D`, `12`, Enter; `D`, `12`, `D`, `13`, Enter | `D12~|`; `D12~D13~|` |
+| a decimal point typed between `1` and `2` of `D12~.50|` | `D1~.2.50|` |
+| the decimal point deleted, a letter typed at the end | `D1250z~|` |
+| `DecimalAlignmentCharacter (",")`, `D`, `1.5,6` | `D1.5~,6|` |
+| a centre tab (`E0 50`), `mid`, Enter | `E0 50` `mid~|`: as the right tab |
+| Flush Right, `right`, then a decimal tab and `1.5`, or a right tab and `15` twice | one mark, at the line end: text behind flush-right text stays flush right whatever codes come |
+| a part of a line, or a line with its end, pasted into or behind centred text | the mark stands at the new end: `Cmid~|` and `oo` give `Cmidoo~|` |
+| `ReplaceAll` in centred text or a number, also of the last letters, also taking or bringing the decimal point | as if it had been typed |
+| Flush Right inserted at the end of `Cmid~|` | `Cmid~R~|`: the new code has its mark at once |
+| two centred lines joined | `ConeCtwo~|`: no mark between two centre codes; between all other kinds there is one |
+| any of them under centre or right justification | no mark at all; under full and all justification as always |
+| an attribute switched at the end of `Cab~|`, or for a block that ends there | `Cab+c-~|`: its codes stand in front of the mark |
+
+**A letter typed last.** A letter takes away the next mark behind it in the line, wherever in the
+line it is typed: `X` in front of `aCmid~|` gives `XaCmid|`, `s` in the centred part of
+`aCmid~Rrs~|` gives `aCmsidRrs~|`. The next cursor key, attribute or line end brings it back, a
+save does not. Two kinds of mark stay: the one in front of a decimal character, and the marks of
+a line whose alignment code was inserted after its end was there (`Cmid~Rr~|` in the table above;
+also after the cursor was moved). wordexact keeps every mark in the text and leaves the one that
+WP would not write out of the file (`mark_taken_by_typing`).
+
+The code is `crates/wp-core/src/document/aligned_text.rs`; one function, `settle_aligned_text`,
+puts the marks of a paragraph where they belong after every edit that can move them (also after
+a style that centres a heading was applied or taken away). Tests
+`crates/wp-core/tests/aligned_text_end.rs`. A mark in a paragraph without an alignment code, as
+in table cells of WP's own files, is left alone.
+
+One difference was seen that has nothing to do with the mark: pasting whole words into the middle
+of a word, WP adds a space on both sides (`mi` + `foo` + `d` gives `mi foo`); wordexact does not.
+
+### The Tab key (live WP 8.1, 2027-01-01)
+
+`TabKey ()`, `Tab ()` and `TabInsert ()` write the same codes outside a table. In a table
+`TabKey ()` goes to the next cell, and the other two write a tab or indent into the cell.
+
+| Where | WP writes |
+|---|---|
+| at the start of a paragraph, also behind codes, tabs, indents and a decimal tab | `E0 11` |
+| behind text in the first line of the paragraph (a space, a hard space and a centre code count as text) | `E0 30`, an indent |
+| behind text in a later line | `E0 11` |
+| the next stop is a centre, right or decimal stop | `E0 51`, `E0 91`, `E0 D1`, in both places |
+| the next stop has a dot leader: left, centre, right, decimal | `E0 13`, `E0 53`, `E0 93`, `E0 D3` |
+| where Underline is on (double underline does not count) | always a tab of the stop's kind, `E0 11` for a left stop |
+| behind the last tab stop, where a stop at the right margin or beyond counts as none (the same in a cell and for stops of `TabSet`); behind flush-right text | nothing. An indent is not inserted there either, only the back tab of a hanging indent |
+| at the left end of a later line, nothing in front of the first line | `E0 30` `E0 00` in front of the paragraph: a hanging indent |
+| the same, tabs in front of the first line | every `E0 11` there becomes `E0 30` |
+| the same, `E0 30` in front | `E0 30` `E0 00` is added behind it |
+| the same, `E0 30` `E0 00` in front | another `E0 30` in front of the `E0 00` |
+| the same, `a` and an indent in front of the text | another `E0 30` behind that indent |
+
+With QuickCorrect on, the key also makes the first letter of the sentence in front of it a capital
+(`kk`, Ctrl+Tab gives `Kk`, seen in live WP).
+
+The first two rows are WP's QuickIndent. `Document::press_tab_key` does all of them; it is told
+the line and the tab stop by `TabKeyPlace::of`, from the layout. The Tab key and Ctrl+Tab of the
+window, `press_key tab` and `insert_tab` of `wp-cli json` and the three macro commands use it.
+Macros now know the lines of the page (`MacroLayout`): `PosLineBeg`, `PosLineEnd`, `PosLineUp`
+and `PosLineDown` go by lines as in WP, where they went by paragraphs before, and `EditPaste`
+keeps the codes of the copied text.
+
+Not done: QuickNumbers and QuickBullets (`1.` or `*` and a tab at the start of a paragraph make
+an item in WP).
 
 ### Attribute pairs (live WP 8.1, 2026-12-31)
 
@@ -335,9 +390,30 @@ What wordexact does:
 - Style codes whose hash differs from the packet's *without* a `D4 54` are left alone: three
   corpus files have such codes (63 in all), and writing them anew from the packet moved their
   lines away from WP's (`8256..` from 2 pages, as in WP, to 3).
-- wordexact does not write the automatic update itself. The hash of the changed style could
-  not be derived (`66 7C` to `FE AA`), and a file in that form comes back unchanged in WP
-  anyway. A toggle inside any heading writes the Off/On pair of case 1, which WP keeps.
+- **Writing the update in WP's form (third round, 2027-01-01).** `Document::switch_in_automatic_style`
+  does what WP does, and the macro commands for attributes use it: for paragraph styles whose
+  flag byte has bit `40`, with the cursor in such a paragraph or a block inside one. The rules,
+  from 30 macros in live WP (bold, italics, underline, sizes, positions; headings 1 to 5; twice
+  the same; a block; the end of the heading):
+  - the new code goes to the end of the second begin part, or of the first if the second is
+    empty. If the opposite code of the same attribute stands in that part, it goes instead and
+    no new one comes (Heading 4, bold: `F2 0C` is taken out);
+  - the second end part gets an Off code for every attribute that is on at the end of the begin
+    parts, in the order in which they came on; other codes in it stay behind these;
+  - a size goes off before another one comes on, as a change of its own with its own `D4 54`;
+  - each change adds a `0x7B` packet (index flags `0B`, use count 2) with the form before it.
+
+  15 cases on files of WP give the same codes and the same packets, but for the hash. WP opened
+  three of the files and treated them as its own: it went back to the old style.
+  The hash is a checksum over the codes: each byte is added after the sum was turned left by one
+  bit (shown by 20 styles that differ in one byte), but what WP starts with and adds at the end
+  was not found. WP does not check it: a file with another number in all places is opened
+  in the same way. wordexact writes the same kind of sum, and WP's own number for a form that is
+  in the file already.
+- **The window of wordexact still writes the Off/On pair of case 1** when an attribute is switched
+  in such a heading, because WP loses its own form on the next opening, and the pair stays.
+  Taking the `D4 54` codes out of the file does not help: WP 8.1 goes back to the old form all
+  the same. Whether the window should follow WP here is for the owner to decide.
 
 Rules that keep such pairs whole in wordexact (tests `style_edits.rs`, `attr_fuzz.rs`):
 
@@ -369,8 +445,9 @@ key pressed by a macro; the codes below are WP's save, without its undo text.
 | `DeleteCharNext` at the end of `plain`, Heading 2 `Two` behind; `DeleteCharPrevious` at the start of `Two` | `plainTwo`: no style code left |
 
 So the paragraph that is joined to another loses its style, and the one in front keeps its own.
-WP leaves the joined text behind the end codes of the first style (and the `88` where it was);
-wordexact does the same with the text and writes `88` at the new end of the line.
+WP left the joined text behind the end codes of the first style, because that file had the Hard
+Return behind the end codes, the form wordexact wrote then. With the Hard Return inside them, as in
+WP's own files and now in wordexact's too, the joined text is in the heading (section 10).
 
 `Document::unstyle_joined_paragraph_at` does this after Delete, Backspace, the deletion of a
 block and a paste: a second paragraph style in one paragraph is taken out, begin and end codes,
@@ -418,6 +495,116 @@ code at the end of its footnote must show no chip in the text and one in the foo
 (the first attempt showed none, because the length of the text inside the packet had not been
 raised; that is how the check proved itself). Table cells are part of the document text.
 Run of 2027-01-01: 27 of 27 documents passed, 6 subdocuments opened (a footnote, an endnote,
-Header A, Watermark A, a text box, a comment), none with a chip. Not opened: captions of
-boxes, equations, the codes held by a Delay code, and more than five notes or boxes of one
-document.
+Header A, Watermark A, a text box, a comment), none with a chip. More than five
+notes or boxes of one document are not opened.
+
+Captions, equations and Delay codes were added later the same day. `BoxEdit (n)` with
+`BoxCaptionEdit ()` opens a caption. For an equation `BoxContentEdit ()` opens WP's equation
+editor, which has no Reveal Codes: there the macro types `+z`, closes the editor and the box
+(`Close (Yes!)`, `BoxEnd (Save!)`), and the source in the saved file must be the old one with
+`+z` in front. No macro command opens the codes of a Delay code that is already there; two
+clicks on its `[Delay]` chip do, and the chip is found by a picture taken from a probe file of
+the run. The detector proves itself in a caption and in a Delay code too. Two documents were
+added: `captions` (a text box and an equation with captions) and `delay` (margins,
+justification, hyphenation and centred page, delayed by one page). Run: 29 of 29 documents
+passed, 15 parts opened (6 as before, 4 captions, 1 more text box, 3 equations, the Delay
+code), no chip, 4.5 minutes with two WP programs side by side (`--jobs`).
+
+## 9. The heading that is being typed (2027-01-01)
+
+Live WP 8.1, `StyleOn (Heading1Style!)`, then the file saved at once. `DD 04` .. `DD 07` are the
+start codes, `DD 08` .. `DD 09` the end codes, `|` a paragraph end:
+
+| Keys | WP's file |
+|---|---|
+| nothing, or `Title` | start codes, `Title`, end of the file: **no end codes** |
+| `Title`, Enter, `Body` | start codes, `Title`, `DD 08` .. `DD 09` with the Hard Return inside, `Body` |
+| the first file opened again, `Title`, Enter, `Body` | the same |
+| `Title`, `StyleOff ()`, `b` | start codes, `Titleb`: `StyleOff` changes nothing |
+| a heading typed into a table cell | end codes with the cell code `D0 0A` or row code `D0 0B` inside |
+
+So only the last paragraph of a file can lack the end codes. The start codes of Heading 1 to 5
+hold the mark for the table of contents, `D4 0A`, and its other half `D4 0B` stands in the end
+codes. wordexact took the single `D4 0A` for one half of a broken pair and left it out when it
+saved: a plain open and save lost 13 bytes. Now a list mark in the start codes of a style that
+has no end codes is kept (`unpaired_expansion_codes`), and the first paragraph end that is
+inserted into such a style writes the end codes of the style packet, as WP does
+(`finish_paragraph_style`). Checks: 18 files made with live WP, six of them with such a heading,
+are equal byte for byte after open and save (five were not before); WP opened, edited and saved
+the file in which wordexact had completed the heading; test
+`a_heading_without_end_codes_keeps_its_contents_mark` with synthetic bytes.
+
+`scripts/wp_code_probe.py` is the tool used here: it plays many small macros in one WP session
+(about five seconds for six) and prints the codes of the saved files, with `--ours` next to
+those of `wp-cli play-macro`.
+
+## 10. Headings in WP's own form (review of 2027-01-01)
+
+Measured with `scripts/wp_code_probe.py`, 50 cases about headings and styles, all with Reveal Codes
+closed.
+
+**The codes of the five headings**, now the same in wordexact (`ensure_builtin_heading_style`; it wrote
+Heading 3 as Large without bold, left out the indent of 4 and 5, and the contents mark of all):
+
+| Heading | First start part | Second start part | First end part | Second end part | Flags |
+|---|---|---|---|---|---|
+| 1 | bold, very large | centre (`E0 40`), `D4 0A` | `D4 0B` | the attributes off | `57` |
+| 2 | bold, large, `D4 0A` | | `D4 0B` | the attributes off | `57` |
+| 3 | bold, `D4 0A` | | `D4 0B` | bold off | `57` |
+| 4 | | indent (`E0 30`), bold, `D4 0A` | `D4 0B` | bold off | `5F` |
+| 5 | | indent, italics, `D4 0A` | `D4 0B` | italics off | `5F` |
+
+**The Hard Return stands in the end codes:** `DD 08`, first end part, `8C`, (`88`), the return or hard
+page, `8C`, second end part, `DD 09`. wordexact wrote it behind `DD 09`. WP read that, but
+then worked differently in such a paragraph. Now `hold_returns` brings the end codes into WP's form after
+every edit that makes them. In a table cell WP does the same with the cell code; wordexact leaves the
+cell code outside.
+
+**Enter.** Bit `08` of the flag byte says whether the style goes on behind Enter. It is set in
+Heading 4 and 5 and in styles made with `StyleCreate`.
+
+| Keys | Heading 1 to 3 | Heading 4, 5 and styles of the user |
+|---|---|---|
+| Enter or a hard page in the middle of `abcd` | `{ab}`, then `cd` plain | `{ab}`, `{cd}` |
+| Enter twice there | `{ab}`, empty, `cd` | `{ab}`, empty without style, `{cd}` |
+| Enter at the end | the next line is plain | the next line has the style |
+| Enter at the start, or in an empty heading | an empty line in front, the heading moves down | the same |
+
+(An earlier version of this page said that every Enter makes two headings.) Paragraphs pasted into
+the middle leave the text behind them plain in WP, also in Heading 4; wordexact gives it the style there
+if the style goes on.
+
+**Joining.** Delete at the end of a heading, Backspace at the start of the line behind it, and a block
+deleted over the line end take the next line into the heading, `{abcdef}`, whatever style it had.
+
+**Faults this showed in files of WP's**, all repaired, tests in `style_edits.rs`:
+
+- In the heading without end codes at the end of a file, Enter in the middle put the rest of the
+  line in front of the cursor, a table got the end codes inside its definition, and a pasted
+  paragraph left a heading without an end.
+- A style applied to the line behind a heading was applied to that heading too.
+- A style applied in the empty first cell of a table went around the table's definition.
+- Deleting the start of a heading, or joining it to plain text, left its end codes behind.
+- A table made inside a heading leaves the rest of the line behind it with end codes but no start codes in
+  WP's file. Their `D4 0B` was dropped by a plain open and save (17 bytes).
+- A copy of a part of a heading took half of the contents mark along, and the save then dropped the
+  other half from the style.
+
+Not built: Justification, Font, FontSize and LineSpacing inside a heading of WP's own also change the
+automatic style (the code goes to the end of the first start part, its opposite into the second end
+part, and `D4 54` to the cursor). WP drops that on the next opening, like the attributes: four
+files of WP's own, opened and saved again by WP, had the old styles back.
+
+## 11. Cursor and delete keys (review of 2027-01-01)
+
+Typed in live WP 8.1 and played as macros, in `ab`, bold `cd`, `ef`:
+
+- With Reveal Codes closed codes are no places. Right passes the codes in front of the next letter
+  and that letter; Left passes a letter and the codes in front of it. So the cursor is always right
+  behind a letter. Delete and Backspace take the next letter on their side and leave the codes, also an
+  empty pair.
+- With Reveal Codes open each code is a place, and the two keys delete codes.
+
+`move_by_character` and `step_to_letter` do this for the window and the macro commands. Tests
+`crates/wp-core/tests/cursor_keys.rs`. Not done: with `SelectMode (On!)` Enter, Tab and other codes
+leave the block alone in WP (the next letter replaces it); wordexact deletes the block.

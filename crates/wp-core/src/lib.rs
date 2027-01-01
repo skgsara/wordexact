@@ -28,6 +28,7 @@ pub mod layout;
 mod lexicon;
 pub mod macro_engine;
 mod macro_graphics;
+mod macro_layout;
 mod macro_tables;
 pub mod merge;
 pub mod merge_codes;
@@ -116,9 +117,10 @@ pub use wp_charsets::{
 };
 pub use document::{
     CaseMode, CopiedText, DirtyRange, Document, FindOptions, PageGeometry, TableCursorContext,
-    DEFAULT_HIGHLIGHT,
+    TabKeyPlace, DEFAULT_HIGHLIGHT,
 };
 pub use gap_buffer::GapBuffer;
+pub use macro_layout::{move_by_character, step_to_letter, MacroLayout};
 pub use token_buffer::TokenBuffer;
 pub use undo::{PrefixDelta, TokenPatch, UndoEntry, UndoLog};
 pub use export::{

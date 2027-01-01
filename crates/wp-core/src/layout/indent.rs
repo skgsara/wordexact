@@ -184,7 +184,7 @@ fn back_tab(
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
 ) {
-    let only_tabs = line.iter().all(|it| it.kind == PendingKind::Tab && it.tab_meta.is_none());
+    let only_tabs = line.iter().all(|it| matches!(it.kind, PendingKind::Tab | PendingKind::Gap) && it.tab_meta.is_none());
     let from_tab_zero = i64::from(*left - state.tab_zero_wpu());
     let pen = at + from_tab_zero;
     let target = stop_before(pen, state, options);

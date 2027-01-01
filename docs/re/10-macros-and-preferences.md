@@ -207,3 +207,27 @@ each name alone (functions and operators left out):
   `DefaultUnits`, `LineHeight`, `Hypertext`, `HypertextCreate`, `StyleCodes`, `StyleEditBegin`,
   `StyleEditEnd`, `FootnoteEdit`, `EndnoteEdit`, `PosCellNext`, `PosTableCell`, `SelectCell`,
   `TableDisableCellLocks`, `Discard`.
+
+## Lines, tabs and the clipboard in macros (live WP 8.1, 2027-01-01, third round)
+
+The names and parameters of WP's macro commands are in its own macro help (`wpmcus.hlp`; nothing of
+it is in this repository). Commands built and compared in this round, each in
+`scripts/wp_code_probe.py --ours`:
+
+| Command | Here |
+|---|---|
+| `TabKey`, `Tab`, `TabInsert`, `ShiftTabKey` | the rules of the Tab key ([note 18](18-native-outline-encoding.md)) |
+| `TabSet (Relative!; {2i; TabCenter!; 3i; TabRightDot!})` | WP's list form; places count from the left edge of the paper |
+| `PosLineBeg`, `PosLineEnd`, `PosLineUp`, `PosLineDown` | by the lines of the page where the program has fonts (`wp-cli`, the window), no longer by paragraphs |
+| `EditCopy`, `EditCut`, `EditPaste` | the codes stay with the text |
+| `UnderlineSpaces`, `UnderlineTabs`, `ThousandsSeparator`, `Kerning`, `EndCenterOrAlignment`, `HyphenSoft`, `ParagraphIndent`, `ParagraphHangingIndent` | the codes of [note 32](32-format-menu-codes.md) |
+| `AttributeAppearanceToggle`, `AttributeRelativeSizeToggle`, `AttributePositionToggle` in a heading of WP's own | changes the automatic style in WP's form (note 18) |
+
+`PosDocTop` and `PosLineBeg` now pass the marks of WP's undo text too, so they stand inside the
+heading at the top of a file made by WP, as in WP.
+
+Added in the review of this round: `StyleOn (Heading1Style!)` to `Heading5Style!`; `TabLeft (Normal!)` writes
+the hard tab `E0 10`; `Type` writes `-` as the Hyphen code `84`, as the key does; `PosCharNext`,
+`PosCharPrevious`, `DeleteCharNext` and `DeleteCharPrevious` pass codes while Reveal Codes is closed
+(note 18, section 11). Still unlike WP: `Undo` is not known, and paragraph codes such as `LineSpacing` stay at
+the cursor where WP puts them at the start of the paragraph.

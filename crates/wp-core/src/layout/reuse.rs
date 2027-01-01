@@ -18,6 +18,8 @@ struct LineEnd {
     before_sub: i64,
     /// Target, alignment and decimal character of the open tab.
     tab: Option<(TabTarget, crate::codes::TabAlign, char, i64)>,
+    /// A Flush Right was seen: what follows is flush right whatever tabs come.
+    flush: bool,
     /// Width of the text after the open tab, and of its part before the decimal character.
     text_sub: i64,
     decimal_sub: Option<i64>,
@@ -42,6 +44,7 @@ impl LineEnd {
         self.tab = None;
         self.text_sub = 0;
         self.decimal_sub = None;
+        self.flush = it.tab_meta.as_ref().is_some_and(|tm| tm.target == TabTarget::MarginRight);
         let Some(tm) = &it.tab_meta else {
             self.before_sub += it.sub_wpu_width;
             return;
@@ -122,6 +125,12 @@ impl PendingLine {
         let item = self.items.pop();
         self.measure(self.end.avail_sub);
         item
+    }
+
+    /// Whether `item` is a tab, an indent or an alignment code behind flush-right text, which
+    /// WP 8.1 passes over. Only `0x89`, a tab without width, ends such text.
+    pub(super) fn ignores(&self, item: &PendingItem) -> bool {
+        self.end.flush && item.kind == PendingKind::Tab && (item.tab_meta.is_some() || item.sub_wpu_width != 0)
     }
 
     pub(super) fn insert(&mut self, at: usize, item: PendingItem) {

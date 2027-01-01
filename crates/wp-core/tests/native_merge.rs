@@ -605,3 +605,50 @@ fn repeatrow_writes_its_row_once_for_each_record() {
     let (merged, _) = execute_mail_merge(&reload(&build(false)), &source, &MergeOptions::default()).unwrap();
     assert_eq!(merged.plain_text().matches("Top").count(), 3);
 }
+
+/// Merged in live WP 8.1 with three records (docs/re/24): the first REPEATROW uses all of them. A
+/// second one finds none left: its row comes once, and from there on only the first field has a
+/// value, that of the last record. Outside a table row the command changes nothing.
+#[test]
+fn a_second_repeatrow_has_only_the_first_field_left() {
+    let field = |name: &str| merge_command_from_text(cmd::FIELD, name);
+    let with_repeat = |name: &str| {
+        let mut cell = field(name);
+        cell.extend(merge_command_from_text(0x20, ""));
+        cell
+    };
+    let data = people(&[["Ann", "Oslo"], ["Bob", "Rome"], ["Cy", "Bern"]]);
+    let source = MergeDataSource::from_wpd_data_doc(&reload(&data));
+    let merge = |cells: &[Vec<Token>], rows: usize| {
+        let mut form = Document::new();
+        form.insert_table(2, rows, None, cells, None);
+        let (merged, _) = execute_mail_merge(&reload(&form), &source, &MergeOptions::default()).unwrap();
+        let mut cells = vec![String::new()];
+        for t in merged.tokens().iter().skip(merged.min_cursor()) {
+            match t {
+                Token::RawVariable(v) if v.is_table_row() || v.is_table_cell() => cells.push(String::new()),
+                t => cells.last_mut().unwrap().extend(t.to_plain_text().filter(|c| *c != '\n')),
+            }
+        }
+        cells.split_off(1).join("|")
+    };
+    let text = |s: &str| s.chars().map(Token::Char).collect::<Vec<_>>();
+    let records = "Ann|Oslo|Bob|Rome|Cy|Bern";
+    // One row: what follows has the last record.
+    let form = [field("Name"), with_repeat("City"), field("City"), field("1")];
+    assert_eq!(merge(&form, 2), format!("{records}|Bern|Cy"));
+    // Two rows with the command.
+    let form = [field("Name"), with_repeat("City"), field("City"), with_repeat("Name"), text("z"), field("City")];
+    assert_eq!(merge(&form, 3), format!("{records}||Cy|z|"));
+    // Twice in one row.
+    let form = [with_repeat("Name"), with_repeat("City"), text("z"), field("City")];
+    assert_eq!(merge(&form, 2), format!("{records}|z|"));
+    // Outside a table.
+    let mut form = Document::new();
+    form.insert_merge_field("Name");
+    form.insert_merge_command(0x20, "");
+    form.insert_str(" end");
+    let (merged, report) = execute_mail_merge(&reload(&form), &source, &MergeOptions::default()).unwrap();
+    assert_eq!(merged.plain_text(), "Ann end\nBob end\nCy end");
+    assert_eq!(report.warnings.len(), 1);
+}

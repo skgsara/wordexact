@@ -34,18 +34,18 @@ fn cursor_after(doc: &mut Document, c: char) {
 }
 
 #[test]
-fn delete_at_the_end_of_a_heading_joins_the_next_line_and_keeps_the_heading_closed() {
+fn delete_at_the_end_of_a_heading_takes_the_next_line_into_the_heading() {
     let mut doc = with_heading("ab\ncd\nef\n", &["cd"]);
     cursor_after(&mut doc, 'd');
     doc.delete_forward();
-    assert_eq!(marked(&doc), "ab\n<cd>ef\n");
+    assert_eq!(marked(&doc), "ab\n<cdef>\n");
     doc.delete_forward();
-    assert_eq!(marked(&doc), "ab\n<cd>f\n");
+    assert_eq!(marked(&doc), "ab\n<cdf>\n");
     // A styled paragraph loses its own style when it is joined.
     let mut doc = with_heading("ab\ncd\nef\ngh", &["cd", "ef"]);
     cursor_after(&mut doc, 'd');
     doc.delete_forward();
-    assert_eq!(marked(&doc), "ab\n<cd>ef\ngh");
+    assert_eq!(marked(&doc), "ab\n<cdef>\ngh");
 }
 
 #[test]

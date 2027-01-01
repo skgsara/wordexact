@@ -5,31 +5,36 @@ One document per feature family is built with `wp-cli json`, opened in the genui
 Reveal Codes on, and saved again by WP. A document fails when
 
   - WP shows an `[Unknown]` chip for one of its codes, in the text (table cells are part of
-    it) or inside a footnote, an endnote, a header, a footer, a watermark, a text box or a
-    comment,
+    it) or inside a footnote, an endnote, a header, a footer, a watermark, a text box, the
+    caption of a box, a comment or a Delay code,
+  - WP's equation editor does not open an equation, or the source that WP saves after a
+    character was typed in front of it is not the old one with that character,
   - WP's saved file has fewer codes of some kind than the file it opened, or lacks a kind of
     prefix packet that was there, or
   - WP does not save the file within the time limit.
 
 What is inside a note, a header, a box or a comment is looked at in WP's own editing window
 for it: after the document is saved, the macro goes on with `FootnoteEdit (1)`,
-`HeaderA (Edit!)`, `BoxEdit (1)` and `BoxContentEdit ()`, `CommentEdit ()` and so on, one
-WP run for each, and the Reveal Codes window of that editing window is read in the same way.
-At most five notes of a kind and five boxes are opened for one document.
+`HeaderA (Edit!)`, `BoxEdit (1)` and `BoxContentEdit ()` or `BoxCaptionEdit ()`,
+`CommentEdit ()` and so on, one WP run for each, and the Reveal Codes window of that editing
+window is read in the same way. No macro command opens the codes that a Delay code holds: its
+chip is clicked twice in the Reveal Codes window, which opens WP's window for them. At most five
+notes of a kind, five boxes, five captions and five equations are opened for one document.
 
 How `[Unknown]` is found: no picture of the chip is kept in the repository. Each run makes two
 small files, one plain and one with a code nobody defines (`DB 7F`) at its end, and takes the
 part of the screen in which they differ as the picture of the chip. A third file with two such
 codes in other places must then show exactly two; otherwise the run stops with exit code 2.
 The Reveal Codes window is stepped through eight lines at a time until it stops changing.
-The detector is also tried inside a footnote: a file with the undefined code at the end of
-its footnote must show one chip in the footnote window and none in the text.
+The detector is also tried inside a footnote, a caption and a Delay code: a file with the
+undefined code at the end of that text must show one chip in its window and none in the text.
+(The codes of a Delay code are also shown where they take effect, so there the file ends first.)
 
 Needs the reference setup of reference/NOTES.md (Docker, Xvfb, xdotool, reference/sysroot),
 Pillow and a built wp-cli. Exit code 0 when every document passes, 1 otherwise, 2 when WP
 cannot be run or the detector fails its own check.
 
-  python3 scripts/gate_phase11_unknown.py [--display 97] [--out DIR] [--only REGEX] [FILE.wpd ...]
+  python3 scripts/gate_phase11_unknown.py [--display 97] [--jobs 2] [--out DIR] [--only REGEX] [FILE.wpd ...]
 
 Files named on the command line are checked in place of the generated documents.
 """
@@ -46,6 +51,7 @@ import shutil
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from PIL import Image, ImageChops
@@ -331,10 +337,62 @@ def headers_pages(s):
     s.enter()
 
 
+def captions(s):
+    above = dict(TEXT_BOX, caption_pos="top_outside", caption_label="")
+    s.send(cmd="insert_text_box", text="Text in a box.", **{"def": above}, caption="Above the text")
+    s.text("After")
+    s.enter()
+    s.send(cmd="insert_equation_box", source="a over b", inline=False, caption="An equation", **{"def": {
+        "kind": "equation", "anchor": "paragraph", "horiz_align": "center", "width_wpu": 4000, "height_wpu": 800,
+        "caption_pos": "bottom_outside", "caption_label": ""}})
+    s.enter()
+
+
+def delay(s):
+    s.text("Page one")
+    s.send(cmd="insert_delay_codes", pages=1, margin_left_wpu=2400, margin_right_wpu=1800, justification="full",
+           hyphenation=True, center_page="current")
+    s.send(cmd="press_key", key="ctrl+enter")
+    s.text("Page two")
+    s.enter()
+
+
+def gaps(s):
+    s.send(cmd="play_macro", source='''Application (A1; "WordPerfect"; Default; "US")
+UnderlineSpaces (No!)
+UnderlineTabs (Yes!)
+AttributeAppearanceToggle (Underline!)
+Type ("one two")
+Tab ()
+Type ("three")
+AttributeAppearanceToggle (Underline!)
+HardReturn ()
+LineCenter ()
+Type ("mid")
+EndCenterOrAlignment ()
+Type ("after")
+HardReturn ()
+TabDecimal (Normal!)
+Type ("12.50")
+Tab ()
+Type ("x")
+HardReturn ()
+TabSet (Relative!; {2i; TabCenter!; 3i; TabRightDot!})
+TabKey ()
+Type ("c")
+HardReturn ()
+ThousandsSeparator (".")
+DecimalAlignmentCharacter (",")
+Kerning (On!)
+Type ("end")
+HardReturn ()
+''')
+
+
 FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
-    subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages)}
+    subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps)}
 
 
 def build(cli: Path, name: str, dest: Path) -> str | None:
@@ -352,6 +410,10 @@ def build(cli: Path, name: str, dest: Path) -> str | None:
 
 
 PER_KIND = 5
+# After `BoxContentEdit ()` of an equation: type in front of its source, and save the document.
+EQUATION_EDIT = '\nType ("+z")\nClose (Yes!)\nBoxEnd (Save!)'
+# Marks the Delay code, which is opened with the mouse.
+DELAY = "delay"
 AREAS = {(0xD6, 0): "HeaderA", (0xD6, 1): "HeaderB", (0xD6, 2): "FooterA", (0xD6, 3): "FooterB",
          (0xD6, 4): "WatermarkA", (0xD6, 5): "WatermarkB"}
 
@@ -376,11 +438,23 @@ def subdocuments(data: bytes) -> list[tuple[str, str]]:
                 out.append((f"{name}{seen[name]}", f"{name}Edit ({seen[name]})"))
         elif b == 0xDF and sub in (0, 1, 2):
             boxes += 1
-            # A box with text names a subdocument packet and no picture.
+            # The text of a box and its caption are text packets, in that order; a picture is none.
             kinds = [w.packets.get(p, (0, b""))[0] for p in pids]
-            if 0x08 in kinds and 0x40 not in kinds and 0x64 not in kinds and seen["Box"] < PER_KIND:
-                seen["Box"] += 1
-                out.append((f"Box{boxes}", f"BoxEdit ({boxes})\nBoxContentEdit ()"))
+            texts = kinds.count(0x08)
+            if 0x40 not in kinds and texts:
+                texts -= 1
+                name, close = ("Equation", EQUATION_EDIT) if 0x64 in kinds else ("Box", "")
+                seen[name] += 1
+                if seen[name] <= PER_KIND:
+                    out.append((f"{name}{boxes}", f"BoxEdit ({boxes})\nBoxContentEdit (){close}"))
+            if texts:
+                seen["Caption"] += 1
+                if seen["Caption"] <= PER_KIND:
+                    out.append((f"Caption{boxes}", f"BoxEdit ({boxes})\nBoxCaptionEdit ()"))
+        elif (b, sub) == (0xD1, 0x15):
+            seen["Delay"] += 1
+            if seen["Delay"] == 1:
+                out.append(("Delay", DELAY))
         elif (b, sub) == (0xD4, 0x1D) and not seen["Comment"]:
             seen["Comment"] += 1
             out.append(("Comment", "PosDocBottom ()\nCommentEdit ()"))
@@ -449,35 +523,43 @@ class Screen:
         subprocess.run(["xdotool", "mousemove", "400", "300", "key", "--delay", "40", *["Down"] * 8],
                        env=self.env, capture_output=True)
 
-    def frames(self, limit: int = 60) -> list[Image.Image]:
+    def frames(self) -> list[Image.Image]:
+        return list(self.walk())
+
+    def walk(self, limit: int = 60):
         """The window while the cursor goes down through the document, until nothing changes."""
-        out, seen = [], set()
+        seen = set()
         for _ in range(limit):
             im = self.shot()
             digest = hashlib.sha256(im.tobytes()).hexdigest()
             if digest in seen:
                 break
             seen.add(digest)
-            out.append(im)
+            yield im
             self.down()
             time.sleep(0.6)
-        return out
+
+
+def places(frame: Image.Image, template: Image.Image):
+    """Where `template` occurs in `frame`, pixel for pixel: the left and top of each place."""
+    fw, fh = frame.size
+    tw, th = template.size
+    data, small = frame.tobytes(), template.tobytes()
+    trows = [small[y * tw:(y + 1) * tw] for y in range(th)]
+    # Look for the row with the most changes first: an even one occurs in every background.
+    key = max(range(th), key=lambda y: sum(a != b for a, b in zip(trows[y], trows[y][1:])))
+    for y in range(key, fh - th + key + 1):
+        row = data[y * fw:(y + 1) * fw]
+        x = row.find(trows[key])
+        while x >= 0:
+            top = y - key
+            if all(data[(top + k) * fw + x:(top + k) * fw + x + tw] == trows[k] for k in range(th)):
+                yield x, top
+            x = row.find(trows[key], x + 1)
 
 
 def count_template(frame: Image.Image, template: Image.Image) -> int:
-    """How often `template` occurs in `frame`, pixel for pixel."""
-    fw, fh = frame.size
-    tw, th = template.size
-    rows = [frame.tobytes()[y * fw:(y + 1) * fw] for y in range(fh)]
-    trows = [template.tobytes()[y * tw:(y + 1) * tw] for y in range(th)]
-    hits = 0
-    for y in range(fh - th + 1):
-        x = rows[y].find(trows[0])
-        while x >= 0:
-            if all(rows[y + k][x:x + tw] == trows[k] for k in range(1, th)):
-                hits += 1
-            x = rows[y].find(trows[0], x + 1)
-    return hits
+    return sum(1 for _ in places(frame, template))
 
 
 def open_in_wp(wp: C.Xwp, cli: Path, batch: Path, n: int, src: Path, stall: float,
@@ -492,8 +574,44 @@ def open_in_wp(wp: C.Xwp, cli: Path, batch: Path, n: int, src: Path, stall: floa
     return status, secs, saved
 
 
+def equations(data: bytes) -> list[bytes]:
+    """The sources of the equations, in the order of their boxes."""
+    w = C.Wpd(data)
+    out = []
+    undone = 0
+    for b, _sub, _flags, pids, nd in w.main:
+        if b == 0xF1 and nd[:1] in (b"\0", b"\1"):  # WP keeps the old box for its own undo
+            undone += 1 if nd[0] == 0 else -1
+        if undone > 0:
+            continue
+        kinds = [w.packets.get(p, (0, b"")) for p in pids]
+        if b == 0xDF and any(kind == 0x64 for kind, _ in kinds):
+            out.append(next((text[10:] for kind, text in kinds if kind == 0x08), b""))
+    return out
+
+
+def equation_edited(wp: C.Xwp, cli: Path, batch: Path, n: int, src: Path, stall: float, enter: str,
+                    which: int) -> bool:
+    """Whether WP's equation editor opens the equation box with number `which` among the equations
+    of the document and saves its source with the two characters typed in front of it."""
+    before = equations(src.read_bytes())
+    shutil.copyfile(src, batch / "in" / f"{n}.wp")
+    saved = batch / "out" / f"{n}.wpd"
+    saved.unlink(missing_ok=True)
+    source = MACRO.format(n=n)
+    at = source.index("FileSave")
+    status, _ = G.run_macro(wp, cli, batch, source[:at] + enter + "\n" + source[at:], saved, stall)
+    wp.stop()
+    if status != "ok":
+        return False
+    after = equations(saved.read_bytes())
+    before[which] = b"+z" + before[which]
+    return after == before
+
+
 def chips_inside(wp: C.Xwp, cli: Path, batch: Path, n: int, src: Path, stall: float, screen: "Screen",
-                 template: Image.Image, enter: str, shot: Path) -> tuple[int | None, Image.Image | None]:
+                 template: Image.Image, enter: str, shot: Path,
+                 delay_chip: Image.Image | None = None) -> tuple[int | None, Image.Image | None]:
     """`[Unknown]` chips in the editing window that `enter` opens; None if WP did not get there.
 
     WP got there when its window differs from the one that shows the document itself."""
@@ -502,8 +620,24 @@ def chips_inside(wp: C.Xwp, cli: Path, batch: Path, n: int, src: Path, stall: fl
         wp.stop()
         return None, None
     plain = screen.shot()
-    wp.stop()
-    status, _, _ = open_in_wp(wp, cli, batch, n, src, stall, enter)
+    if enter == DELAY:
+        # The first page with the chip of a Delay code on it.
+        place = None
+        for frame in screen.walk() if delay_chip else ():
+            place = next(places(frame, delay_chip), None)
+            if place:
+                break
+        if not place:
+            plain.save(shot)
+            wp.stop()
+            return None, plain
+        subprocess.run(["xdotool", "mousemove", str(place[0] + delay_chip.width // 2),
+                        str(place[1] + delay_chip.height // 2), "click", "--repeat", "2", "--delay", "80", "1"],
+                       env=screen.env, capture_output=True)
+        time.sleep(3.0)
+    else:
+        wp.stop()
+        status, _, _ = open_in_wp(wp, cli, batch, n, src, stall, enter)
     if status != "ok":
         wp.stop()
         return None, None
@@ -518,8 +652,8 @@ def chips_inside(wp: C.Xwp, cli: Path, batch: Path, n: int, src: Path, stall: fl
     return count_template(best, template), best
 
 
-def chip_template(wp: C.Xwp, cli: Path, batch: Path, out: Path, stall: float) -> Image.Image | None:
-    """The picture of WP's `[Unknown]` chip, taken from this run's own screen."""
+def chip_template(wp: C.Xwp, cli: Path, batch: Path, out: Path, stall: float) -> tuple[Image.Image, Image.Image] | None:
+    """The pictures of WP's `[Unknown]` and `[Delay]` chips, taken from this run's own screen."""
     s = G.Session(cli)
     try:
         s.send(cmd="new_doc")
@@ -552,36 +686,108 @@ def chip_template(wp: C.Xwp, cli: Path, batch: Path, out: Path, stall: float) ->
     if found != [0, 1, 2]:
         print(f"gate: the chip detector found {found} chips in the probe files, expected [0, 1, 2]", file=sys.stderr)
         return None
-    # The same inside a footnote: one chip in its window, none in the text.
+    # The picture of the chip of a Delay code, in the same way.
+    s = G.Session(cli)
+    try:
+        s.send(cmd="new_doc")
+        s.text("One two three")
+        s.send(cmd="insert_delay_codes", pages=1, margin_left_wpu=2400)
+        s.send(cmd="save_wpd", path=str(out / "probe_delay_plain.wpd"))
+    finally:
+        s.close()
+    status, _, _ = open_in_wp(wp, cli, batch, 9005, out / "probe_delay_plain.wpd", stall)
+    box = ImageChops.difference(shots["probe_plain"], screen.shot()).getbbox() if status == "ok" else None
+    if not box:
+        print("gate: WP shows no chip for a Delay code", file=sys.stderr)
+        wp.stop()
+        return None
+    delay_chip = screen.shot().crop(box)
+    delay_chip.save(out / "delay_chip.png")
+    wp.stop()
+    # The same inside a footnote, a caption and a Delay code: one chip in its window, none in the text.
     s = G.Session(cli)
     try:
         s.send(cmd="new_doc")
         s.text("Note here")
         s.send(cmd="insert_footnote", text="Inside the note.")
         s.send(cmd="save_wpd", path=str(out / "probe_note_plain.wpd"))
+        s.send(cmd="new_doc")
+        s.send(cmd="insert_text_box", text="Text in a box.", **{"def": dict(TEXT_BOX, caption_pos="bottom_outside")},
+               caption="Caption")
+        s.send(cmd="save_wpd", path=str(out / "probe_caption_plain.wpd"))
     finally:
         s.close()
-    plain = (out / "probe_note_plain.wpd").read_bytes()
-    note = next(pids[0] for b, sub, _f, pids, _nd in C.Wpd(plain).main if (b, sub) == (0xD7, 0x00))
-    (out / "probe_note.wpd").write_bytes(with_code_in_packet(plain, note))
-    status, _, _ = open_in_wp(wp, cli, batch, 9004, out / "probe_note.wpd", stall)
-    in_text = count_template(screen.shot(), template) if status == "ok" else None
+    for n, (name, code, which) in enumerate((("note", (0xD7, 0x00), 0), ("caption", (0xDF, 0x01), -1),
+                                             ("delay", (0xD1, 0x15), 0)), 9006):
+        plain = (out / f"probe_{name}_plain.wpd").read_bytes()
+        w = C.Wpd(plain)
+        pids = next(pids for b, sub, _f, pids, _nd in w.main if (b, sub) == code)
+        text = [p for p in pids if w.packets.get(p, (0, b""))[0] == 0x08][which]
+        probe = out / f"probe_{name}.wpd"
+        probe.write_bytes(with_code_in_packet(plain, text))
+        status, _, _ = open_in_wp(wp, cli, batch, n, probe, stall)
+        in_text = count_template(screen.shot(), template) if status == "ok" else None
+        wp.stop()
+        enter = next(enter for label, enter in subdocuments(plain) if label.lower().startswith(name) or name == "note")
+        inside, picture = chips_inside(wp, cli, batch, n, probe, stall, screen, template, enter,
+                                       out / f"probe_{name}_not_opened.png", delay_chip)
+        if picture is not None:
+            picture.save(out / f"probe_{name}.png")
+        if (in_text, inside) != (0, 1):
+            print(f"gate: an undefined code in a {name} gave {in_text} chips in the text and {inside} in its "
+                  "window, expected 0 and 1", file=sys.stderr)
+            return None
+    return template, delay_chip
+
+
+def check(wp: C.Xwp, cli: Path, batch: Path, out: Path, n: int, name: str, path: Path, stall: float,
+          screen: "Screen", template: Image.Image, delay_chip: Image.Image) -> dict:
+    """What WP makes of one document, as an entry of the report."""
+    status, secs, saved = open_in_wp(wp, cli, batch, n, path, stall)
+    r = {"family": name, "status": status, "secs": secs}
+    if status == "ok":
+        frames = screen.frames()
+        r["frames"] = len(frames)
+        r["unknown_chips"] = max((count_template(f, template) for f in frames), default=0)
+        if r["unknown_chips"]:
+            best = max(frames, key=lambda f: count_template(f, template))
+            best.save(out / f"{name}_unknown.png")
+        shutil.copyfile(saved, out / "wp_saved" / f"{name}.wpd")
+        before, packets_before = inventory(path.read_bytes())
+        after, packets_after = inventory(saved.read_bytes())
+        r["codes_lost"] = {k: [v, after[k]] for k, v in sorted(before.items()) if after[k] < v}
+        r["codes_added"] = {k: after[k] - before[k] for k in sorted(after) if after[k] > before[k]}
+        r["packets_lost"] = sorted(packets_before - packets_after)
+    else:
+        wp.shot(out / f"{name}_{status}.png")
     wp.stop()
-    in_note, picture = chips_inside(wp, cli, batch, 9004, out / "probe_note.wpd", stall, screen, template,
-                                    "FootnoteEdit (1)", out / "probe_note_not_opened.png")
-    if picture is not None:
-        picture.save(out / "probe_note.png")
-    if (in_text, in_note) != (0, 1):
-        print(f"gate: an undefined code in a footnote gave {in_text} chips in the text and {in_note} in the "
-              "footnote window, expected 0 and 1", file=sys.stderr)
-        return None
-    return template
+    # Notes, headers, footers, watermarks, text boxes, captions, comments and the codes of a
+    # Delay code, each in its own window.
+    r["inside"] = {}
+    if status == "ok":
+        parts = subdocuments(path.read_bytes())
+        edits = [label for label, _ in parts if label.startswith("Equation")]
+        for label, enter in parts:
+            if label in edits:
+                ok = equation_edited(wp, cli, batch, n, path, stall, enter, edits.index(label))
+                r["inside"][label] = 0 if ok else None
+                continue
+            chips, picture = chips_inside(wp, cli, batch, n, path, stall, screen, template, enter,
+                                          out / f"{name}_{label}_not_opened.png", delay_chip)
+            r["inside"][label] = chips
+            if chips and picture is not None:
+                picture.save(out / f"{name}_{label}_unknown.png")
+    inside_ok = all(chips == 0 for chips in r["inside"].values())
+    r["pass"] = (status == "ok" and not r["unknown_chips"] and not r["codes_lost"] and not r["packets_lost"]
+                 and inside_ok)
+    return r
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("files", nargs="*", type=Path, help="check these .wpd files in place of the generated ones")
     ap.add_argument("--display", type=int, default=97, help="free X display number for Xvfb")
+    ap.add_argument("--jobs", type=int, default=2, help="WP programs side by side, on displays from --display on")
     ap.add_argument("--out", type=Path, default=C.REF / "gate_phase11", help="directory for files, shots and the report")
     ap.add_argument("--wp-cli", type=Path, default=G.default_cli())
     ap.add_argument("--stall", type=float, default=40, help="seconds to wait for WP's saved file")
@@ -617,48 +823,38 @@ def main() -> int:
             else:
                 todo.append((name, dest))
 
-    with C.Xwp(args.display, batch) as wp:
-        wp.name = args.name
-        template = chip_template(wp, cli, batch, out, args.stall)
-        if template is None:
-            return 2
-        screen = Screen(wp, out)
-        for n, (name, path) in enumerate(todo, 1):
-            status, secs, saved = open_in_wp(wp, cli, batch, n, path, args.stall)
-            r = {"family": name, "status": status, "secs": secs}
-            if status == "ok":
-                frames = screen.frames()
-                r["frames"] = len(frames)
-                r["unknown_chips"] = max((count_template(f, template) for f in frames), default=0)
-                if r["unknown_chips"]:
-                    best = max(frames, key=lambda f: count_template(f, template))
-                    best.save(out / f"{name}_unknown.png")
-                shutil.copyfile(saved, out / "wp_saved" / f"{name}.wpd")
-                before, packets_before = inventory(path.read_bytes())
-                after, packets_after = inventory(saved.read_bytes())
-                r["codes_lost"] = {k: [v, after[k]] for k, v in sorted(before.items()) if after[k] < v}
-                r["codes_added"] = {k: after[k] - before[k] for k in sorted(after) if after[k] > before[k]}
-                r["packets_lost"] = sorted(packets_before - packets_after)
-            else:
-                wp.shot(out / f"{name}_{status}.png")
-            wp.stop()
-            # Notes, headers, footers, watermarks, text boxes and comments, each in its own window.
-            r["inside"] = {}
-            if status == "ok":
-                for label, enter in subdocuments(path.read_bytes()):
-                    chips, picture = chips_inside(wp, cli, batch, n, path, args.stall, screen, template, enter,
-                                                  out / f"{name}_{label}_not_opened.png")
-                    r["inside"][label] = chips
-                    if chips and picture is not None:
-                        picture.save(out / f"{name}_{label}_unknown.png")
-            inside_ok = all(chips == 0 for chips in r["inside"].values())
-            r["pass"] = (status == "ok" and not r["unknown_chips"] and not r["codes_lost"] and not r["packets_lost"]
-                         and inside_ok)
+    queue = collections.deque(enumerate(todo, 1))
+
+    def work(wp: C.Xwp, batch: Path, template: Image.Image, delay_chip: Image.Image) -> None:
+        screen = Screen(wp, batch)
+        while queue:
+            n, (name, path) = queue.popleft()
+            r = check(wp, cli, batch, out, n, name, path, args.stall, screen, template, delay_chip)
             results.append(r)
             why = "" if r["pass"] else f" {json.dumps(r)}"
             opened = f", inside: {' '.join(r['inside'])}" if r["inside"] else ""
-            print(f"{'PASS' if r['pass'] else 'FAIL'} {name} ({status}, {secs} s, {r.get('frames', 0)} frames{opened}){why}",
-                  flush=True)
+            print(f"{'PASS' if r['pass'] else 'FAIL'} {name} ({r['status']}, {r['secs']} s, {r.get('frames', 0)} "
+                  f"frames{opened}){why}", flush=True)
+
+    def extra(k: int, template: Image.Image, delay_chip: Image.Image) -> None:
+        batch_k = out / f"batch{k}"
+        shutil.rmtree(batch_k, ignore_errors=True)
+        shutil.copytree(batch, batch_k)
+        os.chmod(batch_k / "out", 0o777)
+        with C.Xwp(args.display + k, batch_k) as wp:
+            wp.name = f"{args.name}_{k}"
+            work(wp, batch_k, template, delay_chip)
+
+    with C.Xwp(args.display, batch) as wp:
+        wp.name = args.name
+        found = chip_template(wp, cli, batch, out, args.stall)
+        if found is None:
+            return 2
+        with ThreadPoolExecutor(max(args.jobs, 1)) as pool:
+            jobs = [pool.submit(extra, k, *found) for k in range(1, args.jobs)]
+            jobs.append(pool.submit(work, wp, batch, *found))
+            for job in jobs:
+                job.result()
 
     passed = sum(r["pass"] for r in results)
     summary = {

@@ -17,10 +17,14 @@ fn at(doc: &Document, c: char) -> usize {
 }
 
 fn heading(text: &str) -> Document {
+    heading_of(1, text)
+}
+
+fn heading_of(level: u8, text: &str) -> Document {
     let mut doc = Document::new();
     doc.insert_str(text);
     let start = doc.ensure_initial_codes();
-    let pid = doc.ensure_builtin_heading_style(1);
+    let pid = doc.ensure_builtin_heading_style(level);
     let (lo, hi) = (doc.min_cursor() + start, doc.tokens().len());
     doc.apply_style_to_range(pid, lo.min(hi), hi);
     doc
@@ -48,14 +52,106 @@ fn open_attributes(doc: &Document) -> i32 {
         .sum()
 }
 
+/// The paragraphs, `1` to `5` in front of those with a heading of that level, and `+` behind the
+/// text of a heading without end codes. `^` marks text behind the end codes of its paragraph.
+fn headings(doc: &Document) -> String {
+    let mut out = String::new();
+    let (mut open, mut ended) = (false, false);
+    for t in doc.tokens().iter() {
+        if t.is_paragraph_end() {
+            ended = false;
+        } else if ended && matches!(t, Token::Char(_)) {
+            out.push('^');
+            ended = false;
+        }
+        match t {
+            Token::RawVariable(v) => match v.style_marker() {
+                Some((StyleMarkerKind::ParaBeginOn1, Some(pid))) => {
+                    let name = doc.styles().into_iter().find(|s| s.pid == pid).unwrap().name;
+                    out.extend(name.chars().last());
+                    open = true;
+                }
+                Some((StyleMarkerKind::ParaEndOn, _)) => (open, ended) = (false, true),
+                _ => out.extend(t.to_plain_text().filter(|c| !c.is_whitespace())),
+            },
+            t => out.extend(t.to_plain_text()),
+        }
+    }
+    out + if open { "+" } else { "" }
+}
+
+/// Live WP 8.1 (docs/re/18, section 10): after Enter in Heading 1 the text behind is plain, in
+/// Heading 4 it is a heading too; at the start of a heading Enter moves the heading down.
 #[test]
-fn enter_in_a_heading_makes_two_headings() {
-    let mut doc = heading("abXcd");
-    doc.set_cursor(at(&doc, 'X'));
-    doc.insert_str("\n");
-    assert_eq!(styles(&doc, StyleMarkerKind::ParaBeginOn1), 2);
-    assert_eq!(styles(&doc, StyleMarkerKind::ParaEndOn), 2);
-    assert_eq!(doc.plain_text(), "ab\nXcd");
+fn enter_in_a_heading_ends_it_unless_the_style_goes_on() {
+    let run = |level: u8, before: char, keys: &[Token]| {
+        let mut doc = heading_of(level, "abXcd");
+        doc.set_cursor(if before == '$' { doc.tokens().len() } else { at(&doc, before) });
+        for key in keys {
+            doc.insert_token(key.clone());
+        }
+        doc.insert_char('y');
+        assert_eq!(open_attributes(&doc), 0);
+        let back = Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap();
+        assert_eq!(headings(&back), headings(&doc));
+        headings(&doc)
+    };
+    let enter = [Token::HardReturn, Token::HardReturn];
+    for (level, mid, twice, start, end) in [
+        (1, "1ab\nyXcd", "1ab\n\nyXcd", "\n1yabXcd", "1abXcd\ny"),
+        (4, "4ab\n4yXcd", "4ab\n\n4yXcd", "\n4yabXcd", "4abXcd\n4y"),
+    ] {
+        assert_eq!(run(level, 'X', &enter[..1]), mid);
+        assert_eq!(run(level, 'X', &[Token::HardPage]), mid);
+        assert_eq!(run(level, 'X', &enter), twice);
+        assert_eq!(run(level, 'a', &enter[..1]), start);
+        assert_eq!(run(level, '$', &enter[..1]), end);
+    }
+}
+
+/// A file of WP's ends inside the heading that was typed last. Every edit there was compared with
+/// live WP 8.1: no text changes its order, and no end codes come into the definition of a table.
+#[test]
+fn a_heading_without_end_codes_can_be_edited() {
+    let open = || {
+        let mut doc = heading_of(2, "abcd");
+        let end = doc.tokens().iter().position(|t| matches!(t, Token::RawVariable(v) if v.style_marker().is_some_and(|m| m.0 == StyleMarkerKind::ParaEndOn)));
+        let tokens = doc.tokens().to_vec()[..end.unwrap()].to_vec();
+        doc = Document::from_wpd_bytes(&with_text(&doc.to_wpd_bytes(), &tokens)).unwrap();
+        assert_eq!(headings(&doc), "2abcd+");
+        doc
+    };
+    let mut doc = open();
+    doc.set_cursor(at(&doc, 'd'));
+    doc.insert_token(Token::HardReturn);
+    doc.insert_char('z');
+    assert_eq!(headings(&doc), "2abc\nzd");
+    let mut doc = open();
+    doc.move_cursor_doc_end();
+    doc.insert_str("z");
+    assert_eq!(headings(&doc), "2abcdz+");
+    doc.insert_token(Token::HardPage);
+    doc.insert_str("y");
+    assert_eq!(headings(&doc), "2abcdz\ny");
+    let mut doc = open();
+    doc.move_cursor_doc_end();
+    doc.insert_table(1, 1, None, &[vec![Token::Char('t')]], None);
+    let codes: Vec<(u8, u8)> = doc.tokens().iter().filter_map(|t| match t {
+        Token::RawVariable(v) if v.style_marker().is_some() || v.group == 0xD4 && v.subgroup >= 0x2A => Some((v.group, v.subgroup)),
+        _ => None,
+    }).collect();
+    assert_eq!(codes[codes.len() - 5..], [(0xDD, 8), (0xDD, 9), (0xD4, 0x2A), (0xD4, 0x2C), (0xD4, 0x2B)]);
+}
+
+/// The codes of the two paragraphs of a heading stay apart when a style is applied to one of them.
+#[test]
+fn a_style_applied_behind_a_heading_leaves_that_heading_alone() {
+    let mut doc = two_headings(false);
+    doc.set_cursor(at(&doc, 'w'));
+    let (lo, hi) = doc.line_token_bounds(doc.cursor());
+    let pid = doc.ensure_builtin_heading_style(3);
+    assert!(doc.apply_style_to_range(pid, lo, hi));
+    assert_eq!(headings(&doc), "1One\n3Two\nplain\n");
 }
 
 #[test]
@@ -143,7 +239,7 @@ fn an_outline_definition_in_columns_holds_behind_them() {
 /// Early versions left out the codes `0xDD 0x06` and `0x07`, on which WP 8.1 can hang.
 #[test]
 fn a_heading_with_half_its_start_codes_is_completed_on_opening() {
-    let doc = heading("Title");
+    let doc = heading_of(2, "Title");
     let good = doc.to_wpd_bytes();
     let half: Vec<Token> = {
         let mut skip = false;
@@ -173,10 +269,10 @@ fn a_heading_with_half_its_start_codes_is_completed_on_opening() {
 }
 
 /// WP 8.1 puts tabs and fonts at the start of a heading between its two pairs of start codes. A
-/// page break there makes two headings, and both are saved with both pairs.
+/// page break there makes two headings if the style goes on, and both are saved with both pairs.
 #[test]
 fn a_break_between_the_start_codes_of_a_heading_saves_two_whole_headings() {
-    let doc = heading("Title");
+    let doc = heading_of(5, "Title");
     let mut tokens: Vec<Token> = doc.tokens().iter().cloned().collect();
     let second = tokens
         .iter()
@@ -375,7 +471,7 @@ fn deleting_half_of_a_reversed_pair_in_a_heading_keeps_the_style_codes() {
 
 #[test]
 fn a_reversed_pair_in_one_heading_does_not_pair_with_codes_of_the_next() {
-    let mut doc = heading("OneTwo");
+    let mut doc = heading_of(4, "OneTwo");
     doc.set_cursor(at(&doc, 'T'));
     doc.insert_str("\n");
     assert_eq!(styles(&doc, StyleMarkerKind::ParaEndOn), 2);
@@ -796,4 +892,63 @@ fn a_changed_style_without_wps_mark_is_left_alone() {
     let file = doc.to_wpd_bytes();
     assert_eq!(doc.refresh_styles(), 0);
     assert_eq!(doc.to_wpd_bytes(), file);
+}
+
+/// A style applied in the empty first cell of a table went around the definition of the table.
+#[test]
+fn a_heading_in_the_first_cell_of_a_table_stays_in_the_cell() {
+    let mut doc = Document::new();
+    doc.insert_table(2, 1, None, &[Vec::new(), Vec::new()], None);
+    let cell = doc.tokens().iter().position(|t| matches!(t, Token::RawVariable(v) if v.is_table_row())).unwrap() + 1;
+    doc.set_cursor(cell);
+    let pid = doc.ensure_builtin_heading_style(2);
+    let (lo, hi) = doc.line_token_bounds(doc.cursor());
+    assert!(doc.apply_style_to_range(pid, lo, hi));
+    doc.insert_str("a");
+    let of = |t: &Token| matches!(t, Token::RawVariable(v) if v.is_table_row() || v.is_table_def_on());
+    let last = doc.tokens().iter().rposition(of).unwrap();
+    assert!(doc.tokens().iter().take(last).all(|t| !matches!(t, Token::RawVariable(v) if v.style_marker().is_some_and(|m| m.0 == StyleMarkerKind::ParaBeginOn1))));
+    assert_eq!(styles(&doc, StyleMarkerKind::ParaEndOn), 1);
+}
+
+/// A copy out of the heading that WP saved without end codes brings no half of its style along.
+#[test]
+fn a_part_of_a_heading_without_end_codes_is_pasted_without_its_style() {
+    let whole = two_headings(false);
+    let t = whole.tokens().to_vec();
+    let is_end = |t: &Token| matches!(t, Token::RawVariable(v) if v.style_marker().is_some_and(|m| m.0 == StyleMarkerKind::ParaEndOn));
+    let last = t.iter().rposition(is_end).unwrap();
+    let source = Document::from_wpd_bytes(&with_text(&whole.to_wpd_bytes(), &t[..last])).unwrap();
+    assert_eq!(headings(&source), "1One\n2Two+");
+    let copied = source.tokens_range(at(&source, 'n'), at(&source, 'w'));
+    for whole in [source.clone(), whole] {
+        for c in ['O', 'n', 'T', 'w', 'o'] {
+            let mut doc = whole.clone();
+            doc.set_cursor(at(&doc, c));
+            doc.insert_tokens_from(source.wpd_prefix(), &copied);
+            let text = headings(&doc);
+            assert!(!text.trim_end_matches('+').contains('+') && !text.contains('^'), "{c}: {text}");
+            let plain = whole.plain_text();
+            let (before, behind) = plain.split_at(plain.find(c).unwrap());
+            assert_eq!(doc.plain_text(), format!("{before}ne\nT{behind}"));
+            let back = Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap();
+            assert_eq!(headings(&back), text);
+            // Only the style without end codes leaves its attributes on.
+            assert_eq!(open_attributes(&doc), if text.ends_with('+') { 2 } else { 0 }, "{c}: {text}");
+        }
+    }
+}
+
+/// Backspace between two headings of which WP left the second without end codes.
+#[test]
+fn joining_a_heading_without_end_codes_keeps_the_order_of_the_text() {
+    let doc = two_headings(false);
+    let t = doc.tokens().to_vec();
+    let last = t.iter().rposition(|t| matches!(t, Token::RawVariable(v) if v.style_marker().is_some_and(|m| m.0 == StyleMarkerKind::ParaEndOn))).unwrap();
+    let mut doc = Document::from_wpd_bytes(&with_text(&doc.to_wpd_bytes(), &t[..last])).unwrap();
+    doc.set_cursor(at(&doc, 'T'));
+    assert!(wp_core::step_to_letter(&mut doc, false));
+    assert!(doc.delete_backward().is_some_and(|t| t.is_paragraph_end()));
+    doc.insert_str("z");
+    assert_eq!(headings(&doc), "1OnezTwo");
 }

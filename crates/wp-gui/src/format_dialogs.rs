@@ -7,6 +7,7 @@ use fltk::button::{Button, CheckButton, RadioRoundButton, ReturnButton};
 use fltk::enums::{Align, Color, FrameType};
 use fltk::frame::Frame;
 use fltk::group::Group;
+use fltk::input::Input;
 use fltk::menu::Choice;
 use fltk::prelude::*;
 use fltk::window::Window;
@@ -241,27 +242,30 @@ pub enum OtherCode {
     HyphenationSoftReturn,
     CancelHyphenation,
     HardSpace,
+    /// Where centred or aligned text ends.
+    EndAlignment,
+    /// The character of the dialog's field.
+    ThousandsSeparator(char),
 }
 
 /// The codes in the order of the dialog's radio buttons, columns first, with WP's labels.
-/// `None` is a code wordexact does not insert (greyed, with the reason as its QuickTip).
-pub const OTHER_CODES: [(&str, Option<OtherCode>); 16] = [
-    ("Left [Hd Left Tab]", Some(OtherCode::HardTab(0, false))),
-    ("Center [Hd Center Tab]", Some(OtherCode::HardTab(1, false))),
-    ("Right [Hd Right Tab]", Some(OtherCode::HardTab(2, false))),
-    ("Decimal [Hd Dec Tab]", Some(OtherCode::HardTab(3, false))),
-    ("Left [...Hd Left Tab]", Some(OtherCode::HardTab(0, true))),
-    ("Center [...Hd Center Tab]", Some(OtherCode::HardTab(1, true))),
-    ("Right [...Hd Right Tab]", Some(OtherCode::HardTab(2, true))),
-    ("Decimal [...Hd Dec Tab]", Some(OtherCode::HardTab(3, true))),
-    ("Hyphen [- Hyphen]", Some(OtherCode::Hyphen)),
-    ("Hyphen Character -", Some(OtherCode::HyphenCharacter)),
-    ("Soft Hyphen [- Soft Hyphen]", Some(OtherCode::SoftHyphen)),
-    ("Hyphenation Soft Return [HyphSRt]", Some(OtherCode::HyphenationSoftReturn)),
-    ("Cancel Hyphenation of Word [Cancel Hyph]", Some(OtherCode::CancelHyphenation)),
-    ("Hard Space [HSpace]", Some(OtherCode::HardSpace)),
-    ("End Centering/Alignment [End Cntr/Align]", None),
-    ("Thousands Separator:", None),
+pub const OTHER_CODES: [(&str, OtherCode); 16] = [
+    ("Left [Hd Left Tab]", OtherCode::HardTab(0, false)),
+    ("Center [Hd Center Tab]", OtherCode::HardTab(1, false)),
+    ("Right [Hd Right Tab]", OtherCode::HardTab(2, false)),
+    ("Decimal [Hd Dec Tab]", OtherCode::HardTab(3, false)),
+    ("Left [...Hd Left Tab]", OtherCode::HardTab(0, true)),
+    ("Center [...Hd Center Tab]", OtherCode::HardTab(1, true)),
+    ("Right [...Hd Right Tab]", OtherCode::HardTab(2, true)),
+    ("Decimal [...Hd Dec Tab]", OtherCode::HardTab(3, true)),
+    ("Hyphen [- Hyphen]", OtherCode::Hyphen),
+    ("Hyphen Character -", OtherCode::HyphenCharacter),
+    ("Soft Hyphen [- Soft Hyphen]", OtherCode::SoftHyphen),
+    ("Hyphenation Soft Return [HyphSRt]", OtherCode::HyphenationSoftReturn),
+    ("Cancel Hyphenation of Word [Cancel Hyph]", OtherCode::CancelHyphenation),
+    ("Hard Space [HSpace]", OtherCode::HardSpace),
+    ("End Centering/Alignment [End Cntr/Align]", OtherCode::EndAlignment),
+    ("Thousands Separator:", OtherCode::ThousandsSeparator(',')),
 ];
 
 /// WP's Other Codes dialog: four framed lists of radio buttons (one choice among all of them),
@@ -281,31 +285,32 @@ pub fn show_other_codes_dialog() -> Option<OtherCode> {
         frame.set_label_font(fltk::enums::Font::HelveticaBold);
     }
     let mut radios = Vec::new();
-    for (i, (label, code)) in OTHER_CODES.iter().enumerate() {
+    for (i, (label, _)) in OTHER_CODES.iter().enumerate() {
         let (x, y) = match i {
             0..=3 => (14, 23 + 26 * i as i32),
             4..=7 => (254, 23 + 26 * (i as i32 - 4)),
             8..=12 => (14, 148 + 26 * (i as i32 - 8)),
             _ => (254, 148 + 24 * (i as i32 - 13)),
         };
-        let mut r = RadioRoundButton::new(x, y, 216, 22, None).with_label(label);
-        if code.is_none() {
-            r.set_tooltip(if i == 14 {
-                "Not available: WP writes the code 89 here, which wordexact's layout does not follow yet"
-            } else {
-                "Not available: WP wrote no code for it when tried"
-            });
-            r.deactivate();
-        }
+        // The field for the separator stands behind its label.
+        let w = if i == 15 { 128 } else { 216 };
+        let mut r = RadioRoundButton::new(x, y, w, 22, None).with_label(label);
         r.set_value(i == 0);
         radios.push(r);
     }
+    let mut separator = Input::new(384, 197, 22, 20, None);
+    separator.set_value(",");
+    separator.set_maximum_size(1);
     let insert = ReturnButton::new(8, 294, 58, 28, "Insert");
     let cancel = Button::new(214, 296, 52, 26, "Cancel");
     let _help = help_button(424, 296, 48, 26);
     crate::dialogs::run_modal(win, insert, cancel)
-        .then(|| radios.iter().position(|r| r.value()).and_then(|i| OTHER_CODES[i].1))
+        .then(|| radios.iter().position(|r| r.value()).map(|i| OTHER_CODES[i].1))
         .flatten()
+        .and_then(|code| match code {
+            OtherCode::ThousandsSeparator(_) => separator.value().chars().next().map(OtherCode::ThousandsSeparator),
+            code => Some(code),
+        })
 }
 
 #[cfg(test)]

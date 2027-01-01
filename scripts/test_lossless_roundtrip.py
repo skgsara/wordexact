@@ -76,6 +76,8 @@ def only_word_inserted(old: bytes, new: bytes) -> bool:
 
 
 def check(cli: pathlib.Path, path: pathlib.Path, work: pathlib.Path) -> list[str]:
+    if not is_document(path):
+        return ["not a finished WP 6-8 document"]
     old = path.read_bytes()
     out = {k: work / f"{k}.wpd" for k in ("same", "undone", "word")}
     opened = {"cmd": "open_wpd", "path": str(path)}
@@ -85,7 +87,10 @@ def check(cli: pathlib.Path, path: pathlib.Path, work: pathlib.Path) -> list[str
         session(cli, [opened, {"cmd": "save_wpd", "path": str(out["same"])}, middle,
                       {"cmd": "insert_text", "text": "x"}, {"cmd": "delete_backward"},
                       {"cmd": "save_wpd", "path": str(out["undone"])},
-                      {"cmd": "insert_text", "text": WORD}, {"cmd": "save_wpd", "path": str(out["word"])}])
+                      # A file saved straight after a letter lacks the end mark of centred text, as
+                      # WP's does; the next cursor key brings it back (docs/re/18).
+                      {"cmd": "insert_text", "text": WORD}, {"cmd": "move_cursor", "direction": "left"},
+                      {"cmd": "save_wpd", "path": str(out["word"])}])
     except (RuntimeError, KeyError, subprocess.TimeoutExpired) as e:
         return [f"error: {e}"]
     problems = [f"{k}: bytes differ" for k in ("same", "undone") if out[k].read_bytes() != old]

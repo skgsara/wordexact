@@ -5,6 +5,7 @@
 //! in the document area. Writing uncompiled `.wcm` files (no `0x0A`/`0x13`/`0x15` packets) allows
 //! live `xwp -macro` to auto-compile and execute them in place with zero proprietary bytecode.
 
+use crate::macro_layout::{LineMove, MacroLayout};
 use crate::atomic_file::{atomic_write, backup_original};
 use crate::chart::{ChartSeries, ChartSpec, ChartType};
 use crate::codes::{
@@ -1430,6 +1431,11 @@ pub trait MacroHost {
         String::new()
     }
     fn clipboard_set(&mut self, _text: &str) {}
+    /// The current document as it is laid out, for commands that depend on its lines. `None` if
+    /// this host has no fonts; a paragraph then counts as one line.
+    fn laid_out(&self) -> Option<std::sync::Arc<crate::layout::DocumentLayout>> {
+        None
+    }
     fn log_message(&mut self, _msg: &str) {}
     fn on_beep(&mut self) {}
     fn spell_dictionary_mut(&mut self) -> Option<&mut SpellDictionary> {
@@ -1508,6 +1514,7 @@ pub struct HeadlessMacroHost<'a> {
     pub thesaurus: Thesaurus,
     pub spell_as_you_go: bool,
     pub fixed_date: Option<String>,
+    pub layout: Option<MacroLayout<'a>>,
     /// Documents that are open behind the current one, the last one used at the end.
     other_documents: Vec<OtherDocument>,
     /// Number of the current document's window, as `SwitchDoc` counts.
@@ -1531,6 +1538,7 @@ impl<'a> HeadlessMacroHost<'a> {
             thesaurus: Thesaurus::new(),
             spell_as_you_go: false,
             fixed_date: None,
+            layout: None,
             other_documents: Vec::new(),
             document_number: 1,
         }
@@ -1575,6 +1583,9 @@ impl MacroHost for HeadlessMacroHost<'_> {
     }
     fn clipboard_set(&mut self, text: &str) {
         self.clipboard = text.to_string();
+    }
+    fn laid_out(&self) -> Option<std::sync::Arc<crate::layout::DocumentLayout>> {
+        Some(self.layout.as_ref()?.of(self.doc))
     }
     fn log_message(&mut self, msg: &str) {
         self.messages.push(msg.to_string());
@@ -1688,6 +1699,11 @@ struct Interpreter {
     replace_string: String,
     search_matches: usize,
     replacements: usize,
+    /// What `EditCopy` or `EditCut` took, with the packets its codes name. It is pasted while the
+    /// clipboard still holds its text.
+    copied: Option<(String, crate::CopiedText, Option<crate::wpd::WpdPrefix>)>,
+    /// For `PosLineUp` and `PosLineDown`, see `macro_layout::move_by_line`.
+    line_goal: Option<(usize, i32)>,
     graphics: Option<crate::macro_graphics::Draft>,
     messages: Vec<String>,
     unknown_commands: Vec<String>,
@@ -1715,6 +1731,8 @@ impl Interpreter {
             replace_string: String::new(),
             search_matches: 0,
             replacements: 0,
+            copied: None,
+            line_goal: None,
             graphics: None,
             messages: Vec::new(),
             unknown_commands: Vec::new(),
@@ -2513,6 +2531,46 @@ impl Interpreter {
         }
     }
 
+    fn move_by_character(&mut self, host: &mut dyn MacroHost, forward: bool) {
+        self.before_cursor_command(host);
+        if !host.show_reveal_codes() {
+            crate::macro_layout::move_by_character(host.document_mut(), forward);
+        } else if forward {
+            host.document_mut().move_cursor_right();
+        } else {
+            host.document_mut().move_cursor_left();
+        }
+    }
+
+    /// Whether an indent at the cursor has a tab stop to go to; without one WP 8.1 inserts none.
+    fn indent_has_stop(host: &mut dyn MacroHost) -> bool {
+        let layout = host.laid_out();
+        crate::macro_layout::tab_key_place(host.document(), layout.as_deref()).stop.is_some()
+    }
+
+    fn move_by_line(&mut self, host: &mut dyn MacroHost, by: LineMove) {
+        self.before_cursor_command(host);
+        let layout = host.laid_out();
+        crate::macro_layout::move_by_line(host.document_mut(), layout.as_deref(), by, &mut self.line_goal);
+    }
+
+    /// `EditCopy` and `EditCut`: the codes stay with the text.
+    fn copy(&mut self, host: &mut dyn MacroHost, lo: usize, hi: usize) {
+        let doc = host.document();
+        let (text, copied) = (doc.plain_text_range(lo, hi), doc.copied_range(lo, hi));
+        let prefix = if copied.is_plain() { None } else { doc.wpd_prefix().cloned() };
+        host.clipboard_set(&text);
+        self.copied = Some((text, copied, prefix));
+    }
+
+    fn typed_tokens(text: &str) -> impl Iterator<Item = Token> + '_ {
+        text.chars().map(|c| match c {
+            '\n' => Token::HardReturn,
+            '\t' => Token::Tab,
+            other => Token::Char(other),
+        })
+    }
+
     /// `PosDocTop ()` and `PosLineBegin ()` stand behind the codes that begin the document or
     /// the line and in front of its first letter, tab or alignment code; `PosDocVeryTop ()` and
     /// `PosLineVeryBegin ()` stand in front of the codes (seen in live WP 8.1: `[Bold On]` and
@@ -2523,8 +2581,12 @@ impl Interpreter {
         let mut pos = doc.cursor();
         // Between the On and Off codes of a style everything belongs to the style.
         let mut in_style = false;
+        // Text WP keeps for its own undo is not there for the cursor, nor are its marks.
+        let mut undo = crate::native_table::UndoText::default();
         while let Some(tok) = tokens.get(pos) {
             let code = match tok {
+                _ if undo.hides(tok) => true,
+                Token::RawFixed { code: 0xF1, .. } => true,
                 Token::RawVariable(v) if v.group == 0xDD => {
                     in_style = v.subgroup & 1 == 0;
                     true
@@ -2579,6 +2641,13 @@ impl Interpreter {
             .selection_anchor()
             .map(|a| (a.min(host.document().cursor()), a.max(host.document().cursor())))
             .filter(|(lo, hi)| lo != hi);
+        // In a heading whose style is automatic WP changes the style, block or not.
+        let wanted = mode.is_none_or(|on| on != host.document().is_attribute_active(attr));
+        let (lo, hi) = sel.unwrap_or((host.document().cursor(), host.document().cursor()));
+        if wanted && host.document_mut().switch_in_automatic_style(attr, lo, hi) {
+            host.set_selection_anchor(None);
+            return;
+        }
         if let Some((lo, hi)) = sel {
             self.last_selection = Some((lo, hi));
             let anchor_first = host.selection_anchor() == Some(lo);
@@ -2641,29 +2710,42 @@ impl Interpreter {
                             }
                         }
                     }
-                    host.document_mut().insert_str(&text);
+                    // The hyphen key writes WP's Hyphen code, and so does this command.
+                    for (i, part) in text.split('-').enumerate() {
+                        if i > 0 {
+                            let hyphen = Token::RawSingleByte(crate::codes::HYPH_HARD);
+                            host.document_mut().insert_token(hyphen);
+                        }
+                        host.document_mut().insert_str(part);
+                    }
                 }
             }
             "typeover" => {
                 self.typeover = Self::arg(&args, &["state"], 0).map(MacroValue::as_bool).unwrap_or(!self.typeover);
             }
             "selectdelete" => self.delete_active_selection(host),
-            "linecenterend" => {
+            "linecenterend" | "endcenteroralignment" => {
                 self.delete_active_selection(host);
                 host.document_mut().insert_token(Token::RawSingleByte(crate::codes::END_CENTER_ALIGN));
             }
-            "stylesystemon" => {
+            "stylesystemon" | "styleon" => {
+                let sname = Self::arg(&args, &["style", "name"], 0).map(MacroValue::as_string).unwrap_or_default();
+                let named = host.document().styles().into_iter().find(|s| s.name.eq_ignore_ascii_case(&sname));
                 // The headings; WP's other system styles are not built.
-                let name = Self::arg(&args, &["style"], 0).map(|v| v.as_string().to_ascii_lowercase()).unwrap_or_default();
+                let name = sname.to_ascii_lowercase();
                 let level = name.strip_prefix("heading").and_then(|rest| rest.trim_end_matches("style").parse::<u8>().ok());
-                match level.filter(|l| (1..=5).contains(l)) {
-                    Some(level) => {
-                        let pid = host.document_mut().ensure_builtin_heading_style(level);
+                let pid = match (named.filter(|_| lower == "styleon"), level.filter(|l| (1..=5).contains(l))) {
+                    (Some(def), _) => Some(def.pid),
+                    (None, Some(level)) => Some(host.document_mut().ensure_builtin_heading_style(level)),
+                    (None, None) => None,
+                };
+                match pid {
+                    Some(pid) => {
                         let (lo, hi) = host.document().line_token_bounds(host.document().cursor());
                         host.document_mut().apply_style_to_range(pid, lo, hi);
                     }
                     None => {
-                        let what = format!("StyleSystemOn ({name})");
+                        let what = format!("{} ({name})", if lower == "styleon" { "StyleOn" } else { "StyleSystemOn" });
                         if !self.unknown_commands.contains(&what) {
                             self.messages.push(format!("unknown command {what}: skipped"));
                             self.unknown_commands.push(what);
@@ -2704,9 +2786,17 @@ impl Interpreter {
                 self.delete_active_selection(host);
                 host.document_mut().insert_token(Token::HardReturn);
             }
-            "tab" => {
+            "tabkey" if host.document().table_context_at_cursor().is_some() => {
+                host.document_mut().table_move_next_cell(true);
+            }
+            "tab" | "tabinsert" | "tabkey" => {
                 self.delete_active_selection(host);
-                host.document_mut().insert_token(Token::Tab);
+                let layout = host.laid_out();
+                let place = crate::macro_layout::tab_key_place(host.document(), layout.as_deref());
+                host.document_mut().press_tab_key(place);
+            }
+            "shifttabkey" => {
+                host.document_mut().insert_tab_action(crate::codes::TabAction::BackTab);
             }
             "hardspace" => {
                 self.delete_active_selection(host);
@@ -2721,22 +2811,24 @@ impl Interpreter {
                 self.delete_active_selection(host);
                 host.document_mut().insert_token(Token::HardPage);
             }
-            "indent" => {
+            "indent" | "paragraphindent" => {
                 self.delete_active_selection(host);
-                host.document_mut()
-                    .insert_token(Token::RawVariable(RawVariableFunction::hard_left_indent()));
+                if Self::indent_has_stop(host) {
+                    host.document_mut()
+                        .insert_token(Token::RawVariable(RawVariableFunction::hard_left_indent()));
+                }
             }
             "deletecharprevious" | "backspace" => {
                 if host.selection_anchor().is_some_and(|a| a != host.document().cursor()) {
                     self.delete_active_selection(host);
-                } else {
+                } else if host.show_reveal_codes() || crate::macro_layout::step_to_letter(host.document_mut(), false) {
                     host.document_mut().delete_backward();
                 }
             }
             "deletecharnext" | "delete" => {
                 if host.selection_anchor().is_some_and(|a| a != host.document().cursor()) {
                     self.delete_active_selection(host);
-                } else {
+                } else if host.show_reveal_codes() || crate::macro_layout::step_to_letter(host.document_mut(), true) {
                     host.document_mut().delete_forward();
                 }
             }
@@ -2910,12 +3002,17 @@ impl Interpreter {
                     host.document_mut().insert_line_spacing(v.as_f64());
                 }
             }
-            "hangingindent" => {
-                host.document_mut().insert_hanging_indent();
+            "hangingindent" | "paragraphhangingindent" => {
+                match Self::indent_has_stop(host) {
+                    true => host.document_mut().insert_hanging_indent(),
+                    false => host.document_mut().insert_tab_action(crate::codes::TabAction::BackTab),
+                }
             }
             "indentleftright" | "doubleindent" => {
-                host.document_mut()
-                    .insert_tab_action(crate::codes::TabAction::DoubleIndent);
+                if Self::indent_has_stop(host) {
+                    host.document_mut()
+                        .insert_tab_action(crate::codes::TabAction::DoubleIndent);
+                }
             }
             "backtab" => {
                 host.document_mut()
@@ -2944,7 +3041,9 @@ impl Interpreter {
                     "tabcenter" => crate::codes::TabAction::CenterTab { dot_leader: dot },
                     "tabright" => crate::codes::TabAction::RightTab { dot_leader: dot },
                     "tabdecimal" => crate::codes::TabAction::DecimalTab { dot_leader: dot },
-                    _ => crate::codes::TabAction::LeftTab { dot_leader: dot },
+                    // A hard tab, as from the dialog Other Codes.
+                    _ if !dot => return Ok(host.document_mut().insert_hard_left_tab()),
+                    _ => crate::codes::TabAction::LeftTab { dot_leader: true },
                 };
                 host.document_mut().insert_tab_action(act);
             }
@@ -2963,6 +3062,20 @@ impl Interpreter {
             "tabdecimaldot" => {
                 host.document_mut()
                     .insert_tab_action(crate::codes::TabAction::DecimalTab { dot_leader: true });
+            }
+            "underlinespaces" | "underlinetabs" | "kerning" => {
+                if let Some(on) = Self::arg(&args, &["state"], 0).map(MacroValue::as_bool) {
+                    match lower.as_str() {
+                        "kerning" => host.document_mut().insert_kerning(on),
+                        name => host.document_mut().insert_underline_gaps(name == "underlinetabs", on),
+                    }
+                }
+            }
+            "thousandsseparator" => {
+                let arg = Self::arg(&args, &["character"], 0).map(MacroValue::as_string);
+                if let Some(ch) = arg.and_then(|s| s.chars().next()) {
+                    host.document_mut().insert_thousands_separator(ch);
+                }
             }
             "decimalalignmentcharacter" => {
                 if let Some(v) = Self::arg(&args, &["character"], 0) {
@@ -3008,7 +3121,7 @@ impl Interpreter {
                     ));
                 }
             }
-            "softhyphen" => {
+            "softhyphen" | "hyphensoft" => {
                 host.document_mut().insert_soft_hyphen();
             }
             "hardhyphen" => {
@@ -3265,15 +3378,6 @@ impl Interpreter {
                 let (lo, hi) = host.document().line_token_bounds(host.document().cursor());
                 host.document_mut().apply_style_to_range(pid, lo, hi);
             }
-            "styleon" => {
-                if let Some(v) = Self::arg(&args, &["style", "name"], 0) {
-                    let sname = v.as_string();
-                    if let Some(def) = host.document().styles().into_iter().find(|s| s.name.eq_ignore_ascii_case(&sname)) {
-                        let (lo, hi) = host.document().line_token_bounds(host.document().cursor());
-                        host.document_mut().apply_style_to_range(def.pid, lo, hi);
-                    }
-                }
-            }
             // What WP shows on the screen while a macro plays does not change the document.
             "display" | "macrostatusprompt" => {}
             "posdoctop" | "posdocverytop" => {
@@ -3287,24 +3391,20 @@ impl Interpreter {
                 self.before_cursor_command(host);
                 host.document_mut().move_cursor_doc_end();
             }
-            "poslinebeg" | "poslinebegin" | "poslineverybegin" => {
-                self.before_cursor_command(host);
-                host.document_mut().move_cursor_line_start();
-                if lower != "poslineverybegin" {
+            "poslinebeg" | "poslinebegin" | "poslineverybegin" | "poslineverybeg" => {
+                self.move_by_line(host, LineMove::Start);
+                if !lower.starts_with("poslinevery") {
                     Self::step_over_leading_codes(host);
                 }
             }
             "poslineend" | "poslineveryend" => {
-                self.before_cursor_command(host);
-                host.document_mut().move_cursor_line_end();
+                self.move_by_line(host, LineMove::End);
             }
             "poscharprevious" => {
-                self.before_cursor_command(host);
-                host.document_mut().move_cursor_left();
+                self.move_by_character(host, false);
             }
             "poscharnext" => {
-                self.before_cursor_command(host);
-                host.document_mut().move_cursor_right();
+                self.move_by_character(host, true);
             }
             "poswordprevious" => {
                 self.before_cursor_command(host);
@@ -3315,12 +3415,10 @@ impl Interpreter {
                 host.document_mut().move_cursor_word_right();
             }
             "poslineup" => {
-                self.before_cursor_command(host);
-                host.document_mut().move_cursor_up();
+                self.move_by_line(host, LineMove::Up);
             }
             "poslinedown" => {
-                self.before_cursor_command(host);
-                host.document_mut().move_cursor_down();
+                self.move_by_line(host, LineMove::Down);
             }
             "selecton" => {
                 if host.selection_anchor().is_none() {
@@ -3403,23 +3501,29 @@ impl Interpreter {
                     let c = host.document().cursor();
                     let lo = a.min(c);
                     let hi = a.max(c);
-                    let text = host.document().plain_text_range(lo, hi);
-                    host.clipboard_set(&text);
+                    self.copy(host, lo, hi);
                     host.document_mut().delete_range(lo, hi);
                 }
             }
             "editcopy" => {
                 if let Some(a) = host.selection_anchor() {
                     let c = host.document().cursor();
-                    let text = host.document().plain_text_range(a, c);
-                    host.clipboard_set(&text);
+                    self.copy(host, a.min(c), a.max(c));
                 }
             }
             "editpaste" => {
                 let text = host.clipboard_get();
                 if !text.is_empty() {
                     self.delete_active_selection(host);
-                    host.document_mut().insert_str(&text);
+                    match &self.copied {
+                        Some((of, copied, prefix)) if *of == text => {
+                            host.document_mut().insert_copied_from(prefix.as_ref(), copied);
+                        }
+                        _ => {
+                            let text: crate::CopiedText = Self::typed_tokens(&text).collect();
+                            host.document_mut().insert_copied_from(None, &text);
+                        }
+                    }
                 }
             }
             "searchstring" => {
@@ -3705,7 +3809,28 @@ impl Interpreter {
                     origin_wpu: 0,
                     stops: Vec::new(),
                 };
-                if let Some(v) = Self::arg(&args, &["position", "pos"], 0) {
+                if let Some(Expr::List(items)) = raw_args.get(1).map(|a| &a.expr) {
+                    // WP's own form: `TabSet (Relative!; {2i; TabCenter!; 3i; TabRightDot!})`. The
+                    // places count from the left edge of the paper, also for Relative!.
+                    let values = items.iter().map(|e| self.eval_expr(e, host)).collect::<Result<Vec<_>, _>>()?;
+                    for pair in values.chunks(2) {
+                        let kind = pair.get(1).map(|k| k.as_string().to_ascii_lowercase()).unwrap_or_default();
+                        def.stops.push(TabStop {
+                            pos_wpu: val_to_wpu(&pair[0]).0.clamp(0, i32::from(u16::MAX)) as u16,
+                            align: match kind.trim_end_matches("dot") {
+                                "tabcenter" => TabAlign::Center,
+                                "tabright" => TabAlign::Right,
+                                "tabdecimal" => TabAlign::Decimal,
+                                _ => TabAlign::Left,
+                            },
+                            dot_leader: kind.ends_with("dot"),
+                        });
+                    }
+                    def.relative = !args.first().is_some_and(|(_, v)| v.as_string().eq_ignore_ascii_case("absolute"));
+                    if def.relative {
+                        def.origin_wpu = host.document().page().margin_left.0.clamp(0, i32::from(u16::MAX)) as u16;
+                    }
+                } else if let Some(v) = Self::arg(&args, &["position", "pos"], 0) {
                     let pos = val_to_wpu(v).0.clamp(0, u16::MAX as i32) as u16;
                     let align = Self::arg(&args, &["type", "align"], 1)
                         .map(|a| match a.as_string().to_ascii_lowercase().as_str() {
@@ -5077,8 +5202,9 @@ Type ({Text: \"Page 2\"})
         assert_eq!(res.commands_executed, 11);
         assert_eq!(
             target.plain_text(),
-            "Hello MacroBold\nCentered\t\nPage 2"
+            "Hello MacroBold\nCentered\nPage 2"
         );
+        assert!(target.reveal_codes_string().contains("Centered[Hd Left Ind]"));
         assert!(target.reveal_codes_string().contains("[Bold On]Bold[Bold Off]"));
         assert!(target.reveal_codes_string().contains("[Just:Center]"));
     }

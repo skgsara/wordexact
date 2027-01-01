@@ -267,3 +267,61 @@ fn style_and_summary_edits_change_only_what_was_edited() {
     let changed = after.iter().zip(&before).filter(|(a, b)| a != b).count();
     assert_eq!(changed, 3, "only the three letters of the author may change");
 }
+
+/// WP 8.1 saves a heading that is being typed at the end of the text without its end codes, so
+/// the contents mark in its start codes has no other half. It must stay; the end codes come with
+/// the next Enter, as in WP.
+#[test]
+fn a_heading_without_end_codes_keeps_its_contents_mark() {
+    let raw = |bytes: &[u8]| wp_core::wpd::decode_document_area(bytes).unwrap();
+    const MARK_ON: &[u8] = &[0xD4, 0x0A, 0x0D, 0, 1, 3, 0, 0, 0, 0, 0x0D, 0, 0xD4];
+    const MARK_OFF: &[u8] = &[0xD4, 0x0B, 0x11, 0, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0, 0xD4];
+    let bold = [Token::AttrOn(Attribute::Bold)];
+    let plain = [Token::AttrOff(Attribute::Bold)];
+    let mut doc = Document::new();
+    let prefix = doc.ensure_wpd_prefix_mut();
+    let (pid, _) =
+        prefix.add_style_data_packet("Mine", StyleKind::Paragraph, &bold, &raw(MARK_ON), &raw(MARK_OFF), &plain);
+    doc.insert_str("One\nTitle");
+    let end = doc.tokens().len();
+    doc.apply_style_to_range(pid, 0, end);
+    let mut bytes = doc.to_wpd_bytes();
+    // Take the end codes of the last heading away.
+    let cut = bytes.windows(2).rposition(|w| w == [0xDD, 0x08]).unwrap();
+    bytes.truncate(cut);
+    let len = bytes.len() as u32;
+    bytes[20..24].copy_from_slice(&len.to_le_bytes());
+
+    let mut doc = Document::from_wpd_bytes(&bytes).unwrap();
+    assert_eq!(doc.to_wpd_bytes(), bytes);
+    assert_eq!(doc.to_wpd_bytes_with_layout(&layout(&doc)), bytes);
+
+    let count = |bytes: &[u8], code: [u8; 2]| doc_area(bytes).windows(2).filter(|w| *w == code).count();
+    let end = doc.tokens().len();
+    doc.set_cursor(end);
+    doc.insert_str("\nBody");
+    let bytes = doc.to_wpd_bytes();
+    // A style of the user's goes on after Enter.
+    assert_eq!([count(&bytes, [0xDD, 0x04]), count(&bytes, [0xDD, 0x08])], [3, 3]);
+    assert_eq!([count(&bytes, [0xD4, 0x0A]), count(&bytes, [0xD4, 0x0B])], [3, 3]);
+}
+
+/// A table made inside a heading leaves the rest of the heading behind it with end codes only, in
+/// WP 8.1's own file. The contents mark in them has no other half and must stay too.
+#[test]
+fn end_codes_without_a_start_keep_their_contents_mark() {
+    let mut doc = Document::new();
+    doc.insert_str("Title\nrest");
+    let pid = doc.ensure_builtin_heading_style(2);
+    let at = doc.min_cursor();
+    doc.apply_style_to_range(pid, at, at + 1);
+    let mut bytes = doc.to_wpd_bytes();
+    // Take the start codes of the heading away.
+    let from = bytes.windows(2).position(|w| w == [0xDD, 0x04]).unwrap();
+    let to = from + bytes[from..].windows(5).position(|w| w == *b"Title").unwrap();
+    bytes.drain(from..to);
+    let len = bytes.len() as u32;
+    bytes[20..24].copy_from_slice(&len.to_le_bytes());
+    assert_eq!(doc_area(&bytes).windows(2).filter(|w| *w == [0xD4, 0x0B]).count(), 1);
+    assert_eq!(Document::from_wpd_bytes(&bytes).unwrap().to_wpd_bytes(), bytes);
+}

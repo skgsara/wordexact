@@ -1031,9 +1031,13 @@ struct SessionMacroHost<'a> {
     doc_password: &'a mut Option<String>,
     clipboard: &'a mut String,
     messages: &'a mut Vec<String>,
+    layout: wp_core::MacroLayout<'a>,
 }
 
 impl MacroHost for SessionMacroHost<'_> {
+    fn laid_out(&self) -> Option<std::sync::Arc<wp_core::DocumentLayout>> {
+        Some(self.layout.of(self.doc))
+    }
     fn document(&self) -> &Document {
         self.doc
     }
@@ -1230,12 +1234,18 @@ impl JsonSession {
         }
     }
 
+    /// The Tab key outside a table: a tab or an indent, depending on the line.
+    fn press_tab_key(&mut self) {
+        let layout = self.renderer.layout_document(&self.doc, self.config.enable_kerning);
+        self.doc.press_tab_key(wp_core::TabKeyPlace::of(&self.doc, &layout));
+    }
+
     fn insert_typed_text(&mut self, text: &str) {
         self.delete_active_selection();
         for ch in text.chars() {
             match ch {
                 '\n' => self.doc.insert_token(Token::HardReturn),
-                '\t' => self.doc.insert_token(Token::Tab),
+                '\t' => self.press_tab_key(),
                 // Live WP 8.1 keyboard '-' emits breakable hyphen 0x84, not ASCII 0x2D.
                 '-' => self.doc.insert_token(Token::RawSingleByte(0x84)),
                 other => self.doc.insert_token(Token::Char(other)),
@@ -1358,28 +1368,7 @@ impl JsonSession {
             }
             "tab" => {
                 self.delete_active_selection();
-                let min = self.doc.min_cursor();
-                let mut has_text_before = false;
-                for tok in self.doc.tokens().iter_range(min..self.doc.cursor()).rev() {
-                    if tok.is_line_break() {
-                        break;
-                    }
-                    if tok.is_tab()
-                        || matches!(tok, Token::RawVariable(v) if v.is_hard_left_indent())
-                    {
-                        continue;
-                    }
-                    if tok.to_plain_text().is_some() {
-                        has_text_before = true;
-                        break;
-                    }
-                }
-                if has_text_before {
-                    self.doc
-                        .insert_token(Token::RawVariable(RawVariableFunction::hard_left_indent()));
-                } else {
-                    self.doc.insert_token(Token::Tab);
-                }
+                self.press_tab_key();
                 self.macro_recorder.record(RecordedAction::Tab);
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
@@ -1832,7 +1821,7 @@ impl JsonSession {
             }
             Command::InsertTab => {
                 self.delete_active_selection();
-                self.doc.insert_token(Token::Tab);
+                self.press_tab_key();
                 self.macro_recorder.record(RecordedAction::Tab);
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
@@ -2853,12 +2842,16 @@ impl JsonSession {
                     }
                 };
                 self.macro_messages.clear();
+                // The dictionary leaves the renderer, which lays out lines meanwhile.
+                let mut spell_dict = std::mem::take(self.renderer.spell_dictionary_mut());
+                let (renderer, kerning) = (&self.renderer, self.config.enable_kerning);
+                let lay_out = |doc: &Document| renderer.layout_document(doc, kerning);
                 let mut host = SessionMacroHost {
                     doc: &mut self.doc,
                     selection_anchor: &mut self.selection_anchor,
                     show_reveal_codes: &mut self.config.show_reveal_codes,
                     show_spell_as_you_go: &mut self.config.show_spell_as_you_go,
-                    spell_dict: self.renderer.spell_dictionary_mut(),
+                    spell_dict: &mut spell_dict,
                     quick_correct: &mut self.quick_correct,
                     thesaurus: &self.thesaurus,
                     fixed_date: self.fixed_date.as_deref(),
@@ -2867,8 +2860,11 @@ impl JsonSession {
                     doc_password: &mut self.doc_password,
                     clipboard: &mut self.clipboard,
                     messages: &mut self.macro_messages,
+                    layout: wp_core::MacroLayout::new(&lay_out),
                 };
-                let run = execute_macro(&src, &mut host, DEFAULT_MAX_MACRO_STEPS)?;
+                let run = execute_macro(&src, &mut host, DEFAULT_MAX_MACRO_STEPS);
+                *self.renderer.spell_dictionary_mut() = spell_dict;
+                let run = run?;
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
                 Ok(serde_json::json!({

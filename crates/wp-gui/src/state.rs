@@ -1440,10 +1440,18 @@ impl AppState {
         };
         let qc_on =
             self.preferences.proofing.quick_correct_enabled && self.quick_correct.options.enabled;
+        // The Tab key writes a tab or an indent, depending on the line.
+        let tab = (token == Token::Tab).then(|| match self.selection_pair() {
+            None => wp_core::TabKeyPlace::of(self.document(), &self.rendered().document_layout),
+            Some(_) => wp_core::TabKeyPlace::default(),
+        });
         let qc = std::mem::take(&mut self.quick_correct);
         self.edit_with_undo(|doc, sel| {
             Self::delete_active_selection_in(doc, sel);
-            doc.insert_token(token);
+            match tab {
+                Some(place) => doc.press_tab_key(place),
+                None => doc.insert_token(token),
+            }
             if let (true, Some(ch)) = (qc_on, boundary_ch) {
                 let _ = qc.apply_on_boundary(doc, ch);
             }
@@ -1562,6 +1570,10 @@ impl AppState {
             self.re_render();
             return;
         }
+        // With Reveal Codes closed the keys pass the codes, as in WP 8.1.
+        if !self.active().show_reveal_codes && !wp_core::step_to_letter(&mut self.active_mut().document, false) {
+            return;
+        }
         let gone = self.tokens_at_cursor(true);
         self.edit_with_undo(|doc, sel| {
             *sel = None;
@@ -1593,6 +1605,9 @@ impl AppState {
             self.active_mut().selection_anchor = None;
             self.note_activity();
             self.re_render();
+            return;
+        }
+        if !self.active().show_reveal_codes && !wp_core::step_to_letter(&mut self.active_mut().document, true) {
             return;
         }
         let gone = self.tokens_at_cursor(false);
@@ -2202,20 +2217,9 @@ impl AppState {
         });
     }
 
-    /// Ctrl+Tab as in WP 8.1: `[Left Tab]` where the line has no text in front of the cursor
-    /// (tabs do not count), `[Hd Left Ind]` behind text.
+    /// Ctrl+Tab does in WP 8.1 what the Tab key does outside a table.
     pub fn insert_tab_or_indent(&mut self) {
-        let doc = self.document();
-        let behind_text = (0..doc.cursor().min(doc.tokens().len()))
-            .rev()
-            .map(|i| doc.tokens()[i].clone())
-            .take_while(|t| !t.is_paragraph_end() && *t != Token::HardPage)
-            .any(|t| matches!(&*t.typed(), Token::Char(_) | Token::HardSpace));
-        if behind_text {
-            self.insert_tab_action(TabAction::LeftIndent);
-        } else {
-            self.insert_token(Token::Tab);
-        }
+        self.insert_token(Token::Tab);
     }
 
     pub fn insert_hanging_indent(&mut self) {
@@ -2258,6 +2262,14 @@ impl AppState {
         self.apply_m1_edit("Inserted Soft Hyphen", |doc, sel| {
             Self::delete_active_selection_in(doc, sel);
             doc.insert_soft_hyphen();
+        });
+    }
+
+    /// Other Codes > Thousands Separator.
+    pub fn insert_thousands_separator(&mut self, ch: char) {
+        self.apply_m1_edit(format!("Thousands separator: {ch}"), |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_thousands_separator(ch);
         });
     }
 
@@ -3268,7 +3280,7 @@ impl AppState {
             }
         }
         self.prepare_cursor_move(extend);
-        self.active_mut().document.move_cursor_left();
+        self.move_one_place(false);
         self.finish_cursor_move(true);
     }
 
@@ -3283,8 +3295,18 @@ impl AppState {
             }
         }
         self.prepare_cursor_move(extend);
-        self.active_mut().document.move_cursor_right();
+        self.move_one_place(true);
         self.finish_cursor_move(true);
+    }
+
+    /// A code is a place for the cursor only while Reveal Codes is open, as in WP 8.1.
+    fn move_one_place(&mut self, forward: bool) {
+        let s = self.active_mut();
+        match (s.show_reveal_codes, forward) {
+            (false, _) => wp_core::move_by_character(&mut s.document, forward),
+            (true, true) => _ = s.document.move_cursor_right(),
+            (true, false) => _ = s.document.move_cursor_left(),
+        }
     }
 
     pub fn move_word_left(&mut self, extend: bool) {
@@ -4767,7 +4789,10 @@ impl AppState {
         let prefs = &self.preferences;
         let thesaurus = &self.thesaurus;
         let quick_correct = &mut self.quick_correct;
-        let spell_dict = self.renderer.spell_dictionary_mut();
+        // The dictionary leaves the renderer, which lays out lines meanwhile.
+        let mut spell_dict = std::mem::take(self.renderer.spell_dictionary_mut());
+        let (renderer, kerning) = (&self.renderer, self.config.enable_kerning);
+        let lay_out = |doc: &Document| renderer.layout_document(doc, kerning);
         let mut spell_ayg = self.config.show_spell_as_you_go;
         let s = &mut self.sessions[self.active_session];
         let sel_before = s.selection_anchor;
@@ -4779,7 +4804,7 @@ impl AppState {
                 selection_anchor: &mut s.selection_anchor,
                 show_reveal_codes: &mut reveal_flag,
                 show_spell_as_you_go: &mut spell_ayg,
-                spell_dict,
+                spell_dict: &mut spell_dict,
                 quick_correct,
                 thesaurus,
                 prefs,
@@ -4794,10 +4819,12 @@ impl AppState {
                 clipboard: &mut clip_text,
                 messages: &mut messages,
                 save_warning: &mut save_warning,
+                layout: wp_core::MacroLayout::new(&lay_out),
             };
             let res = execute_macro(source, &mut host, DEFAULT_MAX_MACRO_STEPS);
             (res, host.file, host.displaced)
         };
+        *self.renderer.spell_dictionary_mut() = spell_dict;
         self.config.show_spell_as_you_go = spell_ayg;
         s.show_reveal_codes = reveal_flag;
         self.save_warning = save_warning;
@@ -5545,9 +5572,13 @@ struct GuiMacroHost<'a> {
     clipboard: &'a mut String,
     messages: &'a mut Vec<String>,
     save_warning: &'a mut Option<String>,
+    layout: wp_core::MacroLayout<'a>,
 }
 
 impl MacroHost for GuiMacroHost<'_> {
+    fn laid_out(&self) -> Option<std::sync::Arc<wp_core::DocumentLayout>> {
+        Some(self.layout.of(self.doc))
+    }
     fn document(&self) -> &Document {
         self.doc
     }
@@ -6641,7 +6672,7 @@ mod tests {
         state.insert_text("ll\n");
         state.insert_tab_or_indent();
         assert!(
-            state.document().reveal_codes_string().ends_with("[Tab][Tab]kk[Hd Left Ind]ll[HRt][Tab]"),
+            state.document().reveal_codes_string().ends_with("[Tab][Tab]Kk[Hd Left Ind]ll[HRt][Tab]"),
             "{}",
             state.document().reveal_codes_string()
         );

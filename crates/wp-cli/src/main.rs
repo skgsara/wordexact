@@ -996,6 +996,8 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 host.doc_path = Some(p.to_string_lossy().into_owned());
             }
             host.fixed_date = fixed_date;
+            let lay_out = |doc: &Document| renderer.layout_document(doc, true);
+            host.layout = Some(wp_core::MacroLayout::new(&lay_out));
             let run = execute_macro(&source, &mut host, DEFAULT_MAX_MACRO_STEPS)?;
             let out_bytes = doc.to_wpd_bytes_with_layout(&renderer.layout_document(&doc, true));
             write_file_with_parent(&out, &out_bytes)?;
