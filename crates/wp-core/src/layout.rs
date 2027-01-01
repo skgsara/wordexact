@@ -2288,22 +2288,22 @@ fn line_height_and_baseline(
 ) -> (i32, i32, i32) {
     let at_end = items.last().filter(|it| hard_end && it.has_height_at_line_end());
     let mut max_asc = 0i32;
-    let mut max_desc_abs = 0i32;
+    // The part below the baseline. Below 2.6 point it is negative: the baseline lies under the line.
+    let mut max_below = i32::MIN;
     let mut max_lh = 0i32;
     for it in items.iter().filter(|it| it.has_height()).chain(at_end) {
         if it.line_metrics.ascender_wpu > max_asc {
             max_asc = it.line_metrics.ascender_wpu;
         }
-        let d_abs = it.line_metrics.descender_wpu.abs();
-        if d_abs > max_desc_abs {
-            max_desc_abs = d_abs;
-        }
+        max_below = max_below.max(-it.line_metrics.descender_wpu);
         if it.line_metrics.line_height_wpu > max_lh {
             max_lh = it.line_metrics.line_height_wpu;
         }
     }
     // A line that mixes faces is as high as their largest ascent and descent together.
-    max_lh = max_lh.max(max_asc + max_desc_abs);
+    if max_below != i32::MIN {
+        max_lh = max_lh.max(max_asc + max_below);
+    }
     if max_lh == 0 {
         max_asc = fallback_metrics.ascender_wpu;
         max_lh = fallback_metrics.line_height_wpu;
@@ -2787,6 +2787,51 @@ fn make_merge_pending_item(
     // A line can also end before the parameters and after the closing bracket.
     item.can_break_after |= ch == '(' || ch == ')';
     item
+}
+
+/// The items of an Overstrike code: WP 8.1 prints its characters over each other, each centered
+/// in the room of the widest, which is what the code takes on the line.
+fn overstrike_items(
+    token_index: usize,
+    chars: &[char],
+    state: &LayoutState,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+) -> Vec<PendingItem> {
+    let glyphs: Vec<PendingItem> =
+        chars.iter().map(|&ch| make_char_pending_item(token_index, ch, state, metrics, options, None)).collect();
+    let widest = glyphs.iter().map(|g| g.sub_wpu_width).max().unwrap_or(0);
+    let lm = default_metrics_for(state, metrics);
+    let gap = |sub: i64| PendingItem {
+        token_index,
+        kind: PendingKind::Tab,
+        sub_wpu_width: sub,
+        advance_wpu: div_round_i64(sub, SUB_WPU_PER_WPU) as i32,
+        y_shift_wpu: 0,
+        line_metrics: lm,
+        can_break_after: false,
+        suppress_at_wrap: false,
+        glyph: None,
+        tab_meta: None,
+        hyperlink_slot: None,
+    };
+    let mut out = Vec::with_capacity(glyphs.len() * 2 + 1);
+    let mut pen = 0i64;
+    for mut g in glyphs {
+        // Whole WPU, so that the characters stand where WP's do.
+        let at = (widest - g.sub_wpu_width) / 2 / SUB_WPU_PER_WPU * SUB_WPU_PER_WPU;
+        if at != pen {
+            out.push(gap(at - pen));
+        }
+        pen = at + g.sub_wpu_width;
+        g.can_break_after = false;
+        g.kind = PendingKind::Glyph;
+        out.push(g);
+    }
+    if pen != widest {
+        out.push(gap(widest - pen));
+    }
+    out
 }
 
 fn make_char_pending_item(
@@ -7909,6 +7954,14 @@ fn layout_single_page(
                 }
             }
             if let Token::RawVariable(rv) = tok {
+                if let Some(chars) = rv.overstrike_chars().filter(|c| !c.is_empty()) {
+                    for item in overstrike_items(idx, &chars, &state, metrics, options) {
+                        cur_sub_wpu += item.sub_wpu_width;
+                        current.push(item);
+                    }
+                    idx += 1;
+                    continue;
+                }
                 if let Some(g) = boxes::Graphics::read(rv, doc) {
                     let line_top = match boxes_top {
                         Some((n, y)) if n == lines.len() && current.is_empty() => y,

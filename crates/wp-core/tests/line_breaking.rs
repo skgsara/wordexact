@@ -644,3 +644,47 @@ fn a_size_code_before_flush_right_raises_a_footer_line() {
     let d = doc(&[vec![small(), x.clone(), big(), fr(), ret.clone()], chars("next")]);
     assert_eq!(tops_and_heights(&d)[0].1, 190, "in the text of the page the line is not raised");
 }
+
+/// Lines of very small type: WP 8.1 gives them a third of the size plus 24 like all others (1, 1.5,
+/// 2, 2.28, 2.4, 2.5, 2.6 and 3 point: 40, 49, 57, 62, 64, 65, 67 and 74 in the line walk).
+#[test]
+fn lines_of_very_small_type_are_as_high_as_wp_makes_them() {
+    for (size, height) in [(50, 40), (75, 49), (100, 57), (114, 62), (120, 64), (125, 65), (130, 67), (150, 74), (200, 90)] {
+        let d = doc(&[vec![size_code(size, 0x80)], chars("x\ny")]);
+        assert_eq!(tops_and_heights(&d)[0].1, height, "size {size}");
+    }
+}
+
+/// Overstrike (`D4 29`): the characters stand over each other, each centered in the room of the
+/// widest one, which is what the code takes on the line (WP 8.1: `x`, the code, `y` end at 1489 with
+/// `a/`, 1589 with `W.` and `.W`, 1500 with `a/_`, 1456 with `il`, 1578 with `MMM`; on screen the
+/// dot stands under the middle of the `W`).
+#[test]
+fn overstruck_characters_share_the_room_of_the_widest() {
+    let line = |chars: &str| {
+        let mut d = Document::new();
+        d.insert_str("x");
+        d.insert_overstrike(chars);
+        d.insert_str("y");
+        let again = Document::from_wpd_bytes(&d.to_wpd_bytes()).expect("reload");
+        let p = &layout(&again).pages[0];
+        p.lines[0].glyphs.iter().map(|g| (g.ch, g.x_wpu, g.advance_wpu)).collect::<Vec<_>>()
+    };
+    for chars in ["a/", "W.", ".W", "a/_", "il", "MMM", "o"] {
+        let found = line(chars);
+        let (x, y) = (found[0], *found.last().unwrap());
+        let over = &found[1..found.len() - 1];
+        assert_eq!(over.iter().map(|g| g.0).collect::<String>(), chars);
+        let widest = over.iter().map(|g| g.2).max().unwrap();
+        assert_eq!(y.1, x.1 + x.2 + widest, "{chars}: the code is as wide as its widest character");
+        for g in over {
+            assert_eq!(g.1, x.1 + x.2 + (widest - g.2) / 2, "{chars}: {} is centered", g.0);
+        }
+    }
+    // The bytes WP 8.1 wrote for `a/`, with its measures, give the same characters.
+    let wp = [0x00, 0x06, 0x00, 0x61, 0x00, 0x2F, 0x00, 0x00, 0x00, 0x59, 0x00, 0x59, 0x00, 0x01, 0x00, 0xB5, 0x00, 0x2B, 0x00];
+    let code = RawVariableFunction::new(0xD4, 0x29, wp.to_vec());
+    assert_eq!(code.overstrike_chars(), Some(vec!['a', '/']));
+    let ours = RawVariableFunction::overstrike(&['a', '/']);
+    assert_eq!(ours.body[..9], wp[..9], "the part that cannot be deleted is WP's");
+}

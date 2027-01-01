@@ -775,6 +775,41 @@ impl RawVariableFunction {
     }
 
     /// Build a Font Size (`0xD4 0x1B`, 31 bytes matching live WP 8.1) variable function.
+    /// Overstrike (`0xD4 0x29`) as WP 8.1 writes it: the characters that are printed over each
+    /// other, two bytes each (character, character set), ended by two zero bytes. The data that
+    /// follows holds what WP measured (the width twice, 1, the height above and below the
+    /// baseline); WP fills it in again when it lays the text out.
+    pub fn overstrike(chars: &[char]) -> Self {
+        let mut body = vec![0x00];
+        let mut nd = Vec::with_capacity(chars.len() * 2 + 2);
+        for &ch in chars {
+            match crate::wp_charsets::unicode_to_wp_extended_char(ch) {
+                _ if (' '..='~').contains(&ch) => nd.extend([ch as u8, 0]),
+                Some((set, num)) => nd.extend([num, set]),
+                None => nd.extend([b'?', 0]),
+            }
+        }
+        nd.extend([0, 0]);
+        body.extend((nd.len() as u16).to_le_bytes());
+        body.extend(nd);
+        body.extend([0u8; 10]);
+        RawVariableFunction::new(0xD4, 0x29, body)
+    }
+
+    /// The characters of an Overstrike code (`0xD4 0x29`).
+    pub fn overstrike_chars(&self) -> Option<Vec<char>> {
+        if self.group != 0xD4 || self.subgroup != 0x29 {
+            return None;
+        }
+        let (nd, _) = self.non_deletable_and_deletable()?;
+        let pairs = nd.chunks_exact(2).take_while(|p| p[0] != 0 || p[1] != 0);
+        let chars = pairs.map(|p| match p[1] {
+            0 => char::from(p[0]),
+            set => crate::wp_charsets::wp_extended_char_to_unicode(set, p[0]).unwrap_or('?'),
+        });
+        Some(chars.collect())
+    }
+
     pub fn font_size(size_50pt: u32) -> Self {
         let [s0, s1] = (size_50pt.clamp(50, u16::MAX as u32) as u16).to_le_bytes();
         RawVariableFunction::new(

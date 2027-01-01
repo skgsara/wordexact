@@ -60,18 +60,27 @@ line, and WP saved the file again with the codes unchanged.
 Not checked: a negative First Line Indent (the field of WP's dialog did not take the typed minus
 sign under `xdotool`); wordexact writes it as a signed number, as its reader has always read it.
 
-## Read from WP, not written yet
+## Overstrike and line numbering
 
 **Overstrike** (`D4 29`), made with the characters `a/`:
 
 ```
-D4 29 1A 00 00 06 00 61 00 2F 00 00 00 56 00 56 00 01 00 AF 00 31 00 1A 00 D4
+D4 29 1A 00 00 06 00 61 00 2F 00 00 00 59 00 59 00 01 00 B5 00 2B 00 1A 00 D4
 ```
 
 The data that cannot be deleted are the characters, two bytes each (character, character set),
-ended by `00 00`. The ten bytes after it differ with the characters and look like measures WP's
-formatter keeps (`56 00` is 86, near the width of "a" at 12 point in WPU). wordexact has no layout
-for overstruck characters, so the command is not offered.
+ended by `00 00`. The ten bytes after it are what WP measured: the width of the code twice, `01 00`,
+and the height above and below the baseline (89, 89, 1, 181, 43 for `a/` in 12 point Roman-WP; 189 for
+`W.`, 56 for `il`, 178 for `MMM`, 100 for `a/_`). WP writes them again when it lays the text out, also
+over zeros.
+
+Layout, measured on 2027-01-01 with `x`, the code and `y` (line walk) and on screen: the code is as
+wide as its widest character, and every character is centered in that room (the dot of `W.` stands
+under the middle of the `W`). wordexact lays the code out this way in the text of the page
+(`layout::overstrike_items`) and writes it with `Document::insert_overstrike` (`insert_overstrike` in
+`wp-cli json`): WP 8.1 opens such a file, sets the lines as wordexact does and fills in its measures.
+Not done: the menu command, the name in Reveal Codes (the code shows as `[Var:D429]`), overstrike in
+table cells, headers and notes (the code takes no room there), and a line end inside the code.
 
 **Line Numbering** (`D3 12`, `[Ln Num]`), switched on with the dialog's defaults:
 

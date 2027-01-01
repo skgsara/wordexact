@@ -282,8 +282,12 @@ native; 93, 266 shipped; and with Corel's faces 238, 121,443; 46, 19,883; 99, 29
   stored is not laid out again (three rounds through WP gave the same lines). Not imitated.
 - Bullets and symbols of sets 4, 5 and 6 come from fonts of other widths.
 - `planweek`: 2 pages here without Corel's faces, 1 with them; WP's window has 1 and its print 2.
-- Lines below 2.6 point are too high here (63 against 57 at 2 point, 64 against 62 at 2.28 point); from
-  2.6 point on the heights are equal.
+- Lines below 2.6 point were too high here (63 against 57 at 2 point); repaired 2027-01-01. WP's
+  lines are a third of the size plus 24 at every size tried: 40, 49, 57, 62, 64, 65, 67, 74 and 90 at
+  1, 1.5, 2, 2.28, 2.4, 2.5, 2.6, 3 and 4 point. Below 2.6 point the part of the line under the
+  baseline comes out negative, and wordexact had added its amount instead of taking it off.
+- `[Adv Right]`: `abc`, an advance of 100 to 1234 to the right or of 100 and 300 to the left, and more
+  text end where WP's lines end (11 lines). The 4 WPU seen earlier were not found again.
 
 ### Pages that differ from WP's window, measured with the cursor walk (2026-12-31)
 
