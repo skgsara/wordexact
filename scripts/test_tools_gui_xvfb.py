@@ -401,7 +401,36 @@ class Tools(P.Phase14):
         g.no_dialog()
         plain = self.plain(out)
         assert "Dear Ann" in plain and "Dear Cleo" in plain and "Bob" not in plain, plain
-        return "OK (data file, records, bars, field, conditions, merge into a file)"
+        # The address book as data file, and an envelope for each record after the letters.
+        book = Path(self.env["HOME"]) / ".wprc" / "addresses.json"
+        people = [{"first_name": n, "city": c} for n, c in (("Dora", "Ulm"), ("Emil", "Bonn"))]
+        script = self.tmp / "book.jsonl"
+        script.write_text(json.dumps({"cmd": "address_book", "path": str(book), "add": people}) + "\n")
+        subprocess.check_output([str(self.cli), "json", "--script", str(script)], env=self.env)
+        letters = self.make("plain.wpd", {"cmd": "insert_text", "text": "Hello "}, {"cmd": "insert_merge_field", "name": "First Name"},
+                            {"cmd": "set_merge_file", "kind": "none"})
+        g.stop()
+        g = self.start("--no-reveal-codes", "--hide-cursor", letters)
+        g.key("shift+F9")
+        wid = g.dialog("Merge")
+        self.click_in(g, wid, 50, 211)
+        wid = g.dialog("Perform Merge")
+        self.fill(g, wid, 190, 73, "<Address Book>")
+        self.click_in(g, wid, 405, 87)  # Envelopes...
+        sub = g.dialog("Envelope")
+        self.fill(g, sub, 380, 60, "FIELD(First Name), FIELD(City)")
+        g.shot("merge_envelope")
+        self.click_in(g, sub, 36, 238)  # OK
+        wid = g.dialog("Perform Merge")
+        both = self.tmp / "both.wpd"
+        self.fill(g, wid, 190, 105, str(both))
+        g.shot("perform_merge_book")
+        g.key("Return")
+        g.no_dialog()
+        plain = self.plain(both)
+        places = [plain.find(t) for t in ("Hello Dora", "Hello Emil", "Dora, Ulm", "Emil, Bonn")]
+        assert -1 not in places and places[:2] == sorted(places[:2]) and max(places[:2]) < min(places[2:]), plain
+        return "OK (data file, records, bars, field, conditions, merge into a file, address book, envelopes)"
 
     def writing(self) -> str:
         """Grammatik, Grammar-As-You-Go, Prompt-As-You-Go, Language and Character Mapping."""
