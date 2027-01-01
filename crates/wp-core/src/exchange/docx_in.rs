@@ -11,7 +11,7 @@ use super::numbering::{symbol, Counters, Kind, Level};
 use super::xml::{self, Element, Node};
 use super::zip::Archive;
 use super::{attr, Block, Cell, CellLine, CharFormat, Field, Flow, HeaderSet, Inline, LineSpacing, Marker};
-use super::{PageLayout, Paragraph, ParagraphFormat, Picture, PictureData, Row, Section, Tab, Table, TextBox, MAX_DEPTH};
+use super::{from_twips as wpu, PageLayout, Paragraph, ParagraphFormat, Picture, PictureData, Row, Section, Tab, Table, TextBox, MAX_DEPTH};
 use crate::codes::{ColumnDef, ColumnType, ColumnWidthSpec, PageNumberMethod, TabAlign};
 use crate::layout::Justification;
 
@@ -89,10 +89,6 @@ fn integer(s: &str) -> Option<i32> {
         _ => value,
     };
     Some(twips.clamp(-2e9, 2e9) as i32)
-}
-
-fn wpu(twips: i32) -> i32 {
-    twips.clamp(-200_000, 200_000) * 5 / 6
 }
 
 fn length(e: &Element, name: &str) -> Option<i32> {

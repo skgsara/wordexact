@@ -12,7 +12,7 @@ use std::rc::Rc;
 use super::numbering::{symbol, Counters, Kind, Level};
 use super::ole::Ole;
 use super::{attr, Block, Cell, CellLine, CharFormat, Field, Flow, HeaderSet, Inline, LineSpacing, Marker};
-use super::{PageLayout, Paragraph, ParagraphFormat, Picture, PictureData, Row, Section, Tab, Table, TextBox, MAX_DEPTH};
+use super::{from_twips as wpu, PageLayout, Paragraph, ParagraphFormat, Picture, PictureData, Row, Section, Tab, Table, TextBox, MAX_DEPTH};
 use crate::codes::{ColumnDef, ColumnType, ColumnWidthSpec, PageNumberMethod, TabAlign};
 use crate::layout::Justification;
 
@@ -39,11 +39,6 @@ fn u32_at(b: &[u8], o: usize) -> Option<u32> {
 
 fn index(b: &[u8], o: usize) -> Option<usize> {
     usize::try_from(u32_at(b, o)?).ok()
-}
-
-/// 1/1440 inch to WPU.
-fn wpu(twips: i32) -> i32 {
-    twips.clamp(-200_000, 200_000) * 5 / 6
 }
 
 // Streams and tables (indexes of `fcLcb` pairs).
@@ -153,23 +148,25 @@ struct Chars {
 
 /// Row of a table as its end mark describes it.
 #[derive(Debug, Clone, Default)]
-struct RowInfo {
-    edges: Vec<i32>,
-    cells: Vec<CellInfo>,
-    header: bool,
-    centered: bool,
-    gap: i32,
-    lines: [Option<CellLine>; 6],
+pub struct RowInfo {
+    /// Left edges of the cells and the right edge of the last, from the margin.
+    pub edges: Vec<i32>,
+    pub cells: Vec<CellInfo>,
+    pub header: bool,
+    pub centered: bool,
+    /// Space beside the text of a cell.
+    pub gap: i32,
+    /// Lines around the table, between rows and between columns.
+    pub lines: [Option<CellLine>; 6],
 }
 
 #[derive(Debug, Clone, Default)]
-struct CellInfo {
-    joined_left: bool,
-    joined_up: bool,
-    starts_down: bool,
-    vertical: u8,
-    lines: [Option<CellLine>; 4],
-    fill: Option<[u8; 3]>,
+pub struct CellInfo {
+    pub joined_left: bool,
+    pub joined_up: bool,
+    pub vertical: u8,
+    pub lines: [Option<CellLine>; 4],
+    pub fill: Option<[u8; 3]>,
 }
 
 struct ListLevels {
@@ -1333,7 +1330,6 @@ impl Word {
                         CellInfo {
                             joined_left: bits & 3 == 2,
                             joined_up: self.f.v8 && bits >> 5 & 3 == 1,
-                            starts_down: self.f.v8 && bits >> 5 & 3 == 3,
                             vertical: if self.f.v8 { (bits >> 7 & 3) as u8 } else { 0 },
                             lines: [edge(0), edge(1), edge(2), edge(3)],
                             fill: None,
@@ -1371,7 +1367,7 @@ impl Word {
             }
             0xD62B if v.len() >= 2 => {
                 if let Some(c) = info.cells.get_mut(usize::from(v[0])) {
-                    (c.joined_up, c.starts_down) = (v[1] == 1, v[1] == 3);
+                    c.joined_up = v[1] == 1;
                 }
             }
             0xD62C if v.len() >= 3 => {
@@ -1947,7 +1943,7 @@ fn blip_data(kind: u16, instance: u16, b: &[u8]) -> Option<PictureData> {
 }
 
 /// A bitmap without the file header in front of it.
-fn dib(b: &[u8]) -> Option<PictureData> {
+pub fn dib(b: &[u8]) -> Option<PictureData> {
     let head = index(b, 0)?;
     let (bits, compression) = (u16_at(b, 14)?, u32_at(b, 16)?);
     let used = index(b, 32)?;
@@ -1962,7 +1958,7 @@ fn dib(b: &[u8]) -> Option<PictureData> {
     Some(PictureData::File(out.into()))
 }
 
-fn metafile(b: &[u8]) -> Option<PictureData> {
+pub fn metafile(b: &[u8]) -> Option<PictureData> {
     crate::graphics::decode_graphic(b).ok().map(|_| PictureData::File(b.into()))
 }
 
@@ -1970,16 +1966,16 @@ fn metafile(b: &[u8]) -> Option<PictureData> {
 
 /// Rows with their own edges, put on one set of columns.
 #[derive(Default)]
-struct TableBuilder {
+pub struct TableBuilder {
     rows: Vec<(Vec<Vec<Block>>, RowInfo)>,
 }
 
 impl TableBuilder {
-    fn add(&mut self, cells: Vec<Vec<Block>>, info: RowInfo) {
+    pub fn add(&mut self, cells: Vec<Vec<Block>>, info: RowInfo) {
         self.rows.push((cells, info));
     }
 
-    fn finish(self) -> Table {
+    pub fn finish(self) -> Table {
         // Edges nearer than 1/50 inch are the same.
         let mut edges: Vec<i32> = self.rows.iter().flat_map(|(_, i)| i.edges.iter().copied()).collect();
         edges.sort_unstable();
@@ -1994,13 +1990,11 @@ impl TableBuilder {
         let mut table = Table {
             columns: edges.windows(2).map(|w| w[1] - w[0]).collect(),
             rows: Vec::new(),
-            indent: edges[0] + first.gap,
+            // Word lets the lines stand out by the space beside the text; WP does not.
+            indent: if (-1..=first.gap + 24).contains(&-edges[0]) { 0 } else { edges[0] },
             centered: first.centered,
             side_margin: (first.gap > 0).then_some(first.gap),
         };
-        if table.indent.abs() < 120 {
-            table.indent = 0;
-        }
         let last_row = self.rows.len().saturating_sub(1);
         // For every column, where the cell is that goes on downwards: row and index in it.
         let mut open: Vec<Option<(usize, usize)>> = vec![None; table.columns.len()];

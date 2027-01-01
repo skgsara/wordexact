@@ -4102,11 +4102,12 @@ impl AppState {
         use wp_core::DocumentFormat as F;
         let s = self.active();
         match s.disk_format {
-            F::Wp51 | F::Wp50 | F::Wp42 => false,
             F::WpdEncrypted => s.password.is_some(),
             F::Wpd68 => true,
-            // These writers cannot encrypt.
-            F::WpdOle2 | F::Rtf | F::Html | F::PlainText => s.password.is_none(),
+            // The other writers cannot encrypt, and what an old WordPerfect format cannot hold is
+            // lost only when the user asks for that format.
+            F::Wp51 | F::Wp50 | F::Wp42 => false,
+            other => other.is_written() && s.password.is_none(),
         }
     }
 

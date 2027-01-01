@@ -382,6 +382,20 @@ pub(crate) fn translate_wp42(s: &[u8]) -> (WpdPrefix, Vec<u8>) {
             }
             (0xC3, &[_, pos, old]) => put_tab(&mut out, 0x40, col(pos), col(old)),
             (0xC4, &[_, pos, old]) => put_tab(&mut out, 0xD0, col(pos), col(old)),
+            // A letter: WP 8.1 writes Latin 1 and the signs of the PC below it.
+            (0xE1, &[c]) => {
+                let c = match c {
+                    0xA0..=0xFF => char::from(c),
+                    0x80..=0x9F => crate::exchange::codepage::letter(437, c),
+                    0x07 => '\u{2022}',
+                    _ => ' ',
+                };
+                if let Some((set, n)) = crate::wp_charsets::unicode_to_wp_extended_char(c) {
+                    out.extend_from_slice(&[0xF0, n, set, 0xF0]);
+                } else {
+                    out.push(SPACE);
+                }
+            }
             (0xCC, &[_, pos]) => put_tab(&mut out, 0x30, col(pos), col(pos)),
             // Page length: old and new form lines and half lines of text.
             (0xD0, &[_, _, lines, half_lines]) => {
@@ -1372,6 +1386,14 @@ fn wp6_character(set: u8, ch: u8) -> (u8, u8) {
         .iter()
         .find(|&&(s, first, last, ..)| s == set && (first..=last).contains(&ch))
         .map_or((set, ch), |&(_, first, _, to, at)| (to, at + (ch - first)))
+}
+
+/// The place of a WP 6-8 character in WP 5.x.
+pub(crate) fn wp5_character(set: u8, ch: u8) -> (u8, u8) {
+    MOVED_CHARACTERS
+        .iter()
+        .find(|&&(_, first, last, to, at)| to == set && (at..=at + (last - first)).contains(&ch))
+        .map_or((set, ch), |&(s, first, _, _, at)| (s, first + (ch - at)))
 }
 
 /// Tab class of a WP 5.x tab: the upper bits say which kind, 0x10 adds dot leaders.

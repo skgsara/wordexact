@@ -9,6 +9,7 @@
 //! and how deep they go, and leave out what they cannot read.
 
 pub mod build;
+pub mod codepage;
 pub mod doc97;
 pub mod docx_in;
 pub mod docx_out;
@@ -17,6 +18,7 @@ pub mod html_in;
 pub mod html_out;
 pub mod numbering;
 pub mod ole;
+pub mod picture_out;
 pub mod rtf_in;
 pub mod rtf_out;
 pub mod text;
@@ -36,6 +38,15 @@ use crate::wpd::DocumentSummary;
 pub const MAX_DEPTH: usize = 8;
 /// Largest text a reader makes of one file, in characters. A bomb of a few kilobytes must not fill the memory.
 pub const MAX_TEXT: usize = 40_000_000;
+
+/// 1/1440 inch, the unit of Word and RTF, to WPU and back, so that a length comes back as it was.
+pub fn from_twips(t: i32) -> i32 {
+    (t.clamp(-200_000, 200_000) * 5 + 3).div_euclid(6)
+}
+
+pub fn to_twips(wpu: i32) -> i32 {
+    (wpu.clamp(-200_000, 200_000) * 6 + 2).div_euclid(5)
+}
 
 /// A whole document.
 #[derive(Debug, Clone, Default)]
@@ -257,6 +268,8 @@ pub enum Inline {
     Field(Field, CharFormat),
     Picture(Picture),
     TextBox(TextBox),
+    /// A line from margin to margin.
+    Rule,
     BookmarkStart(Rc<str>),
     BookmarkEnd(Rc<str>),
     LinkStart(Rc<str>),

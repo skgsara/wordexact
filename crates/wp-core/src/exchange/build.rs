@@ -28,6 +28,9 @@ use crate::wpd::{StyleDefinition, WpdPrefix};
 /// A prefix packet has a number of 16 bits; stop adding well before that.
 const MAX_PACKETS: usize = 60_000;
 const ONE_LINE: u32 = 0x1_0000;
+/// What WP allows in a table.
+const MAX_COLUMNS: usize = 64;
+const MAX_ROWS: usize = 32_767;
 /// The end of a link does not say where it goes.
 const NO_LINK: HyperlinkDef = HyperlinkDef { target: String::new(), bookmark: String::new() };
 
@@ -483,6 +486,11 @@ impl Builder {
                 }
                 Inline::Picture(picture) => self.picture(picture, s),
                 Inline::TextBox(b) => self.text_box(b, s),
+                Inline::Rule if self.has_room() => {
+                    let line = crate::native_graphics::LineSpec::horizontal().write(self.prefix());
+                    s.out.push(code(line));
+                }
+                Inline::Rule => {}
                 Inline::BookmarkStart(name) => self.bookmark(name, false, s),
                 Inline::BookmarkEnd(name) => self.bookmark(name, true, s),
                 Inline::LinkStart(target) if links == 0 && self.has_room() => {
@@ -526,7 +534,13 @@ impl Builder {
             return;
         }
         let kind = if end { NoteKind::Endnote } else { NoteKind::Footnote };
-        let body = self.own_margins(blocks, s.depth + 1);
+        // The margins first, then the number, which would else stand at a margin of an inch.
+        let number = if end { InlineNumberKind::EndnoteNumber } else { InlineNumberKind::FootnoteNumber };
+        let mut body = self.own_margins(&[], s.depth + 1);
+        body.push(Token::AttrOn(Attribute::Superscript));
+        let [on, _, off] = number.tokens();
+        body.extend([on, off, Token::AttrOff(Attribute::Superscript), Token::Char(' ')]);
+        body.extend(self.part(blocks, State::default(), s.depth + 1));
         self.plain(s);
         let (_, codes) = Document::note_tokens(self.prefix(), kind, &body);
         s.out.extend(codes);
@@ -607,7 +621,7 @@ impl Builder {
     // ---------------------------------------------------------------- tables
 
     fn table(&mut self, t: &Table, s: &mut Stream) {
-        let (columns, rows) = (t.columns.len().min(64), t.rows.len().min(32_000));
+        let (columns, rows) = (t.columns.len(), t.rows.len());
         if columns == 0 || rows == 0 || s.depth > 0 {
             // WP has no table in a table: its text stays, a paragraph for each cell.
             for c in t.rows.iter().flat_map(|r| &r.cells) {
@@ -615,6 +629,10 @@ impl Builder {
                     self.blocks(&c.blocks, s);
                 }
             }
+            return;
+        }
+        if t.columns.len() > MAX_COLUMNS || t.rows.len() > MAX_ROWS {
+            self.table_as_text(t, s);
             return;
         }
         self.plain(s);
@@ -662,6 +680,20 @@ impl Builder {
         let mut stream = Document::table_tokens(self.prefix(), &widths, rows, &cells, Some(&spans));
         self.table_look(t, &looks, &mut stream);
         s.out.append(&mut stream);
+    }
+
+    /// A table WP has no room for: a line for every row, its cells with tabs between them.
+    fn table_as_text(&mut self, t: &Table, s: &mut Stream) {
+        for r in &t.rows {
+            let mut line = Vec::new();
+            for (i, c) in r.cells.iter().enumerate() {
+                if i > 0 {
+                    line.push(Inline::Tab);
+                }
+                line.push(Inline::Text(Block::plain_text(&c.blocks).trim_end().to_string(), CharFormat::default()));
+            }
+            self.paragraph(&Paragraph { content: line, ..Paragraph::default() }, s);
+        }
     }
 
     fn column_widths(&self, t: &Table, columns: usize) -> Vec<i32> {
