@@ -528,7 +528,12 @@ impl PagedLayout {
         let holds_caret = cursor.is_some_and(|c| index == 0 || c - entry.tok.min(c) <= a_page + a_page / 2);
         let sparse = !within(&self.wanted) && !within(&self.window) && !holds_caret;
         let cursor = cursor.filter(|_| !sparse);
-        let out = self.lay_out(index, &entry, doc, metrics, cursor, scratch, sparse);
+        let mut out = self.lay_out(index, &entry, doc, metrics, cursor, scratch, sparse);
+        // Cells kept from the page before know nothing of a caret that came to this page: with them
+        // another line can claim it. `place_cursor` asks for the caret again.
+        if entry.state.table_resume.is_some() || !entry.state.parallel_resume.is_empty() {
+            out.page_layout.cursor = None;
+        }
         let (next, more) = next_page_entry(doc, &out);
         let text = text_span(&out.page_layout);
         let page = if out.sparse { outline_of(&out.page_layout) } else { out.page_layout };
@@ -913,10 +918,6 @@ pub(crate) fn caret_from_lines(
     // text. Cells, columns and repeated rows that break this order are left to the layout.
     let (before, after) = (&page.lines[..index], &page.lines[index + 1..]);
     if before.iter().any(|l| l.end_token > cur) || after.iter().any(|l| l.start_token <= cur) {
-        return None;
-    }
-    // A cell of a damaged table can end at the token too, although its text runs on behind the table.
-    if before.iter().rev().skip(1).any(|l| l.end_token == cur) {
         return None;
     }
     if line.line_index != index {
