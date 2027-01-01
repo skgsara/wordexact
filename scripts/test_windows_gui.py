@@ -233,12 +233,15 @@ def main() -> int:
             want = "First line.[HRt]Typed on Windows, [Bold On]bold[Bold Off][HRt][Hd Center on Marg]Centered 100"
             assert want in got, f"{want!r} is not in {got!r}"
             print("ok: typed, formatted and saved; wp-cli reads", repr(want))
+            # Another window can have come to the front since; the key would go there.
+            g.front(g.main)
             key("ctrl+shift+F4")
             assert g.proc.wait(20) == 0, g.proc.returncode
             print("ok: Shift+Ctrl+F4 ends the program with 0")
         finally:
             if g.proc.poll() is None:
-                print("windows:", list(g.windows().values()), file=sys.stderr)
+                hung = bool(user32.IsHungAppWindow(wintypes.HWND(g.main)))
+                print("windows:", list(g.windows().values()), "in front:", describe_front(), "hung:", hung, file=sys.stderr)
                 g.proc.kill()
                 g.proc.wait()
     return 0
