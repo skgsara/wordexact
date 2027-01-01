@@ -221,6 +221,54 @@ fn pasting_copied_text_equals_inserting_its_tokens() {
     assert!(docs > 10 && checks > 400, "{docs} documents");
 }
 
+/// A deletion that does not give its tokens back leaves the same document, caret and undo step
+/// as one that does, and Undo and Redo of either give the same documents again.
+#[test]
+fn deleting_quietly_equals_deleting_with_the_tokens_given_back() {
+    let fixtures = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures"));
+    let mut paths: Vec<_> = std::fs::read_dir(fixtures).unwrap().flatten().map(|e| e.path()).collect();
+    paths.sort();
+    let mut seed = 23u32;
+    let mut next = |n: usize| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 16) as usize % n.max(1)
+    };
+    let (mut docs, mut checks) = (0, 0);
+    for path in paths {
+        let Ok(original) = Document::from_wpd_bytes(&std::fs::read(&path).unwrap()) else { continue };
+        docs += 1;
+        let len = original.tokens().len();
+        for round in 0..60 {
+            let lo = next(len + 1);
+            let hi = match round % 3 {
+                0 => len,
+                1 => (lo + next(40)).min(len),
+                _ => lo + next(len + 1 - lo),
+            };
+            let (mut a, mut b) = (original.clone(), original.clone());
+            a.begin_undo_capture();
+            b.begin_undo_capture();
+            a.delete_range_quietly(lo, hi);
+            b.delete_range(lo, hi);
+            let name = path.file_name().unwrap().to_string_lossy();
+            let (step, other) = (a.finish_undo_capture(None, None), b.finish_undo_capture(None, None));
+            assert_eq!(step, other, "{name} {lo}..{hi}");
+            assert!(a.tokens() == b.tokens() && a.cursor() == b.cursor(), "{name} {lo}..{hi}");
+            assert!(a.to_wpd_bytes() == b.to_wpd_bytes(), "{name} {lo}..{hi}");
+            let Some(step) = step else { continue };
+            let mut undo = wp_core::UndoLog::default();
+            undo.push(step);
+            let mut none = None;
+            assert!(undo.undo(&mut a, &mut none), "{name} {lo}..{hi}");
+            assert!(a.tokens() == original.tokens(), "{name} {lo}..{hi}: undo");
+            assert!(undo.redo(&mut a, &mut none), "{name} {lo}..{hi}");
+            assert!(a.tokens() == b.tokens(), "{name} {lo}..{hi}: redo");
+            checks += 1;
+        }
+    }
+    assert!(docs > 10 && checks > 400, "{docs} documents, {checks} checks");
+}
+
 /// The page settings come from the codes in front of the first text, however these came there.
 #[test]
 fn page_settings_follow_every_edit_of_the_first_codes() {
