@@ -5595,6 +5595,9 @@ fn layout_region_lines(
             let leading = state.leading_wpu.max(1 - line.line_height_wpu);
             line.line_height_wpu -= leading.max(0);
             y_top_wpu -= leading.max(0);
+            if let Some(c) = cursor_pos.as_mut().filter(|c| c.line_index == line.line_index) {
+                c.line_height_wpu = line.line_height_wpu;
+            }
         }
     }
 

@@ -343,3 +343,15 @@ fn every_command_can_be_undone() {
         }
     }
 }
+
+#[test]
+fn the_caret_at_the_end_of_a_cell_is_as_high_as_its_line() {
+    let mut doc = Document::new();
+    doc.set_leading(150);
+    doc.insert_table(1, 2, None, &[chars("a"), chars("b")], None);
+    to(&mut doc, 'b');
+    let options = LayoutOptions::default();
+    let full = layout_document_pages(&doc, &FallbackMetrics, &options);
+    let caret = full.cursor.unwrap().cursor;
+    assert_eq!(caret.line_height_wpu, full.pages[0].lines[caret.line_index].line_height_wpu);
+}
