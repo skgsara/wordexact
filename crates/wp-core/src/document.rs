@@ -827,6 +827,8 @@ impl Document {
         let boxes = replacement.iter().any(Self::has_caption)
             || self.tokens.iter_range(lo..hi).any(Self::has_caption);
         self.note_undo_marks(&replacement);
+        self.notes_changed |= replacement.iter().any(Self::numbers_notes)
+            || self.tokens.iter_range(lo..hi).any(Self::numbers_notes);
         if let Some(cap) = self.undo_capture.as_mut() {
             cap.token_patches.push(TokenPatch {
                 pos: lo,
@@ -2156,6 +2158,10 @@ impl Document {
         self.record_token_edit(at, at, count as isize);
         self.cursor += count;
         self.settle_paragraph_style(pos..pos + count);
+        if text.iter().any(|t| matches!(t, Token::AttrOn(_) | Token::AttrOff(_))) {
+            // Copied text may switch off an attribute of the style it came from.
+            self.drop_orphan_attribute_codes(pos.min(self.cursor), self.cursor);
+        }
     }
 
     /// Whether `token` takes part in the numbering of notes.

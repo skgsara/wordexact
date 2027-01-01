@@ -251,7 +251,7 @@ impl UiAction {
 }
 
 #[cfg(test)]
-mod tests {
+mod frame_tests {
     use super::UiAction;
 
     /// A held Page Down drew a whole picture for every key in the queue.
