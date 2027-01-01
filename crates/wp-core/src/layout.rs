@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
+mod center_tab;
 mod reuse;
 use reuse::{LayoutScratch, LineTops, PendingLine, WatermarkText};
 
@@ -2167,7 +2168,7 @@ impl TabTarget {
     /// Where text begins that would have to begin at `start_sub` to be aligned, on a line filled up to
     /// `before_sub`. Text that is too wide goes back over the text before it, at the margins no
     /// further than the left one.
-    /// `floor_sub` is the leftmost place of text at a right or decimal tab stop.
+    /// `floor_sub` is the leftmost place of text at such a tab stop.
     fn aligned_start_sub(self, start_sub: i64, before_sub: i64, floor_sub: i64) -> i64 {
         match self {
             Self::FixedWpu(_) => start_sub.max(floor_sub),
@@ -2205,9 +2206,11 @@ struct TabMeta {
     /// A Flush Right in a header or footer: it counts in the height of a line that ends with it
     /// and a hard return.
     high_at_line_end: bool,
-    /// Leftmost place of the text at a right or decimal tab stop, from the start of the line:
+    /// Leftmost place of the text at a center, right or decimal tab stop, from the start of the line:
     /// the left edge of what WP's printer reaches. `i32::MIN` for other tabs.
     floor_wpu: i32,
+    /// At a center tab, how much of the text after it stays on the line if not all (`center_tab.rs`).
+    room_sub: Option<i64>,
 }
 
 impl TabMeta {
@@ -3042,6 +3045,7 @@ fn build_tab_meta(
         dot_lm,
         decimal_align_char: state.decimal_align_char,
         floor_wpu: i32::MIN,
+        room_sub: None,
         high_at_line_end: false,
     }
 }
@@ -3112,7 +3116,7 @@ fn make_tab_pending_item_with_action(
             state,
             metrics,
         );
-        if matches!(align, crate::codes::TabAlign::Right | crate::codes::TabAlign::Decimal) {
+        if align != crate::codes::TabAlign::Left {
             meta.floor_wpu = (PRINTER_LEFT_EDGE_WPU - line_left_wpu).min(0);
         }
         Some(Box::new(meta))
@@ -5240,6 +5244,8 @@ fn layout_region_lines(
         };
         for mut item in items {
             if item.kind == PendingKind::Tab {
+                let at = (tokens, idx);
+                center_tab::limit(&mut item, at, line_margin_left, max_sub, &state, doc, metrics, options);
                 last_char = None;
             } else if let Some((ch, ref st, _)) = item.glyph {
                 last_char = Some((ch, st.clone()));
@@ -9144,6 +9150,9 @@ fn layout_single_page(
             item.hyperlink_slot = active_hyperlink_slot;
 
             if item.kind == PendingKind::Tab {
+                let at = (tokens, idx);
+                let read = center_tab::limit(&mut item, at, line_margin_left, max_sub, &state, doc, metrics, options);
+                max_inspected_tok = max_inspected_tok.max(read);
                 last_char = None;
             } else if let Some((ch, ref st, _)) = item.glyph {
                 last_char = Some((ch, st.clone()));
