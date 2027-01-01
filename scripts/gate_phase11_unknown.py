@@ -558,16 +558,17 @@ class Screen:
         self.wp.shot(png)
         return Image.open(png).convert("L")
 
-    def down(self) -> None:
+    def press(self, *keys: str) -> None:
         # Without a window manager keys go to the window under the pointer.
-        subprocess.run(["xdotool", "mousemove", "400", "300", "key", "--delay", "40", *["Down"] * 8],
+        subprocess.run(["xdotool", "mousemove", "400", "300", "key", "--delay", "40", *keys],
                        env=self.env, capture_output=True)
 
     def frames(self) -> list[Image.Image]:
         return list(self.walk())
 
-    def walk(self, limit: int = 60):
-        """The window while the cursor goes down through the document, until nothing changes."""
+    def walk(self, limit: int = 60, keys: tuple[str, ...] = ("Down",) * 8):
+        """The window while the cursor goes down through the document (or as `keys` move it), until
+        nothing changes."""
         seen = set()
         for _ in range(limit):
             im = self.shot()
@@ -576,7 +577,7 @@ class Screen:
                 break
             seen.add(digest)
             yield im
-            self.down()
+            self.press(*keys)
             time.sleep(0.6)
 
 
@@ -662,11 +663,19 @@ def chips_inside(wp: C.Xwp, cli: Path, batch: Path, n: int, src: Path, stall: fl
     plain = screen.shot()
     if enter == DELAY:
         # The first page with the chip of a Delay code on it.
+        # It can stand beyond the right side of the pane, which goes along with the cursor: then
+        # the codes at the start of the document are passed one by one.
         place = None
-        for frame in screen.walk() if delay_chip else ():
-            place = next(places(frame, delay_chip), None)
+        ways = (screen.walk(), screen.walk(30, ("Right",))) if delay_chip else ()
+        for frames in ways:
+            for frame in frames:
+                place = next(places(frame, delay_chip), None)
+                if place:
+                    break
             if place:
                 break
+            screen.press("ctrl+Home", "ctrl+Home")
+            time.sleep(0.6)
         if not place:
             plain.save(shot)
             wp.stop()
