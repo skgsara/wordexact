@@ -296,3 +296,50 @@ fn options_of_notes_go_to_the_page_also_in_a_document_never_saved() {
     doc.set_note_options(NoteKind::Footnote, &options, start);
     assert!(doc.reveal_codes_string().ends_with("one[HPg][Footnote Sep Ln]two"), "{}", doc.reveal_codes_string());
 }
+
+#[test]
+fn every_command_can_be_undone() {
+    type Edit = fn(&mut Document);
+    let edits: [(&str, Edit); 12] = [
+        ("hidden text shown", |d| d.show_hidden_text(true)),
+        ("redline method", |d| d.set_redline_method(RedlineMethod::MarkLeftMargin, '#')),
+        ("default font", |d| d.set_initial_font("Helve-WP", 900)),
+        ("baseline", |d| d.set_baseline_placement(true)),
+        ("hide", |d| d.set_hidden_text(0, 6, true)),
+        ("initial codes", |d| {
+            d.set_initial_codes(&[Token::MarginLeft(Wpu(2400))]);
+        }),
+        ("page border", |d| d.set_page_border(&looks("Triple", "Waves"), 0, true)),
+        ("paragraph border", |d| d.set_paragraph_border(&looks("Shadow", "5% Fill"), true)),
+        ("drop cap", |d| d.set_drop_cap(Some(&DropCap::default()))),
+        ("line numbers", |d| d.set_line_numbering(&LineNumbering { on: true, ..LineNumbering::default() })),
+        ("note options", |d| {
+            let mut options = d.note_options_at_cursor(NoteKind::Footnote);
+            (options.below_text, options.separator.style) = (true, Some("Triple 1"));
+            d.set_note_options(NoteKind::Footnote, &options, 0);
+        }),
+        ("printer command", |d| d.insert_printer_command(&typesetting::PrinterCommand::Text("x".into()))),
+    ];
+    for saved in [false, true] {
+        for (name, edit) in &edits {
+            let mut doc = Document::new();
+            doc.insert_str("words\nof the text");
+            doc.insert_footnote(&chars("note"));
+            if saved {
+                doc = Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap();
+            }
+            to(&mut doc, 'f');
+            let before = (doc.reveal_codes_string(), pages(&doc), doc.to_wpd_bytes());
+            let mut undo = UndoLog::new(10, 1 << 20);
+            doc.begin_undo_capture();
+            edit(&mut doc);
+            undo.push(doc.finish_undo_capture(None, None).unwrap_or_else(|| panic!("{name}: nothing to undo")));
+            let after = (doc.reveal_codes_string(), pages(&doc), doc.to_wpd_bytes());
+            assert!(before.2 != after.2, "{name} changes nothing");
+            undo.undo(&mut doc, &mut None);
+            assert!((doc.reveal_codes_string(), pages(&doc), doc.to_wpd_bytes()) == before, "{name}, saved {saved}: undo");
+            undo.redo(&mut doc, &mut None);
+            assert!((doc.reveal_codes_string(), pages(&doc), doc.to_wpd_bytes()) == after, "{name}, saved {saved}: redo");
+        }
+    }
+}
