@@ -677,6 +677,7 @@ impl AppState {
         s.disk_format = format;
         s.disk_digest = Some(digest);
         s.disk_stamp = stamp;
+        release_freed_memory();
     }
 
     #[cfg(test)]
@@ -3640,6 +3641,7 @@ impl AppState {
         self.set_status_message(format!("Opened {} ({})", path.display(), fmt.display_name()));
         self.note_activity();
         self.re_render();
+        release_freed_memory();
         Ok(target_idx)
     }
 
@@ -5030,6 +5032,23 @@ pub fn write_macro_file(path: &Path, source: &str) -> Result<usize, String> {
     Ok(bytes.len())
 }
 
+/// Give the memory back to the system that was used for a while and is free again. Reading a
+/// file takes several times the room of the document it becomes (the bytes, a list of 16-byte
+/// tokens, what the converters build), and the C library keeps what was freed for later unless
+/// it is told otherwise. Only glibc has the call; elsewhere nothing is done.
+pub fn release_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: `malloc_trim` may be called at any time; it takes the allocator's own locks.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
 /// Size and modification time of a file.
 pub type DiskStamp = (u64, std::time::SystemTime);
 
@@ -5736,6 +5755,28 @@ mod tests {
         state.select_all();
         state.last_activity = Instant::now() - Duration::from_millis(500);
         assert!(!state.tick_cursor_blink());
+    }
+
+    /// Memory freed after a file was read stays with the program unless it is given back.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn freed_memory_goes_back_to_the_system() {
+        let resident = || {
+            let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+            statm.split_whitespace().nth(1).unwrap().parse::<usize>().unwrap() * 4096
+        };
+        // Many small pieces, as a list of tokens with codes is; the last one stays, so that the
+        // free room is not at the end of the heap, where it would be given back anyway.
+        let mut pieces: Vec<Vec<u8>> = (0..400_000).map(|i| vec![i as u8; 100]).collect();
+        let last = pieces.pop();
+        let full = resident();
+        drop(pieces);
+        release_freed_memory();
+        let released = resident();
+        drop(last);
+        // Other tests run at the same time, so only a large part of the 40 MiB is asked for.
+        // (With glibc 2.39 freeing alone gave 8 MiB of them back.)
+        assert!(released + 24 * 1024 * 1024 < full, "{} KiB before, {} KiB after", full / 1024, released / 1024);
     }
 
     #[test]
