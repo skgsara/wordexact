@@ -226,7 +226,7 @@ now, except where it is said.
   A smaller margin in the file counts as this much.
 - **Line spacing.** A code in the middle of a line, or in front of the Hard Return, holds for the whole line it
   stands in: the next line stands as far below as the new spacing says. A code in a line that wraps holds for
-  the row that shows it.
+  the row that shows it. The last line of a header or note keeps the height it had before the code.
 - **Columns.** The space between two rows of columns is one line of the font times *Line Spacing Between Rows* times
   the line spacing in force. This is what was 112 WPU with a border and a spacing of 1.5; the border has no part in
   it. Not done: a line spacing at the start of the second column also changes the last line of the first.
@@ -243,7 +243,7 @@ now, except where it is said.
 
 ## 14. WP 5.x files
 
-What made page counts differ from WP's in 7 of the 25 WP 5.x files that still did, found in its converter's
+What made page counts differ from WP's in 6 of the 25 WP 5.x files that still did, found in its converter's
 output (`cvt`) and its print:
 
 - **Table margins.** The definition has a top and a bottom margin behind the left and right ones (offsets 12 and

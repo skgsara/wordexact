@@ -162,6 +162,8 @@ class Phase14(Suite):
         page = f"{w - 60}x{h - 200}+{x + 10}+{y + 120}"
         def gray() -> int:
             return self.pixels(g, page, "#808080") + self.pixels(g, page, "#C0C0C0")
+        g.run("mousemove", x + w - 25, y + 40)  # no shadow cursor on the page
+        time.sleep(0.4)
         before = self.pixels(g, page, "white")
         g.key("shift+F5")
         time.sleep(0.6)

@@ -4009,6 +4009,8 @@ fn layout_subdocument(
     let (mut line_margin_left, mut line_margin_right) = state.line_margins();
     let mut line_just = state.justification;
     let mut line_spacing_fp16 = state.line_spacing_fp16;
+    // Line count, and the spacing of that line before a code in it.
+    let mut spacing_at_start = (usize::MAX, 0);
     let mut last_char: Option<(char, FontStyle)> = None;
     let mut last_break_after: Option<usize> = None;
     let mut f1_skip_depth = 0usize;
@@ -4448,6 +4450,9 @@ fn layout_subdocument(
         if state.apply_inline_formatting_token(tok, doc) {
             if state.line_spacing_fp16 != spacing_before {
                 // A new line spacing holds for the whole line that the code stands in.
+                if spacing_at_start.0 != lines.len() {
+                    spacing_at_start = (lines.len(), line_spacing_fp16);
+                }
                 line_spacing_fp16 = state.line_spacing_fp16;
             }
             if current.is_empty() {
@@ -4568,6 +4573,10 @@ fn layout_subdocument(
             state.enter_frame(&mut y_top_wpu, &mut frames);
         }
         let fb = default_metrics_for(&state, metrics);
+        // Not for the last one: no line follows that it could move.
+        if spacing_at_start.0 == lines.len() && !current.is_empty() {
+            line_spacing_fp16 = spacing_at_start.1;
+        }
         finalize_line_into(
             &mut lines,
             &mut y_top_wpu,
