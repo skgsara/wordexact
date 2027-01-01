@@ -244,6 +244,43 @@ struct TableRow {
     open: bool,
 }
 
+/// The space between the lines of a table and its text. WP 5.x counts it from the inside of the line, and WP 6
+/// from the edge of the cell: WP's converter adds the lines, for every row the thickest above and below it, and for a
+/// column the thickest at each side in any of its rows.
+#[derive(Default)]
+struct TableMargins {
+    top: u16,
+    bottom: u16,
+    /// Where the left margin of every column was written, and the thickest lines so far.
+    columns: Vec<(usize, [u16; 2])>,
+}
+
+impl TableMargins {
+    /// A cell in columns `first..=last` has lines this thick at its left and right.
+    fn widen(&mut self, first: usize, last: usize, lines: [u16; 2], out: &mut [u8]) {
+        for (col, side) in [(first, 0), (last, 1)] {
+            let Some((at, most)) = self.columns.get_mut(col) else { continue };
+            let more = lines[side].saturating_sub(most[side]);
+            if more == 0 {
+                continue;
+            }
+            most[side] = lines[side];
+            if let Some([lo, hi]) = out.get_mut(*at + side * 2..*at + side * 2 + 2) {
+                [*lo, *hi] = u16::from_le_bytes([*lo, *hi]).saturating_add(more).to_le_bytes();
+            }
+        }
+    }
+}
+
+/// Thickness of a WP 5.x line style as `Translator::border` writes it.
+fn line_thickness(line: u8) -> u16 {
+    match line {
+        0 => 0,
+        2 => 48,
+        _ => 16,
+    }
+}
+
 struct Translator<'a> {
     src: &'a Source<'a>,
     prefix: WpdPrefix,
@@ -284,6 +321,7 @@ struct Stream {
     column_def: Vec<u8>,
     in_columns: bool,
     row: Option<TableRow>,
+    table: TableMargins,
     /// Something was printed on the current page.
     page_used: bool,
     /// Automatic line height of the current font in WPU.
@@ -303,6 +341,7 @@ impl Stream {
             column_def: Vec::new(),
             in_columns: false,
             row: None,
+            table: TableMargins::default(),
             page_used: false,
             line,
             style_half: 0,
@@ -748,7 +787,7 @@ impl Translator<'_> {
                 }
             }
             (0xD2, 0x0B) => {
-                self.table_def(body, out);
+                st.table = self.table_def(body, out);
                 st.row = None;
             }
             // ---- Set codes ----
@@ -1078,14 +1117,15 @@ impl Translator<'_> {
     }
 
     /// Table Definition: two 24-byte headers with column arrays, the second one current.
-    fn table_def(&mut self, body: &[u8], out: &mut Vec<u8>) {
+    fn table_def(&mut self, body: &[u8], out: &mut Vec<u8>) -> TableMargins {
+        let mut margins = TableMargins::default();
         let first = usize::from(word(body, 2).unwrap_or(0));
         let Some(def) = body.get(24 + first * 5..) else {
-            return;
+            return margins;
         };
         let cols = usize::from(word(def, 2).unwrap_or(0));
         if cols == 0 || cols > 32 || def.len() < 24 + cols * 5 {
-            return;
+            return margins;
         }
         // WP numbers tables (`0x66`) and names them (`0x61`, total length then "Table_A").
         let index = self.tables;
@@ -1097,7 +1137,7 @@ impl Translator<'_> {
             self.packet(0, 0x66, index.to_le_bytes().to_vec()),
             self.packet(0, 0x61, name),
         ) else {
-            return;
+            return margins;
         };
         let mut head = vec![0x83, 4];
         for pid in [number, 0, 0, name] {
@@ -1113,9 +1153,13 @@ impl Translator<'_> {
             nd[1..3].copy_from_slice(&def[w..w + 2]);
             nd[3..7].copy_from_slice(&def[8..12]);
             nd[12] = def[24 + cols * 4 + c];
+            // Group, subgroup, size, flags and size of the data come first.
+            margins.columns.push((out.len() + 7 + 3, [0; 2]));
             put_nd(out, 0xD4, 0x2C, &nd);
         }
         put_var(out, 0xD4, 0x2B, &[3, 0, 0]);
+        (margins.top, margins.bottom) = (word(def, 12).unwrap_or(0), word(def, 14).unwrap_or(0));
+        margins
     }
 
     fn table_cell(&mut self, st: &mut Stream, body: &[u8], out: &mut Vec<u8>) {
@@ -1126,16 +1170,22 @@ impl Translator<'_> {
         let col = usize::from(body.get(1).copied().unwrap_or(0));
         let attr = row.cells.get(col).copied().unwrap_or([0, 0]);
         let (subgroup, height) = (row.subgroup, row.height);
+        let most = |side: usize| row.cells.iter().map(|c| line_thickness(c[side] & 7)).max().unwrap_or(0);
+        let edges = [st.table.top.saturating_add(most(0)), st.table.bottom.saturating_add(most(1))];
         let flags = body.first().copied().unwrap_or(0);
         let (cs, rs) = match body.get(2..4) {
             Some(&[c, r]) => (c, r),
             _ => (1, 1),
         };
+        let sides = attr.map(|a| line_thickness(a >> 3 & 7));
+        st.table.widen(col, col + usize::from(cs.max(1)) - 1, sides, out);
         let mut nd = vec![0, 0];
         if first {
             let [h0, h1] = height.1.to_le_bytes();
             nd.extend_from_slice(&[0x80, height.0, h0, h1, 0x80]);
-            nd.extend_from_slice(&[0x82, 0, 0, 0x82, 0x83, 0, 0, 0x83]);
+            let [t0, t1] = edges[0].to_le_bytes();
+            let [b0, b1] = edges[1].to_le_bytes();
+            nd.extend_from_slice(&[0x82, t0, t1, 0x82, 0x83, b0, b1, 0x83]);
         }
         let just = body.get(9).copied().unwrap_or(0) & 7;
         nd.extend_from_slice(&[
