@@ -2617,6 +2617,7 @@ impl JsonSession {
                         "fit_page" | "fit" => ViewMode::FitPage,
                         "draft" => ViewMode::Draft,
                         "two_page" | "twopage" => ViewMode::TwoPage,
+                        "web_page" => ViewMode::WebPage,
                         other => return Err(format!("unknown view_mode '{other}'").into()),
                     };
                 }

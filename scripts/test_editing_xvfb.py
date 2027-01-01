@@ -342,6 +342,36 @@ class Editing(P.Phase14):
         self.saved(g, doc)
         return self.text(doc)
 
+    def webpage(self) -> str:
+        """View > Web Page: the warning, the gray ground, lines as wide as the window, the codes in the file, and
+        the way back."""
+        doc = self.make("web.wpd", {"cmd": "insert_text", "text": "First line.\n" + "words " * 30 + "\nlast"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        x, y, w, h = self.geometry(g)
+        page = f"{w - 40}x{h - 220}+{x + 10}+{y + 120}"
+        self.menu(g, "v", "b")
+        g.dialog("Web View", 5.0)
+        g.shot("web_warning")
+        g.key("Escape")
+        g.no_dialog()
+        assert self.pixels(g, page, "#C0C0C0") < 1000, "No leaves the view as it is"
+        self.menu(g, "v", "b")
+        g.dialog("Web View", 5.0)
+        g.key("Return")
+        g.no_dialog()
+        time.sleep(0.5)
+        g.shot("web_page")
+        gray = self.pixels(g, page, "#C0C0C0")
+        assert gray > 100000, f"{gray} gray pixels"
+        codes, data = self.saved(g, doc)
+        assert codes.startswith("[Open Style: InitialStyle][Top Mar:0.25\"][Bot Mar:0.25\"][Para Border]"), codes
+        self.menu(g, "v", "p")
+        time.sleep(0.5)
+        assert self.pixels(g, page, "#C0C0C0") < 1000, "Page view"
+        codes, _ = self.saved(g, doc)
+        assert "Para Border" not in codes, codes
+        return "OK"
+
     def windows(self) -> str:
         """Window > New Window opens a window of its own, and what is copied in one is pasted in the other
         with its codes."""
@@ -386,7 +416,7 @@ class Editing(P.Phase14):
         return "OK"
 
 
-CHECKS = ("selectcells", "selectlines", "onpage", "toolbars", "shadow", "repeat", "quickcorrect", "windows")
+CHECKS = ("selectcells", "selectlines", "onpage", "toolbars", "shadow", "repeat", "quickcorrect", "webpage", "windows")
 
 if __name__ == "__main__":
     sys.exit(P.main(Editing, CHECKS))

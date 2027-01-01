@@ -100,6 +100,7 @@ pub enum UiAction {
     SetPageDirectView,
     SetFitPageView,
     SetDraftView,
+    SetWebPageView,
     SetTwoPageView,
     SetZoomPercent(u16),
     ResetView,

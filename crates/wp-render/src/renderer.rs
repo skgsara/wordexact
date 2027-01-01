@@ -138,7 +138,28 @@ pub enum ViewMode {
     Draft,
     /// Side-by-side 2-up spread scaled to fit inside the viewport.
     TwoPage,
+    /// As wide as the window, without page ends, on a gray ground: View > Web Page.
+    WebPage,
 }
+
+impl ViewMode {
+    /// Only the text, one page right behind the other.
+    pub fn is_continuous(self) -> bool {
+        matches!(self, Self::Draft | Self::WebPage)
+    }
+
+    /// Room for the line between two pages.
+    fn break_gap_px(self) -> i32 {
+        if self == Self::Draft { DRAFT_BREAK_GAP_PX } else { 0 }
+    }
+}
+
+fn workspace_color(config: &RenderConfig) -> [u8; 4] {
+    if config.view_mode == ViewMode::WebPage { WEB_GROUND } else { [211, 211, 211, 255] }
+}
+
+/// The ground of a page of the Web.
+const WEB_GROUND: [u8; 4] = [0xC0, 0xC0, 0xC0, 255];
 
 /// Exact rational scaling factor (`num / den`) eliminating floating-point drift across CPUs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -724,7 +745,7 @@ impl RenderedView {
             return None;
         }
         let cfg = self.last_config.as_ref()?;
-        if !cfg.show_comments || cfg.view_mode == ViewMode::Draft {
+        if !cfg.show_comments || cfg.view_mode.is_continuous() {
             return None;
         }
         let rect = self.page_rect_for_point(px_x, px_y)?;
@@ -969,6 +990,11 @@ impl PageRenderer {
             enable_kerning: config.enable_kerning,
             size_ratios: config.size_ratios,
             hide_highlight: !config.show_highlight,
+            web_width_wpu: match config.view_mode {
+                ViewMode::WebPage => ScaleRatio::from_percent(config.zoom_percent)
+                    .unscale_px_to_wpu(config.width_px as i32, config.dpi.max(1)),
+                _ => 0,
+            },
             ..LayoutOptions::default()
         }
     }
@@ -1001,7 +1027,7 @@ impl PageRenderer {
                 .map_or(first, |r| r.page_index);
             // Text that is left for later can be longer than thought, and reach into the window.
             let short = !paged.is_complete()
-                && matches!(config.view_mode, ViewMode::PageDirect | ViewMode::Draft)
+                && (config.view_mode == ViewMode::PageDirect || config.view_mode.is_continuous())
                 && rects.last().is_none_or(|r| r.y + r.h < split_y as i32 + 16);
             let last = if short { layout.pages.len() } else { last };
             let exact = paged.is_complete() || paged.exact_pages() > last;
@@ -1056,7 +1082,7 @@ impl PageRenderer {
             config.doc_fg_rgb[2],
             255,
         ];
-        let workspace_bg = [211, 211, 211, 255];
+        let workspace_bg = workspace_color(config);
 
         // Always restore any previously drawn caret overlay first so underlay stays pristine.
         let mut old_caret_dirty = DirtyRect::EMPTY;
@@ -1187,12 +1213,12 @@ impl PageRenderer {
                 let page_count = doc_layout.pages.len();
                 let is_multipage_direct =
                     config.view_mode == ViewMode::PageDirect && page_count > 1;
-                let is_multipage_draft = config.view_mode == ViewMode::Draft && page_count > 1;
+                let is_multipage_draft = config.view_mode.is_continuous() && page_count > 1;
                 for rect in &page_rects {
                     let gap_after = if is_multipage_direct && rect.page_index + 1 < page_count {
                         INTER_PAGE_GAP_PX
                     } else if is_multipage_draft && rect.page_index + 1 < page_count {
-                        DRAFT_BREAK_GAP_PX
+                        config.view_mode.break_gap_px()
                     } else {
                         0
                     };
@@ -1408,7 +1434,7 @@ impl PageRenderer {
             return;
         }
         // Exact Motif palette sampled from live WordPerfect 8.1 (`xwp` under Xvfb).
-        let workspace_bg = [211, 211, 211, 255];
+        let workspace_bg = workspace_color(config);
         let paper = [
             config.doc_bg_rgb[0],
             config.doc_bg_rgb[1],
@@ -1443,7 +1469,9 @@ impl PageRenderer {
 
         let page_count = doc_layout.pages.len();
         let render_dpi = scale.text_dpi(config.dpi);
-        let is_draft = config.view_mode == ViewMode::Draft;
+        let is_draft = config.view_mode.is_continuous();
+        let is_web = config.view_mode == ViewMode::WebPage;
+        let (paper, paper_border) = if is_web { (WEB_GROUND, WEB_GROUND) } else { (paper, paper_border) };
         let is_multipage_direct = config.view_mode == ViewMode::PageDirect && page_count > 1;
         let is_multipage_draft = is_draft && page_count > 1;
 
@@ -1467,7 +1495,7 @@ impl PageRenderer {
             let gap_after_px = if draw_gap_after {
                 INTER_PAGE_GAP_PX
             } else if draw_draft_break {
-                DRAFT_BREAK_GAP_PX
+                config.view_mode.break_gap_px()
             } else {
                 0
             };
@@ -1479,7 +1507,7 @@ impl PageRenderer {
 
             // White paper sheet + crisp Motif outline (clipped cleanly when scrolled/dirty).
             let paper_h = if draw_draft_break {
-                sheet_h + DRAFT_BREAK_GAP_PX
+                sheet_h + gap_after_px
             } else {
                 sheet_h
             };
@@ -1522,7 +1550,7 @@ impl PageRenderer {
                 buf.fill_rect_clipped(sheet_x - 1, gy, sheet_w + 2, 5, ink, doc_clip);
                 buf.fill_rect_clipped(sheet_x - 1, gy + 5, sheet_w + 2, 3, gap_mid, doc_clip);
                 buf.fill_rect_clipped(sheet_x - 1, gy + 8, sheet_w + 2, 1, ink, doc_clip);
-            } else if draw_draft_break {
+            } else if draw_draft_break && !is_web {
                 // Draft View page break indicator: single rule (soft break) vs double rule (hard break).
                 let gy = sheet_y + sheet_h;
                 if page.ended_by_hard_page {
@@ -1548,7 +1576,7 @@ impl PageRenderer {
                 // Labels that touch are told apart by a line.
                 buf.fill_rect_clipped(sheet_x, sheet_y, sheet_w, 1, LABEL_SHEET, doc_clip);
                 buf.fill_rect_clipped(sheet_x, sheet_y + sheet_h - 1, sheet_w, 1, LABEL_SHEET, doc_clip);
-            } else if config.show_margin_guides {
+            } else if config.show_margin_guides && !is_web {
                 let ml_x = wpu_to_screen_x(page.margin_left_wpu);
                 let mr_x = wpu_to_screen_x(page.page_width_wpu - page.margin_right_wpu);
                 guide_cols = [ml_x, mr_x];
@@ -3764,7 +3792,7 @@ fn compute_page_geometry(
         .unwrap_or(0)
         .min(page_count.saturating_sub(1));
 
-    let zoom_scale = if matches!(config.view_mode, ViewMode::PageDirect | ViewMode::Draft)
+    let zoom_scale = if (config.view_mode == ViewMode::PageDirect || config.view_mode.is_continuous())
         && config.zoom_percent != 100
     {
         ScaleRatio::from_percent(config.zoom_percent)
@@ -3840,17 +3868,20 @@ fn compute_page_geometry(
             let primary = rects[p_idx];
             (rects, primary, zoom_scale, p_idx)
         }
-        ViewMode::Draft => {
+        ViewMode::Draft | ViewMode::WebPage => {
             let mut draft_w_px = 0i32;
             let mut draft_h_px = 0i32;
             let mut draft_stack_y: Vec<i32> = Vec::with_capacity(page_count);
             let mut draft_strips: Vec<(i32, i32, i32)> = Vec::with_capacity(page_count);
             for (i, p) in doc_layout.pages.iter().enumerate() {
                 if i > 0 {
-                    draft_h_px += DRAFT_BREAK_GAP_PX;
+                    draft_h_px += config.view_mode.break_gap_px();
                 }
                 draft_stack_y.push(draft_h_px);
-                let (y_start_wpu, y_end_wpu) = p.draft_bounds_wpu();
+                let (mut y_start_wpu, y_end_wpu) = p.draft_bounds_wpu();
+                if i == 0 && config.view_mode == ViewMode::WebPage {
+                    y_start_wpu = 0;
+                }
                 let pw_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1);
                 let sh_raw = Wpu(y_end_wpu - y_start_wpu).to_pixels(config.dpi).max(24);
                 let (pw, sh) = if zoom_scale.is_one() {

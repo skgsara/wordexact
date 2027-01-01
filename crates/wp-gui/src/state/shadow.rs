@@ -37,6 +37,12 @@ impl AppState {
         self.preferences.display.shadow_cursor
     }
 
+    /// The answer of the warning of View > Web Page.
+    pub fn stop_web_page_warning(&mut self) {
+        self.preferences.display.web_page_warning = false;
+        self.keep_preferences();
+    }
+
     /// View > Shadow Cursor.
     pub fn toggle_shadow_cursor(&mut self) {
         self.preferences.display.shadow_cursor ^= true;
@@ -47,7 +53,7 @@ impl AppState {
     /// outside of the text area.
     pub fn shadow_at_px(&self, px_x: i32, px_y: i32) -> Option<ShadowPlace> {
         let s = self.active();
-        if !self.shadow_cursor() || self.suppress_cursor || self.pending || s.part.is_some() || s.view_mode != ViewMode::PageDirect {
+        if !self.shadow_cursor() || self.suppress_cursor || self.pending || s.part.is_some() || s.view() != ViewMode::PageDirect {
             return None;
         }
         let rv = self.rendered();

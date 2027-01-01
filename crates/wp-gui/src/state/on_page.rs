@@ -41,7 +41,7 @@ impl AppState {
     /// it shows there, or the next one. `None` if the part has to be edited in a window of its own.
     fn page_for(&self, kind: PartKind, pid: u16, at: usize) -> Option<usize> {
         use PartKind as K;
-        if matches!(kind, K::Watermark | K::Comment) || self.active().view_mode == ViewMode::Draft {
+        if matches!(kind, K::Watermark | K::Comment) || self.active().view().is_continuous() {
             return None;
         }
         let layout = &self.rendered().document_layout;
@@ -214,7 +214,7 @@ impl AppState {
     /// that is edited ends that. `true` if the window shows another text now.
     pub(super) fn follow_click(&mut self, px_x: i32, px_y: i32) -> bool {
         let rv = self.rendered();
-        if px_y >= rv.split_y_px as i32 || self.active().view_mode == ViewMode::Draft {
+        if px_y >= rv.split_y_px as i32 || self.active().view().is_continuous() {
             return false;
         }
         let Some(rect) = rv.page_rects.iter().find(|r| {
@@ -267,7 +267,7 @@ impl AppState {
         let dpi = self.config.dpi.max(1);
         let x = rv.scale.unscale_px_to_wpu(px_x - rect.x, dpi);
         let y = rect.content_y_offset_wpu + rv.scale.unscale_px_to_wpu(px_y - rect.y, dpi);
-        self.active().view_mode != ViewMode::Draft && page.part_at_wpu(x, y).is_some()
+        !self.active().view().is_continuous() && page.part_at_wpu(x, y).is_some()
     }
 }
 

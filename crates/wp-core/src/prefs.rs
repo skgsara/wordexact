@@ -366,6 +366,8 @@ pub struct DisplayPrefs {
     pub header_footer_guides: bool,
     /// The place where a click in empty space would put the cursor is shown.
     pub shadow_cursor: bool,
+    /// View > Web Page warns that formatting can be lost.
+    pub web_page_warning: bool,
     /// Names of the toolbars shown below the usual one.
     pub toolbars: Vec<String>,
     pub blinking_cursor: bool,
@@ -388,6 +390,7 @@ impl Default for DisplayPrefs {
             column_guides: true,
             header_footer_guides: true,
             shadow_cursor: true,
+            web_page_warning: true,
             toolbars: Vec::new(),
             blinking_cursor: true,
             show_reveal_codes_on_new: true,
@@ -773,6 +776,7 @@ impl Preferences {
         out.push_str(&format!("column_guides = {}\n", self.display.column_guides));
         out.push_str(&format!("header_footer_guides = {}\n", self.display.header_footer_guides));
         out.push_str(&format!("shadow_cursor = {}\n", self.display.shadow_cursor));
+        out.push_str(&format!("web_page_warning = {}\n", self.display.web_page_warning));
         out.push_str(&format!("toolbars = {}\n", self.display.toolbars.join(", ")));
         out.push_str(&format!("blinking_cursor = {}\n", self.display.blinking_cursor));
         out.push_str(&format!(
@@ -1109,6 +1113,9 @@ impl Preferences {
                 ("display", "toolbars") => {
                     let names = val.split(',').map(str::trim).filter(|n| !n.is_empty());
                     prefs.display.toolbars = names.map(str::to_string).collect();
+                }
+                ("display", "web_page_warning") => {
+                    prefs.display.web_page_warning = parse_bool_val(val).ok_or_else(invalid)?;
                 }
                 ("display", "shadow_cursor") => {
                     prefs.display.shadow_cursor = parse_bool_val(val).ok_or_else(invalid)?;

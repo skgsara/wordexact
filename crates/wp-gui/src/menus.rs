@@ -159,6 +159,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&View/&Draft", ctrl | f(5), radio, A::SetDraftView);
     add("&View/&Page", sc | f(5), radio, A::SetPageDirectView);
     // ours: WP 8.1 for Linux has no two-page view.
+    add("&View/We&b Page", none, radio, A::SetWebPageView);
     add("&View/Two Pages", none, radio | div, A::SetTwoPageView);
     add("&View/&Toolbars...", none, normal, A::ShowToolbarsDialog);
     add("&View/&Ruler", none, toggle | div, A::ToggleRulerBar);
@@ -528,6 +529,7 @@ mod tests {
             "Tools/Proofread/Spell-As-You-Go",
             "View/Draft",
             "View/Page",
+            "View/Web Page",
             "View/Two Pages",
             "View/Ruler",
             "View/Graphics",

@@ -156,14 +156,18 @@ impl Form {
     }
 
     /// The line above the buttons, then OK, Cancel and Help. Shows the dialog; `true` for OK.
-    pub(crate) fn run(mut self, y: i32) -> bool {
+    pub(crate) fn run(self, y: i32) -> bool {
+        self.run_with(y, "OK", "Cancel")
+    }
+
+    fn run_with(mut self, y: i32, yes: &str, no: &str) -> bool {
         let w = self.width;
         self.win.set_size(w, y + 43);
         let mut sep = Frame::new(0, y, w, 2, "");
         sep.set_frame(FrameType::EngravedFrame);
-        let ok = ReturnButton::new(8, y + 9, 56, 26, "OK");
+        let ok = ReturnButton::new(8, y + 9, 56, 26, None).with_label(yes);
         *self.ok.borrow_mut() = Some(ok.clone());
-        let cancel = Button::new((w - 54) / 2, y + 9, 54, 26, "Cancel");
+        let cancel = Button::new((w - 54) / 2, y + 9, 54, 26, None).with_label(no);
         let _help = help_button(w - 58, y + 9, 50, 26);
         run_modal(self.win, ok, cancel)
     }
@@ -508,6 +512,16 @@ pub fn define_outline() -> Option<(OutlinePreset, bool)> {
 /// The first numbers of each level, for the dialog.
 fn sample_levels(preset: OutlinePreset) -> String {
     (1..=5u8).map(|level| wp_core::outline::format_outline_marker(preset, level, &[1; 8]) + "  ").collect()
+}
+
+/// The warning of View > Web Page. The answer says whether it was given for the last time; `None` is No.
+pub fn web_page_warning() -> Option<bool> {
+    let form = Form::new("Web View", 386, 200);
+    form.note(46, 10, 330, 36, "This document will be shown as a page of the Web: as wide as the window and without page ends.");
+    form.note(46, 52, 330, 18, "WARNING");
+    form.note(46, 74, 330, 36, "The codes of a Web page are put into the document. Any other view takes them out again. Continue?");
+    let no_more = form.check(12, 122, "Do not show me this message next time I choose Web View", false);
+    form.run_with(154, "Yes", "No").then(|| no_more.value())
 }
 
 /// WP's Guidelines dialog: Table, Margins, Columns, Headers/Footers, and whether to use them as the

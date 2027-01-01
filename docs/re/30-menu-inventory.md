@@ -96,7 +96,7 @@ the subject of the other notes.
 |---|---|---|---|
 | Draft | Ctrl+F5 | working |  |
 | Page | Shift+Ctrl+F5 | working | Alt+F5 too |
-| Web Page |  | missing |  |
+| Web Page |  | working | the text in a view as wide as the window; WP's other menus for it are not built (note 39) |
 | Toolbars... |  | working | WP's 17 bars; buttons without a command are left out, see note 39 |
 | Ruler |  | working | Alt+Shift+F3 in WP (pressed live), not shown in the menu |
 | Guidelines... |  | working | see note 39 |

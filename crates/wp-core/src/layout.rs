@@ -524,6 +524,13 @@ pub struct LayoutOptions {
     /// Leave out the color behind highlighted text (Tools > Highlight > Print/Show).
     #[serde(default)]
     pub hide_highlight: bool,
+    /// View > Web Page: the width of the window, else 0. Margins, paper and headers do not count then.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub web_width_wpu: i32,
+}
+
+fn is_zero(n: &i32) -> bool {
+    *n == 0
 }
 
 impl Default for LayoutOptions {
@@ -536,6 +543,7 @@ impl Default for LayoutOptions {
             size_ratios: crate::prefs::SizeAttributeRatios::default(),
             device: OutputDevice::default(),
             hide_highlight: false,
+            web_width_wpu: 0,
         }
     }
 }
@@ -1607,6 +1615,8 @@ struct LayoutState {
     region_top_wpu: i32,
     /// In a footer: what takes a height from the top margin of the page to one in the footer.
     footer_origin_wpu: Option<i32>,
+    /// View > Web Page.
+    is_web: bool,
     /// Boxes of the page that the text of a table cell runs beside, with their heights counted
     /// from the top of its row. Set only for the layout of that cell.
     beside_boxes: Rc<[BoxExclusion]>,
@@ -1710,7 +1720,7 @@ impl LayoutState {
             });
         let page = doc.page();
         let size = init_size.max(50);
-        Self {
+        let state = Self {
             page_width_wpu: page.width.0,
             page_height_wpu: page.height.0,
             margin_left_wpu: page.margin_left.0,
@@ -1793,6 +1803,21 @@ impl LayoutState {
             region_top_wpu: 0,
             footer_origin_wpu: None,
             size_before_pair: None,
+            is_web: options.web_width_wpu > 0,
+        };
+        if state.is_web { state.as_web_page(options.web_width_wpu) } else { state }
+    }
+
+    /// The whole width of the window, less a small margin.
+    fn as_web_page(self, width: i32) -> Self {
+        let side = crate::web_page::SIDE_MARGIN_WPU;
+        Self {
+            page_width_wpu: width.max(600),
+            margin_left_wpu: side,
+            margin_right_wpu: side,
+            margin_top_wpu: crate::web_page::PARAGRAPH_SPACE_WPU,
+            margin_bottom_wpu: 0,
+            ..self
         }
     }
 
@@ -1906,6 +1931,9 @@ impl LayoutState {
     }
 
     fn apply_sheet_code(&mut self, code: &SheetCode) {
+        if self.is_web {
+            return;
+        }
         let page = (self.page_width_wpu, self.page_height_wpu);
         let margins = [
             self.margin_left_wpu,
@@ -1962,6 +1990,7 @@ impl LayoutState {
 
     fn apply_page_token(&mut self, token: &Token, suppress_mask: &mut u8, doc: &Document) -> bool {
         match &*token.typed() {
+            Token::MarginTop(_) | Token::MarginBottom(_) if self.is_web => true,
             Token::MarginTop(w) => {
                 self.margin_top_wpu = (w.0 + self.bound[2]).max(self.least_margin_wpu(2));
                 true
@@ -2180,6 +2209,9 @@ impl LayoutState {
 
     /// Space below a paragraph that ends with the last of `lines`.
     fn space_below_paragraph(&self, lines: &[LayoutLine]) -> i32 {
+        if self.is_web {
+            return crate::web_page::PARAGRAPH_SPACE_WPU;
+        }
         lines.last().map_or(0, |line| self.para_format.space_below(line.line_height_wpu)) + self.space_in_frame()
     }
 
@@ -2212,6 +2244,9 @@ impl LayoutState {
     fn apply_inline_formatting_token(&mut self, token: &Token, doc: &Document) -> bool {
         if let Token::RawVariable(rv) = token {
             if let Some(border) = para_border::ParagraphBorder::read(rv, doc) {
+                if self.is_web {
+                    return true;
+                }
                 self.border = border;
                 return true;
             }
@@ -2219,7 +2254,7 @@ impl LayoutState {
         match &*token.typed() {
             Token::RawVariable(rv) if self.line_numbers.read(rv) => true,
             Token::RawVariable(rv) if self.para_format.read(rv) => true,
-            Token::MarginLeft(_) | Token::MarginRight(_) if self.note_column.is_some() => true,
+            Token::MarginLeft(_) | Token::MarginRight(_) if self.note_column.is_some() || self.is_web => true,
             Token::MarginLeft(w) => {
                 self.margin_left_wpu = (w.0 + self.bound[0]).max(self.least_margin_wpu(0));
                 true
@@ -3994,6 +4029,7 @@ fn layout_subdocument(
         region_top_wpu: 0,
         footer_origin_wpu: None,
         size_before_pair: None,
+        is_web: false,
     };
 
     state.footer_origin_wpu = page_state.footer_origin_wpu.map(|_| start_y_wpu - state.margin_top_wpu);
@@ -4728,6 +4764,7 @@ fn build_page_number_line(
         region_top_wpu: 0,
         footer_origin_wpu: None,
         size_before_pair: None,
+        is_web: false,
     };
 
     let mut items = Vec::with_capacity(expanded.len());
@@ -4790,6 +4827,8 @@ fn compute_page_chrome(
     scratch: &LayoutScratch,
 ) -> PageChrome {
     let disp_num = state.displayed_page_number;
+    // A page of the Web has no headers, footers, page numbers and watermarks.
+    let suppress_mask = if state.is_web { !SUPPRESS_PRINT_BOTTOM_CENTER } else { suppress_mask };
     let mut body_top_wpu = state.margin_top_wpu;
     let mut body_bottom_wpu = state.page_height_wpu - state.margin_bottom_wpu;
     let mut header_separator_y_wpu = None;

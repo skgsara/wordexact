@@ -208,6 +208,11 @@ fn select_step(st: &mut AppState, r: &mut Rng) -> &'static str {
             st.insert_token([Token::HardReturn, Token::Tab][r.below(2)].clone());
             "return"
         }
+        21 => {
+            let now = st.config().view_mode == ViewMode::WebPage;
+            st.set_view_mode(if now { ViewMode::PageDirect } else { ViewMode::WebPage });
+            "web page"
+        }
         _ => {
             ["a", " ", "1st ", "-", "*"].into_iter().take(1 + r.below(5)).for_each(|t| st.insert_text(t));
             "text"

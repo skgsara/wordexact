@@ -452,6 +452,12 @@ def blocks(s):
     s.send(cmd="paste_block")
 
 
+def web_page(s):
+    """View > Web Page: the codes WP puts into the style the document begins with (docs/re/39, section 15)."""
+    s.text("First line\nSecond line with some words")
+    s.send(cmd="set_web_page", on=True)
+
+
 def quick_typing(s):
     """What QuickCorrect makes of typed text: lists, lines, ordinals, links and marks (docs/re/39)."""
     s.send(cmd="set_quick_correct", enabled=True)
@@ -468,7 +474,7 @@ FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
     subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps,
-    format_menu, note_options, blocks, quick_typing)}
+    format_menu, note_options, blocks, quick_typing, web_page)}
 
 
 def build(cli: Path, name: str, dest: Path) -> str | None:

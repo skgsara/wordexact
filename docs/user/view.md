@@ -2,10 +2,11 @@
 <!-- index: View menu -->
 
 ## Ways to show the page
-<!-- index: Draft view; Page view; Two Pages -->
+<!-- index: Draft view; Page view; Web Page; Two Pages -->
 
 - **Draft** leaves out headers, footers, notes and the top and bottom margins (Ctrl+F5).
 - **Page** shows whole pages as they are printed (Alt+F5).
+- **Web Page** shows the text as wide as the window, on gray and without page ends, as a page of the Web. The codes for that go into the document, and another view takes them out again.
 - **Two Pages** shows two pages beside each other.
 
 ## Bars and marks

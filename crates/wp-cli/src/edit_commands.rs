@@ -37,6 +37,8 @@ pub enum EditCommand {
     DeleteBlock,
     /// WP's Delete Table dialog for the table of the cursor.
     DeleteTable { what: DeleteTable },
+    /// View > Web Page.
+    SetWebPage { on: bool },
     /// An attribute and a justification for the selected cells.
     FormatCells {
         #[serde(default)]
@@ -147,6 +149,10 @@ impl JsonSession {
             EditCommand::DeleteTable { what } => {
                 let table = self.doc.table_context_at_cursor().ok_or("the cursor is not in a table")?;
                 self.doc.delete_table(table.table_index, what)
+            }
+            EditCommand::SetWebPage { on } => {
+                self.doc.set_web_page(on);
+                true
             }
             EditCommand::FormatCells { attribute, justify } => {
                 let Parts::Cells(block) = self.parts()? else { return Err("no cells are selected".into()) };

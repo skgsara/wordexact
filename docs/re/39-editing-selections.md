@@ -165,7 +165,7 @@ live program and the codes read from the file it saved.
 | Typed | WP writes |
 |---|---|
 | `"a" 'b'` | `F0 20 04`, `F0 1F 04` and `F0 1D 04`, `F0 1C 04`; straight behind a digit |
-| `a--b`, `c -- d`, `a---b` | `F0 21 04` (en dash), `F0 22 04` (em dash); not in `x--- y`, and not for more hyphens |
+| `a--b`, `c -- d`, `a --b`, `--"d`, `a---b` | `F0 21 04` (en dash), `F0 22 04` (em dash); not at the end of a word in front of a space (`x--- y`), and not for more hyphens |
 | two spaces between words | one; two behind a sentence stay |
 | a small letter at the start of a sentence | the capital, at once. A new paragraph begins a sentence only if the one before it ended one |
 | `1st`, `11th` and a space | the two letters between `F2 05` and `F3 05`; not `2st` or `a1st` |
@@ -180,14 +180,18 @@ its Off part. The Return key goes on with the style: its packet has the flags `1
 ENTER* off in Insert > Bullets & Numbering they are `14`, and the next paragraph has no style. WP also ends the
 style of a bullet with the flags `0C`, which wordexact writes for its own bullets. Return in an empty item moves it
 down, Backspace takes the bullet away, and Tab at its start stands between the two pairs of start codes, in front
-of the bullet.
+of the bullet. More tabs there become indents (`E0 30`) in front of the first. Return goes on with these tabs, and
+Backspace takes the bullet and leaves them. A list that is begun behind a tab has the tab behind its start codes.
+
+Shift+Ctrl+B writes a style with the same flags `1C`, so Return goes on with it too. wordexact does this for all its
+bullets since 2027-01-01.
 
 The characters of a style's name other than ASCII are WP's own, set and number, not Unicode.
 
 wordexact does all this (`crates/wp-core/src/as_you_go.rs`). Differences: a mark behind an address stays outside
 of the link, which WP makes part of it; WP's list of QuickLinks words (`@name`) and the list of exceptions to
-capitals cannot be edited; no capital for the first letter when only dashes stand before it. It adds *Check Text*,
-which corrects the whole document.
+capitals cannot be edited; `a@b.c` with a full stop behind it becomes a link, in WP it did not; no capital for the first letter when only dashes stand before it. It adds *Check Text*,
+which corrects the whole document. Words that are added, changed or taken out of the list are kept in the preferences.
 
 ## 11. Words that are cut and pasted
 
@@ -201,7 +205,7 @@ Hard Return. Nothing happens if there is none.
 ## 12. Advance outside plain text, and past the foot of the page
 
 30 small files were made with macros of the live program and printed by it. wordexact printed the same rows at the
-same heights in 28.
+same heights in 27.
 
 - **In a header, footer or note** it does the same as on the page, and the header or note grows by it. *From Top*
   counts from the top of the page in a header. A footer and a note are laid out as if they began at the top margin
@@ -215,6 +219,11 @@ same heights in 28.
 - Text that goes up out of its cell: WP takes the height of the row from where that text ends, which can be less than
   nothing, and puts the rows below over it. wordexact puts the text there but keeps the height of the row (2 files).
 - A note of which the advance does not fit on a page goes to the next one as a whole in WP. wordexact splits it.
+- **Two headers.** In Header B *From Top* counts from the top of the page too.
+- An advance *Down* in a cell that is higher than the rest of the page: WP puts the text at the foot of the page,
+  wordexact takes it to the next page.
+
+Fifteen more files, made for the review with other sizes and places, agreed but for the last point.
 
 ## 13. Heights corrected from WP's print
 
@@ -231,7 +240,11 @@ now, except where it is said.
 - **Columns.** The space between two rows of columns is one line of the font times *Line Spacing Between Rows* times
   the line spacing in force. This is what was 112 WPU with a border and a spacing of 1.5; the border has no part in
   it. Not done: a line spacing at the start of the second column also changes the last line of the first.
-- **Endnote Placement.** The text behind it goes on right below the last note; the space between notes is only
+- **Header A and B** on one page are printed over each other: both begin at the top margin, and the text begins below
+  the higher one. Footer A and B both end at the bottom margin. wordexact put one below the other.
+- **Footnotes below the text** begin one line below it. A line spacing in force does not count for that line.
+- **Endnote Placement.** With *restart* WP writes `D8 08` with the number 1 behind the code; the code `D3 14` itself is
+  the same with and without. The text behind it goes on right below the last note; the space between notes is only
   between them. Footnotes that stand right below the text have a free line above them only when endnotes are the
   last thing above them.
 - **Text in a box of a set height** that is centred up and down is centred also when it is higher than its room or
@@ -261,10 +274,31 @@ output (`cvt`) and its print:
 - **Block Protect** starts without an end have no effect when another start follows.
 - **A soft tab** to a stop between the right end of a double-indented line and the margin does nothing.
 
-## 15. View > Web Page (not built)
+## 15. View > Web Page
 
-Seen in WP: a warning that formatting can be lost, with *Do not show me this message next time*. Then a gray
-(`C0C0C0`) background, text as wide as the window with margins of 0.1 inch and without page ends, and other menus and bars
-(Format has Font, Monospaced, Justification, Columns, Custom HTML, Title, Text/Background Colors; View has View in
-Web Browser). The saved file has `D1 00` and `D1 01` with 300 WPU, a `D3 0F` with a border packet and Times New Roman in its
-initial style, and byte 7 of packet `6D` is 1. It needs a layout without pages and the meaning of `D3 0F`.
+Seen in WP: a warning, *Web View*, that formatting can be lost, with *Do not show me this message next time I choose Web
+View*, Yes and No. Then a gray (`C0C0C0`) ground, text as wide as the window with margins of 0.1 inch, no page ends, and
+about 200 WPU above every paragraph. Another view brings the document back.
+
+The saved file of a Web page differs from the one before in three places:
+
+- byte 7 of the packet `6D` is 1;
+- the style the document begins with has `D1 00` and `D1 01` (top and bottom margin 300), `D3 0F` (paragraph border,
+  [note 32](32-format-menu-codes.md)) with a border packet without lines and a space of `C8` = 200 on every side, and
+  `D4 1A` and `D4 1B` for Times New Roman 12 pt;
+- the line ends are those of the window.
+
+Page view took the codes out again.
+
+wordexact writes the same codes (`crates/wp-core/src/web_page.rs`) and shows a file with this byte as a Web page. The
+rows of WP's own file stand at the same heights to one pixel for each paragraph, measured from a capture, and the lines are
+as wide to 8 pixels of 806.
+
+Differences:
+
+- WP drops formatting that a Web page cannot have. wordexact keeps all codes and only does not show headers, footers, page
+  numbers, watermarks, margins and paper sizes.
+- WP has other menus and bars in this view (Font, Monospaced, Custom HTML, Title, Text/Background Colors, View in Web
+  Browser, and others). wordexact keeps its own.
+- WP asks for name and format at the first Save. wordexact saves the file as it is.
+- Notes and headers are edited in a window of their own, as in Draft view.

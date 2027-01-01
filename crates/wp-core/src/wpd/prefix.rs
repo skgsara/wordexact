@@ -1015,11 +1015,9 @@ impl WpdPrefix {
             full.append_packet(0x08, PACKET_DOCUMENT_SETTINGS, 1, DOCUMENT_SETTINGS.to_vec());
         }
         full.append_packet(0x08, PACKET_PAGE_COUNT, 1, pages.to_le_bytes().to_vec());
-        let mut view = vec![0; 23];
-        view[0] = 0x02;
-        view[13..18].copy_from_slice(&[0xFF, 0x55, 0x1A, 0x8B, 0xFF]);
-        view[20..].fill(0xC0);
-        full.append_packet(0x09, 0x6D, 1, view);
+        if !full.packets.iter().any(|p| p.packet_type == 0x6D) {
+            full.append_packet(0x09, 0x6D, 1, crate::web_page::web_settings());
+        }
         full.serialize_packets(doc_area)
     }
 

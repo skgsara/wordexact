@@ -1109,6 +1109,7 @@ impl ChromeHandles {
             "View/Draft",
             view_mode == ViewMode::Draft,
         );
+        set_menu_checked(&mut self.menu, "View/Web Page", view_mode == ViewMode::WebPage);
         set_menu_checked(
             &mut self.menu,
             "View/Two Pages",
@@ -2106,6 +2107,23 @@ fn main() {
                 }
                 UiAction::SetDraftView => {
                     st_rc.borrow_mut().set_view_mode(ViewMode::Draft);
+                    need_full_redraw = true;
+                }
+                UiAction::SetWebPageView => {
+                    let warns = {
+                        let st = st_rc.borrow();
+                        st.preferences().display.web_page_warning && !st.document().is_web_page()
+                    };
+                    match if warns { format_forms::web_page_warning() } else { Some(false) } {
+                        Some(no_more) => {
+                            let mut st = st_rc.borrow_mut();
+                            if no_more {
+                                st.stop_web_page_warning();
+                            }
+                            st.set_view_mode(ViewMode::WebPage);
+                        }
+                        None => return,
+                    }
                     need_full_redraw = true;
                 }
                 UiAction::SetTwoPageView => {

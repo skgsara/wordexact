@@ -169,7 +169,7 @@ impl DocumentSession {
             preferred_x_wpu: None,
             undo_log: UndoLog::default(),
             layout_cache: PagedLayout::new(),
-            view_mode: cfg.view_mode,
+            view_mode: if cfg.view_mode == ViewMode::WebPage { ViewMode::PageDirect } else { cfg.view_mode },
             zoom_percent: cfg.zoom_percent,
             show_reveal_codes: cfg.show_reveal_codes,
             reveal_codes_ratio_bps: cfg.reveal_codes_ratio_bps,
@@ -209,8 +209,13 @@ impl DocumentSession {
         }
     }
 
+    /// How the window shows the document. A page of the Web is always shown as one.
+    fn view(&self) -> ViewMode {
+        if self.part.is_none() && self.document.is_web_page() { ViewMode::WebPage } else { self.view_mode }
+    }
+
     fn apply_view_to_config(&self, cfg: &mut RenderConfig) {
-        cfg.view_mode = self.view_mode;
+        cfg.view_mode = self.view();
         cfg.zoom_percent = self.zoom_percent;
         cfg.show_reveal_codes = self.show_reveal_codes;
         cfg.reveal_codes_ratio_bps = self.reveal_codes_ratio_bps;
@@ -1195,7 +1200,7 @@ impl AppState {
 
     /// Shift+F5: show the whole page, or go back to the view before.
     pub fn toggle_full_page_zoom(&mut self) {
-        let now = self.active().view_mode;
+        let now = self.active().view();
         if now == ViewMode::FitPage {
             let back = self.view_before_full_page.take().unwrap_or(ViewMode::PageDirect);
             self.set_view_mode(back);
@@ -3547,7 +3552,7 @@ impl AppState {
         let rv = self.rendered();
         let viewport_w = self.config.width_px as i32;
         let viewport_h = rv.split_y_px as i32;
-        if s.view_mode == ViewMode::FitPage {
+        if s.view() == ViewMode::FitPage {
             return ScrollMetrics {
                 scroll_x: 0,
                 max_x: 0,
@@ -3583,7 +3588,7 @@ impl AppState {
     }
 
     pub fn scroll_by(&mut self, dx: i32, dy: i32) {
-        if self.active().view_mode == ViewMode::FitPage {
+        if self.active().view() == ViewMode::FitPage {
             return;
         }
         let m = self.scroll_metrics();
@@ -3598,7 +3603,7 @@ impl AppState {
     }
 
     pub fn set_scroll_x(&mut self, x: i32) {
-        if self.active().view_mode == ViewMode::FitPage {
+        if self.active().view() == ViewMode::FitPage {
             return;
         }
         let m = self.scroll_metrics();
@@ -3610,7 +3615,7 @@ impl AppState {
     }
 
     pub fn set_scroll_y(&mut self, y: i32) {
-        if self.active().view_mode == ViewMode::FitPage {
+        if self.active().view() == ViewMode::FitPage {
             return;
         }
         let m = self.scroll_metrics();
@@ -3631,8 +3636,24 @@ impl AppState {
         self.re_render_at_caret();
     }
 
+    /// View > Web Page changes the document, as in WP 8.1, and any other view but the whole page changes it back.
     pub fn set_view_mode(&mut self, mode: ViewMode) {
-        if self.active().view_mode != mode {
+        let is_web = self.active().view() == ViewMode::WebPage;
+        if is_web && mode == ViewMode::FitPage {
+            return;
+        }
+        if is_web != (mode == ViewMode::WebPage) {
+            self.leave_part();
+            self.apply_m1_edit(if is_web { "Page view" } else { "Web Page" }, |doc, sel| {
+                *sel = None;
+                doc.set_web_page(!is_web);
+            });
+            self.active_mut().scroll_x_px = 0;
+        }
+        if mode == ViewMode::WebPage {
+            return;
+        }
+        if self.active().view() != mode {
             let s = self.active_mut();
             s.view_mode = mode;
             if mode == ViewMode::FitPage {
@@ -3714,7 +3735,7 @@ impl AppState {
     /// The choice the Zoom dialog starts with.
     pub fn zoom_choice(&self) -> ZoomChoice {
         let s = self.active();
-        if s.view_mode == ViewMode::FitPage {
+        if s.view() == ViewMode::FitPage {
             ZoomChoice::FullPage
         } else {
             ZoomChoice::Percent(s.zoom_percent)
@@ -3874,7 +3895,7 @@ impl AppState {
         }
         self.sync_config_from_active();
         let mut moved = false;
-        if self.active().view_mode == ViewMode::PageDirect {
+        if self.active().view() == ViewMode::PageDirect {
             let caret = if self.on_page() {
                 self.re_render();
                 let at = self.rendered().cursor_screen_rect();
@@ -4097,7 +4118,7 @@ impl AppState {
         s.show_margin_guides = show_guides;
         s.reveal_codes_ratio_bps = reveal_ratio_bps;
         s.zoom_percent = zoom_pct;
-        s.view_mode = view_mode;
+        s.view_mode = if view_mode == ViewMode::WebPage { ViewMode::PageDirect } else { view_mode };
         self.note_activity();
         self.clamp_scroll();
         self.re_render();
@@ -5191,7 +5212,7 @@ impl AppState {
             let min = s.document.min_cursor();
             let tok = start.unwrap_or(min).max(min);
             let disp_num = pg.displayed_page_number;
-            let is_fit = s.view_mode == ViewMode::FitPage;
+            let is_fit = s.view() == ViewMode::FitPage;
             let target_y = if is_fit {
                 0
             } else {

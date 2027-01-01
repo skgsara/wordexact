@@ -1,11 +1,11 @@
 //! Selections other than a run of text: whole cells of a table, a rectangle, tabular columns. What
 //! WP 8.1 does with them is in `docs/re/39-editing-selections.md`.
 
-use super::AppState;
+use super::{AppState, PageRenderer};
 use wp_core::selection::{copy_rows, delete_rows, paste_rows, CopiedRows};
 use wp_core::{
     Attribute, CellBlock, CellCopy, CellJustify, CopiedCells, DeleteTable, Document, DocumentLayout, Justification,
-    LayoutOptions, SelectKind, SelectShape,
+    SelectKind, SelectShape,
 };
 use std::sync::Arc;
 
@@ -102,7 +102,7 @@ impl AppState {
         }
         Arc::new(self.renderer.layout_document_with_options(
             self.document(),
-            &LayoutOptions { enable_kerning: self.config.enable_kerning, ..Default::default() },
+            &PageRenderer::layout_options(&self.config),
         ))
     }
 
