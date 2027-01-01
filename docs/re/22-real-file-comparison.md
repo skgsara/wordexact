@@ -274,9 +274,11 @@ Each code was put between letters in a new file and the Reveal Codes window was 
 wordexact shows these names. Not applied to the layout: underlining of spaces and tabs, the
 thousands separator, kerning, centring on a position, `E0 C0`.
 
-Still raw here: `00` (5 + 5, inside note numbers and merge parameters), `B9` (3 + 3), `E1 00/01`,
-`D3 17`, and `F2`/`F3` with other attribute numbers: 81 codes in the 49 corpus files and 14 in the
-99 shipped files (6,674 and 1,280 before).
+Still raw here: `00` (5 + 5, inside note numbers and merge parameters), `B9` (3 + 3; alone
+between letters it comes back from WP as a Hard Return), `E1 00/01`, `D2 00` in one form and
+`D3 17`: 11 codes in the 49 corpus files and 12 in the 99 shipped files (6,674 and 1,280
+before). Text equal, page counts and equal line ends of the two sets are as before (49/49 and
+99/99, 46/49 and 99/99, 20,060 of 20,307 and 296 of 406).
 
 ### Left to later work, counted
 
