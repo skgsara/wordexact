@@ -62,6 +62,23 @@ The four legacy files whose text differs:
 | `3efd09e0b4ea_370562.wp`, `b216cd7f5fc3_778435.wp` | `cvt` loses one character that is in the source ("wentto", "Prevously"). |
 | `1ff026964873_318891.wp` | Damaged source: a header code whose length does not fit. WP finds a header text in it, wordexact skips it. |
 
+Looked at again on 2027-01-01; none of the four was changed. For the two files with a lost
+character: the source has plain ASCII there (`and I went to the door`, `Previously stable`), no
+code within 160 bytes, and no soft return in the paragraph. Live `xwp` shows the same loss as
+`cvt` (its own saved file has `wentto` and `Prevously`). The lost byte is the 2,057th and the
+2,678th after the last line end of the source, and stands 3,699 and 8,204 bytes into the text
+that `cvt` wrote. No rule was found that would tell which character WP drops, so wordexact
+keeps both characters: here it is right and WP is wrong.
+
+**Date codes.** A Date code of a WP 5.x file (`D8 00`) becomes the date of the day of the
+conversion, in WP's converter and in wordexact. Eight legacy files have one in their text, so
+their letters, and with them every code behind the date, differed from WP's side on any other
+day than the one on which `cvt.wpd` was written. `wp-cli convert` now takes `--fixed-date
+YYYY-MM-DD` (`wp_core::set_import_date`), and `compare` passes the day on which the file's
+`cvt.wpd` was written. With that, 388,387 of 397,659 codes are equal (380,941 when run a day
+later without it); the result no longer depends on the day of the comparison. For the format
+"two-digit year" WP 8.1 writes the year minus 1900 (`12/31/126` for 2026); wordexact writes `26`.
+
 `812d181f1bef_WP3.wpd` (Macintosh WP 2) has no WP truth, WP 8.1 refuses it. wordexact imports
 its text, bold, italic and line ends only.
 

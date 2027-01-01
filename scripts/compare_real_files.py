@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import datetime
 import difflib
 import hashlib
 import json
@@ -612,8 +613,15 @@ def compare_one(f: dict, cli: Path, tmp: Path) -> dict:
     if f["set"] == "legacy":
         path = tmp / (f["sha"][:16] + ".wpd")
         wp_file = cache / "cvt.wpd"
+        # A Date code of a WP 5.x file becomes the date of the conversion. WP's side was made on
+        # the day `cvt.wpd` was written; ours takes the same day, so the result does not depend
+        # on the day of the comparison.
+        day = []
+        if wp_file.exists():
+            made = datetime.datetime.fromtimestamp(wp_file.stat().st_mtime, datetime.timezone.utc)
+            day = ["--fixed-date", made.strftime("%Y-%m-%d")]
         try:
-            run_json(cli, "convert", "--in", str(f["path"]), "--out", str(path), "--to", "wpd")
+            run_json(cli, "convert", "--in", str(f["path"]), "--out", str(path), "--to", "wpd", *day)
         except (RuntimeError, subprocess.TimeoutExpired, ValueError) as e:
             row["import_error"] = str(e)
             return row

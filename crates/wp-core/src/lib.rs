@@ -48,6 +48,7 @@ pub mod units;
 pub mod fill;
 mod wmf;
 mod wp5_import;
+pub use wp5_import::set_import_date;
 mod wpg2;
 pub mod wp_charsets;
 pub mod wpd;
