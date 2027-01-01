@@ -142,14 +142,14 @@ fn cutting_and_pasting_a_long_text_takes_little_memory() {
     let ((), peak) = allocated::peak(|| d.delete_range_quietly(lo, hi));
     undo.push(d.finish_undo_capture(None, None).unwrap());
     assert!(undo.estimated_bytes() < 2 * text.len(), "{} bytes to undo", undo.estimated_bytes());
-    assert!(peak < as_tokens / 4, "{peak} bytes to cut {as_tokens} bytes of tokens");
+    assert!(peak < 4 * text.len(), "{peak} bytes to cut {as_tokens} bytes of tokens");
     let after = allocated::now();
     assert!(after < before - as_tokens as isize / 2, "{} bytes more after the cut", after - before);
 
     d.begin_undo_capture();
     let ((), peak) = allocated::peak(|| d.insert_copied_from(None, &copied));
     undo.push(d.finish_undo_capture(None, None).unwrap());
-    assert!(peak < as_tokens * 5 / 4, "{peak} bytes to paste {as_tokens} bytes of tokens");
+    assert!(peak < as_tokens + 4 * text.len(), "{peak} bytes to paste {as_tokens} bytes of tokens");
     assert!(undo.estimated_bytes() < 4 * text.len(), "{} bytes to undo", undo.estimated_bytes());
     let all = |d: &Document| d.plain_text_range(d.min_cursor(), d.tokens().len());
     assert_eq!(all(&d), text);
@@ -162,7 +162,8 @@ fn cutting_and_pasting_a_long_text_takes_little_memory() {
             _ => undo.redo(&mut d, &mut none),
         });
         assert!(done && all(&d).is_empty() == empty && (empty || all(&d) == text));
-        let most = if empty { as_tokens / 4 } else { as_tokens * 5 / 4 };
+        // A token is 16 bytes on a 64-bit machine and 8 on a 32-bit one; the text is as long on both.
+        let most = if empty { 4 * text.len() } else { as_tokens + 4 * text.len() };
         assert!(peak < most, "{peak} bytes to undo or redo {as_tokens} bytes of tokens");
     }
 }
