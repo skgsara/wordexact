@@ -301,10 +301,15 @@ def trial(engine: str, i: int, pages: str, src: Path, a, stg: Path, loader: str)
     shutil.copy2(src, io / src.name)
     X = subprocess.Popen(["Xvfb", f":{disp}", "-screen", "0", "1024x768x24", "-ac", "-fp", fp],
                          stderr=subprocess.DEVNULL)
-    name = f"bench_{engine}_{disp}_{os.getpid()}_{i}"
+    name = f"bench_{a.tag}{engine}_{disp}_{os.getpid()}_{i}"
     r: dict = {"engine": engine, "pages": pages, "trial": i}
     try:
         time.sleep(0.7)
+        # On a busy machine the server can take longer to listen; a program started before that
+        # ends at once with "can't open display", which looks like a program that shows no window.
+        ready = time.monotonic() + 10
+        while not Path(f"/tmp/.X11-unix/X{disp}").exists() and X.poll() is None and time.monotonic() < ready:
+            time.sleep(0.05)
         if X.poll() is not None:
             raise RuntimeError(f"Xvfb :{disp} did not start (display in use?)")
         x0, t0 = sched_ms(X.pid), time.monotonic()
@@ -439,6 +444,7 @@ def main() -> int:
     ap.add_argument("--quiet", type=float, default=0.6)
     ap.add_argument("--limit", type=float, default=60.0)
     ap.add_argument("--gui-arg", action="append", default=[])
+    ap.add_argument("--tag", default="", help="put into the names of the containers, to tell them from those of other runs")
     ap.add_argument("--shots", action="store_true")
     ap.add_argument("--out", type=Path)
     ap.add_argument("--gate", action="store_true", help="exit 1 if wordexact is slower, is killed or loses text")
