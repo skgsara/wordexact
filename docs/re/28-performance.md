@@ -52,6 +52,12 @@ trials of wordexact at 40 pages ended before its window appeared; why is not kno
 was gone, and its output with it). The 40-page columns are from a second run of that size alone, in
 which all three trials ran.
 
+A second run on 2027-01-01 (2 trials, 40 and 200 pages, after the repair of the caret beside a
+box) failed the same steps and no other: Ctrl+End after an edit 176 ms against 109 at 40 pages and
+1012 ms, 106+3 ms CPU against 196 ms, 28+7 at 200; the scroll arrow 47+25 and 49+25 ms CPU against
+19+23 and 18+22; Save at 200 pages 81 ms, 16+2 ms CPU against 31 ms, 6+1. All four trials of
+wordexact showed a window.
+
 Before this work, on the same day and machine (program CPU, ms): Ctrl+End after an edit 36 at 40
 pages and 150 at 200; 10 x Page Down 63 and 63; Reveal Codes on 11 and 11; Ctrl+End 11 and 16; Save 9
 and 33; layout left for idle time after opening 187 at 200 pages, now 122.
@@ -71,8 +77,12 @@ Found with callgrind, with `time_the_steps` and with single trials of the benchm
   its lines now gives the caret from them (`paged::caret_from_lines`) in the two cases that are
   certain: a character that has a glyph, and the end of a line with nothing but spaces before it.
   Everything else (codes, tabs, cells that repeat on the next page, the end of the document) is
-  still asked of a layout. On the corpus (WP 5.x and WP 6 to 8), the shipped templates and the
-  fixtures the two agree for all 712,878 carets that were read, of 895,650 tried.
+  still asked of a layout. The last line of text beside a graphics box is made as high as the box
+  after the caret got its height, so a line remembers how much it grew (`LayoutLine::grown_wpu`)
+  and the caret read from it keeps the height of the text; without that, a caret moved onto such
+  a line was drawn as high as the box. On the corpus (WP 5.x and WP 6 to 8), the shipped files as
+  WP saved them and the fixtures the two agree for all 1,027,103 carets that were read, of
+  1,229,485 tried (2027-01-01, 60 tokens a page and the ends of every line).
 - **Scrolling away from the caret laid the pages in the window out again for every frame**, and
   every frame laid out page 1. The window's pages keep their lines until the window has moved on
   (`PagedLayout::keep_window`), and an empty range of pages no longer means page 1.
@@ -180,6 +190,8 @@ Other checks of the same kind:
 | `a_caret_read_from_the_lines_is_the_caret_of_a_layout` (`layout/paged.rs`; `PAGED_DOCS`, `PAGED_CARETS`) | a caret read from the lines with the caret of a layout of the page |
 | `a_scroll_moves_the_rows_and_paints_the_strip_that_comes_in` (`wp-render`) | a scrolled picture with one painted from scratch |
 | `pasting_copied_text_equals_inserting_its_tokens` (`tests/long_text.rs`) | document, caret and undo step of both ways to paste |
+| `deleting_quietly_equals_deleting_with_the_tokens_given_back` (`tests/long_text.rs`) | document, caret, undo step, Undo and Redo of both ways to delete |
+| `a_caret_beside_a_box_has_the_height_of_its_text` (`layout/paged.rs`) | carets beside a box in columns with those of a full layout |
 | `patched_tokens_are_those_of_the_chain_of_iterators` (`document.rs`) | the tokens that are saved |
 | `cutting_and_pasting_a_long_text_takes_little_memory` (`tests/long_text.rs`) | bytes allocated for Cut, Paste, Undo and Redo |
 
@@ -189,8 +201,15 @@ same files (372 runs); both without a difference. The layout as JSON (with and w
 fonts), the PostScript, the bytes of an unedited save and of a save after typing were the same as
 those of the program before this work for 66 files (330 comparisons).
 
+Review of 2027-01-01, other seeds: `paged_layout` with 172 seeds and 60 rounds on the fixtures and
+2 seeds and 50 rounds on the WP 6 to 8 corpus and the shipped files; `paint_fuzz` with Corel's fonts, 6 seeds and 80
+rounds on the WP 6.1 to 8 corpus, the shipped files and the fixtures (780 runs), and with the
+built-in widths, 12 seeds and 150 rounds (216 runs). The third seed of the first run found the
+caret that was as high as a box (above); after its repair all ran without a difference.
+
 They found, among others: Delay Codes lost after an edit on the page before; a caret claimed by a
-later page; old spelling marks on unchanged lines; and an empty window beyond the estimated end.
+later page; old spelling marks on unchanged lines; an empty window beyond the estimated end; and
+a caret as high as the box beside its line.
 
 On 427 files (corpus, shipped templates and fixtures), the bytes saved and the PostScript written
 after typing a sentence equal those of the version before this work.
