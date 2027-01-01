@@ -322,6 +322,8 @@ struct Stream {
     in_columns: bool,
     row: Option<TableRow>,
     table: TableMargins,
+    /// Top and bottom margin in force.
+    top_and_bottom: [u16; 2],
     /// Something was printed on the current page.
     page_used: bool,
     /// Automatic line height of the current font in WPU.
@@ -342,6 +344,7 @@ impl Stream {
             in_columns: false,
             row: None,
             table: TableMargins::default(),
+            top_and_bottom: [1200; 2],
             page_used: false,
             line,
             style_half: 0,
@@ -709,14 +712,18 @@ impl Translator<'_> {
                 if let Some([a0, b0, a, b]) = last_words(body) {
                     let to = if sub == 0x01 { 0xD2 } else { 0xD1 };
                     let mut codes = Vec::new();
-                    if a != a0 {
+                    // The old values in the code can be out of date: text around it was moved or deleted.
+                    let now = if sub == 0x01 { [st.format.left, st.format.right] } else { st.top_and_bottom };
+                    if a != a0 || a != now[0] {
                         put_nd(&mut codes, to, 0x00, &a.to_le_bytes());
                     }
-                    if b != b0 {
+                    if b != b0 || b != now[1] {
                         put_nd(&mut codes, to, 0x01, &b.to_le_bytes());
                     }
                     if sub == 0x01 {
                         (st.format.left, st.format.right) = (a, b);
+                    } else {
+                        st.top_and_bottom = [a, b];
                     }
                     self.page_code(sub == 0x05, st, &codes, out);
                 }
