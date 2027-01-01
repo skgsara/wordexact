@@ -3139,6 +3139,22 @@ fn main() {
                             dialogs::StylesDialogResult::ApplyExisting(pid) => {
                                 st_rc.borrow_mut().apply_style(pid);
                             }
+                            dialogs::StylesDialogResult::Edit(which) => {
+                                let pid = match *which {
+                                    dialogs::StylesDialogResult::ApplyExisting(pid) => Some(pid),
+                                    dialogs::StylesDialogResult::ApplyHeading(level) => {
+                                        let mut pid = None;
+                                        st_rc.borrow_mut().apply_m1_edit("Style", |doc, _| pid = Some(doc.ensure_builtin_heading_style(level)));
+                                        pid
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(pid) = pid {
+                                    let style = wp_core::style_contents::EditedStyle::Style(pid);
+                                    tools_actions::run(tools_actions::ToolsAction::EditStyle(style), &st_rc);
+                                    need_full_redraw = true;
+                                }
+                            }
                             dialogs::StylesDialogResult::CreateAndApply {
                                 name,
                                 kind,

@@ -693,6 +693,8 @@ pub enum ColumnsDialogResult {
 pub enum StylesDialogResult {
     ApplyHeading(u8),
     ApplyExisting(u16),
+    /// Open the contents of a style.
+    Edit(Box<StylesDialogResult>),
     CreateAndApply {
         name: String,
         kind: StyleKind,
@@ -857,6 +859,7 @@ pub fn show_styles_dialog(existing: &[StyleDefinition]) -> Option<StylesDialogRe
     choice.set_value(0);
 
     let mut create_btn = Button::new(14, 160, 100, 26, "Create...");
+    let mut edit_btn = Button::new(120, 160, 78, 26, "Edit...");
     let mut apply_btn = ReturnButton::new(208, 160, 78, 26, "Apply");
     let mut close_btn = Button::new(298, 160, 78, 26, "Close");
 
@@ -879,6 +882,15 @@ pub fn show_styles_dialog(existing: &[StyleDefinition]) -> Option<StylesDialogRe
             let idx = ch.value().max(0) as usize;
             if let Some((_, action)) = ent.get(idx) {
                 *res.borrow_mut() = Some(action.clone());
+            }
+            w.hide();
+        });
+    }
+    {
+        let (res, mut w, ch) = (Rc::clone(&result), win.clone(), choice.clone());
+        edit_btn.set_callback(move |_| {
+            if let Some((_, action)) = entries.get(ch.value().max(0) as usize) {
+                *res.borrow_mut() = Some(StylesDialogResult::Edit(Box::new(action.clone())));
             }
             w.hide();
         });

@@ -246,7 +246,21 @@ class Tools(P.Phase14):
             time.sleep(0.5)
         self.saved(g, doc)
         assert self.plain(doc) == "Text1)", self.plain(doc)
-        return "OK (1) in the text"
+        g.stop()
+        # Format > Styles > Edit...: a code put into a style of the document.
+        doc = self.make("own.wpd", {"cmd": "insert_text", "text": "Title\n"}, {"cmd": "play_macro", "source": "PosDocTop ()\nStyleSystemOn (Heading1Style!)"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+shift+F8")
+        wid = g.dialog("Styles")
+        self.click_in(g, wid, 158, 173)  # Edit... Heading 1
+        time.sleep(0.8)
+        g.key("ctrl+Home", "ctrl+i")
+        g.shot("styles_editor_heading")
+        self.bar(g, 163)
+        time.sleep(0.5)
+        codes, _ = self.saved(g, doc)
+        assert "Ital" in codes, codes
+        return "OK (1) in the text, Italic in Heading 1"
 
     def master(self) -> str:
         """Subdocument, Expand Master and Condense Master with their lists."""
