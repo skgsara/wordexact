@@ -3556,8 +3556,18 @@ fn unspaced_token_item(
     // that the Tab key makes (`0x11`, `0x13`) follow the kind of their stop.
     let tab = match tok {
         Token::RawVariable(v) if v.group == 0xE0 => Some(v.subgroup),
+        Token::Tab => Some(0x11),
         _ => None,
     };
+    // A soft tab to a stop in the room of a double indent, between the line's end and the margin, does nothing.
+    if matches!(tab, Some(0x11 | 0x13)) && state.indents.right > 0 && cur_sub_wpu > 0 {
+        let cur = div_round_i64(cur_sub_wpu, SUB_WPU_PER_WPU);
+        let stop = resolve_next_tab_stop(cur, 0, line_left_wpu, state, options).map(|s| s.0);
+        let end = i64::from(state.page_width_wpu - state.line_margins().1 - line_left_wpu);
+        if stop.is_some_and(|at| at > end && at <= end + i64::from(state.indents.right)) {
+            return None;
+        }
+    }
     if let Some(sub @ (0x10 | 0x12)) = tab {
         let hard = Some((crate::codes::TabAlign::Left, sub & 2 != 0));
         return Some(make_tab_pending_item_with_action(
@@ -7533,6 +7543,15 @@ fn column_border(
     })
 }
 
+/// Place of the next Block Protect code from `from` on, and whether it is a start.
+fn next_block_protect(tokens: &TokenBuffer, from: usize) -> Option<(usize, bool)> {
+    let codes = tokens.iter_range(from..tokens.len()).enumerate();
+    codes.filter_map(|(i, t)| match t {
+        Token::RawVariable(rv) => rv.block_protect().map(|on| (from + i, on)),
+        _ => None,
+    }).next()
+}
+
 /// The last Block Protect code among `range`, for blocks that end or start inside columns.
 fn last_block_protect(tokens: &TokenBuffer, range: std::ops::Range<usize>) -> Option<bool> {
     tokens
@@ -9276,6 +9295,13 @@ fn layout_single_page(
 
             if let Token::RawVariable(rv) = tok {
                 if let Some(on) = rv.block_protect() {
+                    // WP 5.x files have starts without an end. Only the last start before an end counts.
+                    let next = on.then(|| next_block_protect(tokens, idx + 1)).flatten();
+                    max_inspected_tok = max_inspected_tok.max(next.map_or(idx, |n| n.0));
+                    if on && next.is_some_and(|n| n.1) {
+                        idx += 1;
+                        continue;
+                    }
                     if on {
                         if block_protect_start.is_none() || block_protect_end.take().is_some() {
                             block_protect_start = Some((line_start_tok, line_start_state.clone(), line_start_f1));
