@@ -40,9 +40,22 @@ Drag with the mouse, hold Shift with the cursor keys, or press F8 and move the c
 - **Select > All** takes the whole document (Ctrl+A).
 
 ## Edit a graphics box
-<!-- index: Edit Box; graphics box, change; move a picture; size of a picture; caption -->
+<!-- index: Edit Graphics Box; Box Size; Box Position; Box Caption; Box Content; Box Border/Fill; Box Styles; Wrap Text; Image Settings; Shape; graphics box, change; move a picture; size of a picture; caption -->
 
-**Edit Graphic Box...** changes a picture, text box or equation (Shift+F11): position, size, border, fill, caption, and how text flows around it. Click the box first, or the one behind the cursor is taken.
+**Edit Graphic Box...** (Shift+F11) selects a box; if there are several, it asks which. If a box is selected already, it opens what is in the box. While a box is selected, the property bar is replaced by the commands for boxes, and its Graphics menu, like a right click on the box, has all of them:
+
+- **Order** puts the box over or under other boxes, and before or behind the text.
+- **Flip** mirrors a picture or shape.
+- **Size...** and **Position...**: the position counts from the page, from the paragraph, or the box stands in the line like a letter.
+- **Caption...** and **Content...**: the content is text, a picture or an equation; text can be turned.
+- **Border/Fill...** and **Style...** choose from the lists that [Graphics Styles](format.md#graphics-styles) can change.
+- **Wrap...** says how text flows around the box.
+- **Image Settings...** turns, scales, moves and recolors a picture. **Shape Look...** changes the line, fill and shadow of a shape.
+
+## Edit a graphics line
+<!-- index: Edit Graphics Line; graphics line, change -->
+
+**Edit Graphic Line...** changes the line nearest to the cursor: its style, place, length, thickness, color and the space around it.
 
 ## Find
 <!-- index: Find and Replace; search; replace; Go To; Bookmark, go to -->

@@ -348,6 +348,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("Fo&rmat/En&velope...", none, normal, A::ShowEnvelopeDialog);
     add("Fo&rmat/La&bels...", none, div, A::ShowLabelsDialog);
     add("Fo&rmat/&QuickFormat...", none, normal, A::Format(F::QuickFormat));
+    add("Fo&rmat/Graph&ics Styles...", none, normal, A::Graphics(G::Styles));
     add("Fo&rmat/&Styles...", sc | f(8), div, A::ShowStylesDialog);
     // ours: in WP the table commands are on the table's QuickMenu and property bar.
     add("Fo&rmat/Table/Insert Row", none, normal, A::TableInsertRow);

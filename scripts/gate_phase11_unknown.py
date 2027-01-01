@@ -469,11 +469,30 @@ def styled_boxes(s):
     s.text(" end")
 
 
+def graphics_styles(s):
+    """Styles of boxes, lines, borders and fills: new ones and changed ones, all in use."""
+    s.text("Styles")
+    s.enter()
+    for command in (
+          {"sort": "line", "name": "My Line", "lines": [[40, 20, [255, 0, 0], 0], [16, 16, [0, 0, 0], 0]]},
+          {"sort": "border", "name": "My Border", "edges": ["My Line", "Double", None, "Single"], "inside_wpu": [60, 60, 60, 60]},
+          {"sort": "border", "name": "Round", "radius_wpu": 240, "border_shadow": [3, 100, [128, 0, 0]]},
+          {"sort": "fill", "name": "My Fill", "colors": [[255, 0, 0, 100], [255, 255, 0, 100]], "gradient": ["radial", 30, 25, 75]},
+          {"sort": "box", "name": "My Box", "width_wpu": 2400, "height_wpu": 900, "looks": {"border": "Round", "fill": "My Fill"}},
+          {"sort": "box", "name": "User", "width_wpu": 3000, "horizontal": "left"}):
+        s.send(cmd="save_graphics_style", **command)
+    for style in ("My Box", "User"):
+        s.send(cmd="insert_styled_box", style=style, text="text")
+    s.send(cmd="edit_box", token_index=cursor(s) - 1, looks={"border": "My Border", "fill": "Waves"})
+    s.send(cmd="insert_custom_line", style="Triple 1")
+    s.text("end")
+
+
 FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
     subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps,
-    format_menu, note_options, shapes, styled_boxes)}
+    format_menu, note_options, shapes, styled_boxes, graphics_styles)}
 
 
 def build(cli: Path, name: str, dest: Path) -> str | None:

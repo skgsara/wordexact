@@ -863,6 +863,9 @@ pub struct LayoutGraphicsBox {
     /// Number of the layer WP stores. The boxes of a page are in the order of their layers.
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub layer: u16,
+    /// What is drawn before the box: its shadow, and the frame of a box with round corners.
+    #[serde(skip)]
+    frame: Option<Box<LayoutGraphicsBox>>,
     /// Where the text line has the start and baseline of a character box, for `boxes`.
     #[serde(skip)]
     inline_origin: (i32, i32),
@@ -903,6 +906,9 @@ impl LayoutGraphicsBox {
         self.y_wpu += dy;
         self.content_x_wpu += dx;
         self.content_y_wpu += dy;
+        if let Some(frame) = &mut self.frame {
+            frame.shift(dx, dy);
+        }
         shift_rects_rules(self.fill_rect.as_mut_slice(), &mut self.border_rules, dx, dy);
         let text = match &mut self.content {
             LayoutBoxContent::TextBox { lines } => lines.as_mut_slice(),

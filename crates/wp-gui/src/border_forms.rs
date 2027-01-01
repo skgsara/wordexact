@@ -18,19 +18,19 @@ fn with_none<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     std::iter::once("<None>").chain(names).collect()
 }
 
-pub(crate) fn border_list(form: &Form, x: i32, y: i32, w: i32, now: Option<&'static BorderStyle>) -> Choice {
+fn border_list(form: &Form, x: i32, y: i32, w: i32, now: Option<&'static BorderStyle>) -> Choice {
     let names = with_none(BORDER_STYLES.iter().map(|s| s.name));
     let chosen = now.and_then(|b| names.iter().position(|n| *n == b.name)).unwrap_or(0);
     form.choice(x, y, w, "Border Style:", &names, chosen)
 }
 
-pub(crate) fn fill_list(form: &Form, x: i32, y: i32, w: i32, now: Option<&'static FillStyle>) -> Choice {
+fn fill_list(form: &Form, x: i32, y: i32, w: i32, now: Option<&'static FillStyle>) -> Choice {
     let names = with_none(FILL_STYLES.iter().map(|s| s.name));
     let chosen = now.and_then(|f| names.iter().position(|n| *n == f.name)).unwrap_or(0);
     form.choice(x, y, w, "Fill Style:", &names, chosen)
 }
 
-pub(crate) fn picked<T>(list: &Choice, styles: &'static [T]) -> Option<&'static T> {
+fn picked<T>(list: &Choice, styles: &'static [T]) -> Option<&'static T> {
     usize::try_from(list.value() - 1).ok().and_then(|i| styles.get(i))
 }
 

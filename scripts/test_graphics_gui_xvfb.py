@@ -244,7 +244,50 @@ class Graphics(P.Phase14):
         return "OK (WP's own bytes)"
 
 
-CHECKS = ("shapes", "boxes", "order", "lines", "custombox", "barcode")
+    def styles(self) -> str:
+        """Format > Graphics Styles: a new border with round corners, a changed box style and a box of it."""
+        doc = self.make("styles.wpd", {"cmd": "insert_text", "text": "Styles\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+End")
+        self.menu(g, "r", "i")
+        wid = g.dialog("Graphics Styles")
+        g.shot("graphics_styles")
+        self.click_in(g, wid, 16, 59)  # Border
+        self.click_in(g, wid, 200, 33)  # Create
+        wid = g.dialog("Create Graphics Style")
+        self.fill(g, wid, 160, 23, "My Round")
+        g.key("Return")
+        wid = g.dialog("Edit Border Style")
+        self.fill(g, wid, 150, 207, "0.2")
+        g.shot("edit_border_style")
+        g.key("Return")
+        wid = g.dialog("Graphics Styles")
+        self.click_in(g, wid, 16, 33)  # Box
+        self.click_in(g, wid, 60, 153)  # Figure
+        self.click_in(g, wid, 200, 62)  # Edit
+        wid = g.dialog("Edit Box Style")
+        g.shot("edit_box_style")
+        self.click_in(g, wid, 290, 94)  # Size
+        wid = g.dialog("Box Size")
+        self.fill(g, wid, 150, 35, "2")
+        g.key("Return")
+        g.dialog("Edit Box Style")
+        g.key("Return")
+        g.dialog("Graphics Styles")
+        g.key("Return")
+        g.no_dialog()
+        self.submenu(g, "i", "g", at=[3])
+        wid = g.dialog("Custom Box")
+        self.click_in(g, wid, 50, 85)  # Figure
+        g.key("Return")
+        g.no_dialog()
+        box = self.saved_graphics(g, doc)[0]
+        assert (box["style"], box["width"]) == ("Figure", [0, 2400]), box
+        assert "My Round".encode("utf-16le") in doc.read_bytes()
+        return "OK (new border style, changed Figure style)"
+
+
+CHECKS = ("styles", "shapes", "boxes", "order", "lines", "custombox", "barcode")
 
 if __name__ == "__main__":
     P.CHECKS, P.Phase14 = CHECKS, Graphics

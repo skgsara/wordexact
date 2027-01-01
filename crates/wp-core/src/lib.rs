@@ -27,6 +27,7 @@ pub mod gap_buffer;
 pub mod token_buffer;
 pub mod generate;
 pub mod graphics;
+pub mod graphics_styles;
 pub mod hash;
 pub mod hyphen;
 pub mod layout;

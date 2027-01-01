@@ -1,11 +1,11 @@
 //! Commands for graphics in `wp-cli json`: shapes, lines, boxes of WP's styles, bar codes
 //! (docs/re/38-graphics.md).
 
-use crate::format_commands::Looks;
 use serde::{Deserialize, Serialize};
 use wp_core::draw_object::{LineEnd, ShadowSide, ShapeFill, ShapeKind, ShapeLine, ShapeShadow, SHADOW_RGB, SHADOW_WPU, THIN_LINE};
 use wp_core::fill::{FillKind, GradientShape};
-use wp_core::native_graphics::{BoxSpec, LineSpec, BOX_STYLES};
+use wp_core::graphics_styles::{BoxLooks, FillLook, StyleSort};
+use wp_core::native_graphics::{Border, BoxSpec, LineSpec, LineStyle, StyleLine};
 use wp_core::Document;
 
 /// A change of the look of a shape. What is left out stays as it is.
@@ -57,16 +57,7 @@ impl ShapeLook {
         };
         let gradient = match &self.gradient {
             None => None,
-            Some((shape, degrees, x, y)) => {
-                let shape = match shape.as_str() {
-                    "linear" => GradientShape::Linear,
-                    "radial" => GradientShape::Radial,
-                    "rectangular" => GradientShape::Rectangular,
-                    _ => return Err(format!("no gradient {shape}")),
-                };
-                let part = |p: u16| (u32::from(p.min(100)) * 65_535 / 100) as u16;
-                Some(FillKind::Gradient { shape, steps: 0, degrees: *degrees, center: (part(*x), part(*y)) })
-            }
+            Some(g) => Some(gradient_kind(g)?),
         };
         b.change_shape(|s| {
             let mut line = s.line.unwrap_or(ShapeLine { width: THIN_LINE, dash: 0, rgb: [0; 3] });
@@ -266,6 +257,120 @@ impl BoxLook {
     }
 }
 
+/// A border and a fill by the names of their styles, WP's or the document's.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Looks {
+    #[serde(default)]
+    border: Option<String>,
+    #[serde(default)]
+    fill: Option<String>,
+    /// Foreground and background, each with its shade in percent.
+    #[serde(default)]
+    fill_colors: Option<[[u8; 4]; 2]>,
+}
+
+impl Looks {
+    fn names(self) -> BoxLooks {
+        BoxLooks { border: self.border, fill: self.fill, fill_colors: self.fill_colors }
+    }
+}
+
+/// What a graphics style is to be. What is left out stays as the style has it, or as a new style starts.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StyleLook {
+    /// Lines of a line style: width, space to the next one, color, and dash pattern (0 to 5).
+    lines: Option<Vec<(u16, u16, [u8; 3], u8)>>,
+    /// Names of the line styles of a border: left, right, top, bottom.
+    edges: Option<[Option<String>; 4]>,
+    radius_wpu: Option<u16>,
+    inside_wpu: Option<[u16; 4]>,
+    outside_wpu: Option<[u16; 4]>,
+    /// 0 none, 1 upper left, 2 lower left, 3 lower right, 4 upper right; width; color.
+    border_shadow: Option<(u8, u16, [u8; 3])>,
+    colors: Option<[[u8; 4]; 2]>,
+    pattern: Option<u8>,
+    gradient: Option<(String, i16, u16, u16)>,
+    /// Border and fill of a box style.
+    looks: Option<Looks>,
+    #[serde(flatten)]
+    place: BoxLook,
+}
+
+fn gradient_kind((shape, degrees, x, y): &(String, i16, u16, u16)) -> Result<FillKind, String> {
+    let shape = match shape.as_str() {
+        "linear" => GradientShape::Linear,
+        "radial" => GradientShape::Radial,
+        "rectangular" => GradientShape::Rectangular,
+        _ => return Err(format!("no gradient {shape}")),
+    };
+    let part = |p: u16| (u32::from(p.min(100)) * 65_535 / 100) as u16;
+    Ok(FillKind::Gradient { shape, steps: 0, degrees: *degrees, center: (part(*x), part(*y)) })
+}
+
+fn sort_of(name: &str) -> Result<StyleSort, String> {
+    Ok(match name {
+        "box" => StyleSort::Box,
+        "line" => StyleSort::Line,
+        "border" => StyleSort::Border,
+        "fill" => StyleSort::Fill,
+        _ => return Err(format!("no kind of style {name}")),
+    })
+}
+
+fn save_style(doc: &mut Document, sort: StyleSort, name: &str, look: StyleLook) -> Result<(), String> {
+    match sort {
+        StyleSort::Line => {
+            let mut style = doc.line_style_look(name).unwrap_or_else(|| LineSpec::horizontal().style);
+            if let Some(lines) = look.lines {
+                style = LineStyle {
+                    lines: lines.into_iter().map(|(width, gap, rgb, dash)| StyleLine { width, gap, rgb, dash }).collect(),
+                };
+            }
+            doc.save_line_style(name, &style);
+        }
+        StyleSort::Border => {
+            let mut b = doc.border_style_look(name).or_else(|| doc.border_style_look("Single")).unwrap_or_default();
+            if let Some(edges) = look.edges {
+                for (edge, name) in b.edges.iter_mut().zip(edges) {
+                    *edge = match name {
+                        Some(name) => Some(doc.line_style_look(&name).ok_or(format!("no line style {name}"))?),
+                        None => None,
+                    };
+                }
+            }
+            b.radius = look.radius_wpu.unwrap_or(b.radius);
+            b.exact_spacing |= look.inside_wpu.is_some() || look.outside_wpu.is_some();
+            b.inside = look.inside_wpu.unwrap_or(b.inside);
+            b.outside = look.outside_wpu.unwrap_or(b.outside);
+            b.shadow = look.border_shadow.unwrap_or(b.shadow);
+            doc.save_border_style(name, &Border { ..b });
+        }
+        StyleSort::Fill => {
+            let start = FillLook { colors: [[0, 0, 0, 100], [255, 255, 255, 100]], kind: None };
+            let mut f = doc.fill_style_look(name).unwrap_or(start);
+            f.colors = look.colors.unwrap_or(f.colors);
+            if let Some(n) = look.pattern {
+                f.kind = (1..=31).contains(&n).then_some(FillKind::Pattern(n));
+            }
+            if let Some(g) = &look.gradient {
+                f.kind = Some(gradient_kind(g)?);
+            }
+            doc.save_fill_style(name, &f);
+        }
+        StyleSort::Box => {
+            let mut b = doc.box_style_look(name).unwrap_or_default();
+            look.place.apply(&mut b)?;
+            if let Some(looks) = look.looks {
+                if !doc.looks_into(&mut b, &looks.names()) {
+                    return Err("there is no such border or fill style".into());
+                }
+            }
+            doc.save_box_style(name, &b);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum GraphicsCommand {
@@ -316,6 +421,15 @@ pub enum GraphicsCommand {
     },
     /// Insert > Other > Bar Code.
     InsertBarCode { digits: String },
+    /// Format > Graphics Styles: change a style, or make a new one. `sort` is `box`, `line`, `border` or `fill`.
+    SaveGraphicsStyle {
+        sort: String,
+        name: String,
+        #[serde(flatten)]
+        look: Box<StyleLook>,
+    },
+    DeleteGraphicsStyle { sort: String, name: String },
+    ListGraphicsStyles { sort: String },
     /// Every box and graphics line of the text, with WP's own numbers.
     ListGraphics,
 }
@@ -336,16 +450,11 @@ fn describe(doc: &Document, at: usize) -> Option<serde_json::Value> {
         "width": b.width, "height": b.height, "wrap": b.wrap, "layer": b.layer, "content": b.content,
         "text_turns": b.text_turns, "image_flags": b.image_flags, "turn": b.turn,
         "caption": doc.caption_text(at), "caption_flags": b.caption_flags, "text": doc.part_text(at).map(|p| p.1),
-        "border": looks.border.map(|s| s.name), "fill": looks.fill.map(|s| s.name),
+        "border": looks.border, "fill": looks.fill,
         "shape": b.shape.as_ref().map(|s| s.kind.name()), "shape_size": b.shape.as_ref().map(|s| s.size),
         "line_width_wpu": b.shape.as_ref().and_then(|s| s.line).map(|l| l.width),
         "dash": b.shape.as_ref().and_then(|s| s.line).map(|l| l.dash),
     }))
-}
-
-fn style_number(name: &str) -> Result<i16, String> {
-    let found = BOX_STYLES.iter().find(|s| s.1.eq_ignore_ascii_case(name));
-    found.map(|s| s.0).ok_or(format!("no box style {name}"))
 }
 
 impl GraphicsCommand {
@@ -394,7 +503,7 @@ impl GraphicsCommand {
                 change(doc.set_graphics_line(token_index, &line), Ok(()))
             }
             Self::InsertStyledBox { style, text, image, look } => {
-                let at = doc.insert_styled_box(style_number(&style)?);
+                let at = doc.insert_box_named(&style).ok_or(format!("no box style {style}"))?;
                 if let Some(text) = text {
                     let equation = doc.box_at(at).is_some_and(|b| b.content == wp_core::native_graphics::CONTENT_EQUATION);
                     doc.set_box_source(at, &wp_core::text_with_numbers(&text), equation);
@@ -415,10 +524,14 @@ impl GraphicsCommand {
                     return Err("there is no box at token_index".into());
                 }
                 if let Some(style) = style {
-                    doc.set_box_style(token_index, style_number(&style)?);
+                    if !doc.set_box_style_named(token_index, &style) {
+                        return Err(format!("no box style {style}"));
+                    }
                 }
                 if let Some(looks) = looks {
-                    doc.set_box_looks(token_index, &looks.choice()?);
+                    if !doc.set_box_looks(token_index, &looks.names()) {
+                        return Err("there is no such border or fill style".into());
+                    }
                 }
                 if let Some(caption) = caption {
                     doc.set_box_caption(token_index, &caption);
@@ -426,6 +539,16 @@ impl GraphicsCommand {
                 let mut result = Ok(());
                 let ok = doc.change_box(token_index, |b| result = look.apply(b));
                 change(ok, result)
+            }
+            Self::SaveGraphicsStyle { sort, name, look } => {
+                save_style(doc, sort_of(&sort)?, &name, *look)?;
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Self::DeleteGraphicsStyle { sort, name } => {
+                Ok(serde_json::json!({ "ok": doc.delete_graphics_style(sort_of(&sort)?, &name) }))
+            }
+            Self::ListGraphicsStyles { sort } => {
+                Ok(serde_json::json!({ "ok": true, "styles": doc.graphics_style_names(sort_of(&sort)?) }))
             }
             Self::ListGraphics => {
                 let all = wp_core::native_graphics::graphics_codes(doc.tokens().iter());

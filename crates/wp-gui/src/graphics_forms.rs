@@ -1,7 +1,7 @@
 //! The dialogs for graphics boxes, lines and shapes, laid out like captures of live WP 8.1
 //! (docs/re/38-graphics.md).
 
-use crate::border_forms::{border_list, fill_list, picked, swatch};
+use crate::border_forms::swatch;
 use crate::format_forms::{whole, wpu, Form};
 use fltk::enums::{Color, FrameType};
 use fltk::frame::Frame;
@@ -9,14 +9,17 @@ use fltk::group::Group;
 use fltk::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
-use wp_core::border_styles::{BorderFill, FillStyle, BORDER_STYLES, FILL_STYLES};
+use wp_core::border_styles::{FillStyle, FILL_STYLES};
+use wp_core::graphics_styles::{BoxLooks, FillLook, StyleSort};
 use wp_core::draw_object::{
     DrawObject, LineEnd, ShadowSide, ShapeFill, ShapeLine, ShapeShadow, DASH_STYLES, LINE_WIDTHS, NEW_FILL, SHADOW_RGB,
     SHADOW_WPU,
 };
 use wp_core::fill::{FillKind, GradientShape};
 use wp_core::line_styles;
-use wp_core::native_graphics::{box_style_name, BoxSpec, LineSpec, BOX_STYLES, CONTENT_EQUATION, CONTENT_IMAGE, CONTENT_TEXT};
+use wp_core::native_graphics::{
+    Border, BoxSpec, LineSpec, LineStyle, StyleLine, CONTENT_EQUATION, CONTENT_IMAGE, CONTENT_TEXT,
+};
 
 const DEGREES: [&str; 4] = ["No Rotation", "90 Degrees", "180 Degrees", "270 Degrees"];
 
@@ -294,14 +297,34 @@ pub fn box_content(b: &BoxSpec) -> Option<ContentChoice> {
     Some(ContentChoice { spec: out, content, edit: edit.get() })
 }
 
+/// The names of the border, line or fill styles a dialog offers: `<None>` first.
+fn style_choice(form: &Form, at: (i32, i32, i32), label: &str, names: &[String], now: Option<&str>) -> fltk::menu::Choice {
+    let mut all = vec!["<None>"];
+    all.extend(names.iter().map(String::as_str));
+    let chosen = now.and_then(|n| all.iter().position(|a| *a == n)).unwrap_or(0);
+    form.choice(at.0, at.1, at.2, label, &all, chosen)
+}
+
+fn chosen_style(list: &fltk::menu::Choice, names: &[String]) -> Option<String> {
+    usize::try_from(list.value() - 1).ok().and_then(|i| names.get(i)).cloned()
+}
+
+/// What the dialogs need to know of the styles of the document.
+pub struct StyleNames {
+    pub borders: Vec<String>,
+    pub fills: Vec<String>,
+}
+
 /// WP's Box Border/Fill dialog. The Off button answers with neither border nor fill.
-pub fn box_border(now: &BorderFill) -> Option<BorderFill> {
+pub fn box_border(now: &BoxLooks, names: &StyleNames) -> Option<BoxLooks> {
     let form = Form::new("Box Border/Fill", 377, 235);
     form.frame(8, 18, 240, 64, "Border Options");
-    let border = border_list(&form, 106, 34, 134, now.border);
+    let border = style_choice(&form, (106, 34, 134), "Border Style:", &names.borders, now.border.as_deref());
     form.frame(8, 104, 240, 76, "Fill Options");
-    let fill = fill_list(&form, 106, 114, 134, now.fill);
-    let own = now.fill_colors.or(now.fill.map(FillStyle::colors)).unwrap_or([[0, 0, 0, 100], [255, 255, 255, 100]]);
+    let fill = style_choice(&form, (106, 114, 134), "Fill Style:", &names.fills, now.fill.as_deref());
+    let listed = |name: Option<&str>| name.and_then(FillStyle::by_name).map(FillStyle::colors);
+    let plain = [[0, 0, 0, 100], [255, 255, 255, 100]];
+    let own = now.fill_colors.or(listed(now.fill.as_deref())).unwrap_or(plain);
     let changed = Rc::new(Cell::new(now.fill_colors.is_some()));
     let (front, back) = (form.color_button(84, 148, "Foreground:"), form.color_button(198, 148, "Background:"));
     let front = swatch(front, own[0], changed.clone());
@@ -311,15 +334,15 @@ pub fn box_border(now: &BorderFill) -> Option<BorderFill> {
     page.set_color(Color::White);
     let off = form.end_button(342, 12, 32, "Off");
     if !form.run(190) {
-        return off.get().then(BorderFill::default);
+        return off.get().then(BoxLooks::default);
     }
-    let fill = picked(&fill, &FILL_STYLES);
+    let fill = chosen_style(&fill, &names.fills);
     let shade = |mut c: [u8; 4], n: usize| {
-        c[3] = if fill == now.fill { c[3] } else { fill.map_or(100, |f| f.colors()[n][3]) };
+        c[3] = if fill == now.fill { c[3] } else { listed(fill.as_deref()).map_or(100, |f| f[n][3]) };
         c
     };
     let fill_colors = (changed.get() && fill.is_some()).then(|| [shade(front.get(), 0), shade(back.get(), 1)]);
-    Some(BorderFill { border: picked(&border, &BORDER_STYLES), border_color: None, fill, fill_colors })
+    Some(BoxLooks { border: chosen_style(&border, &names.borders), fill, fill_colors })
 }
 
 /// WP's Wrap Text dialog.
@@ -356,31 +379,30 @@ pub fn box_wrap(b: &BoxSpec) -> Option<BoxSpec> {
     Some(out)
 }
 
-/// The list of box styles, as WP shows it for Style... and Custom Box.
-fn style_list(title: &str, chosen: i16, describe: bool) -> Option<i16> {
+/// A list of box styles, as WP shows it for Style... and Custom Box. With `describe` each style is
+/// described beside the list.
+fn style_list(title: &str, styles: &[(String, BoxSpec)], chosen: usize, describe: bool) -> Option<String> {
     let form = Form::new(title, if describe { 366 } else { 234 }, 310);
-    let names: Vec<&str> = BOX_STYLES.iter().map(|s| s.1).collect();
-    let at = BOX_STYLES.iter().position(|s| s.0 == chosen).unwrap_or(0);
+    let names: Vec<&str> = styles.iter().map(|s| &*s.0).collect();
     form.note(6, 6, 120, 18, if describe { "Style Name:" } else { "Styles:" });
-    let list = form.list(6, 26, if describe { 120 } else { 222 }, 166, &names, at);
+    let list = form.list(6, 26, if describe { 130 } else { 222 }, 166, &names, chosen);
     if describe {
-        let mut text = Frame::new(140, 26, 218, 166, None);
+        let mut text = Frame::new(146, 26, 212, 166, None);
         text.set_align(fltk::enums::Align::Left | fltk::enums::Align::Inside | fltk::enums::Align::Top);
         text.set_label_size(12);
-        text.set_label(&describe_style(BOX_STYLES[at].0));
-        let mut text = text.clone();
+        let about: Vec<String> = styles.iter().map(|s| describe_style(&s.1)).collect();
+        text.set_label(about.get(chosen).map_or("", |s| s));
         list.clone().set_callback(move |l| {
-            if let Some(s) = usize::try_from(l.value() - 1).ok().and_then(|i| BOX_STYLES.get(i)) {
-                text.set_label(&describe_style(s.0));
+            if let Some(s) = usize::try_from(l.value() - 1).ok().and_then(|i| about.get(i)) {
+                text.set_label(s);
                 text.redraw();
             }
         });
     }
-    form.run(206).then(|| usize::try_from(list.value() - 1).ok().and_then(|i| BOX_STYLES.get(i)).map(|s| s.0)).flatten()
+    form.run(206).then(|| usize::try_from(list.value() - 1).ok().and_then(|i| names.get(i)).map(|n| n.to_string())).flatten()
 }
 
-fn describe_style(style: i16) -> String {
-    let b = BoxSpec::system(style);
+fn describe_style(b: &BoxSpec) -> String {
     let anchor = ["Page", "Paragraph", "Character"][usize::from(b.general & 7).min(2)];
     let content = match b.content {
         CONTENT_TEXT => "Text",
@@ -398,13 +420,249 @@ fn describe_style(style: i16) -> String {
 }
 
 /// Insert > Graphics > Custom Box.
-pub fn custom_box() -> Option<i16> {
-    style_list("Custom Box", BOX_STYLES[0].0, true)
+pub fn custom_box(styles: &[(String, BoxSpec)]) -> Option<String> {
+    style_list("Custom Box", styles, 0, true)
 }
 
 /// Another style for a box.
-pub fn box_style(b: &BoxSpec) -> Option<i16> {
-    style_list("Box Styles", b.style, false).filter(|s| *s != b.style || box_style_name(*s).is_none())
+pub fn box_style(styles: &[(String, BoxSpec)], now: Option<&str>) -> Option<String> {
+    let chosen = styles.iter().position(|s| Some(&*s.0) == now).unwrap_or(0);
+    style_list("Box Styles", styles, chosen, false).filter(|s| Some(&**s) != now)
+}
+
+/// What the Graphics Styles dialog is left for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StylesAnswer {
+    Create(StyleSort),
+    Edit(StyleSort, String),
+    Delete(StyleSort, String),
+}
+
+/// WP's Graphics Styles dialog: a list of each kind of style. `names` lists the styles of a kind. The
+/// dialog ends with each button, and is shown again by the caller.
+pub fn graphics_styles(sort: StyleSort, names: &dyn Fn(StyleSort) -> Vec<String>, chosen: Option<&str>) -> Option<StylesAnswer> {
+    let form = Form::new("Graphics Styles", 240, 348);
+    form.frame(5, 18, 158, 56, "Style Type");
+    let rows = [(8, 22, "Box"), (86, 22, "Line"), (8, 48, "Border"), (86, 48, "Fill")];
+    let index = |sort| StyleSort::ALL.iter().position(|s| *s == sort).unwrap_or(0);
+    let sorts = form.radios(&rows, index(sort));
+    form.note(6, 78, 120, 18, "Styles:");
+    let all: Vec<Vec<String>> = StyleSort::ALL.iter().map(|s| names(*s)).collect();
+    let shown = &all[index(sort)];
+    let at = chosen.and_then(|c| shown.iter().position(|n| n == c)).unwrap_or(0);
+    let list = form.list(6, 98, 158, 166, shown, at);
+    {
+        let (mut list, all) = (list.clone(), all.clone());
+        sorts.on_choose(move |i| {
+            list.clear();
+            all[i].iter().for_each(|n| list.add(n));
+            list.select(1);
+        });
+    }
+    let create = form.end_button(170, 22, 62, "Create...");
+    let edit = form.end_button(170, 51, 62, "Edit...");
+    let delete = form.end_button(170, 80, 62, "Delete");
+    form.note(6, 268, 226, 18, "Viewing: Graphics Styles in Current Document");
+    form.run_close(300);
+    let i = sorts.chosen();
+    let (sort, name) = (StyleSort::ALL[i], usize::try_from(list.value() - 1).ok().and_then(|n| all[i].get(n)).cloned());
+    match name {
+        _ if create.get() => Some(StylesAnswer::Create(sort)),
+        Some(name) if edit.get() => Some(StylesAnswer::Edit(sort, name)),
+        Some(name) if delete.get() => Some(StylesAnswer::Delete(sort, name)),
+        _ => None,
+    }
+}
+
+/// Ask for the name of a new style.
+pub fn style_name() -> Option<String> {
+    let form = Form::new("Create Graphics Style", 260, 90);
+    let name = form.text(90, 12, 150, "Style Name:", "");
+    form.run(46).then(|| name.value().trim().to_string()).filter(|n| !n.is_empty())
+}
+
+/// What the dialog of a box style is left for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxStyleAnswer {
+    Save,
+    Cancel,
+    Part(crate::graphics_actions::BoxCommand),
+}
+
+/// WP's Edit Box Style dialog with its buttons for each part.
+pub fn edit_box_style(name: &str, b: &BoxSpec) -> BoxStyleAnswer {
+    use crate::graphics_actions::BoxCommand as C;
+    let form = Form::new("Edit Box Style", 350, 290);
+    form.note(8, 8, 200, 20, &format!("Style Name: {name}"));
+    form.note(8, 40, 200, 110, &describe_style(b));
+    let parts = [
+        ("Caption...", C::Caption), ("Content...", C::Content), ("Position...", C::Position), ("Size...", C::Size),
+        ("Border/Fill...", C::BorderFill), ("Text Wrap...", C::Wrap),
+    ];
+    let pressed: Vec<_> =
+        parts.iter().enumerate().map(|(i, p)| (form.end_button(240, 8 + 25 * i as i32, 100, p.0), p.1)).collect();
+    if form.run(170) {
+        return BoxStyleAnswer::Save;
+    }
+    let part = pressed.iter().find(|p| p.0.get());
+    part.map_or(BoxStyleAnswer::Cancel, |p| BoxStyleAnswer::Part(p.1))
+}
+
+/// The lines of a line style: width, space to the next, color and pattern. Rows without a width are left
+/// out.
+pub fn edit_line_style(name: &str, style: &LineStyle) -> Option<LineStyle> {
+    let form = Form::new("Edit Line Style", 420, 260);
+    form.note(8, 6, 300, 18, &format!("Style Name: {name}"));
+    let rows: Vec<_> = (0..6usize)
+        .map(|i| {
+            let y = 40 + 26 * i as i32;
+            let line = style.lines.get(i).copied();
+            let start = line.unwrap_or(StyleLine { width: 0, gap: 16, rgb: [0; 3], dash: 0 });
+            let width = form.length(60, y, 56, &format!("Line {}:", i + 1), start.width.into());
+            let gap = form.length(180, y, 56, "Space:", start.gap.into());
+            let color = swatch(
+                form.color_button(290, y + 2, "Color:"),
+                [start.rgb[0], start.rgb[1], start.rgb[2], 100],
+                Rc::new(Cell::new(false)),
+            );
+            let dash = form.choice(322, y, 90, "", &["Solid", "Dashed", "Dotted"], match start.dash { 0 => 0, 4 => 1, _ => 2 });
+            (width, gap, color, dash, start)
+        })
+        .collect();
+    if !form.run(206) {
+        return None;
+    }
+    let lines: Vec<StyleLine> = rows
+        .iter()
+        .filter_map(|(width, gap, color, dash, old)| {
+            let c = color.get();
+            let pattern = match dash.value() {
+                0 => 0,
+                1 if old.dash == 4 => old.dash,
+                1 => 4,
+                _ if !matches!(old.dash, 0 | 4) => old.dash,
+                _ => 5,
+            };
+            let width = wpu(width, 0, 6000, old.width.into()) as u16;
+            (width > 0).then(|| StyleLine { width, gap: wpu(gap, 0, 6000, old.gap.into()) as u16, rgb: [c[0], c[1], c[2]], dash: pattern })
+        })
+        .collect();
+    (!lines.is_empty()).then_some(LineStyle { lines })
+}
+
+/// The parts of a border style. `look` gives the lines of a line style by its name.
+pub fn edit_border_style(
+    name: &str,
+    b: &Border,
+    lines: &[String],
+    look: &dyn Fn(&str) -> Option<LineStyle>,
+) -> Option<Border> {
+    let form = Form::new("Edit Border Style", 430, 370);
+    form.note(8, 6, 300, 18, &format!("Style Name: {name}"));
+    let looks: Vec<(Option<LineStyle>, &String)> = lines.iter().map(|n| (look(n), n)).collect();
+    let named = |edge: &Option<LineStyle>| looks.iter().find(|l| edge.is_some() && l.0 == *edge).map(|l| l.1.as_str());
+    form.frame(6, 42, 200, 128, "Lines");
+    let sides = ["Left:", "Right:", "Top:", "Bottom:"];
+    let edges: Vec<_> = (0..4usize)
+        .map(|i| style_choice(&form, (62, 48 + 28 * i as i32, 136), sides[i], lines, named(&b.edges[i])))
+        .collect();
+    form.frame(214, 42, 208, 128, "Spacing");
+    let own = form.check(220, 46, "Set the Spacing", b.exact_spacing);
+    form.note(284, 68, 60, 18, "Inside");
+    form.note(354, 68, 60, 18, "Outside");
+    let spaces: Vec<_> = (0..4usize)
+        .map(|i| {
+            let y = 86 + 20 * i as i32;
+            let inside = form.length(284, y, 56, sides[i], b.inside[i].into());
+            (inside, form.length(354, y, 56, "", b.outside[i].into()))
+        })
+        .collect();
+    form.frame(6, 190, 200, 36, "Corners");
+    let radius = form.length(120, 196, 60, "Corner Radius:", b.radius.into());
+    form.frame(6, 246, 416, 60, "Drop Shadow");
+    let places = ["<None>", "Upper Left", "Lower Left", "Lower Right", "Upper Right"];
+    let corner = form.choice(62, 252, 120, "Place:", &places, usize::from(b.shadow.0).min(4));
+    let depth = form.length(250, 252, 60, "Width:", if b.shadow.0 == 0 { 120 } else { b.shadow.1.into() });
+    let rgb = if b.shadow.0 == 0 { [0; 3] } else { b.shadow.2 };
+    let shade = swatch(form.color_button(380, 254, "Color:"), [rgb[0], rgb[1], rgb[2], 100], Rc::new(Cell::new(false)));
+    if !form.run(318) {
+        return None;
+    }
+    let mut out = b.clone();
+    for (i, list) in edges.iter().enumerate() {
+        let name = chosen_style(list, lines);
+        // Lines that are not in the list stay while nothing else is chosen.
+        if name.as_deref() != named(&b.edges[i]) {
+            out.edges[i] = name.and_then(|n| look(&n));
+        }
+    }
+    out.exact_spacing = own.value();
+    for (i, (inside, outside)) in spaces.iter().enumerate() {
+        out.inside[i] = wpu(inside, 0, 12_000, b.inside[i].into()) as u16;
+        out.outside[i] = wpu(outside, 0, 12_000, b.outside[i].into()) as u16;
+    }
+    out.radius = wpu(&radius, 0, 6000, b.radius.into()) as u16;
+    let c = shade.get();
+    out.shadow = (corner.value().clamp(0, 4) as u8, wpu(&depth, 1, 1200, b.shadow.1.into()) as u16, [c[0], c[1], c[2]]);
+    if out.shadow.0 == 0 {
+        out.shadow = b.shadow;
+        out.shadow.0 = 0;
+    }
+    Some(out)
+}
+
+/// The colors and the pattern or gradient of a fill style.
+pub fn edit_fill_style(name: &str, f: &FillLook) -> Option<FillLook> {
+    let form = Form::new("Edit Fill Style", 330, 230);
+    form.note(8, 6, 300, 18, &format!("Style Name: {name}"));
+    let kinds = fill_names();
+    let at = kinds.iter().skip(1).position(|k| k.1 == f.kind).map_or(1, |i| i + 1);
+    let names: Vec<&str> = kinds.iter().skip(1).map(|k| &*k.0).collect();
+    let kind = form.choice(100, 34, 190, "Kind of Fill:", &names, at - 1);
+    let (angle, center) = match f.kind {
+        Some(FillKind::Gradient { degrees, center, .. }) => (degrees.into(), center),
+        _ => (0, (0x8000, 0x8000)),
+    };
+    let percent = |v: u16| (u32::from(v) * 100 / 65_535).into();
+    form.frame(6, 78, 318, 36, "Gradient");
+    let degrees = form.number(70, 84, 40, "Angle:", angle);
+    let x = form.number(180, 84, 40, "Across (%):", percent(center.0));
+    let y = form.number(280, 84, 40, "Down (%):", percent(center.1));
+    {
+        let (mut degrees, mut x, mut y, kinds) = (degrees.clone(), x.clone(), y.clone(), kinds.clone());
+        kind.clone().set_callback(move |c| {
+            let chosen = usize::try_from(c.value() + 1).ok().and_then(|i| kinds.get(i));
+            if let Some((_, Some(FillKind::Gradient { degrees: d, center, .. }))) = chosen {
+                degrees.set_value(&d.to_string());
+                x.set_value(&(u32::from(center.0) * 100 / 65_535).to_string());
+                y.set_value(&(u32::from(center.1) * 100 / 65_535).to_string());
+            }
+        });
+    }
+    form.frame(6, 134, 318, 36, "Colors");
+    let touched = Rc::new(Cell::new(false));
+    let front = swatch(form.color_button(84, 142, "Foreground:"), f.colors[0], touched.clone());
+    let shade = form.number(150, 140, 36, "Shade:", f.colors[0][3].into());
+    let back = swatch(form.color_button(280, 142, "Background:"), f.colors[1], touched);
+    if !form.run(182) {
+        return None;
+    }
+    let mut out = *f;
+    let (mut a, b) = (front.get(), back.get());
+    a[3] = whole(&shade, 0, 100, f.colors[0][3].into()) as u8;
+    out.colors = [a, b];
+    out.kind = kinds.get((kind.value() + 1).max(0) as usize).and_then(|k| k.1);
+    if let Some(FillKind::Gradient { degrees: d, center, .. }) = &mut out.kind {
+        *d = whole(&degrees, 0, 359, (*d).into()) as i16;
+        for (field, v) in [(&x, &mut center.0), (&y, &mut center.1)] {
+            let now = i64::from(u32::from(*v) * 100 / 65_535);
+            let new = whole(field, 0, 100, now);
+            if new != now {
+                *v = (new * 65_535 / 100) as u16;
+            }
+        }
+    }
+    Some(out)
 }
 
 /// WP's Image Settings, all kinds of changes in one dialog.

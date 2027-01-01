@@ -3,7 +3,7 @@
 
 use wp_core::draw_object::*;
 use wp_core::native_graphics::{BoxSpec, STYLE_DRAW_OBJECT};
-use wp_core::{layout_document_pages, BoxWrapType, Document, FallbackMetrics, LayoutOptions, Token};
+use wp_core::{execute_macro, layout_document_pages, BoxWrapType, Document, FallbackMetrics, HeadlessMacroHost, LayoutOptions, Token};
 
 /// Kind, description and picture (from its first record on) of shapes drawn in WP.
 const DRAWN: &str = include_str!("data/draw_objects.txt");
@@ -106,4 +106,73 @@ fn damaged_descriptions_are_refused_without_a_panic() {
             }
         }
     }
+}
+
+fn play(source: &str) -> Document {
+    let mut doc = Document::new();
+    let mut host = HeadlessMacroHost::new(&mut doc);
+    execute_macro(source, &mut host, 1000).unwrap();
+    doc
+}
+
+fn boxes(doc: &Document) -> Vec<BoxSpec> {
+    (0..doc.tokens().len()).filter_map(|i| doc.box_at(i)).collect()
+}
+
+/// Graphics styles made by macros, as live WP 8.1 stored the same ones.
+#[test]
+fn macros_make_and_change_graphics_styles() {
+    use wp_core::graphics_styles::StyleSort;
+    let doc = play(
+        "BorderStyleCreate (\"My Round\"; CurrentDoc!)\nBorderCornerRadius (0.2\")\n\
+         BorderInsideSpacing (0.1\"; 0.2\"; 0.3\"; 0.4\")\nBorderOutsideSpacing (0.11\"; 0.12\"; 0.13\"; 0.14\")\n\
+         BorderDropShadow (LowerRight!; 0.1\"; \"\"; 128; 0; 0; 100)\nBorderStyleEnd (Save!)\n\
+         FillStyleCreate (\"My Grad\"; CurrentDoc!)\nFillColors (\"\"; 255; 0; 0; 100; \"\"; 255; 255; 0; 100)\n\
+         FillSetGradient (RadialGradient!; 30; 0; 0)\nFillStyleEnd (Save!)\n\
+         LineStyleCreate (\"My Line\"; CurrentDoc!)\nLineSegmentCreate (0)\nLineSegmentWidth (0.05\")\n\
+         LineSegmentColor (\"\"; 255; 0; 0; 100)\nLineSegmentEnd (Save!)\nLineStyleEnd (Save!)\n\
+         BoxStyleEdit (\"Figure\"; CurrentDoc!)\nBoxWidth (2.0\")\nBoxStyleEnd (Save!)\n\
+         BoxStyleCreate (\"My Box\"; CurrentDoc!)\nBoxHeight (1.0\")\nBoxStyleEnd (Save!)\n\
+         BoxCreate (FigureBox!)\nBoxBorder (\"My Round\")\nBoxFill (\"My Grad\")\nBoxEnd (Save!)\n\
+         BoxCreate (FigureBox!)\nBoxChangeStyle (\"My Box\")\nBoxEnd (Save!)\n",
+    );
+    let packet = |kind: u8, name: &str| {
+        let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let all = &doc.wpd_prefix().unwrap().packets;
+        let p = all.iter().find(|p| p.packet_type == kind && p.data.windows(name.len()).any(|w| w == name)).unwrap();
+        let end = p.data.windows(name.len()).position(|w| w == name).unwrap() + name.len() + 2;
+        p.data[end..].to_vec()
+    };
+    assert_eq!(
+        packet(0x44, "My Round"),
+        bytes("0f00f0007800f0006801e001840090009c00a8000000006403780080000064"),
+    );
+    assert_eq!(packet(0x43, "My Grad"), bytes("00ff000064ffff0064010b0001000000001e0000000000"));
+    assert_eq!(packet(0x42, "My Line"), bytes("005c00020b00003c001000ff00006400000b000010001000000000640000"));
+    let [a, b] = &boxes(&doc)[..] else { panic!() };
+    // The changed style of WP's own list, and the new one.
+    assert_eq!((a.width, a.border.as_ref().unwrap().radius), ((0, 2400), 240));
+    assert_eq!((b.height, doc.graphics_style_names(StyleSort::Box).last().unwrap().as_str()), ((0, 1200), "My Box"));
+    // Both still say so after saving.
+    let again = Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap();
+    assert_eq!(boxes(&again)[0].width, (0, 2400));
+}
+
+#[test]
+fn macros_edit_boxes_and_lines_that_are_there() {
+    let mut doc = play(
+        "BoxCreate (TextBox!)\nBoxTextEdit ()\nType (\"one\")\nBoxTextEditEnd ()\nBoxEnd (Save!)\n\
+         GraphicsLineCreate (Horizontal!)\nGraphicsLineStyle (\"Triple 1\")\nGraphicsLineEnd (Save!)\n\
+         BoxEdit (1)\nBoxTextAngle (Degrees90!)\nBoxCaptionEdit ()\nType (\"cap\")\nBoxCaptionEditEnd ()\n\
+         BoxCaptionRotation (Degrees90!)\nBoxEnd (Save!)\n\
+         GraphicsLineEdit (1)\nGraphicsLineThickness (0.1\")\nGraphicsLineEnd (Save!)\nBarcodePOSTNET (\"84057\")\n",
+    );
+    let b = stored(&doc);
+    assert_eq!((b.text_turns, b.caption_turns), (1, 1));
+    let at = doc.nearest_graphics_code(true).unwrap();
+    let line = doc.graphics_line_at(at).unwrap();
+    assert_eq!((line.style_name, line.thickness), (Some("Triple 1"), 120));
+    assert!(doc.reveal_codes_string().ends_with("[Bar Code]"), "{}", doc.reveal_codes_string());
+    // WP's own style is used by nothing else and can be put back.
+    assert!(!doc.delete_graphics_style(wp_core::graphics_styles::StyleSort::Box, "No such style"));
 }

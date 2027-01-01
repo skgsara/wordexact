@@ -2,13 +2,14 @@
 //! on the property bar and the QuickMenu of a selected box, and drawing with the mouse
 //! (docs/re/38-graphics.md).
 
-use crate::graphics_forms::{self as forms, NewContent};
+use crate::graphics_forms::{self as forms, BoxStyleAnswer, NewContent, StylesAnswer};
 use crate::state::AppState;
 use fltk::draw;
 use fltk::enums::Color;
 use std::cell::RefCell;
 use std::rc::Rc;
 use wp_core::draw_object::{LayerMove, ShapeKind};
+use wp_core::graphics_styles::{FillLook, StyleSort};
 use wp_core::native_graphics::{box_style_name, BoxSpec, LineSpec, CONTENT_EQUATION, CONTENT_IMAGE, CONTENT_TEXT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +20,8 @@ pub enum GraphicsAction {
     EditLine,
     CustomBox,
     BarCode,
+    /// Format > Graphics Styles.
+    Styles,
     /// Edit > Edit Graphic Box: select one, after asking which if there are several.
     FindBox,
     Box(BoxCommand),
@@ -276,16 +279,16 @@ pub fn run(action: GraphicsAction, st: &Rc<RefCell<AppState>>) -> bool {
             });
         }
         GraphicsAction::CustomBox => {
-            let Some(style) = forms::custom_box() else { return false };
-            let content = BoxSpec::system(style).content;
-            let mut st_mut = st.borrow_mut();
-            st_mut.box_edit_at("Custom Box", |doc| Some(doc.insert_styled_box(style)));
-            drop(st_mut);
+            let styles = st.borrow().box_styles();
+            let Some(style) = forms::custom_box(&styles) else { return false };
+            let content = styles.iter().find(|s| s.0 == style).map_or(0, |s| s.1.content);
+            st.borrow_mut().box_edit_at("Custom Box", |doc| doc.insert_box_named(&style));
             // As in WP, text is typed straight away.
             if matches!(content, CONTENT_TEXT | CONTENT_EQUATION) {
                 return run(GraphicsAction::Box(B::Edit), st);
             }
         }
+        GraphicsAction::Styles => return graphics_styles(st),
         GraphicsAction::BarCode => {
             let Some(digits) = forms::bar_code() else { return false };
             if wp_core::bar_code::zip_digits(&digits).is_none() {
@@ -400,16 +403,19 @@ fn box_command(command: BoxCommand, st: &Rc<RefCell<AppState>>) -> bool {
         }
         B::BorderFill => {
             let now = st.borrow().document().box_looks(at).unwrap_or_default();
-            let Some(new) = forms::box_border(&now).filter(|new| *new != now) else { return false };
+            let names = st.borrow().style_names();
+            let Some(new) = forms::box_border(&now, &names).filter(|new| *new != now) else { return false };
             st.borrow_mut().box_edit_at("Box Border/Fill", |doc| {
                 doc.set_box_looks(at, &new);
                 Some(at)
             });
         }
         B::Style => {
-            let Some(style) = forms::box_style(&spec) else { return false };
+            let styles = st.borrow().box_styles();
+            let now = st.borrow().document().box_style_of(at);
+            let Some(style) = forms::box_style(&styles, now.as_deref()) else { return false };
             st.borrow_mut().box_edit_at("Box Style", |doc| {
-                doc.set_box_style(at, style);
+                doc.set_box_style_named(at, &style);
                 Some(at)
             });
         }
@@ -463,6 +469,141 @@ fn box_command(command: BoxCommand, st: &Rc<RefCell<AppState>>) -> bool {
         B::Delete => st.borrow_mut().delete_selected_box(),
     }
     true
+}
+
+impl AppState {
+    /// The box styles of the document with what they give a box.
+    fn box_styles(&self) -> Vec<(String, BoxSpec)> {
+        let doc = self.document();
+        let names = doc.graphics_style_names(StyleSort::Box);
+        names.into_iter().filter_map(|n| doc.box_style_look(&n).map(|look| (n, look))).collect()
+    }
+
+    fn style_names(&self) -> forms::StyleNames {
+        let doc = self.document();
+        forms::StyleNames {
+            borders: doc.graphics_style_names(StyleSort::Border),
+            fills: doc.graphics_style_names(StyleSort::Fill),
+        }
+    }
+}
+
+/// The Graphics Styles dialog, which comes back after each of its buttons.
+fn graphics_styles(st: &Rc<RefCell<AppState>>) -> bool {
+    let (mut sort, mut chosen, mut changed) = (StyleSort::Box, None, false);
+    loop {
+        let names = |sort| st.borrow().document().graphics_style_names(sort);
+        let Some(answer) = forms::graphics_styles(sort, &names, chosen.as_deref()) else { return changed };
+        match answer {
+            StylesAnswer::Create(which) => {
+                sort = which;
+                let Some(name) = forms::style_name() else { continue };
+                if names(sort).iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                    crate::dialogs::show_error_dialog("There is a style of this name already.");
+                    continue;
+                }
+                changed |= edit_style(st, sort, &name);
+                chosen = Some(name);
+            }
+            StylesAnswer::Edit(which, name) => {
+                sort = which;
+                changed |= edit_style(st, sort, &name);
+                chosen = Some(name);
+            }
+            StylesAnswer::Delete(which, name) => {
+                sort = which;
+                let mut done = false;
+                st.borrow_mut().apply_m1_edit("Deleted Graphics Style", |doc, _| {
+                    done = doc.delete_graphics_style(sort, &name);
+                });
+                changed |= done;
+                if !done {
+                    crate::dialogs::show_error_dialog(
+                        "This style cannot be deleted: it is in use, or is one of WordPerfect's own without changes.",
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Change one style, or make it. Returns whether something changed.
+fn edit_style(st: &Rc<RefCell<AppState>>, sort: StyleSort, name: &str) -> bool {
+    let save = |change: &dyn Fn(&mut wp_core::Document)| {
+        st.borrow_mut().apply_m1_edit("Graphics Style", |doc, _| change(doc));
+        true
+    };
+    match sort {
+        StyleSort::Box => {
+            let Some(old) = st.borrow().document().box_style_look(name).or_else(|| Some(BoxSpec::default())) else { return false };
+            let mut new = old.clone();
+            let mut looks = None;
+            loop {
+                let part = match forms::edit_box_style(name, &new) {
+                    BoxStyleAnswer::Save => break,
+                    BoxStyleAnswer::Cancel => return false,
+                    BoxStyleAnswer::Part(part) => part,
+                };
+                let changed = match part {
+                    B::Caption => forms::box_caption(&new, "").map(|c| c.spec),
+                    B::Content => forms::box_content(&new).map(|c| BoxSpec {
+                        content: match c.content {
+                            NewContent::Same => c.spec.content,
+                            NewContent::Empty => 0,
+                            NewContent::Text => CONTENT_TEXT,
+                            NewContent::Image => CONTENT_IMAGE,
+                            NewContent::Equation => CONTENT_EQUATION,
+                        },
+                        ..c.spec
+                    }),
+                    B::Position => forms::box_position(&new),
+                    B::Size => forms::box_size(&new),
+                    B::BorderFill => {
+                        let now = looks.clone().unwrap_or_else(|| st.borrow().document().looks_of(&new));
+                        let names = st.borrow().style_names();
+                        looks = forms::box_border(&now, &names).or(looks);
+                        None
+                    }
+                    _ => forms::box_wrap(&new),
+                };
+                new = changed.unwrap_or(new);
+            }
+            save(&|doc| {
+                let mut new = new.clone();
+                if let Some(looks) = &looks {
+                    doc.looks_into(&mut new, looks);
+                }
+                doc.save_box_style(name, &new);
+            })
+        }
+        StyleSort::Line => {
+            let old = st.borrow().document().line_style_look(name).unwrap_or_else(|| LineSpec::horizontal().style);
+            let Some(new) = forms::edit_line_style(name, &old) else { return false };
+            save(&|doc| {
+                doc.save_line_style(name, &new);
+            })
+        }
+        StyleSort::Border => {
+            let new = {
+                let st = st.borrow();
+                let doc = st.document();
+                let Some(old) = doc.border_style_look(name).or_else(|| doc.border_style_look("Single")) else { return false };
+                forms::edit_border_style(name, &old, &doc.graphics_style_names(StyleSort::Line), &|n| doc.line_style_look(n))
+            };
+            let Some(new) = new else { return false };
+            save(&|doc| {
+                doc.save_border_style(name, &new);
+            })
+        }
+        StyleSort::Fill => {
+            let plain = FillLook { colors: [[0, 0, 0, 100], [255, 255, 255, 100]], kind: None };
+            let old = st.borrow().document().fill_style_look(name).unwrap_or(plain);
+            let Some(new) = forms::edit_fill_style(name, &old) else { return false };
+            save(&|doc| {
+                doc.save_fill_style(name, &new);
+            })
+        }
+    }
 }
 
 /// The equation editor for the equation of a box.

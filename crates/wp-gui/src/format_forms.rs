@@ -161,6 +161,20 @@ impl Form {
         b
     }
 
+    /// The same with Close in place of OK and Cancel, for a window whose buttons act at once.
+    pub(crate) fn run_close(mut self, y: i32) {
+        let w = self.width;
+        self.win.set_size(w, y + 43);
+        let mut sep = Frame::new(0, y, w, 2, "");
+        sep.set_frame(FrameType::EngravedFrame);
+        let ok = ReturnButton::new(8, y + 9, 66, 26, "Close");
+        *self.ok.borrow_mut() = Some(ok.clone());
+        let mut cancel = Button::new(0, 0, 0, 0, "");
+        cancel.hide();
+        let _help = help_button(w - 58, y + 9, 50, 26);
+        run_modal(self.win, ok, cancel);
+    }
+
     /// The line above the buttons, then OK, Cancel and Help. Shows the dialog; `true` for OK.
     pub(crate) fn run(mut self, y: i32) -> bool {
         let w = self.width;
