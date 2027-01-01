@@ -142,7 +142,7 @@ fn cells(doc: &mut Document, book: &Book, r: &Range, target: SheetTarget) -> Res
     if target == SheetTarget::Table && (columns > MAX_COLUMNS || rows > MAX_ROWS) {
         return Err(format!("{} has {columns} columns and {rows} rows; a table has at most {MAX_COLUMNS} and {MAX_ROWS}", r.name()));
     }
-    if columns * rows > 2_000_000 {
+    if columns as u64 * rows as u64 > 2_000_000 {
         return Err(format!("{} is too large", r.name()));
     }
     let mut out = Vec::new();
@@ -213,16 +213,22 @@ pub fn insert(doc: &mut Document, book: &Book, range: &str, target: SheetTarget,
     if target == SheetTarget::Table && doc.is_inside_table(doc.cursor()) {
         return Err("there can be no table in a table".into());
     }
-    let mut out = cells(doc, book, &r, target)?;
+    let out = tokens(doc, book, &r, range, target, link)?;
+    doc.insert_tokens(&out);
+    Ok(())
+}
+
+/// The codes that [`insert`] puts in.
+fn tokens(doc: &mut Document, book: &Book, r: &Range, range: &str, target: SheetTarget, link: Option<&str>) -> Result<Vec<Token>, String> {
+    let mut out = cells(doc, book, r, target)?;
     if let Some(path) = link {
         let data = path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
         let pid = doc.ensure_wpd_prefix_mut().append_packet(0, PACKET_LINK_NAME, 2, data);
-        let named = if range.trim().is_empty() { book.range_name(&r) } else { range.trim().to_string() };
-        out.insert(0, Token::RawVariable(begin_code(pid, &named, &r, target)));
+        let named = if range.trim().is_empty() { book.range_name(r) } else { range.trim().to_string() };
+        out.insert(0, Token::RawVariable(begin_code(pid, &named, r, target)));
         out.push(Token::RawVariable(end_code(pid, target)));
     }
-    doc.insert_tokens(&out);
-    Ok(())
+    Ok(out)
 }
 
 /// Replace what stands between the codes of link `at` by what the file holds now.
@@ -234,16 +240,20 @@ pub fn update(doc: &mut Document, at: usize, book: &Book) -> Result<(), String> 
 /// Give link `at` another file, range or form, and read it again (Edit Link).
 pub fn change(doc: &mut Document, at: usize, book: &Book, path: &str, range: &str, target: SheetTarget) -> Result<(), String> {
     let link = links(doc).into_iter().nth(at).ok_or("there is no such link")?;
-    if book.range(range).is_none() {
-        return Err(format!("no range {range:?} in the spreadsheet"));
+    let r = book.range(range).ok_or_else(|| format!("no range {range:?} in the spreadsheet"))?;
+    if target == SheetTarget::Table && doc.is_inside_table(link.start) {
+        return Err("there can be no table in a table".into());
     }
+    // Made before the old ones go: what cannot be read again stays as it is.
+    let new = tokens(doc, book, &r, range, target, Some(path))?;
     let cursor = doc.cursor();
     doc.delete_range(link.start, link.end + 1);
     let before = doc.tokens().len();
-    let result = insert(doc, book, range, target, Some(path));
+    doc.set_cursor(link.start);
+    doc.insert_tokens(&new);
     let added = doc.tokens().len() - before;
     doc.set_cursor(if cursor > link.end { cursor - (link.end + 1 - link.start) + added } else { cursor.min(link.start) });
-    result
+    Ok(())
 }
 
 /// The link the cursor is in, or the next one behind it, else the last one.
@@ -283,7 +293,9 @@ pub fn link_file(name: &str, document: Option<&Path>) -> Result<PathBuf, String>
         Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
         _ => None,
     });
-    if cfg!(unix) && matches!(first.as_deref(), Some("dev" | "proc" | "sys" | "net" | "afs")) {
+    // GNOME shows shares of other machines below `/run/user/1000/gvfs`.
+    let share = real.components().any(|c| c.as_os_str() == "gvfs" || c.as_os_str() == ".gvfs");
+    if cfg!(unix) && (share || matches!(first.as_deref(), Some("dev" | "proc" | "sys" | "net" | "afs"))) {
         return refuse("files of this directory are not read");
     }
     let about = std::fs::metadata(&real).map_err(|e| format!("{}: {e}", real.display()))?;

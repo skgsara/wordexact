@@ -200,7 +200,10 @@ fn copy_or_move(b: &Shared, moving: bool) {
     if to == from {
         return;
     }
-    let result = if to.is_file() {
+    let result = if tools::same(&from, &to) {
+        // Another way to the same file, or its name in letters of another case.
+        if moving { tools::rename(&from, &to) } else { Err(format!("{} is the same file", to.display())) }
+    } else if to.is_file() {
         if !may_replace(&to) {
             return;
         }

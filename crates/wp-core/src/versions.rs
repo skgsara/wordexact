@@ -132,12 +132,15 @@ impl VersionFile {
             let (most, count, next) = (r.u16()?, r.u16()?, r.u16()?);
             r.u32()?;
             let mut versions = Vec::new();
+            // No two versions share their bytes, so together they are not larger than the file.
+            let mut room = b.len();
             for _ in 0..count {
                 let (comment, user) = (r.text()?, r.text()?);
                 r.u16()?;
                 let (number, permanent, time) = (r.u16()?, r.u16()? != 0, r.u32()?);
                 let (at, size) = (r.u32()? as usize, r.u32()? as usize);
                 r.bytes(10)?;
+                room = room.checked_sub(size)?;
                 let data = b.get(at..at.checked_add(size)?)?.to_vec();
                 versions.push(Version { number, permanent, time, user, comment, data });
             }
@@ -191,13 +194,13 @@ impl VersionFile {
     }
 
     /// Add a version. Of the temporary ones only the last `most` stay; permanent ones always do.
-    pub fn add(&mut self, data: Vec<u8>, comment: &str, permanent: bool, time: u32) -> Result<u16, String> {
+    pub fn add(&mut self, data: Vec<u8>, comment: &str, user: &str, permanent: bool, time: u32) -> Result<u16, String> {
         if self.versions.len() >= MAX_VERSIONS || self.next == u16::MAX {
             return Err("this document has as many versions as its file can hold".into());
         }
         let number = self.next.max(1);
         self.next = number + 1;
-        self.versions.push(Version { number, permanent, time, user: String::new(), comment: comment.into(), data });
+        self.versions.push(Version { number, permanent, time, user: user.into(), comment: comment.into(), data });
         let most = usize::from(self.most.max(1));
         let mut extra = self.versions.iter().filter(|v| !v.permanent).count().saturating_sub(most);
         self.versions.retain(|v| {
@@ -229,7 +232,13 @@ impl VersionFile {
         if let Some(d) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
-        crate::atomic_write(file, &self.to_bytes()?).map_err(|e| format!("{}: {e}", file.display()))
+        let new = !file.exists();
+        crate::atomic_write_private(file, &self.to_bytes()?).map_err(|e| format!("{}: {e}", file.display()))?;
+        // The texts are those of the document: who may read it may read them, and nobody else.
+        if let Some(about) = std::fs::metadata(document).ok().filter(|_| new) {
+            let _ = std::fs::set_permissions(file, about.permissions());
+        }
+        Ok(())
     }
 }
 
@@ -240,9 +249,9 @@ mod tests {
     fn sample() -> VersionFile {
         let mut f = VersionFile { most: 2, ..VersionFile::default() };
         let time = dos_time(2027, 1, 31, 14, 5, 0);
-        f.add(b"one".to_vec(), "Initial Version", true, time).unwrap();
+        f.add(b"one".to_vec(), "Initial Version", "ann", true, time).unwrap();
         for n in 2..=5 {
-            f.add(vec![n; 3], &format!("Version {n}"), false, time).unwrap();
+            f.add(vec![n; 3], &format!("Version {n}"), "", false, time).unwrap();
         }
         f
     }
@@ -268,6 +277,35 @@ mod tests {
             b[i] ^= 0xFF;
             let _ = VersionFile::parse(&b);
         }
+    }
+
+    /// A table whose entries all name the same megabytes.
+    #[test]
+    fn versions_cannot_share_their_bytes() {
+        let mut f = VersionFile::default();
+        f.add(vec![7; 1000], "a", "", true, 0).unwrap();
+        f.add(vec![8; 1000], "b", "", true, 0).unwrap();
+        let mut b = f.to_bytes().unwrap();
+        let end = b.len();
+        // The second one as long as the file without its last byte, from the start.
+        let entry = b.windows(3).rposition(|w| w == [1, 0, b'b']).unwrap() + 3 + 2 + 6 + 4;
+        b[entry..entry + 4].copy_from_slice(&0u32.to_le_bytes());
+        b[entry + 4..entry + 8].copy_from_slice(&(end as u32 - 1).to_le_bytes());
+        assert!(VersionFile::parse(&b).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn versions_are_as_private_as_the_document() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("wx_private_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (document, file) = (dir.join("a.wpd"), dir.join("a.cv"));
+        std::fs::write(&document, b"x").unwrap();
+        std::fs::set_permissions(&document, std::fs::Permissions::from_mode(0o600)).unwrap();
+        sample().store(&file, &document).unwrap();
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

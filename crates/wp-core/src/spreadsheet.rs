@@ -10,8 +10,13 @@ use crate::exchange::ole::Ole;
 use crate::exchange::xml::{self, Element};
 use crate::exchange::{codepage, zip::Archive};
 
-/// Cells read of one file; the rest is left out.
-const MAX_CELLS: usize = 400_000;
+/// Cells and bytes of text of one file. A larger one is refused: a part would look like the whole.
+const MAX_CELLS: usize = 1_000_000;
+const MAX_TEXT: usize = 64 << 20;
+/// Rows a sheet of Excel can have.
+const MAX_ROWS: u32 = 1 << 20;
+/// Longest format of numbers; Excel takes 255 letters.
+const MAX_FORMAT: usize = 255;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CellAlign {
@@ -36,6 +41,8 @@ pub struct Sheet {
     pub cells: BTreeMap<(u32, u16), SheetCell>,
     /// Widths of columns in letters, where the file gives them.
     pub widths: BTreeMap<u16, u16>,
+    /// Cells and bytes of text that the file may still have.
+    left: Option<(usize, usize)>,
 }
 
 /// Cells of one sheet, both ends included.
@@ -59,6 +66,7 @@ pub enum SheetError {
     Unknown,
     Encrypted,
     Damaged,
+    TooLarge,
 }
 
 impl std::fmt::Display for SheetError {
@@ -67,6 +75,7 @@ impl std::fmt::Display for SheetError {
             Self::Unknown => "not a spreadsheet wordexact knows (CSV, WK1, XLS, XLSX)",
             Self::Encrypted => "the spreadsheet is protected with a password",
             Self::Damaged => "the spreadsheet is damaged",
+            Self::TooLarge => "the spreadsheet is too large (more than a million cells or 64 MiB of text)",
         })
     }
 }
@@ -93,7 +102,7 @@ pub fn cell_name(s: &str) -> Option<(u32, u16)> {
         return None;
     }
     let column = s[..n].bytes().fold(0u32, |a, b| a * 26 + u32::from(b.to_ascii_uppercase() - b'A') + 1) - 1;
-    let row: u32 = s[n..].parse().ok().filter(|r| *r > 0 && *r <= 4_000_000)?;
+    let row: u32 = s[n..].parse().ok().filter(|r| (1..=MAX_ROWS).contains(r))?;
     Some((row - 1, u16::try_from(column).ok()?))
 }
 
@@ -116,9 +125,21 @@ impl Sheet {
     }
 
     fn put(&mut self, row: u32, column: u16, cell: SheetCell) {
-        if self.cells.len() < MAX_CELLS && !cell.text.is_empty() {
+        if cell.text.is_empty() {
+            return;
+        }
+        self.left = self.left.and_then(|(n, bytes)| Some((n.checked_sub(1)?, bytes.checked_sub(cell.text.len())?)));
+        if self.left.is_some() {
             self.cells.insert((row, column), cell);
         }
+    }
+
+    fn new(name: String) -> Self {
+        Self { name, left: Some((MAX_CELLS, MAX_TEXT)), ..Self::default() }
+    }
+
+    fn full(&self) -> bool {
+        self.left.is_none()
     }
 }
 
@@ -142,6 +163,9 @@ impl Book {
         } else {
             csv(bytes)
         };
+        if book.sheets.iter().any(Sheet::full) {
+            return Err(SheetError::TooLarge);
+        }
         if book.sheets.is_empty() {
             return Err(SheetError::Damaged);
         }
@@ -208,7 +232,7 @@ fn csv(bytes: &[u8]) -> Book {
     // The separator is the one that the first line has most of.
     let first = text.lines().next().unwrap_or("");
     let separator = [',', ';', '\t'].into_iter().max_by_key(|c| (first.matches(*c).count(), *c == ',')).unwrap_or(',');
-    let mut sheet = Sheet { name: "Sheet1".into(), ..Sheet::default() };
+    let mut sheet = Sheet::new("Sheet1".into());
     let (mut row, mut column, mut field, mut quoted) = (0u32, 0u16, String::new(), false);
     let mut put = |row, column, field: &mut String| {
         let text = std::mem::take(field);
@@ -539,7 +563,7 @@ fn lotus_format(f: u8) -> String {
 }
 
 fn lotus(b: &[u8]) -> Book {
-    let mut sheet = Sheet { name: "A".into(), ..Sheet::default() };
+    let mut sheet = Sheet::new("A".into());
     let mut names = Vec::new();
     let mut i = 0;
     let text = |b: &[u8]| -> String {
@@ -733,7 +757,8 @@ fn xls(b: &[u8]) -> Result<Book, SheetError> {
     let mut shared: Vec<String> = Vec::new();
     let mut page = 1252;
     // Where the sheets start; Excel 2 to 4 files are one sheet.
-    let mut places: Vec<(usize, String)> = Vec::new();
+    let mut places: Vec<(usize, String, usize)> = Vec::new();
+    let mut sheets = 0;
     let mut names: Vec<(String, Vec<u8>)> = Vec::new();
     let mut external: Vec<u16> = Vec::new();
     let version = match b.get(1) {
@@ -761,9 +786,12 @@ fn xls(b: &[u8]) -> Result<Book, SheetError> {
                 Some(n) => n.into(),
             },
             0x0022 => styles.from_1904 = u16_at(r, 0) == Some(1),
-            0x0085 if r.len() > 7 && r[5] == 0 => {
-                let at = u32_at(r, 0).unwrap_or(0) as usize;
-                places.push((at, short_text(&r[7..], r[6].into(), version == 8, page)));
+            0x0085 if r.len() > 7 => {
+                if r[5] == 0 {
+                    let at = u32_at(r, 0).unwrap_or(0) as usize;
+                    places.push((at, short_text(&r[7..], r[6].into(), version == 8, page), sheets));
+                }
+                sheets += 1;
             }
             0x041E if version >= 5 && r.len() > 3 => {
                 let n = u16_at(r, 0).unwrap_or(0);
@@ -816,10 +844,20 @@ fn xls(b: &[u8]) -> Result<Book, SheetError> {
         }
     }
     if places.is_empty() {
-        places.push((0, "Sheet1".into()));
+        places.push((0, "Sheet1".into(), 0));
     }
-    for (at, name) in places.into_iter().take(1000) {
-        book.sheets.push(xls_sheet(b, at, name, version, page, &styles, &shared));
+    let mut left = Some((MAX_CELLS, MAX_TEXT));
+    // Names count all sheets, charts among them.
+    let mut order = BTreeMap::new();
+    for (at, name, n) in places.into_iter().take(1000) {
+        let mut sheet = Sheet { name, left, ..Sheet::default() };
+        xls_sheet(b, at, &mut sheet, version, page, &styles, &shared);
+        left = sheet.left;
+        order.insert(n, book.sheets.len());
+        book.sheets.push(sheet);
+        if left.is_none() {
+            return Ok(book);
+        }
     }
     for (name, formula) in names {
         // One area: `3B sheet rows columns` in Excel 97, longer in 5.
@@ -835,8 +873,8 @@ fn xls(b: &[u8]) -> Result<Book, SheetError> {
             }
             _ => None,
         };
-        if let Some(r) = range.filter(|r| r.sheet < book.sheets.len()) {
-            book.names.push((name, r));
+        if let Some((r, &sheet)) = range.and_then(|r| Some((r, order.get(&r.sheet)?))) {
+            book.names.push((name, Range { sheet, ..r }));
         }
     }
     Ok(book)
@@ -851,8 +889,7 @@ fn horizontal(n: u8) -> Option<CellAlign> {
     }
 }
 
-fn xls_sheet(b: &[u8], at: usize, name: String, version: u8, page: u32, styles: &Styles, shared: &[String]) -> Sheet {
-    let mut sheet = Sheet { name, ..Sheet::default() };
+fn xls_sheet(b: &[u8], at: usize, sheet: &mut Sheet, version: u8, page: u32, styles: &Styles, shared: &[String]) {
     let (mut depth, mut waiting) = (0, None);
     for (kind, r, _) in records(b, at) {
         let row = u32::from(u16_at(r, 0).unwrap_or(0));
@@ -943,8 +980,10 @@ fn xls_sheet(b: &[u8], at: usize, name: String, version: u8, page: u32, styles: 
             }
             _ => {}
         }
+        if sheet.full() {
+            break;
+        }
     }
-    sheet
 }
 
 // ------------------------------------------------------------------------ XLSX
@@ -968,7 +1007,7 @@ fn xlsx(b: &[u8]) -> Option<Book> {
     if let Some(e) = part(&format!("{folder}styles.xml")) {
         for f in e.child("numFmts").into_iter().flat_map(Element::elements) {
             if let (Some(n), Some(t)) = (f.attribute("numFmtId").and_then(|n| n.parse().ok()), f.attribute("formatCode")) {
-                styles.formats.insert(n, t.to_string());
+                styles.formats.insert(n, t.chars().take(MAX_FORMAT).collect());
             }
         }
         for f in e.child("cellXfs").into_iter().flat_map(Element::elements) {
@@ -991,9 +1030,10 @@ fn xlsx(b: &[u8]) -> Option<Book> {
     let shared: Vec<String> = part(&format!("{folder}sharedStrings.xml")).map(|e| e.elements().map(rich).collect()).unwrap_or_default();
 
     let mut book = Book::default();
+    let mut left = Some((MAX_CELLS, MAX_TEXT));
     for s in workbook.child("sheets")?.elements().take(1000) {
         let name = s.attribute("name").unwrap_or("").to_string();
-        let mut sheet = Sheet { name, ..Sheet::default() };
+        let mut sheet = Sheet { name, left, ..Sheet::default() };
         let id = s.attributes.iter().find(|(n, v)| &**n == "id" && !v.is_empty()).map(|a| a.1.clone());
         let data = targets.iter().find(|t| Some(&t.0) == id.as_ref()).and_then(|t| part(&t.1));
         let Some(data) = data else {
@@ -1010,9 +1050,15 @@ fn xlsx(b: &[u8]) -> Option<Book> {
         }
         let mut row = 0u32;
         for r in data.child("sheetData").into_iter().flat_map(Element::elements) {
-            row = r.attribute("r").and_then(|n| n.parse().ok()).filter(|n| *n > 0).unwrap_or(row + 1);
+            row = r.attribute("r").and_then(|n| n.parse().ok()).filter(|n| (1..=MAX_ROWS).contains(n)).unwrap_or(row + 1);
+            if row > MAX_ROWS {
+                break;
+            }
             let mut column = 0u16;
             for c in r.elements() {
+                if sheet.full() {
+                    break;
+                }
                 let at = c.attribute("r").and_then(cell_name).unwrap_or((row - 1, column));
                 column = at.1.saturating_add(1);
                 let form = c.attribute("s").and_then(|n| n.parse().ok()).unwrap_or(0);
@@ -1032,7 +1078,11 @@ fn xlsx(b: &[u8]) -> Option<Book> {
                 }
             }
         }
+        left = sheet.left;
         book.sheets.push(sheet);
+        if left.is_none() {
+            return Some(book);
+        }
     }
     for n in workbook.child("definedNames").into_iter().flat_map(Element::elements) {
         let name = n.attribute("name").unwrap_or("").to_string();

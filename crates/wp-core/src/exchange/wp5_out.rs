@@ -562,7 +562,7 @@ impl Out {
         let text = self.part(blocks, number);
         if self.old() {
             self.bytes.extend([0xE2, if end { 2 } else { 0 }, 0, 0, 0, 1, 0, 0xFF, 10, 74]);
-            self.bytes.extend(text.iter().filter(|&&b| b != 0xE2));
+            self.bytes.extend(text);
             self.bytes.push(0xE2);
             return;
         }
@@ -639,7 +639,7 @@ impl Out {
             if self.old() {
                 let kind = sub + more | if text.is_empty() { 0 } else { when << 2 };
                 self.bytes.extend([0xD1, kind, 0, 0xFF, 0xFF, 10, 74]);
-                self.bytes.extend(text.iter().filter(|&&b| b != 0xD1));
+                self.bytes.extend(text);
                 self.bytes.extend([0xFF, kind & 4, kind, 0xD1]);
                 continue;
             }

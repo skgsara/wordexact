@@ -56,6 +56,8 @@ struct Reader<'a> {
     styles: BTreeMap<String, Style>,
     defaults: (Option<Element>, Option<Element>),
     default_style: String,
+    /// What [`Reader::style_format`] found, by style.
+    formats: std::cell::RefCell<BTreeMap<String, (CharFormat, ParagraphFormat)>>,
     numbers: BTreeMap<String, Num>,
     notes: [BTreeMap<String, Element>; 3],
     /// Relations of the part that is being read: target, and whether it is outside the file.
@@ -162,6 +164,7 @@ pub fn read(bytes: &[u8]) -> Option<Flow> {
         styles: BTreeMap::new(),
         defaults: (None, None),
         default_style: String::new(),
+        formats: Default::default(),
         numbers: BTreeMap::new(),
         notes: Default::default(),
         relations: BTreeMap::new(),
@@ -318,6 +321,15 @@ impl Reader<'_> {
 
     /// Formats of a paragraph style, with the defaults of the document below it.
     fn style_format(&self, id: &str) -> (CharFormat, ParagraphFormat) {
+        if let Some(f) = self.formats.borrow().get(id) {
+            return f.clone();
+        }
+        let f = self.read_style_format(id);
+        self.formats.borrow_mut().insert(id.to_string(), f.clone());
+        f
+    }
+
+    fn read_style_format(&self, id: &str) -> (CharFormat, ParagraphFormat) {
         let (mut c, mut p) = (CharFormat::default(), ParagraphFormat::default());
         if let Some(e) = &self.defaults.1 {
             self.characters(e, &mut c);
@@ -427,8 +439,8 @@ impl Reader<'_> {
             }
             // A list whose start is set anew is counted by itself.
             let own = n.child("lvlOverride").is_some();
-            let list = list.parse().unwrap_or(0) * 2;
-            let list = if own { id.parse().unwrap_or(0) * 2 + 1 } else { list };
+            let list = list.parse().unwrap_or(0u32).wrapping_mul(2);
+            let list = if own { id.parse().unwrap_or(0u32).wrapping_mul(2) | 1 } else { list };
             self.numbers.insert(id.to_string(), Num { levels, list });
         }
     }
@@ -442,7 +454,7 @@ impl Reader<'_> {
         let font = format.font.clone().unwrap_or_else(|| "".into());
         let text = l.child("lvlText").and_then(Element::val).unwrap_or("");
         let mut template = String::new();
-        let mut chars = text.chars().peekable();
+        let mut chars = text.chars().take(super::MAX_NUMBER).peekable();
         while let Some(c) = chars.next() {
             match (c, chars.peek().and_then(|d| d.to_digit(10)).filter(|d| *d > 0)) {
                 ('%', Some(d)) => {
@@ -538,6 +550,7 @@ impl Reader<'_> {
         if let Some(p) = props {
             paragraph(p, &mut format);
         }
+        self.letters += super::PARAGRAPH_WEIGHT;
         let mut content = Vec::new();
         self.runs(e, &base, &mut content, depth);
         let plain = id == self.default_style;

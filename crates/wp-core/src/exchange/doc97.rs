@@ -191,6 +191,9 @@ struct Word {
     counters: std::cell::RefCell<Counters>,
     blips: Vec<(u32, u32)>,
     emitted: std::cell::Cell<usize>,
+    cells: std::cell::Cell<usize>,
+    /// Pictures by their place: many marks can name the same one.
+    pictures: std::cell::RefCell<BTreeMap<u32, Option<Picture>>>,
 }
 
 /// Properties one after the other: code of Word 97, operand.
@@ -763,6 +766,8 @@ impl Word {
             counters: Default::default(),
             blips: Vec::new(),
             emitted: Default::default(),
+            cells: Default::default(),
+            pictures: Default::default(),
         };
         w.fonts = w.read_fonts();
         w.styles = w.read_styles();
@@ -935,7 +940,8 @@ impl Word {
             c.apply(self.props(&self.f.main[r.props.clone()]), style, self);
         }
         let cp = at as u32;
-        if let Some((_, _, r)) = self.prm.iter().find(|(from, to, _)| *from <= cp && cp < *to) {
+        let piece = self.prm.partition_point(|(from, _, _)| *from <= cp).checked_sub(1).map(|i| &self.prm[i]);
+        if let Some((_, _, r)) = piece.filter(|p| cp < p.1) {
             c.apply(self.props(&self.f.tables()[r.clone()]), style, self);
         }
         c
@@ -957,6 +963,7 @@ impl Word {
         let font = chars.format.font.clone().unwrap_or_else(|| "".into());
         let template = units
             .iter()
+            .take(super::MAX_NUMBER)
             .map(|&u| match u {
                 0..=8 => char::from(u as u8 + 1),
                 u => {
@@ -1113,14 +1120,16 @@ impl Word {
         // An open field can go over paragraphs.
         let mut fields: Vec<OpenField> = Vec::new();
         let mut at = from;
-        while at < to {
+        while at < to && self.emitted.get() <= super::MAX_TEXT {
             let end = (at..to).find(|&i| matches!(self.text[i], 0x0D | 0x07 | 0x0C)).unwrap_or(to);
             let mark = self.text.get(end).copied().filter(|_| end < to);
             let run = self.place.get(end.min(self.text.len() - 1)).and_then(|&p| run_at(&self.paragraphs, p));
             let mut para = self.list_indents(run);
             if para.in_table && para.row_end && mark == Some(0x07) {
                 // The end of a row: its properties describe the cells.
-                let info = self.row_info(run);
+                let full = self.cells.get() > super::MAX_CELLS;
+                let info = if full { RowInfo::default() } else { self.row_info(run) };
+                self.cells.set(self.cells.get() + info.cells.len());
                 table.get_or_insert_with(TableBuilder::default).add(std::mem::take(&mut row), info);
                 cell.clear();
                 at = end + 1;
@@ -1134,7 +1143,7 @@ impl Word {
                 }
             }
             let p = self.one_paragraph(at, end, &mut para, depth, shapes, &mut fields);
-            self.emitted.set(self.emitted.get() + end - at + 1);
+            self.emitted.set(self.emitted.get() + end - at + super::PARAGRAPH_WEIGHT);
             let page_break = mark == Some(0x0C);
             if para.in_table {
                 table.get_or_insert_with(TableBuilder::default);
@@ -1229,19 +1238,20 @@ impl Word {
             0x02 if chars.special => {
                 let cp = at as u32;
                 for (marks, end) in [(&shapes.footnotes, false), (&shapes.endnotes, true)] {
-                    if let Some(&(_, from, to)) = marks.iter().find(|m| m.0 == cp) {
+                    if let Some((from, to)) = text_at(marks, cp) {
                         let blocks = self.blocks(from, to, depth + 1, &Shapes::default());
                         line.push(Inline::Note { end, blocks: without_note_number(blocks) });
                     }
                 }
             }
             0x05 if chars.special => {
-                if let Some(&(_, from, to)) = shapes.comments.iter().find(|m| m.0 == at as u32) {
+                if let Some((from, to)) = text_at(&shapes.comments, at as u32) {
                     line.push(Inline::Comment(self.blocks(from, to, depth + 1, &Shapes::default())));
                 }
             }
             0x08 if chars.special || !self.f.v8 => {
-                if let Some(shape) = shapes.drawings.iter().find(|s| s.at == at as u32) {
+                let first = shapes.drawings.partition_point(|s| s.at < at as u32);
+                if let Some(shape) = shapes.drawings.get(first).filter(|s| s.at == at as u32) {
                     if let Some(p) = shape.picture.and_then(|n| self.blip(n)) {
                         line.push(Inline::Picture(Picture {
                             data: p,
@@ -1383,6 +1393,15 @@ impl Word {
     // --------------------------------------------------------------- pictures
 
     fn picture(&self, at: u32) -> Option<Picture> {
+        if let Some(p) = self.pictures.borrow().get(&at) {
+            return p.clone();
+        }
+        let p = self.read_picture(at);
+        self.pictures.borrow_mut().insert(at, p.clone());
+        p
+    }
+
+    fn read_picture(&self, at: u32) -> Option<Picture> {
         let b = if self.f.v8 { &self.f.data } else { &self.f.main };
         let b = b.get(at as usize..)?;
         let (len, head) = (index(b, 0)?, usize::from(u16_at(b, 4)?));
@@ -1443,11 +1462,11 @@ impl Word {
         let texts: BTreeMap<u32, (usize, usize)> = places
             .windows(2)
             .enumerate()
-            .filter_map(|(i, w)| Some((u32_at(b, data + 22 * i + 14)?, (start + w[0] as usize, start + w[1] as usize))))
+            .filter_map(|(i, w)| Some((u32_at(b, data + 22 * i + 14)?, (after(start, w[0]), after(start, w[1])))))
             .collect();
         let b = self.f.table(SHAPES);
         let (places, data) = File::places(b, 26);
-        places
+        let mut shapes: Vec<Shape> = places
             .iter()
             .enumerate()
             .filter_map(|(i, &at)| {
@@ -1463,7 +1482,9 @@ impl Word {
                     height: wpu(bottom.saturating_sub(top)).max(0),
                 })
             })
-            .collect()
+            .collect();
+        shapes.sort_by_key(|s| s.at);
+        shapes
     }
 
     // ------------------------------------------------------------------ parts
@@ -1478,12 +1499,14 @@ impl Word {
         let (places, _) = File::places(b, size);
         let (ends, _) = File::places(self.f.table(texts), 0);
         let start = self.part_start(part);
-        places
+        let mut marks: Vec<_> = places
             .iter()
             .take(places.len().saturating_sub(1))
             .zip(ends.windows(2))
-            .map(|(&at, w)| (at, start + w[0] as usize, start + w[1] as usize))
-            .collect()
+            .map(|(&at, w)| (at, after(start, w[0]), after(start, w[1])))
+            .collect();
+        marks.sort_by_key(|m| m.0);
+        marks
     }
 
     fn bookmarks(&self) -> Vec<(u32, bool, Rc<str>)> {
@@ -1558,7 +1581,7 @@ impl Word {
                 let i = 6 + 6 * n + k;
                 let (a, b) = (*headers.get(i)? as usize, *headers.get(i + 1)? as usize);
                 // Each ends with a paragraph end that is not part of it.
-                (a < b).then(|| self.blocks(start + a, start + b - 1, 1, &Shapes::default()))
+                (a < b).then(|| self.blocks(start.saturating_add(a), start.saturating_add(b - 1), 1, &Shapes::default()))
             };
             let set = |even: usize, odd: usize, first: usize| HeaderSet {
                 odd: story(odd),
@@ -1659,6 +1682,16 @@ impl Word {
     }
 }
 
+/// A place in a part of the text that starts at `start`. Damaged files name any.
+fn after(start: usize, place: u32) -> usize {
+    start.saturating_add(place as usize)
+}
+
+/// From where to where the text goes that belongs to the mark at `at`.
+fn text_at(marks: &[(u32, usize, usize)], at: u32) -> Option<(usize, usize)> {
+    marks.get(marks.partition_point(|m| m.0 < at)).filter(|m| m.0 == at).map(|m| (m.1, m.2))
+}
+
 fn note_method(nfc: u8) -> Option<PageNumberMethod> {
     match nfc {
         1 => Some(PageNumberMethod::UpperRoman),
@@ -1691,7 +1724,7 @@ pub fn fit_headers(s: &mut Section, heights: &mut [i32; 2]) {
         if let Some(text) = set.odd.as_ref().or(set.first.as_ref()).or(set.even.as_ref()) {
             let text_lines = Block::plain_text(text);
             let shows = !text_lines.trim().is_empty() || has_field(text);
-            *height = if shows { text_lines.lines().count().max(1) as i32 * 232 } else { 0 };
+            *height = if shows { text_lines.lines().count().clamp(1, 100) as i32 * 232 } else { 0 };
         }
     }
     let Some(p) = &mut s.page else { return };
@@ -2009,17 +2042,28 @@ impl TableBuilder {
                     (Some(&a), Some(&b)) => (column(a), column(b)),
                     _ => (k.min(table.columns.len()), (k + 1).min(table.columns.len())),
                 };
-                if to <= from {
+                // The text of a cell without room belongs to the one in front of it.
+                let more = |c: &mut Cell, mut blocks: Vec<Block>| {
+                    if Block::plain_text(&blocks).trim_end().is_empty() {
+                        return;
+                    }
+                    c.blocks.append(&mut blocks);
+                };
+                if to <= from && !row.cells.is_empty() {
+                    row.cells.iter_mut().last().into_iter().for_each(|c| more(c, blocks.clone()));
                     continue;
                 }
+                let (from, to) = if to <= from { (0, 1) } else { (from, to) };
                 if look.joined_left {
                     if let Some(c) = row.cells.last_mut() {
                         c.columns = c.columns.saturating_add((to - from) as u8);
+                        more(c, blocks);
                         continue;
                     }
                 }
                 if look.joined_up {
-                    if let Some((above, n)) = open[from] {
+                    // Edges out of order can name a cell of this same row, which is not placed yet.
+                    if let Some((above, n)) = open[from].filter(|o| o.0 < r) {
                         let c: &mut Cell = &mut table.rows[above].cells[n];
                         c.rows = c.rows.max((r - above + 1).min(255) as u8);
                         continue;
@@ -2077,7 +2121,7 @@ fn summary(b: &[u8], out: &mut crate::wpd::DocumentSummary) {
     let Some(at) = index(b, 44) else { return };
     let Some(set) = b.get(at..) else { return };
     let count = index(set, 4).unwrap_or(0).min(100);
-    let entry = |id: u32| (0..count).find(|k| u32_at(set, 8 + 8 * k) == Some(id)).and_then(|k| index(set, 12 + 8 * k));
+    let entry = |id: u32| (0..count).find(|k| u32_at(set, 8 + 8 * k) == Some(id)).and_then(|k| index(set, 12 + 8 * k)).filter(|at| *at < set.len());
     let utf8 = entry(1).and_then(|at| u16_at(set, at + 4)) == Some(65001);
     let text = |id: u32| -> String {
         let Some(at) = entry(id) else { return String::new() };

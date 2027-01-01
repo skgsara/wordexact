@@ -58,6 +58,8 @@ pub enum FileCommand {
         #[serde(default)]
         comment: String,
         #[serde(default)]
+        user: String,
+        #[serde(default)]
         permanent: bool,
         #[serde(default)]
         most: Option<u16>,
@@ -130,12 +132,12 @@ impl FileCommand {
                 (s.selection_anchor, s.doc_path) = (None, None);
                 json!({ "ok": true })
             }
-            Self::SaveVersion { file, document, comment, permanent, most, time } => {
+            Self::SaveVersion { file, document, comment, user, permanent, most, time } => {
                 let mut f = VersionFile::open(&file, &document)?.unwrap_or_default();
                 f.most = most.unwrap_or(f.most);
                 let [y, mo, d, h, mi] = time.unwrap_or([1980, 1, 1, 0, 0]);
                 let time = versions::dos_time(y, mo as u32, d as u32, h as u32, mi as u32, 0);
-                let number = f.add(s.doc.to_wpd_bytes(), &comment, permanent, time)?;
+                let number = f.add(s.doc.to_wpd_bytes(), &comment, &user, permanent, time)?;
                 f.store(&file, &document)?;
                 json!({ "ok": true, "number": number, "versions": f.versions.len(), "name": versions::file_name(&document) })
             }

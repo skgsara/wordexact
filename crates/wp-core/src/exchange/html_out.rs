@@ -324,7 +324,11 @@ impl<'a> Out<'a> {
                     let _ = write!(self.text, "<sup class=\"{class}\"><a id=\"{name}ref{n}\" href=\"#{name}{n}\">{}</a></sup>", self.methods[usize::from(*end)].format_number(n as u32));
                 }
                 Inline::Comment(blocks) => {
-                    let text = Block::plain_text(blocks).replace("--", "- -");
+                    // Two hyphens would end it, however many there are.
+                    let mut text = Block::plain_text(blocks);
+                    while text.contains("--") {
+                        text = text.replace("--", "- -");
+                    }
                     let _ = write!(self.text, "<!-- {} -->", text.trim());
                 }
                 Inline::Field(Field::Date(t), f) => self.run(t, f),
@@ -336,11 +340,16 @@ impl<'a> Out<'a> {
                     let line = if b.border { "border: 1px solid #000; " } else { "" };
                     let _ = write!(self.text, "<span class=\"box\" style=\"float: right; {width}{line}padding: 0.05in; margin: 0 0 0 0.1in\">");
                     for (k, b) in b.blocks.iter().enumerate() {
-                        if let Block::Paragraph(p) = b {
-                            if k > 0 {
-                                self.text.push_str("<br>");
+                        if k > 0 {
+                            self.text.push_str("<br>");
+                        }
+                        match b {
+                            Block::Paragraph(p) => self.inlines(&p.content),
+                            Block::Table(_) => {
+                                let text = Block::plain_text(std::slice::from_ref(b));
+                                self.text.push_str(&escape(text.trim_end()).replace('\n', "<br>"));
                             }
-                            self.inlines(&p.content);
+                            Block::Section(_) => {}
                         }
                     }
                     self.text.push_str("</span>");

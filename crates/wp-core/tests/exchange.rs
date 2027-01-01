@@ -118,3 +118,123 @@ fn a_zip_bomb_does_not_fill_the_memory() {
     assert!(bytes.len() < 1 << 20);
     let _ = import_document(&bytes, Some(DocumentFormat::Docx), None, None);
 }
+
+fn through(doc: &Document, format: DocumentFormat) -> Document {
+    read(&export_document(doc, format, None).unwrap(), format)
+}
+
+/// In WP 4.2 a letter stands between two bytes E1, a note between E2 and a header between D1. The
+/// letters \u{e1}, \u{e2} and \u{d1} have the same numbers, and WP 8.1 writes them all the same.
+#[test]
+fn letters_of_wp42_with_the_number_of_their_own_code() {
+    let mut doc = Document::new();
+    doc.insert_str("A\u{f1}os \u{e1} \u{e2} \u{d1} \u{c0} end");
+    doc.insert_footnote(&[Token::Char('\u{e2}'), Token::Char('\u{d1}'), Token::Char('\u{e1}'), Token::Char('x')]);
+    doc.insert_str(" after");
+    let again = through(&doc, DocumentFormat::Wp42);
+    assert_eq!(again.plain_text(), "A\u{f1}os \u{e1} \u{e2} \u{d1} \u{c0} end after");
+    let flow = wp_core::exchange::flow::of_document(&again);
+    let note = format!("{:?}", flow.blocks);
+    assert!(note.contains("\u{e2}\u{d1}\u{e1}x"), "{note}");
+}
+
+/// Text outside the table was left out. WP writes all of it.
+#[test]
+fn delimited_text_has_the_whole_document() {
+    let html = "<p>Before</p><table><tr><td>a</td><td>b \"c\"</td></tr></table><p>After</p>";
+    let doc = read(html.as_bytes(), DocumentFormat::Html);
+    let out = String::from_utf8(export_document(&doc, DocumentFormat::AsciiDelimited, None).unwrap()).unwrap();
+    assert_eq!(out, "\"Before\"\n\"a\",\"b \"\"c\"\"\"\n\"After\"\n");
+}
+
+/// Cell edges out of order, and more cells than edges: no panic, and no text goes.
+#[test]
+fn rtf_tables_with_damaged_edges_keep_their_text() {
+    let joined = b"{\\rtf1\\trowd\\cellx2000\\clvmrg\\cellx1000\\clvmrg\\cellx3000 one\\cell two\\cell three\\cell four\\cell\\row after\\par}";
+    let text = read(joined, DocumentFormat::Rtf).plain_text();
+    for word in ["one", "two", "three", "four", "after"] {
+        assert!(text.contains(word), "{word} in {text}");
+    }
+}
+
+/// A few bytes that stand for very many cells, paragraphs, elements or letters.
+#[test]
+fn small_files_do_not_become_huge() {
+    let mut rows = b"{\\rtf1\\trowd".to_vec();
+    (1..=64).for_each(|k| rows.extend(format!("\\cellx{}", k * 100).bytes()));
+    rows.extend(b"\\cell\\row".repeat(100_000));
+    let flow = wp_core::exchange::rtf_in::read(&rows).unwrap();
+    let cells: usize = flow.blocks.iter().map(|b| match b {
+        wp_core::exchange::Block::Table(t) => t.rows.iter().map(|r| r.cells.len()).sum(),
+        _ => 0,
+    }).sum();
+    assert!(cells < 1_200_000, "{cells}");
+
+    use wp_core::exchange::zip::Writer;
+    let mut w = Writer::default();
+    w.add("word/document.xml", format!("<document><body>{}</body></document>", "<p/>".repeat(6_000_000)).as_bytes());
+    assert!(import_document(&w.finish(), Some(DocumentFormat::Docx), None, None).is_err(), "half of it would look like the whole");
+}
+
+/// Each of these took time by the square of its length.
+#[test]
+fn html_with_many_scripts() {
+    let page = format!("<p>start{}<p>end", "<script>x</SCRIPT ><svg><path/></svg>".repeat(60_000));
+    assert_eq!(read(page.as_bytes(), DocumentFormat::Html).plain_text().trim_end(), "start\nend");
+}
+
+/// Old pages have FONT elements that never end. After 400 of them a table took the text with it.
+#[test]
+fn html_with_many_open_elements_keeps_its_text() {
+    let page = format!("<p>start {}<table><tr><td>cell<td>two</table><p>after", "<p><font color=red>t ".repeat(600));
+    let text = read(page.as_bytes(), DocumentFormat::Html).plain_text();
+    assert_eq!(text.matches('t').count() - "start cell two after".matches('t').count(), 600);
+    assert!(text.starts_with("start") && text.contains("cell") && text.contains("two") && text.contains("after"));
+}
+
+#[test]
+fn an_address_keeps_what_looks_like_an_entity() {
+    let doc = read(b"<p>&copy <a href=\"http://example.com/?a=1&copy=2&amp;sect=3\">x</a>", DocumentFormat::Html);
+    let out = String::from_utf8(export_document(&doc, DocumentFormat::Html, None).unwrap()).unwrap();
+    assert!(out.contains("?a=1&amp;copy=2&amp;sect=3") && out.contains('\u{a9}'), "{out}");
+}
+
+/// A comment of the document is one of the page; no hyphens in it may end it.
+#[test]
+fn comments_cannot_leave_their_place_in_html() {
+    let page = "<?xml version='1.0'?><document><body><p><r><t>text</t></r><r><commentReference id='1'/></r></p></body></document>";
+    let mut w = wp_core::exchange::zip::Writer::default();
+    w.add("word/document.xml", page.as_bytes());
+    w.add("word/comments.xml", b"<comments><comment id='1'><p><r><t>a---&gt;&lt;script&gt;b--&gt;c-d</t></r></p></comment></comments>");
+    let doc = read(&w.finish(), DocumentFormat::Docx);
+    let out = String::from_utf8(export_document(&doc, DocumentFormat::Html, None).unwrap()).unwrap();
+    let inside = out.split("<!-- ").nth(1).unwrap().split(" -->").next().unwrap();
+    assert!(!inside.contains("--") && inside.contains("c-d") && inside.contains("script"), "{out}");
+}
+
+/// Links in notes went out without their address.
+#[test]
+fn links_in_notes_are_written_to_docx() {
+    let page = "<p>text<a href=\"#fn1\">1</a></p><section class=\"notes\"><div id=\"fn1\">See <a href=\"http://example.com/\">there</a></div></section>";
+    let doc = read(page.as_bytes(), DocumentFormat::Html);
+    let bytes = export_document(&doc, DocumentFormat::Docx, None).unwrap();
+    let zip = wp_core::exchange::zip::Archive::open(&bytes).unwrap();
+    let rels = String::from_utf8(zip.file("word/_rels/footnotes.xml.rels").expect("relations of the notes")).unwrap();
+    assert!(rels.contains("http://example.com/"), "{rels}");
+}
+
+/// The page number stood only in the headers of right pages.
+#[test]
+fn page_numbers_beside_headers_of_left_pages() {
+    use wp_core::codes::{HeaderFooterKind, HeaderFooterOccurrence, PageNumberPosition};
+    let mut doc = Document::new();
+    doc.insert_page_number_position(PageNumberPosition::BottomCenter);
+    doc.insert_header_footer(HeaderFooterKind::FooterA, HeaderFooterOccurrence::Even, &[Token::Char('L')]);
+    doc.insert_str("text");
+    let flow = wp_core::exchange::flow::of_document(&doc);
+    let even = flow.blocks.iter().find_map(|b| match b {
+        wp_core::exchange::Block::Section(s) => s.footers.even.clone(),
+        _ => None,
+    });
+    assert!(format!("{even:?}").contains("PageNumber"), "{even:?}");
+}

@@ -38,6 +38,8 @@ struct Shared {
     media: Vec<(String, Vec<u8>)>,
     headers: Vec<(String, String, Part)>,
     notes: [String; 2],
+    /// Relations of `footnotes.xml`, `endnotes.xml` and `comments.xml`.
+    note_parts: [Part; 3],
     note_count: [usize; 2],
     comments: String,
     comment_count: usize,
@@ -207,6 +209,11 @@ fn package(flow: &Flow, shared: Shared, part: Part, body: String) -> Vec<u8> {
     }
     if shared.comment_count > 0 {
         zip.add("word/comments.xml", format!("{HEAD}<w:comments {names}>{}</w:comments>", shared.comments).as_bytes());
+    }
+    for (name, part) in ["footnotes", "endnotes", "comments"].iter().zip(&shared.note_parts) {
+        if !part.relations.is_empty() {
+            zip.add(&format!("word/_rels/{name}.xml.rels"), part.xml().as_bytes());
+        }
     }
     for (name, text, part) in &shared.headers {
         let element = if name.starts_with("header") { "hdr" } else { "ftr" };
@@ -550,14 +557,14 @@ fn inlines(content: &[Inline], out: &mut String, part: &mut Part, shared: &mut S
                 shared.note_count[k] += 1;
                 let id = shared.note_count[k];
                 let number = format!("<w:r><w:rPr><w:vertAlign w:val=\"superscript\"/></w:rPr><w:{name}Ref/></w:r><w:r><w:t xml:space=\"preserve\"> </w:t></w:r>");
-                let text = part_text(blocks, &number, shared);
+                let text = part_text(blocks, &number, k, shared);
                 let _ = write!(shared.notes[k], "<w:{name} w:id=\"{id}\">{text}</w:{name}>");
                 let _ = write!(out, "<w:r><w:rPr><w:vertAlign w:val=\"superscript\"/></w:rPr><w:{name}Reference w:id=\"{id}\"/></w:r>");
             }
             Inline::Comment(blocks) => {
                 let id = shared.comment_count;
                 shared.comment_count += 1;
-                let text = part_text(blocks, "", shared);
+                let text = part_text(blocks, "", 2, shared);
                 let _ = write!(shared.comments, "<w:comment w:id=\"{id}\" w:author=\"\" w:initials=\"\">{text}</w:comment>");
                 let _ = write!(out, "<w:r><w:commentReference w:id=\"{id}\"/></w:r>");
             }
@@ -623,9 +630,9 @@ fn bookmark_name(name: &str) -> String {
     out
 }
 
-/// The paragraphs of a note or comment, which has no pictures or links of its own.
-fn part_text(blocks: &[Block], number: &str, shared: &mut Shared) -> String {
-    let (mut out, mut own) = (String::new(), Part::default());
+/// The paragraphs of a note or comment (`k`: which of [`Shared::note_parts`]). There are no notes in notes.
+fn part_text(blocks: &[Block], number: &str, k: usize, shared: &mut Shared) -> String {
+    let (mut out, mut own) = (String::new(), std::mem::take(&mut shared.note_parts[k]));
     let mut number = number;
     all_paragraphs(blocks, &mut |p| {
         out.push_str("<w:p>");
@@ -634,12 +641,13 @@ fn part_text(blocks: &[Block], number: &str, shared: &mut Shared) -> String {
         let plain: Vec<Inline> = p
             .content
             .iter()
-            .filter(|i| !matches!(i, Inline::Picture(_) | Inline::LinkStart(_) | Inline::LinkEnd | Inline::Note { .. } | Inline::Comment(_)))
+            .filter(|i| !matches!(i, Inline::Note { .. } | Inline::Comment(_)))
             .cloned()
             .collect();
         inlines(&plain, &mut out, &mut own, shared);
         out.push_str("</w:p>");
     });
+    shared.note_parts[k] = own;
     if out.is_empty() {
         out = format!("<w:p>{number}</w:p>");
     }

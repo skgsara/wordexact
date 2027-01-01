@@ -338,6 +338,13 @@ fn full(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Who saves a version: the name of the preferences, else that of the system.
+fn user_name(state: &State) -> String {
+    let name = state.borrow().preferences().environment.user_name.trim().to_string();
+    let system = || std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default();
+    if name.is_empty() { system() } else { name }
+}
+
 /// Put `data`, the file `document` as it is, among its versions.
 fn save_version(state: &State, document: &Path, data: Vec<u8>) {
     let document = full(document);
@@ -348,18 +355,18 @@ fn save_version(state: &State, document: &Path, data: Vec<u8>) {
     };
     let n = DateTime::now();
     let time = versions::dos_time(n.year as i32, n.month.into(), n.day.into(), n.hour.into(), n.minute.into(), n.second.into());
-    let p = prefs(state);
+    let (p, user) = (prefs(state), user_name(state));
     let (mut file, result) = (file, match &mut all {
         None => {
             let Some(first) = forms::first_version(p.versions_single, p.versions_most) else { return };
             let mut f = VersionFile { most: first.most, ..VersionFile::default() };
-            let r = f.add(data, "Initial Version", first.permanent, time);
+            let r = f.add(data, "Initial Version", &user, first.permanent, time);
             all = Some(f);
             r.map(|n| (n, Some(first.single)))
         }
         Some(f) => {
             let Some((permanent, comment)) = forms::next_version(f.next) else { return };
-            f.add(data, &comment, permanent, time).map(|n| (n, None))
+            f.add(data, &comment, &user, permanent, time).map(|n| (n, None))
         }
     });
     let stored = result.and_then(|(number, single)| {
@@ -420,24 +427,31 @@ fn retrieve(state: &State, document: &Path) -> bool {
     let q = format!("Replace {} with this version?\n\nNo opens the version as a new document.", document.display());
     match button_dialog("Version Control", &q, ["&Yes", "&No", "&Cancel"]) {
         Some(0) => {
-            // What is in the file now must not be lost: it becomes a version, if it is none yet.
-            let now = std::fs::read(&document).unwrap_or_default();
+            // Changes in the window must not be lost. They come first: saving them changes the file.
+            let open = state.borrow().document_index_of(&document);
+            if let Some(i) = open {
+                if !crate::confirm_close_index(state, i) {
+                    return false;
+                }
+            }
+            // So must what is in the file now: it becomes a version, if it is none yet.
+            let now = match std::fs::read(&document) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => {
+                    show_error_dialog(&format!("{}: {e}", document.display()));
+                    return false;
+                }
+            };
             let mut kept = all.clone();
             if !now.is_empty() && !all.versions.iter().any(|v| v.data == now) {
                 let n = DateTime::now();
                 let time = versions::dos_time(n.year as i32, n.month.into(), n.day.into(), n.hour.into(), n.minute.into(), n.second.into());
                 let done = kept
-                    .add(now, &format!("Before version {number} came back"), true, time)
+                    .add(now, &format!("Before version {number} came back"), &user_name(state), true, time)
                     .and_then(|_| kept.store(&file, &document));
                 if let Err(e) = done {
                     show_error_dialog(&e);
-                    return false;
-                }
-            }
-            // So must changes in the window.
-            let open = state.borrow().document_index_of(&document);
-            if let Some(i) = open {
-                if !crate::confirm_close_index(state, i) {
                     return false;
                 }
             }
@@ -628,6 +642,23 @@ fn scp(from: &str, to: &str) -> Result<(), String> {
     output("scp", &["-B", "-q", "-o", "ConnectTimeout=15", "--", from, to]).map(|_| ())
 }
 
+/// A new directory for a file on its way, which nobody else can look into or has put there.
+fn private_directory() -> Result<PathBuf, String> {
+    for n in 0..1000 {
+        let dir = std::env::temp_dir().join(format!("wordexact-remote-{}-{n}", std::process::id()));
+        #[allow(unused_mut)]
+        let mut new = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
+        match new.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        }
+    }
+    Err("no directory for the copy could be made".into())
+}
+
 fn remote_open(state: &State) -> bool {
     let host = LAST_HOST.with(|h| h.borrow().clone());
     let Some(r) = forms::remote(false, (&host, "")) else { return false };
@@ -639,9 +670,15 @@ fn remote_open(state: &State) -> bool {
             return false;
         }
     };
-    let dir = std::env::temp_dir().join(format!("wordexact-remote-{}-{}", std::process::id(), DateTime::now().second));
-    let file = dir.join(Path::new(&r.path).file_name().unwrap_or_default());
-    let got = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| scp(&name, &file.display().to_string()));
+    let dir = match private_directory() {
+        Ok(d) => d,
+        Err(e) => {
+            show_error_dialog(&e);
+            return false;
+        }
+    };
+    let file = dir.join(Path::new(&r.path).file_name().unwrap_or("document".as_ref()));
+    let got = scp(&name, &file.display().to_string());
     let result = got.and_then(|()| {
         if r.insert {
             return state.borrow_mut().insert_file(&file).map(|_| ());
@@ -664,15 +701,16 @@ fn remote_save(state: &State) -> bool {
     LAST_HOST.with(|h| h.borrow_mut().clone_from(&r.host));
     let format = Path::new(&r.path).extension().and_then(|e| e.to_str()).and_then(wp_core::DocumentFormat::from_name);
     let format = format.filter(|f| f.is_written()).unwrap_or(wp_core::DocumentFormat::Wpd68);
-    let between = std::env::temp_dir().join(format!("wordexact-remote-{}", std::process::id()));
     let result = remote_name(&r.host, &r.path).and_then(|name| {
         let bytes = wp_core::export_document(state.borrow().document(), format, None).map_err(|e| e.to_string())?;
-        wp_core::atomic_write(&between, &bytes).map_err(|e| e.to_string())?;
-        scp(&between.display().to_string(), &name)?;
+        let dir = private_directory()?;
+        let between = dir.join("document");
+        let sent = std::fs::write(&between, &bytes).map_err(|e| e.to_string()).and_then(|()| scp(&between.display().to_string(), &name));
+        let _ = std::fs::remove_dir_all(&dir);
+        sent?;
         state.borrow_mut().set_status_message(format!("Saved a copy as {name}"));
         Ok(())
     });
-    let _ = std::fs::remove_file(&between);
     fail(result.map_err(|e| format!("Remote File Error\n{e}")));
     true
 }

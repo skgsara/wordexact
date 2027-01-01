@@ -62,14 +62,30 @@ pub fn destination(from: &Path, to: &Path) -> PathBuf {
 pub fn copy(from: &Path, to: &Path) -> Result<(), String> {
     let mut source = fs::File::open(from).map_err(|e| say(from, e))?;
     let mut target = fs::File::options().write(true).create_new(true).open(to).map_err(|e| say(to, e))?;
-    std::io::copy(&mut source, &mut target).and_then(|_| target.sync_all()).map_err(|e| {
+    // Who could not read the file cannot read the copy, from its first byte on.
+    let modes = source.metadata().and_then(|m| target.set_permissions(m.permissions()));
+    modes.and_then(|()| std::io::copy(&mut source, &mut target)).and_then(|_| target.sync_all()).map_err(|e| {
         let _ = fs::remove_file(to);
         say(to, e)
     })
 }
 
+/// Whether both are one file, by whatever way: another spelling, a link, or letters of another
+/// case where the system makes no difference.
+pub fn same(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 /// Move or rename. To another disk it copies and then deletes the original.
 pub fn rename(from: &Path, to: &Path) -> Result<(), String> {
+    if same(from, to) {
+        // Only the letters of the name change.
+        let plain = from.parent() == to.parent() && !to.is_symlink();
+        return if plain { fs::rename(from, to).map_err(|e| say(from, e)) } else { Err(format!("{} is the same file", to.display())) };
+    }
     if to.exists() {
         return Err(format!("{} already exists", to.display()));
     }
@@ -293,8 +309,18 @@ mod tests {
         fs::write(&a, b"A").unwrap();
         fs::write(&b, b"B").unwrap();
         assert!(copy(&a, &b).is_err() && rename(&a, &b).is_err());
+        // The same file by another way: moving it there must not delete it.
+        let around = sub.join("..").join("a");
+        assert!(same(&a, &around) && !same(&a, &b));
+        assert!(rename(&a, &around).is_err() && fs::read(&a).unwrap() == b"A");
         assert_eq!(fs::read(&b).unwrap(), b"B");
         copy(&a, &destination(&a, &sub)).unwrap();
+        #[cfg(unix)]
+        {
+            set_mode(&a, 0o600).unwrap();
+            copy(&a, &d.0.join("private")).unwrap();
+            assert_eq!(mode(&d.0.join("private")), Some(0o600));
+        }
         rename(&a, &d.0.join("c")).unwrap();
         assert!(!a.exists() && fs::read(sub.join("a")).unwrap() == b"A" && fs::read(d.0.join("c")).unwrap() == b"A");
     }

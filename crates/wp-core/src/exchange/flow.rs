@@ -379,7 +379,7 @@ impl<'a> Walk<'a> {
         }
         // A tab goes at least a space to the right.
         let s = &self.state;
-        let start = s.left - self.margins.0 + i32::from(s.format.left_adjust_wpu + s.format.first_line_wpu) + self.indent[0] + self.indent[2];
+        let start = s.left - self.margins.0 + i32::from(s.format.left_adjust_wpu) + i32::from(s.format.first_line_wpu) + self.indent[0] + self.indent[2];
         stops.retain(|s| s.at != 0 && s.at >= start + 40);
         stops
     }
@@ -470,6 +470,10 @@ impl<'a> Walk<'a> {
                 content: vec![Inline::Field(Field::PageNumber, CharFormat::default())],
                 ..Paragraph::default()
             };
+            // Left pages with headers of their own have the number too.
+            if let Some(even) = &mut set.even {
+                even.push(Block::Paragraph(line.clone()));
+            }
             set.odd.get_or_insert_with(Vec::new).push(Block::Paragraph(line));
         }
         let [headers, footers] = headers;
@@ -984,7 +988,8 @@ impl<'a> Walk<'a> {
             }
             let attributes = if style.attributes.is_empty() { format.map(|f| f.attributes.clone()).unwrap_or_default() } else { style.attributes };
             for a in attributes {
-                self.state.attributes[a.to_wpd_code() as usize & 31] += 1;
+                let n = &mut self.state.attributes[a.to_wpd_code() as usize & 31];
+                *n = n.saturating_add(1);
             }
         }
         r.cells.push(cell);

@@ -7,8 +7,9 @@
 use std::rc::Rc;
 
 const MAX_DEPTH: usize = 200;
-/// Elements and texts of one file.
-const MAX_NODES: usize = 8_000_000;
+/// Elements, attributes and texts of one file. A longer one is refused: half a document would look
+/// like a whole one. Some 150 bytes each; a thousand pages have about a million.
+const MAX_NODES: usize = 5_000_000;
 
 #[derive(Debug, Clone, Default)]
 pub struct Element {
@@ -78,7 +79,8 @@ pub fn decode(bytes: &[u8]) -> String {
     }
 }
 
-/// The root element. A file that is cut off or badly nested gives the tree as far as it goes.
+/// The root element. A file that is cut off or badly nested gives the tree as far as it goes, and
+/// one that is too large nothing.
 pub fn parse(bytes: &[u8]) -> Option<Element> {
     let text = decode(bytes);
     let src = text.as_str();
@@ -101,7 +103,10 @@ pub fn parse(bytes: &[u8]) -> Option<Element> {
     // Elements below the deepest level are read past.
     let mut skipped = 0usize;
     let close = |open: &mut Vec<Element>, root: &mut Option<Element>| {
-        if let Some(e) = open.pop() {
+        if let Some(mut e) = open.pop() {
+            // Most elements have one child, and a list grows by four.
+            e.children.shrink_to_fit();
+            e.attributes.shrink_to_fit();
             match open.last_mut() {
                 Some(parent) => parent.children.push(Node::Element(e)),
                 None if root.is_none() => *root = Some(e),
@@ -109,7 +114,10 @@ pub fn parse(bytes: &[u8]) -> Option<Element> {
             }
         }
     };
-    while at < src.len() && nodes < MAX_NODES {
+    while at < src.len() {
+        if nodes > MAX_NODES {
+            return None;
+        }
         let rest = &src[at..];
         if !rest.starts_with('<') {
             let end = rest.find('<').unwrap_or(rest.len());

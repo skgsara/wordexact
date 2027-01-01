@@ -316,8 +316,8 @@ fn one_line(blocks: &[Block]) -> String {
     Block::plain_text(blocks).split('\n').filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
-/// Fields and records: of a merge data file, else of the first table, else a record for every
-/// paragraph with its tabs as the ends of fields.
+/// Fields and records: of a merge data file, else a record for every row of a table and for every
+/// paragraph, with its tabs as the ends of fields. WP writes all of the text too.
 pub fn write_delimited(doc: &Document) -> Vec<u8> {
     use crate::merge::MergeDataSource;
     let rows: Vec<Vec<String>> = if MergeDataSource::is_wpd_data_doc(doc) {
@@ -327,14 +327,16 @@ pub fn write_delimited(doc: &Document) -> Vec<u8> {
         names.into_iter().chain(data.records.iter().map(|r| r.fields.iter().map(text).collect())).collect()
     } else {
         let flow = super::flow::of_document(doc);
-        let table = flow.blocks.iter().find_map(|b| match b {
-            Block::Table(t) => Some(t),
-            _ => None,
-        });
-        match table {
-            Some(t) => t.rows.iter().map(|r| r.cells.iter().map(|c| one_line(&c.blocks)).collect()).collect(),
-            None => Block::plain_text(&flow.blocks).lines().map(|l| l.split('\t').map(str::to_string).collect()).collect(),
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        for b in &flow.blocks {
+            match b {
+                Block::Table(t) => rows.extend(t.rows.iter().map(|r| r.cells.iter().map(|c| one_line(&c.blocks)).collect())),
+                b => rows.extend(Block::plain_text(std::slice::from_ref(b)).lines().map(|l| l.split('\t').map(str::to_string).collect())),
+            }
         }
+        // An empty line between paragraphs is no record.
+        rows.retain(|r: &Vec<String>| r.len() > 1 || r.iter().any(|f| !f.trim().is_empty()));
+        rows
     };
     let mut out = String::new();
     for r in rows {

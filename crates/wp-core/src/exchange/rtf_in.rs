@@ -121,6 +121,8 @@ struct Reader<'a> {
     facing: bool,
     heights: [i32; 2],
     letters: usize,
+    /// Of all tables.
+    cells: usize,
     /// High half of a letter of two units.
     half: Option<u16>,
     to_skip: u32,
@@ -174,6 +176,7 @@ pub fn read(bytes: &[u8]) -> Option<Flow> {
         facing: false,
         heights: [0; 2],
         letters: 0,
+        cells: 0,
         half: None,
         to_skip: 0,
     };
@@ -406,7 +409,7 @@ impl Reader<'_> {
             return;
         }
         let (format, style, in_table) = (self.st.para.clone(), self.st.style, self.st.in_table);
-        self.letters += 1;
+        self.letters += super::PARAGRAPH_WEIGHT;
         let name = self.styles.get(&style).cloned().unwrap_or_default();
         let Some(t) = self.texts.last_mut() else { return };
         let p = Paragraph {
@@ -445,7 +448,9 @@ impl Reader<'_> {
     }
 
     fn end_row(&mut self) {
-        let info = self.row.clone();
+        // A row of a few letters repeats all cells of the definition before it.
+        let info = if self.cells > super::MAX_CELLS { RowInfo::default() } else { self.row.clone() };
+        self.cells += info.cells.len();
         if let Some(t) = self.texts.last_mut() {
             let cells = std::mem::take(&mut t.row);
             t.cell.clear();

@@ -3,7 +3,7 @@
 //! Every reader (`doc97`, `docx_in`, `rtf_in`, `html_in`, `wordstar`) makes a [`Flow`], and
 //! [`build::document`] turns it into codes. Every writer (`docx_out`, `rtf_out`, `html_out`) gets
 //! its [`Flow`] from [`flow::of_document`]. What WP 8.1 itself does with such files is in
-//! `docs/re/41-files-and-converters.md`.
+//! `docs/re/41-file-menu.md`.
 //!
 //! Lengths are in WPU (1/1200 inch). Readers take damaged files: they bound what they allocate
 //! and how deep they go, and leave out what they cannot read.
@@ -38,6 +38,12 @@ use crate::wpd::DocumentSummary;
 pub const MAX_DEPTH: usize = 8;
 /// Largest text a reader makes of one file, in characters. A bomb of a few kilobytes must not fill the memory.
 pub const MAX_TEXT: usize = 40_000_000;
+/// What a paragraph counts towards [`MAX_TEXT`], with text or without: it takes as much memory as this.
+pub const PARAGRAPH_WEIGHT: usize = 20;
+/// Cells of all tables of one file. A row of three letters can have 64 of them.
+pub const MAX_CELLS: usize = 1_000_000;
+/// Longest pattern for the number of a list item.
+pub const MAX_NUMBER: usize = 100;
 
 /// 1/1440 inch, the unit of Word and RTF, to WPU and back, so that a length comes back as it was.
 pub fn from_twips(t: i32) -> i32 {

@@ -374,8 +374,13 @@ fn wp42_codes(s: &[u8], prefix: &mut WpdPrefix, part: Option<Option<NoteKind>>, 
             wp42_byte(b, &mut one_char, out);
             continue;
         }
-        let room = if matches!(b, 0xD1 | 0xE2) && part.is_none() { 60_000 } else { 128 };
-        let Some(len) = s[i..].iter().take(room).position(|&x| x == b) else {
+        let len = match b {
+            // One letter, which can be the one with the number of the code itself.
+            0xE1 if s.get(i + 1) == Some(&b) => Some(1),
+            0xD1 | 0xE2 if part.is_none() => wp42_text_end(&s[i..], b),
+            _ => s[i..].iter().take(128).position(|&x| x == b),
+        };
+        let Some(len) = len else {
             continue;
         };
         let body = &s[i..i + len];
@@ -463,6 +468,21 @@ fn wp42_codes(s: &[u8], prefix: &mut WpdPrefix, part: Option<Option<NoteKind>>, 
             _ => {}
         }
     }
+}
+
+/// Where the text of a header (`D1`) or note (`E2`) ends. Letters and codes in it can hold the same byte.
+fn wp42_text_end(s: &[u8], code: u8) -> Option<usize> {
+    let mut i = if code == 0xD1 { 6 } else { 9 };
+    while i < 60_000 {
+        let b = *s.get(i)?;
+        i += match b {
+            _ if b == code => return Some(i),
+            0xE1 => 3,
+            0xC0..=0xFE => s[i + 1..].iter().take(128).position(|&x| x == b).map_or(1, |n| n + 2),
+            _ => 1,
+        };
+    }
+    None
 }
 
 /// The packet with the text of a WP 4.2 header or note.

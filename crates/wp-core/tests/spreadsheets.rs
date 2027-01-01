@@ -157,3 +157,50 @@ fn damaged_spreadsheets_do_not_panic() {
         }
     }
 }
+
+fn xlsx(sheet: &str, styles: &str, shared: &str, sheets: usize) -> Vec<u8> {
+    let mut w = wp_core::exchange::zip::Writer::default();
+    let all: String = (0..sheets).map(|i| format!("<sheet name='S{i}' id='r1'/>")).collect();
+    w.add("xl/workbook.xml", format!("<workbook><sheets>{all}</sheets></workbook>").as_bytes());
+    w.add("xl/_rels/workbook.xml.rels", b"<Relationships><Relationship Id='r1' Target='sheet1.xml'/></Relationships>");
+    w.add("xl/sheet1.xml", format!("<worksheet><sheetData>{sheet}</sheetData></worksheet>").as_bytes());
+    w.add("xl/styles.xml", format!("<styleSheet>{styles}</styleSheet>").as_bytes());
+    w.add("xl/sharedStrings.xml", format!("<sst>{shared}</sst>").as_bytes());
+    w.finish()
+}
+
+#[test]
+fn a_spreadsheet_that_is_too_large_is_refused_and_not_cut() {
+    use wp_core::spreadsheet::SheetError;
+    // A text of a megabyte in a thousand cells; one sheet under a hundred names; too many lines.
+    let text = format!("<si><t>{}</t></si>", "x".repeat(1 << 20));
+    assert_eq!(Book::read(&xlsx(&"<row><c t='s'><v>0</v></c></row>".repeat(1000), "", &text, 1)), Err(SheetError::TooLarge));
+    assert_eq!(Book::read(&xlsx(&"<row><c><v>1</v></c><c><v>2</v></c></row>".repeat(20_000), "", "", 100)), Err(SheetError::TooLarge));
+    assert_eq!(Book::read("1,2,3\n".repeat(400_000).as_bytes()), Err(SheetError::TooLarge));
+    assert!(Book::read("1,2,3\n".repeat(200_000).as_bytes()).is_ok());
+}
+
+#[test]
+fn odd_rows_and_formats_of_xlsx() {
+    let format = |f: &str| format!("<numFmts><numFmt numFmtId='200' formatCode='{f}'/></numFmts><cellXfs><xf numFmtId='200'/></cellXfs>");
+    // A row number at the end of 32 bits, and formats longer than Excel allows.
+    let rows = "<row r='4294967295'><c><v>1</v></c></row><row><c><v>2</v></c></row>";
+    assert_eq!(Book::read(&xlsx(rows, "", "", 1)).unwrap().sheets[0].cells.len(), 2);
+    let one = "<row><c s='0'><v>1</v></c></row>";
+    assert!(Book::read(&xlsx(one, &format(&format!("0.{}E+0", "0".repeat(70_000))), "", 1)).is_ok());
+    assert!(Book::read(&xlsx(&one.repeat(20_000), &format(&"y m ".repeat(50_000)), "", 1)).is_ok());
+}
+
+/// An update that cannot be done must leave what is there.
+#[test]
+fn a_link_that_cannot_be_read_again_stays() {
+    let small = Book::read(b"1,2\n3,4\n").unwrap();
+    let mut doc = Document::new();
+    sheet_link::insert(&mut doc, &small, "", SheetTarget::Table, Some("x.csv")).unwrap();
+    let before = doc.reveal_codes_string();
+    let wide = Book::read(("1,".repeat(80) + "\n").as_bytes()).unwrap();
+    assert!(sheet_link::change(&mut doc, 0, &wide, "x.csv", "", SheetTarget::Table).is_err());
+    assert!(sheet_link::change(&mut doc, 0, &small, "x.csv", "nowhere", SheetTarget::Table).is_err());
+    assert_eq!(doc.reveal_codes_string(), before);
+    assert_eq!(sheet_link::links(&doc).len(), 1);
+}

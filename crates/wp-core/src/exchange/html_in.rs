@@ -260,16 +260,16 @@ impl<'a> Reader<'a> {
                 if tag.ends_with('/') {
                     continue;
                 }
-                let content = self.src[self.at..].to_string();
-                let low = content.to_ascii_lowercase();
-                let end = low.find(&format!("</{name}")).unwrap_or(low.len());
+                let src = self.src;
+                let content = &src[self.at..];
+                let end = end_tag(content, &name);
                 if name == "style" {
                     self.read_rules(&content[..end]);
                 }
                 if matches!(name.as_str(), "math" | "textarea") {
                     self.text(&without_tags(&content[..end]));
                 }
-                self.at += end + low[end..].find('>').map_or(low.len() - end, |i| i + 1);
+                self.at += end + content[end..].find('>').map_or(content.len() - end, |i| i + 1);
                 continue;
             }
             self.element(&name, &attributes);
@@ -370,6 +370,13 @@ impl<'a> Reader<'a> {
     }
 
     fn element(&mut self, name: &str, attributes: &[(String, String)]) {
+        if self.open.len() >= MAX_OPEN {
+            // Pages with many FONT elements that never end: forget the oldest that only has a format.
+            match self.open.iter().position(|o| o.ends == Ends::Nothing) {
+                Some(i) => drop(self.open.remove(i)),
+                None => return,
+            }
+        }
         // Elements that end one before them without saying so.
         match name {
             "li" => self.close_up_to(&["li"], &["ul", "ol", "menu", "dir"]),
@@ -493,7 +500,7 @@ impl<'a> Reader<'a> {
                 let start = get("start").and_then(|s| s.parse::<u32>().ok()).unwrap_or(1).clamp(1, 100_000);
                 self.lists.push(List { ordered: name == "ol", number: start - 1, kind });
                 if self.st.left == before.left {
-                    self.st.left += 600;
+                    self.st.left = self.st.left.saturating_add(600);
                 }
                 if self.lists.len() == 1 {
                     self.space(own.top.unwrap_or(0));
@@ -556,9 +563,7 @@ impl<'a> Reader<'a> {
             }
             _ => {}
         }
-        if self.open.len() < MAX_OPEN {
-            self.open.push(Open { name: name.to_string(), before, own, ends });
-        }
+        self.open.push(Open { name: name.to_string(), before, own, ends });
     }
 
     /// Is there text for the note that `target` goes to?
@@ -668,11 +673,11 @@ impl<'a> Reader<'a> {
             "small" => self.set_size(self.st.size * 5 / 6),
             "center" => self.st.justify = Justification::Center,
             "blockquote" => {
-                self.st.left += 600;
-                self.st.right += 600;
+                self.st.left = self.st.left.saturating_add(600);
+                self.st.right = self.st.right.saturating_add(600);
                 (own.top, own.bottom) = (Some(em), Some(em));
             }
-            "dd" => self.st.left += 600,
+            "dd" => self.st.left = self.st.left.saturating_add(600),
             "p" | "dl" | "ul" | "ol" => (own.top, own.bottom) = (Some(em), Some(em)),
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 f.set(attr::BOLD, true);
@@ -845,14 +850,14 @@ impl<'a> Reader<'a> {
                     own.top = top.or(own.top);
                     own.bottom = (if v.len() > 2 { side(2) } else { top }).or(own.bottom);
                     if name != "body" {
-                        self.st.right += right.unwrap_or(0);
-                        self.st.left += (if v.len() > 3 { side(3) } else { right }).unwrap_or(0);
+                        self.st.right = self.st.right.saturating_add(right.unwrap_or(0));
+                        self.st.left = self.st.left.saturating_add((if v.len() > 3 { side(3) } else { right }).unwrap_or(0));
                     }
                 }
                 "margin-top" => own.top = self.length(v).or(own.top),
                 "margin-bottom" => own.bottom = self.length(v).or(own.bottom),
-                "margin-left" if name != "body" => self.st.left += self.length(v).unwrap_or(0),
-                "margin-right" if name != "body" => self.st.right += self.length(v).unwrap_or(0),
+                "margin-left" if name != "body" => self.st.left = self.st.left.saturating_add(self.length(v).unwrap_or(0)),
+                "margin-right" if name != "body" => self.st.right = self.st.right.saturating_add(self.length(v).unwrap_or(0)),
                 "text-indent" => self.st.first = self.length(v).unwrap_or(0),
                 "line-height" => {
                     let times = low.strip_suffix('%').and_then(|p| p.trim().parse::<f64>().ok()).map(|p| p / 100.0).or(low.parse().ok());
@@ -1272,12 +1277,18 @@ fn attributes(s: &str) -> Vec<(String, String)> {
                 }
                 _ => (i, b[i..].iter().position(u8::is_ascii_whitespace).map_or(b.len(), |n| i + n)),
             };
-            value = unescape(&s[from..to]);
+            value = resolve(&s[from..to], true);
             i = to + 1;
         }
         out.push((name, value));
     }
     out
+}
+
+/// Where `</name` stands, in letters of any case; the end of the text if it does not.
+fn end_tag(s: &str, name: &str) -> usize {
+    let found = s.match_indices("</").find(|(i, _)| s.as_bytes().get(i + 2..i + 2 + name.len()).is_some_and(|t| t.eq_ignore_ascii_case(name.as_bytes())));
+    found.map_or(s.len(), |f| f.0)
 }
 
 fn without_tags(s: &str) -> String {
@@ -1389,6 +1400,11 @@ const OTHERS: &[(&str, char)] = &[
 
 /// Text with its entities resolved; what is none stays as it is.
 pub fn unescape(s: &str) -> String {
+    resolve(s, false)
+}
+
+/// In an attribute `&copy=1` is a part of an address, not a sign: a name counts there only with `;`.
+fn resolve(s: &str, attribute: bool) -> String {
     if !s.contains('&') {
         return s.to_string();
     }
@@ -1413,6 +1429,7 @@ pub fn unescape(s: &str) -> String {
                 .map(|e| e.1)
                 .or_else(|| LATIN.split(' ').position(|n| n == name).and_then(|n| char::from_u32(160 + n as u32))),
         };
+        let c = c.filter(|_| !(attribute && number.is_none() && rest[end..].starts_with('=')));
         match c {
             Some(c) => {
                 out.push(c);
