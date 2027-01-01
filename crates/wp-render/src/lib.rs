@@ -759,17 +759,39 @@ mod tests {
         assert_eq!(reveal_codes_split_y(600, 2800), 432);
         assert_eq!(reveal_codes_split_y(568, 2800), 409);
 
-        // Reveal chip tip inset is symmetric about h / 2.
-        for h in 6..=32 {
-            let tip_w = h / 3;
-            assert_eq!(buffer::reveal_chip_tip_inset(h / 2, h, tip_w), 0);
-            assert_eq!(buffer::reveal_chip_tip_inset(0, h, tip_w), tip_w);
-            for k in 1..(h / 2) {
-                assert_eq!(
-                    buffer::reveal_chip_tip_inset(h / 2 - k, h, tip_w),
-                    buffer::reveal_chip_tip_inset(h / 2 + k, h, tip_w),
-                );
-            }
+        // The slopes of a pointed code, from WP 8.1's window: one column a row, 6 at the corners.
+        let inset: Vec<i32> = (0..18).map(|row| buffer::reveal_chip_tip_inset(row, 18)).collect();
+        assert_eq!(inset, [6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    /// WP shows each line of the text as one row, with `SRt` in place of the space at its end, and does not
+    /// wrap rows at the window.
+    #[test]
+    fn rows_of_reveal_codes_are_the_lines_of_the_text() {
+        let renderer = PageRenderer::new();
+        let mut doc = Document::new();
+        doc.insert_str(&"several words that fill some lines ".repeat(8));
+        doc.insert_str("\nlast");
+        doc.set_cursor(doc.min_cursor());
+        let cfg = RenderConfig {
+            width_px: 400,
+            height_px: 900,
+            show_reveal_codes: true,
+            reveal_codes_ratio_bps: 5000,
+            ..RenderConfig::default()
+        };
+        let view = renderer.render_with_metrics(&doc, &cfg);
+        let lines = &view.document_layout.pages[0].lines;
+        assert!(lines.len() > 3);
+        for (k, pair) in lines.windows(2).enumerate() {
+            let row_of = |tok: usize| {
+                let hit = view.reveal_hits.iter().find(|h| h.token_index == tok).expect("shown");
+                (hit.y, hit.x)
+            };
+            let (y, x) = row_of(pair[1].start_token);
+            assert_eq!((y - row_of(pair[0].start_token).0, x), (19, 0), "line {k}");
+            // The return at the end of the line stands in its row.
+            assert!(row_of(pair[0].end_token - 1).0 < y, "line {k}");
         }
     }
 

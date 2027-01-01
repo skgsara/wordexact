@@ -347,7 +347,7 @@ impl Default for RenderConfig {
             enable_kerning: false,
             selection: None,
             show_table_gridlines: true,
-            reveal_wrap_lines: true,
+            reveal_wrap_lines: false,
             reveal_show_spaces_as_diamonds: true,
             doc_bg_rgb: [255, 255, 255],
             doc_fg_rgb: [0, 0, 0],
@@ -1212,7 +1212,7 @@ impl PageRenderer {
             }
 
             if reveal_active {
-                let (dh, hits) = self.render_reveal_codes_pane(&mut rv.buffer, doc, split_y, config);
+                let (dh, hits) = self.render_reveal_codes_pane(&mut rv.buffer, doc, doc_layout, split_y, config);
                 divider_height_px = dh;
                 reveal_hits = hits;
                 then[3] = DirtyRect { x: 0, y: split_y as i32, w, h: (h - split_y as i32).max(0) };
@@ -1293,7 +1293,7 @@ impl PageRenderer {
         );
 
         if reveal_active {
-            let (dh, hits) = self.render_reveal_codes_pane(&mut buf, doc, split_y, config);
+            let (dh, hits) = self.render_reveal_codes_pane(&mut buf, doc, doc_layout, split_y, config);
             divider_height_px = dh;
             reveal_hits = hits;
         }
@@ -2603,6 +2603,7 @@ impl PageRenderer {
         &self,
         buf: &mut PixelBuffer,
         doc: &Document,
+        doc_layout: &DocumentLayout,
         split_y: u32,
         config: &RenderConfig,
     ) -> (u32, Vec<RevealHitBox>) {
@@ -2640,11 +2641,13 @@ impl PageRenderer {
         buf.fill_rect_clipped(0, pane_top, w, h - pane_top, reveal_bg, pane_clip);
 
         let text_style = self.catalog.reveal_codes_style();
-        let chip_style = self.catalog.chip_label_style();
+        let chip_style = text_style.clone();
         let dpi = config.dpi.max(72);
-        let row_h = 20i32;
+        // Measured in WP's window: rows of 19, codes 18 high. A code has a free column on both sides; its
+        // name begins 2 behind its border, 5 at a pointed side.
+        let row_h = 19i32;
         let chip_h = 18i32;
-        let pad_x = 4i32;
+        let pad_x = 0i32;
         let ink = [
             config.reveal_fg_rgb[0],
             config.reveal_fg_rgb[1],
@@ -2698,7 +2701,7 @@ impl PageRenderer {
         }
 
         let mut rows: Vec<Vec<PlacedRevealItem>> = Vec::new();
-        let visible_rows = ((h - pane_top - 4) / row_h).max(1) as usize;
+        let visible_rows = ((h - pane_top - 1) / row_h).max(1) as usize;
         let mut cur_row: Vec<PlacedRevealItem> = Vec::new();
         let mut cx = pad_x;
         let mut cursor_row_idx = 0usize;
@@ -2728,12 +2731,27 @@ impl PageRenderer {
             *cx = pad_x;
         };
 
+        // Where the lines of the pages laid out around the caret end: WP shows each line of the text as one
+        // row, with the soft return at its end.
+        let mut soft_ends: Vec<(usize, &'static str)> = Vec::new();
+        let mut laid_out = usize::MAX..0;
+        for page in &doc_layout.pages {
+            for (i, line) in page.lines.iter().enumerate() {
+                laid_out = laid_out.start.min(line.start_token)..laid_out.end.max(line.end_token);
+                if line.ended_by == wp_core::LineBreakKind::SoftReturn && line.end_token > line.start_token {
+                    soft_ends.push((line.end_token, if i + 1 == page.lines.len() { "SRt-SPg" } else { "SRt" }));
+                }
+            }
+        }
+        soft_ends.sort_unstable();
+        soft_ends.dedup_by_key(|e| e.0);
+
         let mut after_date = 0;
         let mut hidden = wp_core::refs::HiddenCodes::default();
         for idx in win_start..=tokens.len() {
             if let Some((anchor, _)) = sel_pair {
                 if idx == anchor {
-                    let iw = measure_text_px(&chip_style, "Select") + 8;
+                    let iw = measure_text_px(&chip_style, "Select") + 6;
                     if config.reveal_wrap_lines && cx + iw + pad_x >= w && !cur_row.is_empty() {
                         push_row(&mut rows, &mut cur_row, &mut cx);
                     }
@@ -2862,7 +2880,7 @@ impl PageRenderer {
             };
 
             let item = if let Some((label, left_pointed, right_pointed)) = style_chip {
-                let iw = measure_text_px(&chip_style, &label) + 12;
+                let iw = measure_text_px(&chip_style, &label) + 9;
                 (
                     iw,
                     RevealItem::Chip {
@@ -2876,7 +2894,7 @@ impl PageRenderer {
                 match tok {
                     Token::Char(' ') => {
                         if config.reveal_show_spaces_as_diamonds {
-                            let iw = 12;
+                            let iw = 13;
                             (iw, RevealItem::SpaceDiamond, false)
                         } else {
                             let iw = Wpu(self.catalog.char_advance_wpu(&text_style, ' '))
@@ -2887,7 +2905,7 @@ impl PageRenderer {
                     }
                     Token::HardSpace => {
                         let label = "HSpace".to_string();
-                        let iw = measure_text_px(&chip_style, &label) + 8;
+                        let iw = measure_text_px(&chip_style, &label) + 6;
                         (
                             iw,
                             RevealItem::Chip {
@@ -2912,7 +2930,7 @@ impl PageRenderer {
                             (iw, RevealItem::Char(ch), false)
                         } else {
                             let label = format!("WP:{set},{char_num}");
-                            let iw = measure_text_px(&chip_style, &label) + 8;
+                            let iw = measure_text_px(&chip_style, &label) + 6;
                             (
                                 iw,
                                 RevealItem::Chip {
@@ -2926,7 +2944,7 @@ impl PageRenderer {
                     }
                     Token::AttrOn(attr) => {
                         let label = short_reveal_attr_name(*attr).to_string();
-                        let iw = measure_text_px(&chip_style, &label) + 12;
+                        let iw = measure_text_px(&chip_style, &label) + 9;
                         (
                             iw,
                             RevealItem::Chip {
@@ -2939,7 +2957,7 @@ impl PageRenderer {
                     }
                     Token::AttrOff(attr) => {
                         let label = short_reveal_attr_name(*attr).to_string();
-                        let iw = measure_text_px(&chip_style, &label) + 12;
+                        let iw = measure_text_px(&chip_style, &label) + 9;
                         (
                             iw,
                             RevealItem::Chip {
@@ -2952,7 +2970,7 @@ impl PageRenderer {
                     }
                     other => {
                         let (label, breaks) = unpaired_reveal_label(doc, other);
-                        let iw = measure_text_px(&chip_style, &label) + 8;
+                        let iw = measure_text_px(&chip_style, &label) + 6;
                         (
                             iw,
                             RevealItem::Chip {
@@ -2971,14 +2989,30 @@ impl PageRenderer {
                 push_row(&mut rows, &mut cur_row, &mut cx);
             }
             let selected = sel_range.is_some_and(|(lo, hi)| idx >= lo && idx < hi);
-            cur_row.push(PlacedRevealItem {
-                x: cx,
-                w: iw,
-                token_index: Some(idx),
-                selected,
-                item: rev_item,
-            });
-            cx += iw + 1;
+            let mut place = |item: RevealItem, iw: i32, cx: &mut i32, cur_row: &mut Vec<PlacedRevealItem>| {
+                let gap = i32::from(matches!(item, RevealItem::Chip { .. }));
+                let x = if cur_row.is_empty() { *cx } else { *cx + gap };
+                cur_row.push(PlacedRevealItem { x, w: iw, token_index: Some(idx), selected, item });
+                *cx = x + iw + gap;
+            };
+            let ends = soft_ends.binary_search_by_key(&(idx + 1), |e| e.0).ok().map(|i| soft_ends[i].1);
+            // The space at the end of a line is the soft return.
+            let space = matches!(tok, Token::Char(' ')) || is_soft_return(tok);
+            if ends.is_none() || !space {
+                let (rev_item, iw) = if is_soft_return(tok) && laid_out.contains(&idx) {
+                    // A return stored where no line ends now.
+                    (RevealItem::SpaceDiamond, 13)
+                } else {
+                    (rev_item, iw)
+                };
+                place(rev_item, iw, &mut cx, &mut cur_row);
+            }
+            if let Some(label) = ends {
+                let iw = measure_text_px(&chip_style, label) + 6;
+                let chip = RevealItem::Chip { label: label.to_string(), left_pointed: false, right_pointed: false };
+                place(chip, iw, &mut cx, &mut cur_row);
+            }
+            let breaks_after = ends.is_some() || breaks_after && !(is_soft_return(tok) && laid_out.contains(&idx));
             if breaks_after {
                 push_row(&mut rows, &mut cur_row, &mut cx);
             }
@@ -2996,11 +3030,18 @@ impl PageRenderer {
             0
         };
 
+        // Without wrapping the rows go on beyond the window and the pane follows the caret.
+        let caret_x = rows.get(cursor_row_idx).and_then(|r| r.iter().find(|p| matches!(p.item, RevealItem::Cursor)));
+        let side = caret_x.map_or(0, |p| if p.x + p.w > w { p.x - w / 2 } else { 0 });
+        if side > 0 {
+            rows.iter_mut().flatten().for_each(|p| p.x -= side);
+        }
+
         let mut hit_boxes = Vec::new();
         for (vrow, row_items) in rows.iter().skip(first_row).take(visible_rows).enumerate() {
-            let ry = pane_top + 2 + (vrow as i32) * row_h;
-            let text_baseline = ry + 13;
-            let chip_baseline = ry + 12;
+            let ry = pane_top + 1 + (vrow as i32) * row_h;
+            let text_baseline = ry + 14;
+            let chip_baseline = ry + 14;
 
             for placed in row_items {
                 if let Some(tok_idx) = placed.token_index {
@@ -3067,7 +3108,7 @@ impl PageRenderer {
                             *right_pointed,
                             pane_clip,
                         );
-                        let mut lx = placed.x + if *left_pointed { 8 } else { 4 };
+                        let mut lx = placed.x + if *left_pointed { 5 } else { 2 };
                         for ch in label.chars() {
                             let adv_px = Wpu(self.catalog.char_advance_wpu(&chip_style, ch))
                                 .to_pixels(dpi)
@@ -3130,7 +3171,7 @@ impl PageRenderer {
                             select_red,
                             pane_clip,
                         );
-                        let mut lx = placed.x + 4;
+                        let mut lx = placed.x + 2;
                         for ch in "Select".chars() {
                             let adv_px = Wpu(self.catalog.char_advance_wpu(&chip_style, ch))
                                 .to_pixels(dpi)
@@ -3939,9 +3980,8 @@ fn build_caret_overlay(
     let cx = page_rect.x + in_line.unwrap_or_else(|| scale.wpu_to_px(cur.x_wpu, config.dpi));
     let cy = page_rect.y
         + scale.wpu_to_px(cur.y_top_wpu - page_rect.content_y_offset_wpu, config.dpi);
-    let ch = scale
-        .wpu_to_px(cur.line_height_wpu, config.dpi)
-        .max(8);
+    // The rows of the line and one more: 20 at 12 point, as in WP (14 carets, 8 to 36 point, 100 and 150 %).
+    let ch = (scale.wpu_to_px(cur.line_height_wpu, config.dpi) + 1).max(8);
     let rect = DirtyRect {
         x: cx,
         y: cy,
@@ -3986,6 +4026,10 @@ fn is_reveal_hard_break(tok: &Token) -> bool {
         }
         _ => false,
     }
+}
+
+fn is_soft_return(tok: &Token) -> bool {
+    matches!(tok, Token::SoftReturn) || matches!(tok, Token::RawVariable(v) if v.is_soft_eol() || v.is_soft_eol_soft_page())
 }
 
 /// Draw WP 8.1's 11x11 hollow black diamond representing a space (`0x80`).

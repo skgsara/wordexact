@@ -379,7 +379,7 @@ impl Default for DisplayPrefs {
             blinking_cursor: true,
             show_reveal_codes_on_new: true,
             reveal_codes_ratio_pct: 28,
-            reveal_wrap_lines: true,
+            reveal_wrap_lines: false,
             reveal_show_spaces_as_diamonds: true,
             units_of_measure: MeasureUnit::Inches,
             status_bar_units: MeasureUnit::Inches,

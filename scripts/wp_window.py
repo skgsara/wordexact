@@ -105,7 +105,7 @@ def capture(wants: list[tuple[Path, int, int]], display: int, cli: Path, reveal:
         if r.returncode:
             sys.exit(f"macro: {r.stderr[-400:]}")
         with Window(display, batch) as wp:
-            wp.name = name or f"wx3_canvas_win_{os.getpid()}"
+            wp.name = name or f"{os.environ.get('WORDEXACT_CONTAINER', 'wordexact')}_window_{os.getpid()}"
             wp.docker("cp /batch/m.wcm /work/m.wcm; exec setarch x86_64 -R /usr/lib/wp8/wpbin/xwp "
                       f"-display :{display} -macro /work/m.wcm", detach=True)
             wp.xdo("mousemove", str(WIDTH - 5), str(HEIGHT - 5))  # the shadow cursor stays out of the picture

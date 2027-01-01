@@ -676,7 +676,7 @@ impl FontCatalog {
                 family: bundled_fonts::SANS_FAMILY.into(),
                 bold: false,
                 italic: false,
-                size_50pt: 525,
+                size_50pt: REVEAL_CODES_SIZE_50PT,
             };
         }
         for cand in ["helve-wp", "bitstream charter", "courier-wp", "courier"] {
@@ -685,8 +685,7 @@ impl FontCatalog {
                     family: cand.into(),
                     bold: false,
                     italic: false,
-                    // 10.5pt -> ~13-14px tall at 100 DPI, matching live WP 8.1 Reveal Codes.
-                    size_50pt: 525,
+                    size_50pt: REVEAL_CODES_SIZE_50PT,
                 };
             }
         }
@@ -698,15 +697,8 @@ impl FontCatalog {
                 .into(),
             bold: false,
             italic: false,
-            size_50pt: 525,
+            size_50pt: REVEAL_CODES_SIZE_50PT,
         }
-    }
-
-    /// Recommended font style for text labels inside Reveal Codes 3D beveled chips.
-    pub fn chip_label_style(&self) -> FontStyle {
-        let mut st = self.reveal_codes_style();
-        st.size_50pt = 450; // 9pt crisp label fitting comfortably inside 18px chip height
-        st
     }
 
     fn scan_dir(&mut self, dir: &Path) {
@@ -1271,6 +1263,9 @@ fn mono_glyph(bm: &crate::t1::Bitmap) -> Option<CachedGlyph> {
 /// Width of the em dash in every proportional face of WP 8.1, whatever the font says: measured in its
 /// window in 37 faces.
 const WP_EM_DASH_EM: i32 = 754;
+
+/// Text and code names in Reveal Codes are 16 pixels per em at 100 dpi in WP 8.1.
+const REVEAL_CODES_SIZE_50PT: u32 = 576;
 
 fn is_printer_family(style: &FontStyle) -> bool {
     style.family.starts_with("Printer ") || is_line_printer(style)

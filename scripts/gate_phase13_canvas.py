@@ -184,7 +184,7 @@ def gate(a: argparse.Namespace) -> int:
                 for p in a.files]
     else:
         docs = [f for f in CP.collect(["fixtures"]) if not a.only or a.only in f["name"]]
-    CP.print_missing(docs, f"wordexact_canvas_gate_{os.getpid()}", (0, 1))
+    CP.print_missing(docs, f"{os.environ.get('WORDEXACT_CONTAINER', 'wordexact')}_gate_{os.getpid()}", (0, 1))
     files = [f["path"] for f in docs]
     printed = {f["path"]: CP.read_wp(CP.cached(f)) for f in docs}
     todo = [(f, z, p) for f in files for z in a.zoom for p in range(1, min(MAX_PAGES, len(printed[f])) + 1)]

@@ -429,6 +429,43 @@ Screen, two new documents (12 pt lines, a blank line, double underline, strikeou
   So the form in use is right at 100, 130 and 200 %, one row low for all three at 150 % and one row high for the 12 pt line at 75 %; the first form is right for the 12 pt line everywhere and wrong for the fixed-pitch line. Rounding the baseline as one position (the drawing before 9.10) gives the same rows as the form in use in fourteen of these fifteen cases (35 for the 14 pt line at 200 %), so nothing here got worse with 9.10. No form that fits all fifteen was found.
 - At 130, 150 and 200 % the lines under which WP had drawn spelling marks (and both 9 pt lines, which had marks) stood one to three rows higher than their neighbours of the same kind; at 75 and 100 % they did not. Whether that is the second drawing of such a line or the face was not separated.
 
+### 9.12 Third round, 2027-01-01 (canvas of phase 13)
+Measured with `scripts/wp_window.py` (whole pages of WP's window, two pictures with the cursor in two
+places, so that it is in neither) and made with `WORDEXACT_METRICS=/nonexistent` or Corel's fonts as stated.
+
+- **Spaces of justified lines** (56 lines, about 4,000 letters, no mismatch). With `T` = round(room / 12) - round(text
+  / 12) pixels to give to `n` spaces, each gets `each = trunc(T * 256 / n)` 1/256 pixels, and the letters
+  after `k` spaces stand `trunc(k * each * 12 / 256)` WPU further right. Only spaces after the last tab count. The last
+  line of a paragraph with full justification is only ever made narrower. Paper has other rules (note 09, 1.6).
+- **Bitmaps are copied with their background**: a letter covers what the letter before it left in its box.
+  The pixel column at the left margin belongs to the guide line there; text, underlines and strikeout leave it out.
+- **Strikeout rows** were measured for five faces at 100 and 200% and are in use as a table by pixels per em; other
+  faces use the one of the same kind. No formula was found.
+- **Shadow**: the glyph in gray 192 at (-2k, -2k), in gray 128 at (-k, -k), then in black; k = 1 up to 16 and 2 from 19
+  pixels per em (17 and 18 were not measured).
+- **Outline**: a line of one pixel along the hinted contour, column `round(x) + 1`, row `floor(y)`. Single pixels differ
+  where the pen stands between two pixels.
+- **Superscript and subscript** stand 39 and 21% of the size from the baseline, less the difference of the depths of the
+  line and of the small letter: 5 and 2 pixels at 12 point. WP draws an underline of such text on the row of
+  the line's baseline; wordexact draws it under the small letters. Open.
+- **Reverse video** is shown as plain text and does not break a run.
+- **Cursor**: as high as the line in pixels plus one row (14 lines of 8 to 36 point, 100 and 150%).
+- **Baseline at other zooms.** WP's row is `round(Y / q) + a`, and `a` depends only on the font size and `q` (155 pairs, no
+  contradiction; 18 lines of 6 to 48 point at 12 zooms). No formula for `a` was found. In use: 100, 130 and 200%
+  as in 9.10; at other zooms the ascent without half the leading and that half are rounded apart. Of the 18
+  lines stand in WP's row, with Corel's fonts: 50%: 18, 60%: 12, 70%: 7, 75%: 16, 80%: 12, 90%: 15, 110%: 9, 130%: 14,
+  150%: 14, 170%: 13, 200%: 17. All lengths are now rounded once, not by way of the pixels of 100%.
+- **Reveal Codes.** Rows are 19 pixels apart and begin one below the divider; each line of the text is one row, with
+  `SRt` in place of its last space; rows are not wrapped at the window. Letters and code names have 16 pixels an
+  em, with whole pixels for each letter; a space is 13 wide. A code is 18 high, with one free column on both
+  sides; its name begins 2 behind the border (5 at a pointed side); a pointed side is 6 wide at 45 degrees. On the
+  picture measured (12 rows of `phase2_gate`, without the two rows of the cursor) 13,499 of WP's 15,002 dark
+  pixels coincide; most of the rest is one row with accented letters, which WP takes from a narrower font. How far WP
+  scrolls the pane to the side for a cursor beyond the window was not measured: wordexact puts it in the middle.
+- **Gate**: `scripts/gate_phase13_canvas.py` compares pages, line ends, pixel rows and dark pixels of every fixture, with
+  no tolerance, against floors in `tests/data/canvas_floors.json` that only rise. It replaces the `f1_1px >= 0.70` of
+  the phase scripts.
+
 ## 10. The fill stage as the program does it
 
 Found by reading the reference binary after the bitmap study had left 20 glyphs open; checked by the tables of section 0.1. Rules and numbers only. It replaces 4.2 (in part), 4.3, 4.4, 9.4 to 9.7.

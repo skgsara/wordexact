@@ -77,6 +77,46 @@ independent setups gave byte-identical PostScript (31,944 B).
 
 ---
 
+### 1.6 Where WP puts things on paper (2027-01-01)
+Measured in the PostScript of the 14 fixtures, 48 WP 6-8 files and 97 shipped files with
+`scripts/compare_print.py`, and with documents made for each rule. 1 dot is 1/300 inch = 4 WPU. WP prints
+its own faces as bitmaps at 300 dpi ("soft fonts") and uses the fonts of the printer for the printer's faces.
+`layout/printed.rs` holds these rules; the window keeps its own (note 29).
+
+- **Letters of soft fonts** advance by whole dots: `4 * round(round(width * size / 3000) / 4)`, halves up (9,803
+  of 9,803 widths). Lines are still broken with the widths in WPU. A tab puts the pen back on its exact
+  place; centered, right and decimal text is placed by its width on paper.
+- **Too wide for the line** (any justification): the first letters give one unit each (soft fonts 4 WPU, printer
+  fonts 1), all letters the same number if one each is not enough, and the spaces take the rest.
+- **Justified lines** with room `E` and `n` spaces after the last tab: less than one unit a space: the first
+  `E / unit` spaces get one unit, the first also the remainder. Else every space gets `E / n` in whole
+  units; a remainder below 8 WPU goes to the first space, a larger one in units to the first letters.
+  Spaces grow by about 415 at most, then the letters are spread.
+- **Dot leaders**: a dot and `n` spaces a step, on a grid from the left margin; the first dot stands at least a
+  space after the text, the last needs twice its width less 3 WPU.
+- **Underline**: the middle of the bar is 24 below the baseline, 12 thick; the second line of a double one at 48.
+  **Strikeout**: a quarter of the size above the baseline, 10 thick. The same at every size. WP's filled bars
+  end one dot before their right and lower side.
+- **Reverse video** is printed (and shown) as plain text. **Redline**: three files print a `|` 240 right of the right
+  margin beside redlined lines; where that is set in the file was not found, so wordexact does not draw it.
+- **Printer fonts** (Times, Helvetica, Courier of the PostScript printer): laid out with the Adobe widths rounded to
+  WPU, letters placed at the exact sums. A space is a ninth of the size, but the font's own space after text
+  from a symbol font, until text in a soft font comes: 18,476 of 18,794 pieces agree, the others were not explained.
+- **Baseline** of the first line of a page in a printer font: `em + 24 - (d + ceil((em - c - d) / 2) - 12)` with `c`
+  and `d` from a cap height and a depth per face (Times and Times Bold 691/233, Italic 750/275, Bold Italic
+  690/228, Helvetica 714/198, its bold 718/186, Courier 633/258 without the 24): all 216 measured ones. Soft
+  fonts follow the same form with the pairs in `crates/wp-render/assets/metrics/print-faces.txt`; only the
+  difference of the two numbers counts.
+- **Em dash**: in the layout 754 thousandths of the size in every proportional face (window, 37 faces), on paper
+  0.96 of it in steps of 8 dots (12 sizes of Roman-WP from 9 to 24 point; the other faces were not measured).
+- A **last page with nothing on it** is not printed. One with only a header or a footer is.
+- Exports and printing of wordexact use the rules for soft fonts. `wp-cli export-ps --postscript-printer` also uses the
+  fonts and widths of a PostScript printer, as WP does here; the comparison is made that way.
+
+Open: 34% of the baselines in the 48 WP 6-8 files still differ. The most frequent causes are in the table that
+`compare_print.py` writes: page ends that fall one line apart, other heights of lines and rows, rules, and text in
+Cyrillic (our PostScript and PDF print `?` for it).
+
 ## 2. Verified Binary Schemas & WP 8.1 Quirks
 
 ### New / Expanded `.wpd` Codes & Prefix Packets
