@@ -79,6 +79,8 @@ fn text_typed_at_the_end_of_aligned_text_stands_in_front_of_the_mark() {
     assert_eq!(after(&format!("{BASE}^v$X|")), "plain|CmidX~||Rright~|leftCmid~Rright~|last|");
     assert_eq!(after(&format!("{BASE}^v$XB")), "plain|Cmid~|Rright~|leftCmid~Rright~|last|");
     assert_eq!(after(&format!("{BASE}^v$XD")), "plain|CmidX~Rright~|leftCmid~Rright~|last|");
+    // One cursor key leads from the end of the typed text to the next line.
+    assert_eq!(after("Cmid|next^$X>Y"), "CmidX~|Ynext");
     // A second alignment code behind the typed text.
     assert_eq!(after("Cmid|^$XRr"), "CmidX~Rr|");
     // Backspace at the end of the line leaves it.

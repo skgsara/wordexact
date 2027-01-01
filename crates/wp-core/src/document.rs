@@ -1920,7 +1920,17 @@ impl Document {
         if self.cursor >= len {
             return false;
         }
-        let mut pos = self.due_delay_run_at(self.cursor).map_or(self.cursor + 1, |run| run.end);
+        // The cursor can stand in front of a mark, behind text typed at the end of centred
+        // text; that is the same place as behind the mark.
+        let mut from = self.cursor;
+        while from < len && self.tokens[from].is_unseen_mark() {
+            from += 1;
+        }
+        if from >= len {
+            self.cursor = len;
+            return false;
+        }
+        let mut pos = self.due_delay_run_at(from).map_or(from + 1, |run| run.end);
         while pos < len && self.tokens[pos].is_unseen_mark() {
             pos += 1;
         }
