@@ -78,7 +78,9 @@ impl MergeHost for DialogHost<'_> {
 
     fn play_macro(&mut self, what: &MergeMacro, doc: &mut Document) -> Result<(), String> {
         let allowed = *self.macros.get_or_insert_with(|| {
-            agree("Merge", "This form plays macros. A macro can change documents and write files. Play them?", "&Play")
+            // The Enter that started the merge must not answer this: No comes first.
+            let text = "This form plays macros. A macro can change documents and write files. Play them?";
+            dialogs::button_dialog("Macros in the Form", text, ["&No", "&Play"]) == Some(1)
         });
         if !allowed {
             return Err("is not run: macros were not allowed".into());

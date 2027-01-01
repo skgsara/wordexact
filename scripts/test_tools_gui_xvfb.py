@@ -432,6 +432,36 @@ class Tools(P.Phase14):
         assert -1 not in places and places[:2] == sorted(places[:2]) and max(places[:2]) < min(places[2:]), plain
         return "OK (data file, records, bars, field, conditions, merge into a file, address book, envelopes)"
 
+    def mergemacros(self) -> str:
+        """A form with a macro: one question for all records, No is the answer of the Enter key."""
+        trace = self.tmp / "trace.wpd"
+        source = self.tmp / "mark.src"
+        source.write_text(f'Application (A1; "WordPerfect"; Default; "US")\nType ("PLAYED")\nFileSave ("{trace}"; WordPerfect_60!; Yes!)\n')
+        subprocess.check_output([str(self.cli), "encode-macro", "--src", str(source), "--out", str(self.tmp / "mark.wcm")], env=self.env)
+        data = self.make("two.wpd", {"cmd": "set_merge_file", "kind": "data"}, {"cmd": "insert_merge_field_names", "names": ["Name"]},
+                         *(c for n in ("Ann", "Bob") for c in ({"cmd": "insert_text", "text": n}, {"cmd": "insert_merge_end_field"},
+                                                               {"cmd": "insert_merge_end_record"})))
+        form = self.make("macroform.wpd", {"cmd": "insert_merge_field", "name": "Name"}, {"cmd": "insert_text", "text": " "},
+                         {"cmd": "insert_merge_code", "kind": "nestmacro", "arg": "mark"},
+                         {"cmd": "set_merge_file", "kind": "form", "data_file": str(data)})
+        for play in (False, True):
+            g = self.start("--no-reveal-codes", "--hide-cursor", form)
+            g.key("shift+F9")
+            wid = g.dialog("Merge")
+            self.click_in(g, wid, 50, 211)  # Merge...
+            wid = g.dialog("Perform Merge")
+            out = self.tmp / f"played{play}.wpd"
+            self.fill(g, wid, 190, 105, str(out))
+            g.key("Return")
+            g.dialog("Macros in the Form")
+            g.shot("macros_in_the_form")
+            g.key("alt+p" if play else "Return")
+            time.sleep(1.0)
+            plain = self.plain(out)
+            assert trace.exists() == play and plain.count("PLAYED") == 2 * play and "Bob" in plain, (play, trace.exists(), plain)
+            g.stop()
+        return "OK (not played without a yes, asked once, played with it)"
+
     def writing(self) -> str:
         """Grammatik, Grammar-As-You-Go, Prompt-As-You-Go, Language and Character Mapping."""
         text = "He have a dog. An book is big. They was here. Then we saw the house in the town."
@@ -577,7 +607,7 @@ Type (More)
         assert codes.endswith("Bob101Oneend"), codes
         return "OK (typed, checked, chosen, asked for text)"
 
-CHECKS = ("macrodialog", "addresses", "writing", "merge", "lists", "index", "crossref", "contents", "authorities", "outlines", "styles", "master", "macros")
+CHECKS = ("macrodialog", "addresses", "writing", "merge", "mergemacros", "lists", "index", "crossref", "contents", "authorities", "outlines", "styles", "master", "macros")
 
 if __name__ == "__main__":
     sys.exit(P.main(Tools, CHECKS, __doc__, "tools_gui"))
