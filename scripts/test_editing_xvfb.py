@@ -320,8 +320,10 @@ class Editing(P.Phase14):
         g.run("type", "--delay", "40", "--", "\"The 3rd\" -- www.x.org ")
         g.shot("quick_typed")
         codes, _ = self.saved(g, doc)
-        for part in ("[Graph Line", "\u201cThe 3[Suprscpt On]rd[Suprscpt Off]\u201d \u2013 [Hypertext", "[Tab][Para Style"):
-            assert part in codes or part == "[Tab][Para Style", (part, codes)
+        # As live WP 8.1 wrote them: the tab in front of `1.` stays, now behind the number.
+        for part in ("[Graph Line", "\u201cThe 3[Suprscpt On]rd[Suprscpt Off]\u201d \u2013 [Hypertext",
+                     "[Para Style][Tab]\u25cf[Hd Left Ind]sub", "].[Hd Left Ind][Tab]First", "].[Hd Left Ind]Second"):
+            assert part in codes, (part, codes)
         self.menu(g, "t", "q")
         wid = g.dialog("QuickCorrect", 5.0)
         g.shot("quick_1")

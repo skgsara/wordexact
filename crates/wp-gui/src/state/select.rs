@@ -555,4 +555,21 @@ mod tests {
         s.undelete_keep();
         assert!(s.document().plain_text().contains("bc\nfg\njk"), "{}", s.document().plain_text());
     }
+
+    /// The keys of a list with Reveal Codes closed, where Backspace comes from behind the last letter. The codes are
+    /// those live WP 8.1 wrote for these keys.
+    #[test]
+    fn a_number_follows_a_bullet_that_was_taken_away() {
+        let mut s = AppState::new(Document::new(), RenderConfig { width_px: 900, height_px: 700, ..RenderConfig::default() });
+        for key in "*\tone\n\tsub\n#1.\tfirst\nsecond".chars() {
+            match key {
+                '\t' => s.insert_token(wp_core::Token::Tab),
+                '\n' => s.insert_token(wp_core::Token::HardReturn),
+                '#' => s.delete_backward(),
+                key => s.insert_text(key.encode_utf8(&mut [0; 4])),
+            }
+        }
+        let lines: Vec<String> = s.rendered().document_layout.pages[0].lines.iter().map(|l| l.text()).collect();
+        assert_eq!(lines, ["\u{25cf}one", "\u{25cf}sub", "1.First", "2.Second"]);
+    }
 }

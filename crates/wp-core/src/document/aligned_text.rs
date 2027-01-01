@@ -398,6 +398,11 @@ impl Document {
     /// Backspace at the start of the text of a list item takes the style away. Tabs typed there stand between
     /// its codes and stay: put them in front of the style.
     pub(super) fn free_tabs_of_list_mark(&mut self) {
+        // With Reveal Codes closed the key comes from behind the last letter or tab of the mark.
+        let is_mark = |t: &Token| matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (0xDD, 0x06));
+        if let Some(mark) = self.expansion_containing(self.cursor - 1).filter(|unit| is_mark(&self.tokens[unit.start])) {
+            self.cursor = mark.end;
+        }
         let Some((start, mark)) = self.open_paragraph_style(self.cursor).zip(self.list_mark_at_cursor()) else { return };
         let tabs = self.tabs_in_front_of(mark).max(start);
         if tabs < mark {
