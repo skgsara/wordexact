@@ -143,6 +143,9 @@ style General. The corpus is mostly edited reports, letters and transcripts of m
 
 Text in another language, in capitals, or without writing tools is not read.
 
+All three are on in a fresh WP 8.1 (live: "I receive an letter. He have a dog." gets blue lines under "an" and "have"
+without any setting), so they are on here until the user switches them off.
+
 **Prompt-As-You-Go** is a field on the property bar: the correction for the word at the cursor in red (spelling) or
 blue (grammar), or words of a similar meaning in black. wordexact looks the word up after the keys have been
 still for a moment.

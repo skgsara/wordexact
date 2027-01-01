@@ -689,8 +689,9 @@ impl ProofingPrefs {
 impl Default for ProofingPrefs {
     fn default() -> Self {
         Self {
-            spell_as_you_go: false,
-            grammar_as_you_go: false,
+            // All three are on in a fresh WP 8.1 (live, 2027-01-01).
+            spell_as_you_go: true,
+            grammar_as_you_go: true,
             prompt_as_you_go: true,
             writing_style: "General".to_string(),
             writing_formality: "standard".to_string(),

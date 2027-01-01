@@ -4164,11 +4164,7 @@ impl AppState {
         encrypt_password: Option<&str>,
     ) -> Result<usize, String> {
         let inferred = format_override
-            .or_else(|| {
-                path.extension()
-                    .and_then(|e| e.to_str())
-                    .and_then(wp_core::DocumentFormat::from_name)
-            })
+            .or_else(|| wp_core::DocumentFormat::to_write_as(path))
             .unwrap_or(wp_core::DocumentFormat::Wpd68);
         let fmt = if encrypt_password.is_some() && inferred == wp_core::DocumentFormat::Wpd68 {
             wp_core::DocumentFormat::WpdEncrypted
@@ -4674,6 +4670,9 @@ impl AppState {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             _ => self.load_preferences_file(path).err(),
         };
+        // Without a file too: a window that is not for a test starts with these marks, as in WP 8.1.
+        self.config.show_spell_as_you_go = self.preferences.proofing.spell_as_you_go;
+        self.config.show_grammar_as_you_go = self.preferences.proofing.grammar_as_you_go;
         self.status_message = status;
         problem.map(|e| format!("{e}\nThe default preferences are used (backups included)."))
     }
@@ -7169,6 +7168,28 @@ mod tests {
 
     /// As in WP 8.1: the second window of a file is read-only, in the same program or another one, and
     /// no other document is saved over a file that is open.
+    #[test]
+    fn a_name_of_a_format_that_is_only_read_gets_a_wordperfect_file() {
+        let d = TestDir::new("doc_name");
+        let mut state = test_state("text", false);
+        state.save_document_file(&d.path("a.doc"), None, None).unwrap();
+        assert!(Document::from_wpd_bytes(&fs::read(d.path("a.doc")).unwrap()).unwrap().plain_text().contains("text"));
+        // Word's format itself is refused, as it is not written.
+        assert!(state.save_document_file(&d.path("b.doc"), Some(wp_core::DocumentFormat::Doc), None).is_err());
+        assert!(!d.path("b.doc").exists());
+    }
+
+    #[test]
+    fn a_window_without_saved_preferences_proofreads() {
+        let d = TestDir::new("proof_start");
+        let mut state = test_state("", false);
+        assert_eq!(state.load_default_preferences(&d.path("none.ini")), None);
+        assert_eq!(state.proofread(), 2);
+        fs::write(d.path("off.ini"), "[proofing]\nspell_as_you_go = false\ngrammar_as_you_go = false\n").unwrap();
+        assert_eq!(state.load_default_preferences(&d.path("off.ini")), None);
+        assert_eq!(state.proofread(), 0);
+    }
+
     #[test]
     fn a_file_that_is_open_elsewhere_is_read_only() {
         let d = TestDir::new("locked");

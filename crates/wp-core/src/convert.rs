@@ -97,6 +97,12 @@ impl DocumentFormat {
         })
     }
 
+    /// The format a new name asks for. WP 8.1 writes its own format whatever the name is; so do we
+    /// under a name whose format is only read, such as `letter.doc`.
+    pub fn to_write_as(path: &std::path::Path) -> Option<Self> {
+        path.extension().and_then(|e| e.to_str()).and_then(Self::from_name).filter(|f| f.is_written())
+    }
+
     /// Whether [`export_document`] makes files of this format.
     pub fn is_written(self) -> bool {
         !matches!(self, Self::Doc | Self::WordStar | Self::JoinedText)

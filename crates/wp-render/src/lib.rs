@@ -508,7 +508,11 @@ mod tests {
             show_reveal_codes: true,
             ..RenderConfig::default()
         };
-        applied_default.apply_preferences(&wp_core::Preferences::default());
+        let mut plain = wp_core::Preferences::default();
+        // A rendering on its own has no marks of the proofreader; the window has them, as in WP.
+        plain.proofing.spell_as_you_go = false;
+        plain.proofing.grammar_as_you_go = false;
+        applied_default.apply_preferences(&plain);
         assert_eq!(def_cfg, applied_default);
         let base_buf = renderer.render(&doc, &def_cfg);
 

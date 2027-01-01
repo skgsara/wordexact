@@ -170,8 +170,8 @@ impl AppState {
 
     /// Tools > Proofread: 0 off, 1 spelling, 2 spelling and grammar.
     pub(crate) fn proofread(&self) -> u8 {
-        let p = &self.preferences().proofing;
-        if p.grammar_as_you_go { 2 } else { u8::from(p.spell_as_you_go) }
+        let c = self.config();
+        if c.show_grammar_as_you_go { 2 } else { u8::from(c.show_spell_as_you_go) }
     }
 
     pub(crate) fn set_proofread(&mut self, level: u8) {

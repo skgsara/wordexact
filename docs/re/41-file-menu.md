@@ -48,7 +48,8 @@ Not built, and why:
 - Ami Pro, Applix, FrameMaker, Interleaf, Island Write, Navy DIF, Kermit, MS Word for DOS, Word for
   Windows 2: no program of today makes or needs them, and there are no files here to check a reader
   with. WP's own filters for them are old commercial libraries that now ask for a password.
-- Writing `.doc`: RTF and `.docx` open in every Word, and the format is large.
+- Writing `.doc`: RTF and `.docx` open in every Word, and the format is large. Save As under such a name
+  writes a WordPerfect file, as the list of the dialog says and as WP does.
 - Writing WPG, and reading pictures as documents: Insert > Graphics reads the pictures.
 
 ### Compared with WP's import

@@ -1411,12 +1411,7 @@ fn save_as(state: &Rc<RefCell<AppState>>) -> Option<Result<usize, String>> {
     };
     let target = file_actions::ask_save_as(state, suggested.as_deref())?;
     let (chosen, with_password, target) = (target.format, target.password, target.path);
-    let ext_format = chosen.or_else(|| {
-        target
-            .extension()
-            .and_then(|e| e.to_str())
-            .and_then(wp_core::DocumentFormat::from_name)
-    });
+    let ext_format = chosen.or_else(|| wp_core::DocumentFormat::to_write_as(&target));
     if with_password {
         let pw = dialogs::show_password_dialog("Password Protection", "Password for this file:")?;
         let res = state.borrow_mut().save_document_file(
