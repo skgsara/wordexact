@@ -30,6 +30,14 @@ inside() {
       apt-get install -yqq --no-install-recommends libx11-6 libxft2 libxcursor1 libxfixes3 libxinerama1 \
         libxrender1 libfontconfig1 >/dev/null 2>&1
       mkdir /opt/unpacked && tar -xzf "${package}" -C /opt/unpacked --strip-components=1
+      # A directory with signs that mean something to the shell, sed or the desktop.
+      local odd="/opt/a b&c|100%"
+      /opt/unpacked/install.sh "${odd}" >/dev/null
+      grep -qxF 'Exec="/opt/a b&c|100%%/bin/wordexact" %F' "${odd}/share/applications/wordexact.desktop" \
+        || fail "the menu entry of an odd directory"
+      /opt/unpacked/install.sh "${odd}" --remove >/dev/null
+      [ -z "$(find "${odd}" -name '*wordexact*')" ] || fail "files are left in an odd directory"
+      rm -r "${odd}"
       /opt/unpacked/install.sh >/dev/null
       gui=/root/.local/bin/wordexact ;;
   esac

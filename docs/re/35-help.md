@@ -72,13 +72,34 @@ the start of that paragraph, and the cursor stayed where it was.
   command has a line in the page of its menu** (a new command needs one: `**Submenu > Command...**`);
   the macro page lists only commands the interpreter knows, and its example gives three lines.
 - `scripts/test_help_xvfb.py`: links, Back, typing beside the window, Search, F1 in five dialogs, a
-  Help button, PerfectExpert with a list and a dialog, and that no browser starts without a yes.
+  Help button, PerfectExpert with a list and a dialog, that no browser starts without a yes, and the
+  end of the program with these windows open.
 - Not checked: Online Help with a real browser; the help window with a screen reader.
 
 ## Found on the way
 
 - `For (i; 1; i <= 3; i + 1)` ran once, because the macro engine took the condition for an end
-  value. WP's own macros use this form. It now repeats while the condition holds.
+  value. WP's own macros use this form.
+- The loops were then played in live WP 8.1 (`xwp -macro`, two dozen loops; what they typed was read
+  from the saved file). wordexact now types the same text (`crates/wp-core/tests/macro_for.rs`):
+
+  | In WP 8.1 | wordexact before |
+  |---|---|
+  | The condition of `For` may be anything that is true or false: `(i <= 3) And (i <> 3)`, `Not (i > 2)`, a variable | the loop ended at once, or after one turn |
+  | After `ForNext (i; 1; 3)` the variable is 4 | 3 |
+  | The body may change the variable, the end and the step of `ForNext`; each turn works them out anew | changes were ignored |
+  | `ForNext (i; 5; 1)` without a step counts down; `(i; 3; 3)` runs once and leaves 2 | no turn |
+  | A step in the wrong direction: no turn, and the variable has the start value | the variable was not set |
+  | `Next` goes on with the following turn | it was skipped as an unknown command |
+  | `NumStr (x; n)` writes n decimals, 6 if n is missing; a whole number has none | the second value was ignored |
+  | `StrNum ("5") + 1` is 6 | 51 |
+
+  `For (i; 1; 3; 1)`, with a number where the condition belongs, never ends in WP. wordexact still counts
+  to 3 there.
+- `DateString` and `TimeString` are functions of wordexact only: WP's compiler stops at `DateString ()`. They gave
+  a fixed date and now give the present one.
 - `fltk::app::add_handler` in fltk-rs 1.5.24 passes FLTK a function with the wrong return type, so
   that every unused key counts as taken (Escape closed no dialog any more). `help.rs` calls cfltk's
   function directly.
+- F1 in the help's own Search window put a new help window in the place of the one whose button had
+  opened Search, and the topic chosen afterwards was not shown. The key does nothing there now.

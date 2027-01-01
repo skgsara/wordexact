@@ -3,10 +3,16 @@
 # Without a directory: ~/.local, for the person who runs it.
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
-remove=
-if [ "${1:-}" = --remove ]; then remove=1; shift; fi
-prefix="${1:-${HOME:?}/.local}"
-case "${prefix}" in /?*) ;; *) echo "Give the full path of the directory." >&2; exit 2 ;; esac
+remove='' prefix=''
+for arg in "$@"; do
+  case "${arg}" in
+    --remove) remove=1 ;;
+    *[\"\\\`\$]*) echo "The path may not have quotes, \\, \` or \$ in it." >&2; exit 2 ;;
+    /?*) prefix="${arg}" ;;
+    *) echo "Give the full path of the directory." >&2; exit 2 ;;
+  esac
+done
+prefix="${prefix:-${HOME:?}/.local}"
 
 cd "${here}"
 # Everything in the package, by name: nothing else is touched.
@@ -26,7 +32,9 @@ if [ -n "${remove}" ]; then
   echo "Removed from ${prefix}."
 else
   # The desktop's menu may not have ${prefix}/bin on its search path.
-  sed "s|^Exec=wordexact|Exec=\"${prefix}/bin/wordexact\"|" share/applications/wordexact.desktop \
+  # Signs that mean something to sed, and % to the desktop, are marked.
+  quoted="$(printf '%s' "${prefix}" | sed 's/[&|]/\\&/g; s/%/%%/g')"
+  sed "s|^Exec=wordexact|Exec=\"${quoted}/bin/wordexact\"|" share/applications/wordexact.desktop \
     >"${prefix}/share/applications/wordexact.desktop"
   echo "Installed in ${prefix}. Start it with ${prefix}/bin/wordexact or from the desktop's menu."
 fi

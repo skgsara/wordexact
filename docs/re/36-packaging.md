@@ -75,7 +75,7 @@ TeX Gyre fonts and the word list.
 
 ## CI (`ci.yml`)
 
-- **gui-linux**: `scripts/run_gui_checks.py` runs the six window scripts in 31 parts, four at a time,
+- **gui-linux**: `scripts/run_gui_checks.py` runs the six window scripts in 32 parts, four at a time,
   each with an X server of its own. The servers run with `-noreset`: without it Xvfb starts anew when
   its last program ends, and a program that connects in that moment cannot open the display (7 of
   894 quick starts, 0 of 1159 with it).
@@ -101,7 +101,7 @@ TeX Gyre fonts and the word list.
 | `.deb` i386 | the same on a 32-bit Debian bookworm | passed |
 | `.deb` arm64 and armhf | installed in Debian bookworm, started under QEMU: typed, saved, read back, ended | worked |
 | setup program x86_64 | a debug build for `x86_64-pc-windows-gnu`, under Wine 9: installed with `/S`, `test_windows_gui.py`, removed; a file of the person's own stayed | worked |
-| window tests | `run_gui_checks.py` in a fresh clone | 31 parts, 0 failed |
+| window tests | `run_gui_checks.py` in a fresh clone | 32 parts, 0 failed |
 | same input, same package | `package.py` run twice | equal SHA-256 for `.deb` and `.tar.gz` |
 | metadata | `appstreamcli validate`, `desktop-file-validate`, `lintian` | no errors, but lintian's "embedded-library" for FreeType, libpng and libjpeg, which FLTK and wp-render bring |
 
