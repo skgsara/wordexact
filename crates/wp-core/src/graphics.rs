@@ -718,10 +718,13 @@ pub fn rounded_rect_polygon_points(x: i32, y: i32, w: i32, h: i32, radius: i32) 
         (xl, yb, 1800, 2700), // bottom-left
         (xr, yb, 2700, 3600), // bottom-right
     ];
-    let mut pts = Vec::with_capacity(20);
+    // Small corners need few points: 4 are at most 6 WP units off. WP draws the circles of Insert > Shape as such
+    // rectangles, and they can be as large as the page.
+    let steps = if r < 300 { 4 } else { 18 };
+    let mut pts = Vec::with_capacity(4 * (steps as usize + 1));
     for (cx, cy, a0, a1) in corners {
-        for k in 0..=4 {
-            let a = a0 + ((a1 - a0) * k) / 4;
+        for k in 0..=steps {
+            let a = a0 + ((a1 - a0) * k) / steps;
             let (s, c) = integer_sin_cos_1024(a);
             pts.push([
                 cx.saturating_add(round_div_i64(r as i64 * c as i64, 1024) as i32),

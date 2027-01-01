@@ -345,3 +345,17 @@ fn all_graphics_commands_can_be_undone() {
         assert!(doc.to_wpd_bytes() == *after, "{name} done again");
     }
 }
+
+/// Circles are drawn as rectangles with round corners and must not show their corners, whatever their size.
+#[test]
+fn large_circles_are_round() {
+    for r in [40i32, 299, 300, 1200, 6000] {
+        let points = wp_core::rounded_rect_polygon_points(0, 0, 2 * r, 2 * r, r);
+        for pair in points.windows(2) {
+            // The middle of a side is nearer to the center than its ends.
+            let [x, y] = [0, 1].map(|i| f64::from(pair[0][i] + pair[1][i]) / 2.0 - f64::from(r));
+            let off = f64::from(r) - x.hypot(y);
+            assert!(off < 7.5, "{r}: {off}");
+        }
+    }
+}

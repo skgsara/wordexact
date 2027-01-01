@@ -62,8 +62,8 @@ class Graphics(P.Phase14):
         time.sleep(0.4)
 
     def shape(self, g: P.Gui, name: str) -> None:
-        # A menu that opens under the mouse chooses what is there.
-        g.run("mousemove", 1000, 740)
+        # A menu that opens under the mouse chooses what is there; keys go to the window under it.
+        g.run("mousemove", 800, 640)
         self.submenu(g, "i", "p", at=[SHAPES[name]])
         time.sleep(0.3)
 
@@ -145,7 +145,8 @@ class Graphics(P.Phase14):
         choose("Border/Fill...")
         wid = g.dialog("Box Border/Fill")
         self.click_in(g, wid, 170, 45)
-        g.key("Down", "Down", "Return")
+        # The list stands at the look a shape has of its own, its last entry.
+        g.key("Up", "Up", "Up", "Return")
         g.shot("box_border")
         g.key("Return")
         g.no_dialog()
