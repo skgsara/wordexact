@@ -15,13 +15,13 @@ Shift+Ctrl+Z is Undelete: it shows the last three pieces of text you deleted and
 
 - **Cut** moves the selected text to the clipboard (Ctrl+X), **Copy** copies it (Ctrl+C).
 - **Paste** puts it at the cursor (Ctrl+V).
-- **Paste Special...** lets you leave the formatting behind.
+- **Paste Special...** lets you leave the formatting behind: choose Unformatted Text Only.
 - **Append** adds the selected text to what is already in the clipboard.
 
 ## Repeat
 <!-- index: Repeat; repeat a key -->
 
-**Repeat Next Action...** asks for a number. The next key you press, or the next letter, is done that many times.
+**Repeat Next Action...** asks for a number. The next key you press, or the next command you choose, is done that many times. A command that opens a dialog is done once.
 
 ## Convert case
 <!-- index: Convert Case; capital letters; uppercase; lowercase -->

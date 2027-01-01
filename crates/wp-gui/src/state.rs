@@ -46,6 +46,8 @@ pub enum SaveNeed {
 /// A file's path in full, as a file name code shows it.
 mod on_page;
 mod select;
+mod shadow;
+pub use shadow::{ShadowAlign, ShadowPlace};
 pub use select::DeleteCells;
 
 fn full_path_text(path: &Path) -> String {
@@ -3174,9 +3176,14 @@ impl AppState {
     }
 
     /// How often to carry out `action`, which is about to happen once. Any action uses up a
-    /// pending Repeat; only typing, deleting and cursor moves are repeated.
+    /// pending Repeat; commands that open a dialog are carried out once, as in WP 8.1.
     pub fn take_repeat_for(&mut self, action: &crate::canvas::UiAction) -> u32 {
         use crate::canvas::UiAction as A;
+        use crate::edit_actions::EditAction as E;
+        // The text of the clipboard comes later, as an action of its own.
+        if matches!(action, A::RequestPaste | A::SyncChrome) {
+            return 1;
+        }
         let Some(times) = self.repeat_next.take() else {
             return 1;
         };
@@ -3200,6 +3207,30 @@ impl AppState {
                 | A::MovePageDown(_)
                 | A::Undo
                 | A::Redo
+                | A::PasteText(_)
+                | A::InsertDateText
+                | A::ToggleAttr(_)
+                | A::InsertTabOrIndent
+                | A::InsertHangingIndent
+                | A::InsertSoftHyphen
+                | A::InsertNumber(_)
+                | A::InsertFilename(_)
+                | A::InsertGraphicsLine(_)
+                | A::InsertJustification(_)
+                | A::InsertOutlineItem { .. }
+                | A::PromoteOutline
+                | A::DemoteOutline
+                | A::TableNextCell
+                | A::TablePrevCell
+                | A::TableInsertRow
+                | A::TableDeleteRow
+                | A::TableInsertCol
+                | A::TableDeleteCol
+                | A::NextPage
+                | A::PrevPage
+                | A::MoveLineStart(_)
+                | A::MoveLineEnd(_)
+                | A::Edit(E::FontSizeBy(_) | E::FindWord { .. } | E::FindHyperlink { .. })
         );
         if repeats {
             times
@@ -3471,7 +3502,8 @@ impl AppState {
         } else {
             self.rendered().hit_test_document_only(px_x, px_y, min)
         };
-        let (anchor, target) = if in_reveal { (anchor, target) } else { self.whole_words(anchor, target) };
+        let words = self.preferences.environment.select_whole_words;
+        let (anchor, target) = if in_reveal || !words { (anchor, target) } else { self.whole_words(anchor, target) };
         let s = self.active_mut();
         let clamped_anchor = anchor.clamp(min, s.document.tokens().len());
         let clamped_target = target.clamp(min, s.document.tokens().len());
@@ -3634,12 +3666,26 @@ impl AppState {
             let d = &mut self.preferences.display;
             (d.table_guides, d.show_margin_guides) = (table, margins);
             (d.column_guides, d.header_footer_guides) = (columns, header_footer);
-            let path = self.prefs_path.clone().unwrap_or_else(Self::default_prefs_path);
-            if let Err(problem) = self.save_preferences_file(&path) {
-                self.set_status_message(problem);
-            }
+            self.keep_preferences();
         }
         self.re_render();
+    }
+
+    /// The bars of View > Toolbars. They come back with the next start.
+    pub fn set_toolbars(&mut self, names: Vec<String>) {
+        if self.preferences.display.toolbars != names {
+            self.preferences.display.toolbars = names;
+            self.keep_preferences();
+        }
+    }
+
+    fn keep_preferences(&mut self) {
+        let path = self.prefs_path.clone().unwrap_or_else(Self::default_prefs_path);
+        let status = self.status_message.take();
+        match self.save_preferences_file(&path) {
+            Ok(()) => self.status_message = status,
+            Err(problem) => self.set_status_message(problem),
+        }
     }
 
     pub fn toggle_show_comments(&mut self) {
@@ -5938,6 +5984,10 @@ mod tests {
         state.set_repeat_next(5);
         assert_eq!(state.take_repeat_for(&UiAction::ShowFontDialog), 1, "a dialog is not repeated");
         assert_eq!(state.take_repeat_for(&UiAction::MoveRight(false)), 1, "and ends the repeat");
+        // Edit > Paste: the text comes after the command.
+        state.set_repeat_next(3);
+        assert_eq!(state.take_repeat_for(&UiAction::RequestPaste), 1);
+        assert_eq!(state.take_repeat_for(&UiAction::PasteText("x".into())), 3);
     }
 
     #[test]

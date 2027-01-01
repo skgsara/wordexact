@@ -365,6 +365,8 @@ pub struct DisplayPrefs {
     pub header_footer_guides: bool,
     /// The place where a click in empty space would put the cursor is shown.
     pub shadow_cursor: bool,
+    /// Names of the toolbars shown below the usual one.
+    pub toolbars: Vec<String>,
     pub blinking_cursor: bool,
     pub show_reveal_codes_on_new: bool,
     pub reveal_codes_ratio_pct: u8,
@@ -385,6 +387,7 @@ impl Default for DisplayPrefs {
             column_guides: true,
             header_footer_guides: true,
             shadow_cursor: true,
+            toolbars: Vec::new(),
             blinking_cursor: true,
             show_reveal_codes_on_new: true,
             reveal_codes_ratio_pct: 28,
@@ -418,7 +421,7 @@ impl Default for EnvironmentPrefs {
             beep_on_error: false,
             beep_on_find_failure: false,
             confirm_code_delete: false,
-            select_whole_words: false,
+            select_whole_words: true,
             display_shortcut_keys: true,
             save_workspace: SaveWorkspacePref::Never,
         }
@@ -695,6 +698,7 @@ impl Preferences {
         out.push_str(&format!("column_guides = {}\n", self.display.column_guides));
         out.push_str(&format!("header_footer_guides = {}\n", self.display.header_footer_guides));
         out.push_str(&format!("shadow_cursor = {}\n", self.display.shadow_cursor));
+        out.push_str(&format!("toolbars = {}\n", self.display.toolbars.join(", ")));
         out.push_str(&format!("blinking_cursor = {}\n", self.display.blinking_cursor));
         out.push_str(&format!(
             "show_reveal_codes_on_new = {}\n",
@@ -985,6 +989,10 @@ impl Preferences {
                 }
                 ("display", "header_footer_guides") => {
                     prefs.display.header_footer_guides = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("display", "toolbars") => {
+                    let names = val.split(',').map(str::trim).filter(|n| !n.is_empty());
+                    prefs.display.toolbars = names.map(str::to_string).collect();
                 }
                 ("display", "shadow_cursor") => {
                     prefs.display.shadow_cursor = parse_bool_val(val).ok_or_else(invalid)?;

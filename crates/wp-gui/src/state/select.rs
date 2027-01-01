@@ -365,6 +365,41 @@ impl AppState {
         true
     }
 
+    // ---- Commands of toolbars ----
+
+    /// Find the next or previous place of the selected text or of the word at the cursor.
+    pub fn find_word_at_cursor(&mut self, backward: bool) -> bool {
+        let doc = self.document();
+        let (lo, hi) = self.normalized_selection().unwrap_or_else(|| doc.word_bounds_at(doc.cursor()));
+        let word = doc.plain_text_range(lo, hi);
+        if word.trim().is_empty() {
+            return false;
+        }
+        self.select_as(SelectKind::Text, lo, hi);
+        self.find_next(&word, wp_core::FindOptions { backward, ..Default::default() })
+    }
+
+    /// Put the cursor in front of the next or previous hyperlink.
+    pub fn find_hyperlink(&mut self, backward: bool) -> bool {
+        let doc = self.document();
+        let cursor = doc.cursor();
+        let starts: Vec<usize> = doc.hyperlinks().iter().map(|h| h.0).collect();
+        let found = match backward {
+            true => starts.iter().rev().find(|&&at| at + 1 < cursor),
+            false => starts.iter().find(|&&at| at >= cursor),
+        };
+        let Some(&at) = found else {
+            self.set_status_message("No more hyperlinks");
+            return false;
+        };
+        let s = self.active_mut();
+        s.selection_anchor = None;
+        s.document.set_cursor(at + 1);
+        self.note_activity();
+        self.re_render_at_caret();
+        true
+    }
+
     // ---- Commands of the cells ----
 
     /// Delete key with whole rows, columns or the whole table selected, after WP's question.

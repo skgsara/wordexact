@@ -72,9 +72,9 @@ the subject of the other notes.
 | Cut | Ctrl+X | working |  |
 | Copy | Ctrl+C | working |  |
 | Paste | Ctrl+V | working |  |
-| Paste Special... |  | shallow | WordPerfect text or unformatted text; WP lists more formats. The choice holds for the paste it starts only |
+| Paste Special... |  | working | WP's two choices, see note 39 |
 | Append |  | working |  |
-| Repeat Next Action... |  | shallow | repeats the next typing, deleting or cursor key; not a command chosen from a menu |
+| Repeat Next Action... |  | working | keys and commands of menus and buttons, see note 39 |
 | Convert Case > lowercase |  | working |  |
 | Convert Case > UPPERCASE |  | working |  |
 | Convert Case > Initial Capitals |  | working |  |
@@ -97,12 +97,12 @@ the subject of the other notes.
 | Draft | Ctrl+F5 | working |  |
 | Page | Shift+Ctrl+F5 | working | Alt+F5 too |
 | Web Page |  | missing |  |
-| Toolbars... |  | shallow | a dialog with three bars: Property Bar, Application Bar and the toolbar (WP lists more toolbars) |
+| Toolbars... |  | working | WP's 17 bars; buttons without a command are left out, see note 39 |
 | Ruler |  | working | Alt+Shift+F3 in WP (pressed live), not shown in the menu |
-| Guidelines... |  | shallow | Margins with Headers/Footers only; not Table, Columns and Use as Default |
-| Shadow Cursor |  | missing |  |
+| Guidelines... |  | working | see note 39 |
+| Shadow Cursor |  | working | see note 39 |
 | Graphics |  | working | empty frames as in WP |
-| Table Gridlines |  | shallow | grey lines in place of lines and fills; cells without lines show none |
+| Table Gridlines |  | working | grey sides of all cells in place of lines and fills |
 | Hidden Text |  | working | see note 37; the Hidden box of the Font dialog makes it |
 | Show ¶ |  | working | WP's marks, drawn by wp-render; see "Show ¶" below |
 | Reveal Codes | Shift+Ctrl+F3 | working | Alt+F3 too |

@@ -162,7 +162,8 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&View/Two Pages", none, radio | div, A::SetTwoPageView);
     add("&View/&Toolbars...", none, normal, A::ShowToolbarsDialog);
     add("&View/&Ruler", none, toggle | div, A::ToggleRulerBar);
-    add("&View/G&uidelines...", none, div, A::Format(F::Guidelines));
+    add("&View/G&uidelines...", none, normal, A::Format(F::Guidelines));
+    add("&View/Shado&w Cursor", none, toggle | div, A::Edit(E::ToggleShadowCursor));
     add("&View/&Graphics", none, toggle, A::Format(F::ToggleGraphics));
     add("&View/Tab&le Gridlines", none, toggle, A::Format(F::ToggleTableGridlines));
     add("&View/Hidden Te&xt", none, toggle, A::Format(F::ToggleHiddenText));

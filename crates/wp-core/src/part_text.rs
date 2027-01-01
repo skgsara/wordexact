@@ -30,9 +30,12 @@ struct Unit {
     tokens: Range<usize>,
 }
 
-/// What `tokens` show, without the number that notes and captions start with.
-fn units(tokens: &[Token], numbered: bool) -> Vec<Unit> {
-    let number_code = |t: &Token, odd: u8| matches!(t, Token::RawVariable(v) if v.group == 0xDA && v.subgroup % 2 == odd);
+fn number_code(t: &Token, odd: u8) -> bool {
+    matches!(t, Token::RawVariable(v) if v.group == 0xDA && v.subgroup % 2 == odd)
+}
+
+/// Where the text behind the number of a note or caption begins.
+fn text_start(tokens: &[Token], numbered: bool) -> usize {
     let mut from = 0;
     if numbered {
         if let Some(end) = tokens.iter().position(|t| number_code(t, 1)) {
@@ -48,6 +51,12 @@ fn units(tokens: &[Token], numbered: bool) -> Vec<Unit> {
             }
         }
     }
+    from
+}
+
+/// What `tokens` show, without the number that notes and captions start with.
+fn units(tokens: &[Token], numbered: bool) -> Vec<Unit> {
+    let from = text_start(tokens, numbered);
     let mut out = Vec::new();
     let mut i = from;
     while let Some(t) = tokens.get(i) {
@@ -221,6 +230,28 @@ impl Document {
             self.wpd_prefix_for_edit().adopt_packets(source, &mut tokens);
         }
         self.store_part(at, kind, pid, &tokens)
+    }
+
+    /// Make endnotes of the footnotes between two tokens, or of all of them, or the other way round
+    /// (`from` is the kind they have now). Returns how many there were.
+    pub fn convert_notes(&mut self, from: crate::codes::NoteKind, range: Option<(usize, usize)>) -> usize {
+        use crate::codes::NoteKind::*;
+        let (lo, hi) = range.unwrap_or((0, self.tokens().len()));
+        let is = |t: &Token| matches!(t, Token::RawVariable(v) if v.note_on().is_some_and(|n| n.0 == from));
+        let notes: Vec<usize> = (lo..hi.min(self.tokens().len())).filter(|&i| is(&self.tokens()[i])).collect();
+        let cursor_from_end = self.tokens().len() - self.cursor().min(self.tokens().len());
+        for &at in notes.iter().rev() {
+            let Some((_, pid)) = self.part_packet(at, false) else { continue };
+            let Some(tokens) = self.subdocument_tokens(pid) else { continue };
+            let text = tokens[text_start(&tokens, true)..].to_vec();
+            self.delete_range_quietly(at, at + 1);
+            match from {
+                Footnote => self.insert_endnote(&text),
+                Endnote => self.insert_footnote(&text),
+            };
+        }
+        self.set_cursor(self.tokens().len().saturating_sub(cursor_from_end));
+        notes.len()
     }
 
     /// The code of header, footer or watermark `subgroup` (`0xD6 0x00..=0x05`) that holds at

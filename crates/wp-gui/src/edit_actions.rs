@@ -13,6 +13,20 @@ pub enum EditAction {
     SelectTable,
     SelectRectangle,
     SelectTabularColumn,
+    /// The buttons of the Tables toolbar.
+    SelectRow,
+    SelectColumn,
+    /// Find the word at the cursor again (Font toolbar).
+    FindWord { backward: bool },
+    /// Go to another link, and take the one at the cursor away (Hyperlink Tools toolbar).
+    FindHyperlink { backward: bool },
+    RemoveHyperlink,
+    /// Points to add to the size of the text (Shipping Macros toolbar).
+    FontSizeBy(i8),
+    /// All notes of this kind, or the selected ones, become notes of the other kind.
+    ConvertNotes(wp_core::NoteKind),
+    /// View > Shadow Cursor.
+    ToggleShadowCursor,
 }
 
 /// Carry out `action`. `true` if the window has to be drawn again.
@@ -22,6 +36,30 @@ pub fn run(action: EditAction, state: &Rc<RefCell<AppState>>) -> bool {
         EditAction::SelectTable => {
             let at = st.document().cursor();
             st.select_cells_at(at, true, true)
+        }
+        EditAction::SelectRow | EditAction::SelectColumn => {
+            let at = st.document().cursor();
+            st.select_cells_at(at, action == EditAction::SelectRow, action == EditAction::SelectColumn)
+        }
+        EditAction::FindWord { backward } => st.find_word_at_cursor(backward),
+        EditAction::FindHyperlink { backward } => st.find_hyperlink(backward),
+        EditAction::RemoveHyperlink => st.remove_hyperlink_at_cursor(),
+        EditAction::FontSizeBy(points) => {
+            let (_, size, ..) = st.font_and_layout_at_cursor();
+            st.set_font_size_only((f64::from(size) / 50.0 + f64::from(points)).clamp(4.0, 144.0));
+            true
+        }
+        EditAction::ConvertNotes(from) => {
+            let range = st.normalized_selection();
+            st.apply_m1_edit("Converted notes", |doc, sel| {
+                *sel = None;
+                doc.convert_notes(from, range);
+            });
+            true
+        }
+        EditAction::ToggleShadowCursor => {
+            st.toggle_shadow_cursor();
+            true
         }
         EditAction::SelectRectangle => st.select_shape_of_lines(SelectKind::Rectangle),
         EditAction::SelectTabularColumn => st.select_shape_of_lines(SelectKind::TabularColumn),

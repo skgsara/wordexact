@@ -70,7 +70,7 @@ Both are grey until something is selected; they then change the selection.
 Dragging the mouse from one word into another selects whole words, including the one it began in; the end
 of a drag at the start of a word takes the space before it and not the word.
 
-## 3. Where it is in the code
+## 3. Where the selections are in the code
 
 - `crates/wp-core/src/document/cell_block.rs`: blocks of cells. `selection.rs`: rectangle and columns.
   `macro_select.rs`: `SelectTable`, `SelectTableRow`, `SelectTableColumn`, `SelectCell...`,
@@ -93,3 +93,64 @@ on to the next of the default stops. Both take it now.
 - `scripts/test_editing_xvfb.py`: the same with mouse, keys and dialogs in the window, with Undo.
 - `scripts/gate_phase11_unknown.py --only blocks`: live WP opens a file with cut, copied, pasted and formatted
   cells, rows, columns and a rectangle, shows no unknown code and saves all of them.
+
+## 6. Guidelines and Table Gridlines
+
+The dialog has the check boxes Table, Margins, Columns and Headers/Footers (all on at first) and Use as
+Default. *Table* draws the sides of cells that have no line in the document in the gray of the margins, one
+pixel wide; *Columns* draws a box around every column, from the top of the columns to where they end.
+*Table Gridlines* draws the sides of all cells so and leaves out their own lines and fills. wordexact does
+the same (`crates/wp-render/src/guides.rs`). The rows and columns of a table without lines and of two
+newspaper columns were compared by eye with a capture of WP of the same file, not pixel by pixel.
+
+## 7. Toolbars
+
+WP lists 17 bars: Property Bar, Application Bar, WordPerfect 8, WordPerfect 7, WordPerfect 6, Font, Format,
+Graphics, Hyperlink Tools, Legal, Macro Tools, Outline Tools, Page, Reference, Resume, Shipping Macros and
+Tables. It shows at most ten at once ("The maximum number of toolbars ... has been reached"), each in a row of
+its own between the menu and the property bar. The buttons of each were read from their QuickTips.
+
+wordexact has the same list (`crates/wp-gui/src/toolbars.rs`), nine bars beside the usual one, and keeps the
+choice in the preferences. Buttons whose command is missing are left out:
+
+| Bar | Left out |
+|---|---|
+| WordPerfect 7, WordPerfect 6, Resume | address book, browser, Grammatik, section heading |
+| Font | font and attributes used recently, Prompt-As-You-Go |
+| Graphics | custom box, draw object, custom line (the two plain lines are there) |
+| Hyperlink Tools | return from a bookmark, edit a link, links on or off, hyperlink style |
+| Legal | pleading |
+| Outline Tools | move up and down, show and hide families, body text and levels |
+| Shipping Macros | paragraph break symbol, reverse text, filename stamp, check box |
+| Tables | line style of the selection, QuickSum (Calculate is in its place) |
+
+Not WP's: a button without an icon of ours shows letters; the order of the rest is WP's.
+
+## 8. Shadow Cursor
+
+On at first. With the mouse over empty space between the margins a blue line stands where a click would
+put the cursor, with an arrow to the side to which text will run: to the right from a tab stop, to both sides
+in the middle, to the left at the right margin. It takes the nearest of the tab stops, the middle between
+the margins and the right margin.
+
+| Click | WP writes |
+|---|---|
+| below the text | a hard return for each line down to there; then |
+| at a tab stop | a tab (`E0 11`) for each stop up to there |
+| in the middle | `E0 40` |
+| at the right margin | `E0 80` |
+| behind the text of a line | the same, with indents (`E0 30`) instead of tabs, as its Tab key does there |
+| less than about an inch behind the text | nothing; the cursor goes to the end of the text |
+
+The distance in the last row was not measured closely (80 pixels: nothing, 110: three indents). wordexact
+takes 1200 WPU. It shows no shadow cursor in Draft view, in columns and tables, in lines that are not left-aligned,
+and while a part is edited; what WP does there was not looked at.
+
+## 9. Paste Special and Repeat Next Action
+
+Paste Special has two choices, *WordPerfect formatted text* and *Unformatted Text Only*, with text on the
+clipboard. The macro command `PasteSpecial` has a third, `OnlyFunctions!`: the codes without the text.
+
+Repeat Next Action holds for the next command, whether from a key, a menu or a button: Paste came eight
+times, Ctrl+D wrote the date eight times, and Bold was switched eight times. A command with a dialog opens it
+once.

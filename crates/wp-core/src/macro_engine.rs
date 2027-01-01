@@ -1704,6 +1704,8 @@ struct Interpreter {
     /// What `EditCopy` or `EditCut` took, with the packets its codes name. It is pasted while the
     /// clipboard still holds its text.
     copied: Option<(String, crate::CopiedText, Option<crate::wpd::WpdPrefix>)>,
+    /// `PasteSpecial`: the next paste takes only the text (`true`) or only the codes.
+    paste_only: Option<bool>,
     /// For `PosLineUp` and `PosLineDown`, see `macro_layout::move_by_line`.
     line_goal: Option<(usize, i32)>,
     graphics: Option<crate::macro_graphics::Draft>,
@@ -1736,6 +1738,7 @@ impl Interpreter {
             search_matches: 0,
             replacements: 0,
             copied: None,
+            paste_only: None,
             line_goal: None,
             graphics: None,
             format: None,
@@ -3529,14 +3532,34 @@ impl Interpreter {
                     self.copy(host, a.min(c), a.max(c));
                 }
             }
-            "editpaste" => {
+            // What the next `EditPaste` takes: everything, text only, or codes only.
+            "pastespecial" => {
+                let kind = args.first().map(|(_, v)| v.as_string().trim_end_matches('!').to_ascii_lowercase());
+                self.paste_only = match kind.as_deref() {
+                    Some("onlytext" | "1") => Some(true),
+                    Some("onlyfunctions" | "2") => Some(false),
+                    _ => None,
+                };
+            }
+            "editpaste" | "editpastesimple" => {
+                let only = self.paste_only.take().or((lower == "editpastesimple").then_some(true));
                 let text = host.clipboard_get();
                 if !text.is_empty() {
                     self.delete_active_selection(host);
-                    if self.selection.paste(host) {
+                    if only.is_none() && self.selection.paste(host) {
                         return Ok(());
                     }
                     match &self.copied {
+                        Some((of, copied, prefix)) if *of == text && only == Some(false) => {
+                            let codes: crate::CopiedText =
+                                copied.iter().filter(|t| t.to_plain_text().is_none()).collect();
+                            host.document_mut().insert_copied_from(prefix.as_ref(), &codes);
+                        }
+                        _ if only == Some(false) => {}
+                        _ if only == Some(true) => {
+                            let text: crate::CopiedText = Self::typed_tokens(&text).collect();
+                            host.document_mut().insert_copied_from(None, &text);
+                        }
                         Some((of, copied, prefix)) if *of == text => {
                             host.document_mut().insert_copied_from(prefix.as_ref(), copied);
                         }

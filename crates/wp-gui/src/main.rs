@@ -31,6 +31,7 @@ mod paint_fuzz;
 mod part_dialogs;
 mod state;
 mod table_dialogs;
+mod toolbars;
 mod wp_dialogs;
 
 use canvas::{DocumentCanvas, UiAction, CANVAS_BEZEL_PX};
@@ -535,6 +536,8 @@ struct ChromeHandles {
     root_col: Flex,
     menu: MenuBar,
     toolbar: Group,
+    /// The other bars of View > Toolbars.
+    more_bars: toolbars::Rows,
     propbar: Group,
     ruler_bar: RulerBar,
     doc_tabs: MdiTabBar,
@@ -725,6 +728,14 @@ impl ChromeHandles {
     }
 
     fn sync(&mut self, shared_state: &Rc<RefCell<AppState>>) {
+        if self.more_bars.has_table_buttons() {
+            let in_table = shared_state.try_borrow().is_ok_and(|st| st.document().is_in_table());
+            self.more_bars.sync(in_table);
+        }
+        if let Ok(st) = shared_state.try_borrow() {
+            let (face, size, ..) = st.font_and_layout_at_cursor();
+            self.more_bars.show_font(&face, size);
+        }
         let snapshot = shared_state.try_borrow().ok().map(|st| {
             let doc = st.document();
             let cfg = st.config();
@@ -853,9 +864,15 @@ impl ChromeHandles {
         }
         set_active(&mut self.btn_prev_page, cur_page > 0);
         set_active(&mut self.btn_next_page, cur_page + 1 < total_pages);
-        let views = shared_state.try_borrow().map_or([true, false, false, true], |s| {
+        let views = shared_state.try_borrow().map_or([true, false, false, true, true], |s| {
             let c = s.config();
-            [c.show_graphics, c.table_gridlines, s.document().shows_hidden_text(), c.show_highlight]
+            [
+                c.show_graphics,
+                c.table_gridlines,
+                s.document().shows_hidden_text(),
+                c.show_highlight,
+                s.shadow_cursor(),
+            ]
         });
         let (spell_ayg, show_comments, show_symbols) = shared_state.try_borrow().map_or((false, true, false), |s| {
             (s.show_spell_as_you_go(), s.config().show_comments, s.config().show_symbols)
@@ -1071,7 +1088,7 @@ impl ChromeHandles {
         set_menu_checked(&mut self.menu, "View/Ruler", vis_rl);
         set_menu_checked(&mut self.menu, "Window/Document Tabs", tabs_override || tabs_vis);
         set_menu_checked(&mut self.menu, "View/Reveal Codes", show_reveal);
-        for (path, on) in ["View/Graphics", "View/Table Gridlines", "View/Hidden Text", "Tools/Highlight/Print\\/Show"]
+        for (path, on) in ["View/Graphics", "View/Table Gridlines", "View/Hidden Text", "Tools/Highlight/Print\\/Show", "View/Shadow Cursor"]
             .into_iter()
             .zip(views)
         {
@@ -1192,6 +1209,14 @@ impl ChromeHandles {
             self.toolbar.hide();
             self.root_col.fixed(&self.toolbar, 0);
         }
+        let names = shared_state.try_borrow().map(|st| st.preferences().display.toolbars.clone()).unwrap_or_default();
+        let height = self.more_bars.show(&names, &PRESET_FONT_FAMILIES, &PRESET_FONT_SIZES);
+        if height > 0 {
+            self.more_bars.group.show();
+        } else {
+            self.more_bars.group.hide();
+        }
+        self.root_col.fixed(&self.more_bars.group, height);
         if vis_pb {
             self.propbar.show();
             self.root_col.fixed(&self.propbar, PROPBAR_H);
@@ -3297,8 +3322,13 @@ fn main() {
                 }
                 UiAction::ShowToolbarsDialog => {
                     let (tb, pb, rl, ab) = bar_vis_cb.get();
-                    if let Some((tb, pb, ab)) = dialogs::show_toolbars_dialog((tb, pb, ab)) {
-                        bar_vis_cb.set((tb, pb, rl, ab));
+                    let shown = st_rc.borrow().preferences().display.toolbars.clone();
+                    let mut bars = vec![("Property Bar", pb), ("Application Bar", ab), ("WordPerfect 8", tb)];
+                    bars.extend(toolbars::BARS.iter().map(|b| (b.name, shown.iter().any(|n| n == b.name))));
+                    if let Some(on) = dialogs::show_toolbars_dialog(&bars) {
+                        bar_vis_cb.set((on[2], on[0], rl, on[1]));
+                        let names = toolbars::BARS.iter().zip(&on[3..]).filter(|(_, &on)| on).map(|(b, _)| b.name.to_string());
+                        st_rc.borrow_mut().set_toolbars(names.collect());
                         if let Some(mut handles) = chrome_rc.borrow().clone() {
                             handles.apply_bar_visibility(&st_rc);
                             handles.sync(&st_rc);
@@ -3495,6 +3525,17 @@ fn main() {
             }
         })
     };
+    // Edit > Repeat Next Action holds for commands from menus and buttons too.
+    let dispatch: Rc<dyn Fn(UiAction)> = {
+        let st_rc = Rc::clone(&shared_state);
+        Rc::new(move |action: UiAction| {
+            let times = st_rc.try_borrow_mut().map_or(1, |mut st| st.take_repeat_for(&action));
+            for _ in 1..times {
+                dispatch(action.clone());
+            }
+            dispatch(action);
+        })
+    };
 
     let mut wind = DoubleWindow::default()
         .with_size(win_w, win_h)
@@ -3619,6 +3660,8 @@ fn main() {
     );
     toolbar.end();
     root_col.fixed(&toolbar, TOOLBAR_H);
+    let more_bars = toolbars::Rows::new(0, MENU_H + TOOLBAR_H, win_w, Rc::clone(&dispatch));
+    root_col.fixed(&more_bars.group, 0);
 
     // Classic WP 8.1 context-sensitive Property Bar.
     let prop_y = MENU_H + TOOLBAR_H;
@@ -4036,6 +4079,7 @@ fn main() {
         root_col: root_col.clone(),
         menu,
         toolbar,
+        more_bars,
         propbar,
         ruler_bar,
         doc_tabs,
@@ -4186,11 +4230,12 @@ fn main() {
     for path in &to_ask {
         opened |= open_asking(&shared_state, path);
     }
-    if (interactive && offer_leftover_backups(&shared_state)) || opened {
+    let more_bars = !shared_state.borrow().preferences().display.toolbars.is_empty();
+    if (interactive && offer_leftover_backups(&shared_state)) || opened || more_bars {
         let handles = chrome_cell.borrow().clone();
         if let Some(mut h) = handles {
-            h.sync(&shared_state);
             h.apply_bar_visibility(&shared_state);
+            h.sync(&shared_state);
             h.workspace.layout_children(&shared_state.borrow());
             h.workspace.redraw();
             h.canvas.redraw();

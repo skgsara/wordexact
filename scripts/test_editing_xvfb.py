@@ -206,8 +206,96 @@ class Editing(P.Phase14):
         assert "second note" not in out, "one Undo takes the visit back"
         return "OK"
 
+    def toolbars(self) -> str:
+        """View > Toolbars shows WP's bars; their buttons work; the bars come back with the next start."""
+        doc = self.make("bars.wpd", {"cmd": "insert_text", "text": "Some words here"})
+        g = self.start("--no-reveal-codes", doc)
+        before = self.pixels(g, "800x700+0+0", "white")
+        self.menu(g, "v", "t")
+        wid = g.dialog("Toolbars", 5.0)
+        for y in (106, 120):  # Font, Format
+            self.click_in(g, wid, 16, y)
+        g.shot("toolbars_dialog")
+        g.key("Return")
+        g.no_dialog()
+        g.shot("toolbars")
+        prefs = next(self.home.rglob("*.ini")).read_text()
+        assert "toolbars = Font, Format" in prefs, prefs[:900]
+        assert self.pixels(g, "800x700+0+0", "white") < before, "the bars take room from the page"
+        x, y, _, _ = self.geometry(g)
+        # Format: Bold, behind the size.
+        g.key("ctrl+a")
+        self.click(g, x + 78, y + 26 + 30 + 30 + 15)
+        assert "[Bold On]" in self.saved(g, doc)[0], self.saved(g, doc)[0]
+        g.stop()
+        g = self.start("--no-reveal-codes", doc)
+        g.shot("toolbars_again")
+        assert self.pixels(g, "800x700+0+0", "white") < before - 30000, "the bars are there again"
+        g.stop()
+        next(self.home.rglob("*.ini")).unlink()
+        return "OK"
 
-CHECKS = ("selectcells", "selectlines", "onpage")
+    def shadow(self) -> str:
+        """The shadow cursor shows where a click in empty space will put the cursor, and the click writes
+        what takes it there; View > Shadow Cursor switches it off."""
+        doc = self.make("shadow.wpd", {"cmd": "insert_text", "text": "First line"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        x0, y0 = self.find_text(g)  # 20 pixels behind the left side of the window
+        blue = lambda: self.pixels(g, "800x480+0+150", "#0000FF")
+        g.run("mousemove", 1000, 700)
+        time.sleep(0.4)
+        assert blue() == 0, "the mouse is outside"
+        # The middle of the page: the margins are 650 pixels apart.
+        from PIL import Image
+        px = Image.open(self.shots / "page.png").convert("RGB").load()
+        left = next(u for u in range(10, 400) if sum(px[u, v] == (204, 204, 204) for v in range(y0 + 40, y0 + 90)) > 40)
+        g.run("mousemove", left + 320, y0 + 80)
+        g.run("mousemove", left + 324, y0 + 81)
+        time.sleep(0.4)
+        g.shot("shadow_cursor")
+        assert 40 < blue() < 150, blue()
+        g.run("click", 1)
+        g.type("middle")
+        codes, _ = self.saved(g, doc)
+        assert codes.count("[HRt]") == 4 and "[Hd Center on Marg]" in codes, codes
+        assert blue() == 0, "typing takes it off the screen"
+        self.menu(g, "v", "w")
+        g.run("mousemove", left + 400, y0 + 150)
+        time.sleep(0.4)
+        assert blue() == 0
+        self.click(g, left + 400, y0 + 150)
+        g.type("!")
+        assert self.saved(g, doc)[0].count("[HRt]") == 4
+        return "OK"
+
+    def repeat(self) -> str:
+        """Edit > Repeat Next Action with a command of a menu, and Paste Special."""
+        doc = self.make("repeat.wpd", {"cmd": "insert_text", "text": "ab"})
+        g = self.start("--no-reveal-codes", doc)
+        g.key("ctrl+Home", "shift+End", "F6", "ctrl+a", "ctrl+c", "End")
+        self.menu(g, "e", "o")
+        g.dialog("Repeat", 5.0)
+        g.key("Return")
+        g.no_dialog()
+        self.menu(g, "e", "p")
+        time.sleep(0.5)
+        self.saved(g, doc)
+        assert self.text(doc) == "ab" * 9, self.text(doc)
+        # The text without its codes.
+        g.key("End")
+        self.menu(g, "e", "s")
+        wid = g.dialog("Paste Special", 5.0)
+        self.click_in(g, wid, 20, 61)
+        g.shot("paste_special")
+        g.key("Return")
+        g.no_dialog()
+        time.sleep(0.4)
+        codes, _ = self.saved(g, doc)
+        assert codes.endswith("[Bold Off]ab"), codes
+        return "OK"
+
+
+CHECKS = ("selectcells", "selectlines", "onpage", "toolbars", "shadow", "repeat")
 
 if __name__ == "__main__":
     sys.exit(P.main(Editing, CHECKS))

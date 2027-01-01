@@ -1,7 +1,7 @@
 //! Custom FLTK `DocumentCanvas` widget blitting `wp-render`'s RGBA8 buffer via `fl_draw_image()`.
 
 use crate::box_edit::{draw_handles, draw_outline, Grip};
-use crate::state::AppState;
+use crate::state::{AppState, ShadowAlign, ShadowPlace};
 use fltk::app;
 use fltk::draw;
 use fltk::enums::{Color, ColorDepth, Cursor, Damage, Event, FrameType, Key, Shortcut};
@@ -386,6 +386,28 @@ unsafe extern "C" fn blit_window_area(
     area.blit(DirtyRect { x: x - area.x, y: y - area.y, w, h });
 }
 
+/// The shadow cursor as WP draws it: a blue line two pixels wide, with arrows to the sides to which
+/// typed text will go.
+fn draw_shadow(place: ShadowPlace, ox: i32, oy: i32) {
+    draw::set_draw_color(Color::from_rgb(0, 0, 255));
+    let (x, y) = (ox + place.x, oy + place.y);
+    draw::draw_rectf(x, y, 2, place.height);
+    let middle = y + place.height / 2;
+    let arrow = |tip: i32, back: i32| {
+        for i in 0..4 {
+            draw::draw_rectf(tip + back * i, middle - i, 1, 2 * i + 1);
+        }
+        let from = if back < 0 { tip - 6 } else { tip + 4 };
+        draw::draw_rectf(from, middle - 1, 3, 3);
+    };
+    if place.align != ShadowAlign::Left {
+        arrow(x + 10, -1);
+    }
+    if place.align != ShadowAlign::Right {
+        arrow(x - 9, 1);
+    }
+}
+
 impl DocumentCanvas {
     pub fn new(
         x: i32,
@@ -403,6 +425,8 @@ impl DocumentCanvas {
 
         // The drag of a box with the mouse: what is dragged, from where, and where the mouse is.
         let box_drag: Rc<Cell<Option<(Grip, [i32; 4])>>> = Rc::new(Cell::new(None));
+        // Where a click in empty space would put the cursor.
+        let shadow: Rc<Cell<Option<ShadowPlace>>> = Rc::new(Cell::new(None));
 
         // Blit wp-render's RGBA8 pixel buffer (or only its dirty sub-rect on Damage::User1).
         {
@@ -410,8 +434,10 @@ impl DocumentCanvas {
             let counter = Rc::clone(&draw_counter);
             let scratch: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
             let box_drag = Rc::clone(&box_drag);
+            let shadow = Rc::clone(&shadow);
             // The box whose handles are on the screen.
             let shown_box: Cell<Option<(usize, DirtyRect)>> = Cell::new(None);
+            let shown_shadow: Cell<Option<ShadowPlace>> = Cell::new(None);
             inner.draw(move |wid| {
                 let wx = wid.x();
                 let wy = wid.y();
@@ -431,7 +457,12 @@ impl DocumentCanvas {
                     let dirty_opt = st.take_last_dirty_rect();
                     let selected = st.selected_box();
                     let old_box = shown_box.replace(selected);
-                    if !resized && dmg == Damage::User1 && old_box == selected && selected.is_none() {
+                    if dmg == Damage::User1 {
+                        // The text has changed or moved; the mouse will find the place again.
+                        shadow.set(None);
+                    }
+                    let clean = shown_shadow.replace(shadow.get()).is_none();
+                    if !resized && dmg == Damage::User1 && old_box == selected && selected.is_none() && clean {
                         if let Some(m) = moved.filter(|m| m.rows as i32 <= inner_h) {
                             // A scroll: the window moves the rows it shows (`fl_scroll` copies
                             // them on the side of the display and asks for what it could not
@@ -576,6 +607,9 @@ impl DocumentCanvas {
                         }
                         draw::pop_clip();
                     }
+                    if let Some(place) = shadow.get() {
+                        draw_shadow(place, wx + CANVAS_BEZEL_PX, wy + CANVAS_BEZEL_PX);
+                    }
                     draw::pop_clip();
                     counter.set(counter.get().saturating_add(1));
                 }
@@ -586,6 +620,7 @@ impl DocumentCanvas {
         {
             let ev_state = Rc::clone(&state);
             let dispatch = Rc::clone(&dispatch);
+            let shadow = Rc::clone(&shadow);
             let dragging_selection: Rc<Cell<Option<(usize, bool)>>> = Rc::new(Cell::new(None));
             let dragging_divider: Rc<Cell<bool>> = Rc::new(Cell::new(false));
             let doc_ctx_menu = fltk::menu::MenuItem::new(&[
@@ -685,9 +720,16 @@ impl DocumentCanvas {
                         if let (Some(cur), Some(mut win)) = (cursor, wid.top_window()) {
                             win.set_cursor(cur);
                         }
+                        let place = ev_state.try_borrow().ok().and_then(|st| st.shadow_at_px(local_x, local_y));
+                        if shadow.replace(place) != place {
+                            wid.redraw();
+                        }
                         true
                     }
                     Event::Leave => {
+                        if shadow.take().is_some() {
+                            wid.redraw();
+                        }
                         if let Some(mut win) = wid.top_window() {
                             win.set_cursor(Cursor::Default);
                         }
@@ -695,6 +737,7 @@ impl DocumentCanvas {
                     }
                     Event::Push => {
                         let _ = wid.take_focus();
+                        shadow.set(None);
                         if app::event_button() == 3 {
                             let on_box = ev_state.try_borrow().ok().and_then(|st| st.box_at_px(local_x, local_y, true));
                             if let Some(at) = on_box {
@@ -919,6 +962,15 @@ impl DocumentCanvas {
                             let mut start_sel_drag = None;
                             let mut start_div_drag = false;
                             if let Ok(mut st) = ev_state.try_borrow_mut() {
+                                let free = clicks == 0 && !shift && !st.select_mode();
+                                if let Some(place) = st.shadow_at_px(local_x, local_y).filter(|_| free) {
+                                    st.go_to_shadow(place);
+                                    drop(st);
+                                    dragging_selection.set(None);
+                                    wid.redraw();
+                                    dispatch(UiAction::SyncChrome);
+                                    return true;
+                                }
                                 let hit = st.click_at(local_x, local_y, clicks, shift);
                                 match hit {
                                     CanvasHit::SplitDivider => {

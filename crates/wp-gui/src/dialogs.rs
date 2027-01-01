@@ -6,7 +6,7 @@ use fltk::app;
 use fltk::browser::HoldBrowser;
 use fltk::button::{Button, CheckButton, RadioRoundButton, ReturnButton};
 use fltk::dialog::{self, FileDialog, FileDialogOptions, FileDialogType};
-use fltk::enums::{Align, Color, FrameType};
+use fltk::enums::{Align, Color, Font, FrameType};
 use fltk::frame::Frame;
 use fltk::group::{Group, Scroll, Tabs};
 use fltk::input::{FloatInput, Input, IntInput, MultilineInput};
@@ -1017,18 +1017,10 @@ fn run_buttons(win: &mut Window, buttons: &mut [&mut Button]) -> Option<usize> {
 
 /// Edit > Paste Special: `Some(true)` for unformatted text, `Some(false)` for WordPerfect text.
 pub fn show_paste_special_dialog() -> Option<bool> {
-    let mut win = Window::default().with_size(300, 150).with_label("Paste Special");
-    win.make_modal(true);
-    let _ = Frame::new(12, 8, 276, 20, "Paste the clipboard as:").with_align(Align::Left | Align::Inside);
-    let mut formatted = RadioRoundButton::new(24, 34, 250, 22, "WordPerfect text");
-    let unformatted = RadioRoundButton::new(24, 58, 250, 22, "Unformatted text");
-    formatted.set_value(true);
-    let mut ok = Button::new(122, 108, 78, 26, "OK");
-    let mut cancel = Button::new(210, 108, 78, 26, "Cancel");
-    match run_buttons(&mut win, &mut [&mut ok, &mut cancel]) {
-        Some(0) => Some(unformatted.value()),
-        _ => None,
-    }
+    let form = crate::format_forms::Form::new("Paste Special", 196, 136);
+    form.frame(6, 18, 184, 60, "Paste type:");
+    let what = form.radios(&[(12, 24, "WordPerfect formatted text"), (12, 50, "Unformatted Text Only")], 0);
+    form.run(88).then(|| what.chosen() == 1)
 }
 
 /// What the Undo/Redo History dialog asks for: so many entries, undone or redone.
@@ -1240,53 +1232,34 @@ pub fn show_paragraph_format_dialog(
     })
 }
 
-/// View > Toolbars: which bars are shown. The names are those of WP's list; "WordPerfect 8" is
-/// its toolbar.
-pub fn show_toolbars_dialog(shown: (bool, bool, bool)) -> Option<(bool, bool, bool)> {
-    let mut win = Window::default().with_size(260, 170).with_label("Toolbars");
+/// WP's Toolbars dialog: a list of bars with check boxes. Returns which are on, in the same order.
+pub fn show_toolbars_dialog(bars: &[(&str, bool)]) -> Option<Vec<bool>> {
+    let mut win = Window::default().with_size(260, 258).with_label("Toolbars");
     win.make_modal(true);
-    let _ = Frame::new(12, 8, 200, 20, "Available toolbars")
-        .with_align(Align::Left | Align::Inside);
-    let mut list = Frame::new(12, 30, 236, 84, "");
-    list.set_frame(FrameType::DownBox);
-    list.set_color(Color::White);
-    let mut checks = Vec::new();
-    for (i, (label, on)) in [
-        ("Property Bar", shown.1),
-        ("Application Bar", shown.2),
-        ("WordPerfect 8", shown.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut c = CheckButton::new(18, 36 + 24 * i as i32, 220, 22, label);
-        c.set_color(Color::White);
-        c.set_value(on);
-        checks.push(c);
+    let mut title = Frame::new(6, 4, 200, 20, "Available toolbars");
+    title.set_align(Align::Left | Align::Inside);
+    title.set_label_font(Font::HelveticaBold);
+    title.set_label_size(12);
+    let mut list = fltk::browser::CheckBrowser::new(6, 26, 248, 176, None);
+    list.set_text_size(12);
+    for (name, on) in bars {
+        list.add(name, *on);
     }
-    let mut ok = ReturnButton::new(12, 130, 78, 26, "OK");
-    let mut cancel = Button::new(170, 130, 78, 26, "Cancel");
-    let accepted = Rc::new(Cell::new(false));
-    {
-        let mut w = win.clone();
-        let a = Rc::clone(&accepted);
-        ok.set_callback(move |_| {
-            a.set(true);
-            w.hide();
-        });
+    let mut sep = Frame::new(0, 208, 260, 2, None);
+    sep.set_frame(FrameType::EngravedFrame);
+    let ok = ReturnButton::new(8, 220, 56, 26, "OK");
+    let cancel = Button::new(103, 220, 54, 26, "Cancel");
+    let _help = crate::part_dialogs::help_button(202, 220, 50, 26);
+    if !run_modal(win, ok, cancel) {
+        return None;
     }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
+    let on: Vec<bool> = (1..=bars.len() as i32).map(|i| list.checked(i)).collect();
+    // Two of the names are the property bar and the application bar.
+    if on.iter().skip(3).filter(|&&b| b).count() > crate::toolbars::MOST {
+        show_error_dialog("The most toolbars that can be shown has been reached. Close one of them first.");
+        return None;
     }
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    accepted
-        .get()
-        .then(|| (checks[2].value(), checks[0].value(), checks[1].value()))
+    Some(on)
 }
 
 pub fn show_about_dialog() {
