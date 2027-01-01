@@ -51,6 +51,7 @@ mod tool_bar;
 mod tools_actions;
 mod table_dialogs;
 mod toolbars;
+mod widget_dump;
 mod windows;
 mod wp_dialogs;
 
@@ -4203,6 +4204,7 @@ fn main() {
     if let Some(w) = startup_warning {
         dialogs::show_error_dialog(&w);
     }
+    widget_dump::start();
     let mut opened = false;
     for path in &to_ask {
         opened |= open_asking(&shared_state, path);
