@@ -787,7 +787,7 @@ fn update_links(state: &State) -> bool {
         (done, problems) = sheet_link::update_all(doc, document.as_deref());
     });
     st.record_command("SpreadsheetLinkUpdateAll ()".into());
-    st.set_status_message(format!("{done} spreadsheet links updated"));
+    st.set_status_message(format!("Spreadsheet links updated: {done}"));
     drop(st);
     if !problems.is_empty() {
         show_error_dialog(&problems.join("\n"));

@@ -345,6 +345,9 @@ class FileMenu(Phase14):
         g.dialog("Update", 5.0)
         g.key("Return")
         time.sleep(0.4)
+        self.quiet(g)
+        red = self.pixels(g, "40x200+70+200", "#C80000")
+        assert red >= 18, f"{red} red pixels: no icons where the link begins and ends"
         codes, _ = self.saved(g, doc)
         assert "99" in codes and "]12[" not in codes, codes
         # Edit Link: another file and range, as text.

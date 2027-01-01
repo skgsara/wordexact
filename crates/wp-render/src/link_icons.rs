@@ -26,7 +26,10 @@ pub(crate) fn places<'a>(
     for rect in shown {
         let page = &layout.pages[rect.page_index];
         let lines = || page.lines.iter();
-        let (Some(a), Some(b)) = (lines().map(|l| l.start_token).min(), lines().map(|l| l.end_token).max()) else { continue };
+        let first_of = |lines: &[wp_core::LayoutLine]| lines.iter().map(|l| l.start_token).min();
+        let Some(a) = first_of(&page.lines) else { continue };
+        // Codes behind the last line of a page belong to it.
+        let b = layout.pages.get(rect.page_index + 1).and_then(|p| first_of(&p.lines)).unwrap_or(doc.tokens().len());
         for i in a..b.min(doc.tokens().len()) {
             let Token::RawVariable(f) = &doc.tokens()[i] else { continue };
             let end = f.is_sheet_link_end();
@@ -34,9 +37,10 @@ pub(crate) fn places<'a>(
                 continue;
             }
             // The line that holds the code, or the next one for a code between lines.
-            let line = lines().filter(|l| l.end_token > i).min_by_key(|l| (l.start_token.max(i), l.y_top_wpu)).or(lines().last());
-            if let Some(l) = line {
-                let y = rect.y + scale.wpu_to_px(l.y_top_wpu - rect.content_y_offset_wpu, dpi);
+            let line = lines().filter(|l| l.end_token > i).min_by_key(|l| (l.start_token.max(i), l.y_top_wpu));
+            let below = || lines().map(|l| l.y_top_wpu + l.line_height_wpu).max();
+            if let Some(top) = line.map(|l| l.y_top_wpu).or_else(below) {
+                let y = rect.y + scale.wpu_to_px(top - rect.content_y_offset_wpu, dpi);
                 let x = (rect.x + scale.wpu_to_px(page.margin_left_wpu, dpi) - 24).max(rect.x + 2);
                 out.push((x, y, end));
             }

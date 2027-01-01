@@ -428,11 +428,53 @@ HardReturn ()
 ''')
 
 
+def sheetlink(s):
+    sheet = str(C.REPO_ROOT / "tests/exchange/sheet.xlsx")
+    for target in ("table", "text"):
+        s.text(f"As {target}: ")
+        s.send(cmd="insert_spreadsheet", path=sheet, range="A1:D5", target=target, link=True)
+        s.send(cmd="press_key", key="ctrl+end")
+        s.enter()
+    s.text("end")
+
+
+def sheetmerge(s):
+    s.send(cmd="insert_spreadsheet", path=str(C.REPO_ROOT / "tests/exchange/sheet.xlsx"), range="A1:D5",
+           target="merge_data", link=True)
+
+
+PERSONAL = ["Ann Writer", "Editor", "Test Company", "12 Main Street", "Town, ST 12345", "555-1111", "555-2222"]
+
+
+def template_forms(s):
+    s.send(cmd="open_template", file="fax.wpt")
+
+
+def template_invoice(s):
+    s.send(cmd="fill_template", file="invoice.wpt", answers=["17", "Bob", "1 Side Road", "City", "30"], personal=PERSONAL)
+
+
+def template_report(s):
+    s.send(cmd="fill_template", file="report.wpt", answers=["Big Title", "Small title"], personal=PERSONAL)
+
+
+def template_resume(s):
+    s.send(cmd="fill_template", file="resume.wpt", answers=["Editor", "School of Life"], personal=PERSONAL)
+
+
+def imported(ext):
+    def family(s):
+        s.send(cmd="import_file", path=str(C.REPO_ROOT / f"tests/exchange/rich.{ext}"))
+    family.__name__ = f"import_{ext}"
+    return family
+
+
 FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
     subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps,
-    format_menu, note_options)}
+    format_menu, note_options, sheetlink, sheetmerge, template_forms, template_invoice, template_report,
+    template_resume, *map(imported, ("doc", "docx", "rtf", "html")))}
 
 
 def build(cli: Path, name: str, dest: Path) -> str | None:
