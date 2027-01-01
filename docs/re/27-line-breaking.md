@@ -310,6 +310,9 @@ native; 93, 266 shipped; and with Corel's faces 238, 121,443; 46, 19,883; 99, 29
     force before the `87` code, whatever size is written in it, and does nothing if no `87` code is
     open (12 point text, `87` 24 point, text, `86` with 6 point written in it, text: the last text is
     12 point; with `80` in place of `87` it stays 24 point; `86` then `87`: the first does nothing).
+    The pairs do not nest: after `87` 30 point and `87` 24 point in 14 point text, one `86` gives
+    14 point again, and a second `86` does nothing, also when a plain 18 point code stands
+    between them (it stays 18 point).
     Other low flag bits were not understood (`81`/`82` set the whole line in the last size).
   Not explained: with the 18 point code and no second line the footer is 666 to 676 high, about 24
   more than 2 x 324; wordexact gives 648.

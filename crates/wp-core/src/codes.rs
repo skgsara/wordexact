@@ -774,7 +774,6 @@ impl RawVariableFunction {
         )
     }
 
-    /// Build a Font Size (`0xD4 0x1B`, 31 bytes matching live WP 8.1) variable function.
     /// Overstrike (`0xD4 0x29`) as WP 8.1 writes it: the characters that are printed over each
     /// other, two bytes each (character, character set), ended by two zero bytes. The data that
     /// follows holds what WP measured (the width twice, 1, the height above and below the
@@ -810,6 +809,7 @@ impl RawVariableFunction {
         Some(chars.collect())
     }
 
+    /// Build a Font Size (`0xD4 0x1B`, 31 bytes matching live WP 8.1) variable function.
     pub fn font_size(size_50pt: u32) -> Self {
         let [s0, s1] = (size_50pt.clamp(50, u16::MAX as u32) as u16).to_le_bytes();
         RawVariableFunction::new(

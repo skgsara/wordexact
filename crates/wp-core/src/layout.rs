@@ -1451,8 +1451,8 @@ struct LayoutState {
     column_border: Option<LineStyle>,
     /// Page margins (left and right edge) while the margins above are those of a column or cell.
     box_frame: Option<(i32, i32)>,
-    /// Font sizes in force before the paired size codes (flag `0x87`) that are still open.
-    sizes_before_pairs: Vec<u32>,
+    /// Font size in force before the first of the paired size codes (flag `0x87`) that are open.
+    size_before_pair: Option<u32>,
     /// Boxes of the page that the text of a table cell runs beside, with their heights counted
     /// from the top of its row. Set only for the layout of that cell.
     beside_boxes: Rc<[BoxExclusion]>,
@@ -1628,7 +1628,7 @@ impl LayoutState {
             column_border: None,
             box_frame: None,
             beside_boxes: Rc::default(),
-            sizes_before_pairs: Vec::new(),
+            size_before_pair: None,
         }
     }
 
@@ -2017,15 +2017,17 @@ impl LayoutState {
                 if let Some(sz) = raw.font_size_50pt() {
                     // WP 8.1 writes some size changes as a pair with flags 0x87 and 0x86. The
                     // second one brings back the size from before the first, whatever size it
-                    // holds, and does nothing without a first one.
+                    // holds, and does nothing without a first one. Pairs do not nest: after
+                    // several first codes one second code brings back the size from before the
+                    // earliest of them, and a further second code does nothing.
                     let pair = if raw.subgroup == 0x1B { raw.flags() } else { None };
                     match pair {
                         Some(0x87) => {
-                            self.sizes_before_pairs.push(self.base_size_50pt);
+                            self.size_before_pair.get_or_insert(self.base_size_50pt);
                             self.base_size_50pt = sz.max(50);
                         }
                         Some(0x86) => {
-                            if let Some(before) = self.sizes_before_pairs.pop() {
+                            if let Some(before) = self.size_before_pair.take() {
                                 self.base_size_50pt = before;
                             }
                         }
@@ -3489,7 +3491,7 @@ fn layout_subdocument(
         column_border: None,
         box_frame: None,
         beside_boxes: Rc::default(),
-        sizes_before_pairs: Vec::new(),
+        size_before_pair: None,
     };
 
     if let Some((x, width)) = state.note_column {
@@ -4080,7 +4082,7 @@ fn build_page_number_line(
         column_border: None,
         box_frame: None,
         beside_boxes: Rc::default(),
-        sizes_before_pairs: Vec::new(),
+        size_before_pair: None,
     };
 
     let mut items = Vec::with_capacity(expanded.len());

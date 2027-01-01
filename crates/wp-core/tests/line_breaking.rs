@@ -619,6 +619,35 @@ fn the_second_of_two_paired_size_codes_restores_the_size() {
     assert_eq!(sizes(0x86, 0x87), [600, 600, 300, 300]);
 }
 
+/// The pairs do not nest. After two first codes one second code brings back the size from before
+/// the earlier of them, and a further second code does nothing, also after a plain size code
+/// (WP 8.1, line heights of six documents: 14 point, `87` 30, `87` 24, `86` gives 14 point again;
+/// then a plain code for 18 point and another `86` stay 18 point).
+#[test]
+fn paired_size_codes_do_not_nest() {
+    let d = doc(&[
+        vec![size_code(700, 0x80)],
+        chars("p"),
+        vec![size_code(1500, 0x87)],
+        chars("a"),
+        vec![size_code(1200, 0x87)],
+        chars("b"),
+        vec![size_code(400, 0x86)],
+        chars("c"),
+        vec![size_code(900, 0x80)],
+        chars("d"),
+        vec![size_code(350, 0x86)],
+        chars("e"),
+        vec![size_code(1000, 0x87)],
+        chars("f"),
+        vec![size_code(350, 0x86)],
+        chars("g"),
+    ]);
+    let p = &layout(&d).pages[0];
+    let of = |c: char| p.lines.iter().flat_map(|l| &l.glyphs).find(|g| g.ch == c).map(|g| g.style.size_50pt).unwrap();
+    assert_eq!("pabcdefg".chars().map(of).collect::<Vec<_>>(), [700, 1500, 1200, 700, 900, 900, 1000, 900]);
+}
+
 /// In a footer a Flush Right that only a hard return follows has the height of the font in force:
 /// a size code in front of it raises the line (footers `q_SxBFR`, `q_SxLFRzR`, `q_SxLF`, `q_SxLR`
 /// and `q_SxFLR` in WP 8.1, read from where the text of the page ends). In the text it does not.
