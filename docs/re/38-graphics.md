@@ -1,0 +1,191 @@
+# 38 Graphics: shapes, styles, equations, charts, strokes
+
+How WP 8.1 for Linux stores and draws the graphics that [note 23](23-native-graphics.md) left open,
+and how wordexact does it. Everything here was read from files that live WP wrote, from its window
+and from its PostScript. All lengths are in WPU (1/1200 inch), all numbers little-endian.
+
+## 1. Shapes (Insert > Shape)
+
+A shape is a box (`DF 02`) of the named style "Draw Object" (packet 41, name field `00 00 len name`).
+
+| Field | Value |
+|---|---|
+| position section `4000` | flags `7E00`; bit `0200` adds the layer: a byte (3 in front of the text, 2 behind it) and a u16, the order in it, highest in front |
+| general, horizontal, vertical, wrap | `30`, 0, 1, `16` |
+| content | type 3 with a WPG 2 packet (`6F`) through a picture packet `40` named "DrawObject" |
+| place | the corner of the drawn area less 30; the area is 12 larger than the way of the mouse |
+
+Section bit `0020` of the code describes the shape, so WP can edit it:
+
+| Bit | Data |
+|---|---|
+| 8000 | kind: 0 line, 2 polyline, 3 rectangle, 4 ellipse, 5 arrow, 6 polygon, 7 circle, 8 rounded rectangle |
+| 2000 | the points |
+| 1000 | fill: pattern, or gradient with shape, steps, angle and center |
+| 0800 | line end: 1 flat, 2 square, 3 round, 4 arrow |
+| 0200 | line width, dash style, color |
+| 0040 | shadow: 1 upper left, 2 lower left, 3 lower right, 4 upper right, distance 120 |
+| 0020 | inner size |
+
+An arrow points to where the mouse was pressed. Its picture always points left; image flag `80`
+mirrors it. The head is 108 + 2.25 w long, its notch at 84 + 1.75 w, half as wide as 36 + 0.75 w
+(w: line width).
+
+## 2. Lines: dashes and styles of several lines
+
+Dash styles 1 to 14 are the same in graphics lines, borders, table lines and shapes, for every width.
+WP prints them as `[...] 0 setdash` with flat ends, from the beginning of each line:
+
+| No. | Line, gap, ... | No. | Line, gap, ... |
+|---|---|---|---|
+| 1 | 218 73 | 8 | 164 55 18 55 |
+| 2 | 145 73 | 9 | 145 36 18 36 18 36 |
+| 3 | 73 73 | 10 | 91 55 91 55 18 55 |
+| 4 | 64 16 (style "Dashed") | 11 | 91 36 91 36 18 36 18 36 |
+| 5 | 18 18 (style "Dotted") | 12 | 182 73 73 73 |
+| 6 | 18 55 | 13 | 182 36 55 36 55 36 |
+| 7 | 18 55 18 55 18 127 | 14 | 255 73 255 73 73 73 |
+
+On the screen every length is rounded to whole pixels by itself, an exact half down. In a line of more
+than one pixel no line or gap is below 2 pixels.
+
+A style of several lines is rounded as a whole first: T = round(thickness of the style). The line
+that begins `o` from the outer edge and is `w` wide starts at pixel floor(o T / total) and is
+max(1, floor(w T / total)) pixels wide. At the right and lower side of a box the same is counted
+from that edge: the line starts at edge - floor((o + w) T / total). The edge is the place of the box in
+pixels plus its size in pixels. 12 styles, each across and down, agree at 100 %
+(`crates/wp-render/src/rules.rs` holds ten of them as a test).
+
+Checked at 100 %: of 23,106 dark pixels of a page with all dash styles 23,088 are in the same place and
+none is drawn only here; of 16,552 of a page with 12 styles of several lines 16,287. Other zooms use the
+same rule and were not measured.
+
+WP prints a solid line 4 less wide and 4 shorter than it is stored.
+
+## 3. Boxes in a line of text
+
+| Vertical position | On the baseline |
+|---|---|
+| top (bits 2-3: 0) | the upper edge stands where the letters' line begins |
+| bottom (1) | the lower edge of the box |
+| center (2) | the middle of the box |
+| content baseline (3) | the first baseline of its text, or that of its formula |
+
+The box keeps the size stored in it, also with an equation, which is centered in it. What is below the
+baseline counts as depth of the line, together with the descenders of the letters. Live: 16 boxes of
+two heights and 3 lines; all baselines agree within 2, but for one text box smaller than the room
+around its text.
+
+## 4. Captions
+
+Section bit 2000: width byte (bits 0-1: kind; bits 2-3: quarter turns counterclockwise), width u16.
+
+| Kind | Width of the caption |
+|---|---|
+| 0 | this length; above and below no more than the width of the box |
+| 1 | this share (of 65535) of the side of the box its lines run along |
+| 2 | automatic, whatever the number: at most that side, and no more than the text needs |
+
+"The side its lines run along" is the width for level lines and the height for a caption turned by 90 or
+270 degrees. The caption is set level and then turned as a whole. Between it and the box are 21, on all
+four sides. Beside a box only the lines that end above the lower edge of the box are shown.
+
+The offset moves it along its side: a length, or with flag `40` a share (of 32768) of that side. It never
+leaves the side. A style whose counter has bit `80` shows no number.
+
+Live, in print: 16 captions (four sides, four turns), 16 offsets and 16 widths; edges within 2 pixels at
+100 dots per inch. Not done as WP does it: a caption too long for the page under a box makes the box lower
+in WP; here the box moves up.
+
+## 5. Changes to a picture (content rendering section)
+
+Flags: 2000 mirror, 1000 scale, 0800 shift, 0400 turn (16.16 degrees counterclockwise), 0200 limit for
+black and white, 0100 brightness, 0080 contrast, 0020 dithering. The numbers are 16.16.
+
+## 6. Border and fill packets
+
+Packet 44: bytes 2-3 are the radius of the corners. Its spacing counts only with flag bit 2, in the
+order left, right, top, bottom; without it WP leaves 100 inside and 200 outside. A shadow takes its room
+inside the box. WP's own print of round corners is broken, so its window was the reference.
+
+Box styles are 0 to -7, and the styles WP 8 added are stored by name. Styles the user makes (Format >
+Graphics Styles) are stored by name too, in the packets 41 (box), 42 (line), 43 (fill) and 44 (border).
+
+## 7. Bar code (Insert > Other > Bar Code)
+
+`D4 30`, non-deletable data: `00`, size u16 (digits + 5), width u16, `98`, height u16, the digits, `00`;
+then `DD 0A`. Bars are 20 wide, 56 from one to the next, 152 and 60 high.
+
+## 8. Equations
+
+Insert > Equation makes a box of style -7 ("Inline Equation", vertical flags `2D`): flag `20` keeps the
+height of the line, so lines overlap in WP as well. The source is text in packet 08.
+
+Font, in the content rendering section: 8000 with mask and data (bit 0 text, 1 formula, 2 a font packet
+55), 2000 the size in fiftieths of a point, 1000 red, green, blue and shade.
+
+Packet `64` is the formula WP has set. Four header bytes, then for each piece: `01`, size across u16, size
+up u16, `00`, flags (01 italic, 10 bold), depth, `00`, `02` (`04`: an accent over a letter), x i16, y i16
+(baseline above the bottom), length u8, and the text (ASCII, or pairs of character set and number). Empty:
+`01 00 0A 00 00 00 00 00 00 00`; WP fills it in when it opens the file.
+
+The grammar and the distances are in `crates/wp-core/src/equation/`, measured on 1041 formulas WP set
+(`tests/data/equations.txt`; at 12 pt the pieces agree within 3 across and 2 up). A formula with a mistake is
+not shown, as in WP. Known differences are listed in `tests/equations.rs`: `HORZ` and `VERT` with large
+numbers, signs of `SCALESYM`, a power on a `STACK`, `LINESPACE` at the top level, `BAR` over several
+letters, an empty `^{~}`, a root two powers up. The distances are those of the Times-like faces; with others
+(Galliard, Fenice) WP moves the fraction bar.
+
+## 9. Charts and drawings
+
+Both are boxes of style "Image" (packet 41 by name) with a WPG 2 picture (`6F`) through packet 40, named
+"WP Draw Image (0000000001)". WP opens them in its program WP Draw (`xwpdraw`).
+
+On current kernels `xwpdraw` stops at once: its libc 5 takes the end of its data for the beginning of the
+heap, and the first `calloc` returns nothing. For the lab a private copy was changed to try again; it is
+not in this repository.
+
+Records of the picture: `01`, `05`, `04`, then for a chart
+
+| Record | Content |
+|---|---|
+| `1F` | frame: `00 00`, x0 y0 x1 y1, `00 00 00` |
+| `10` | settings: 12 bytes, then parts of type u8, length u8 (or longer) and data |
+| `11` | the sheet: titles and cells |
+| `20` | a group with the drawn picture, so that programs without charts can show it |
+| `02` | end |
+
+Settings: three parts `02` are the axes (number, lowest, highest and step as f64); `05` the kind (0 bar, 1
+line, 2 area, 3 scatter, 4 high-low, 8 pie; second byte 0 overlapping, 1 side by side, 2 stacked, 3
+percent); `07` bit 1 three-dimensional, bit 4 horizontal; each `08` a row of values, followed by its look `0C`
+(43 bytes: pen color at 13, fill color at 35); `13` fonts of the texts.
+
+Sheet: a section with the kind and ten texts (title, subtitle, axis titles, legend), each a length u8 and
+UTF-16. Then cells: type 5 text, 3 u16, 2 f32, 1 f64, with bit `20` for the next column and bit `80` for the
+format of the cell before. Type 3 has no sign, so negative numbers are written as f64. The end is
+`00 00 FF FF FF FF`.
+
+WP Draw shows a text only from a `1D` record with flags `8002` and a pen and brush set before it.
+
+What wordexact keeps: settings it has no name for stay as they are. What it does not: its own picture of a
+chart is flat and has no negative bars, so a chart of WP that is three-dimensional, horizontal or percent
+becomes flat in the picture once it is changed here. In WP's editor it is as before.
+
+Files of older versions of wordexact, with a description of their own in the picture, are still read.
+
+## 10. Labels
+
+A paper size code (`D1 11`) after a label code (`D1 12`) does not end the labels if it has the size of their
+sheet. Any other size ends them; the margins of the label stay. (`buscard1.wpt` to `buscard4.wpt`.)
+
+## 11. Macro commands
+
+`BoxContentType (Image!)` must come before `BoxImageRetrieve`. Lengths need units. The size of an equation is
+`BoxEquationFontSize`. `crates/wp-core/src/macro_graphics.rs` has the commands.
+
+## 12. How to check
+
+    python3 scripts/gate_phase11_unknown.py --only 'shapes|styled_boxes|graphics_styles|equation|chart'
+    python3 scripts/test_graphics_gui_xvfb.py
+    cargo test -p wp-core --test draw_objects --test equations --test native_graphics
+    python3 scripts/gate_phase13_canvas.py --only phase9_m3

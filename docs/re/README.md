@@ -92,6 +92,7 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 - [34-wp-dialogs.md](34-wp-dialogs.md) — WP 8.1's Font, Print, Open and Save As dialogs as captured, control by control, and what each control does in wordexact's rebuilt dialogs.
 - [35-help.md](35-help.md) — What each command of WP 8.1's Help menu does, every page of PerfectExpert, and wordexact's own help pages, search and panel.
 - [37-format-commands.md](37-format-commands.md) — Line numbering, drop caps, page and paragraph borders and fills, hidden text, typesetting, redline method, two-sided printing, note options and the view switches: WP 8.1's codes, its layout rules, and what is left.
+- [38-graphics.md](38-graphics.md) — Shapes, line and dash strokes, boxes in a line of text, graphics styles, equations with the formula WP keeps, charts and drawings of WP Draw, bar codes: WP 8.1's bytes, its rules for the screen and the print, and what is left.
 
 ## Phase 15 (packaging)
 - [36-packaging.md](36-packaging.md) — How releases are built and packaged, which systems they run on and how that is checked, and what CI does in real windows.

@@ -45,6 +45,8 @@ mod paged;
 mod para_border;
 mod printed;
 mod redline;
+mod rule;
+pub use rule::{dashes, RulePart};
 mod style_end;
 use column_notes::ColumnNotes;
 use indent::{Indents, ParagraphFormat};
@@ -660,6 +662,12 @@ pub struct LayoutRule {
     pub y1_wpu: i32,
     pub thickness_wpu: i32,
     pub rgb: [u8; 3],
+    /// WP's dash style, 1 to 14; 0 is a whole line.
+    #[serde(default, skip_serializing_if = "rule::is_zero")]
+    pub dash: u8,
+    /// Set if the line is one of several that belong together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<RulePart>,
 }
 
 /// Non-printing Comment marker positioned in the page's left margin.
@@ -866,6 +874,9 @@ pub struct LayoutGraphicsBox {
     /// What is drawn before the box: its shadow, and the frame of a box with round corners.
     #[serde(skip)]
     frame: Option<Box<LayoutGraphicsBox>>,
+    /// A caption whose lines are not level, until it is put among the boxes of the page.
+    #[serde(skip)]
+    turned_caption: Option<Box<LayoutGraphicsBox>>,
     /// Where the text line has the start and baseline of a character box, for `boxes`.
     #[serde(skip)]
     inline_origin: (i32, i32),
@@ -906,8 +917,8 @@ impl LayoutGraphicsBox {
         self.y_wpu += dy;
         self.content_x_wpu += dx;
         self.content_y_wpu += dy;
-        if let Some(frame) = &mut self.frame {
-            frame.shift(dx, dy);
+        for other in [&mut self.frame, &mut self.turned_caption].into_iter().flatten() {
+            other.shift(dx, dy);
         }
         shift_rects_rules(self.fill_rect.as_mut_slice(), &mut self.border_rules, dx, dy);
         let text = match &mut self.content {
@@ -1998,7 +2009,13 @@ impl LayoutState {
                 handled |= apply_number_code(raw, &mut self.displayed_page_number, &mut self.part_numbers);
 
                 if let Some((w, h)) = raw.paper_size_wpu() {
-                    if w >= 1200 && h >= 1200 {
+                    // The size of the sheet of labels does not end them (buscard2.wpt in live WP 8.1);
+                    // another size does, and the margins of the label stay.
+                    let labels = self.sheet.filter(|g| g.labels);
+                    if w >= 1200 && h >= 1200 && labels.is_none_or(|g| g.sheet != (w, h)) {
+                        if labels.is_some() {
+                            (self.sheet, self.sheet_index) = (None, 0);
+                        }
                         self.page_width_wpu = w;
                         self.page_height_wpu = h;
                     }
@@ -7364,6 +7381,8 @@ fn column_border_rules(style: &LineStyle, columns: &[(i32, i32)], top: i32, bott
                 y0_wpu: top,
                 x1_wpu: mid,
                 y1_wpu: bottom,
+                dash: line.dash,
+                part: None,
                 // The usual thin line is as thick as those of tables.
                 thickness_wpu: if line.width <= 0x10 { 12 } else { i32::from(line.width) },
                 rgb: line.rgb,

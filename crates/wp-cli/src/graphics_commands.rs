@@ -126,13 +126,16 @@ fn side(name: &str) -> Result<u8, String> {
 }
 
 impl LineLook {
-    fn apply(&self, l: &mut LineSpec) -> Result<(), String> {
+    fn apply(&self, doc: &Document, l: &mut LineSpec) -> Result<(), String> {
         if self.vertical.is_some_and(|v| v != l.vertical) {
             *l = if l.vertical { LineSpec::horizontal() } else { LineSpec::vertical() };
         }
         if let Some(name) = &self.style {
             if !l.set_style(name) {
-                return Err(format!("no line style {name}"));
+                // One of the document's own.
+                let style = doc.line_style_look(name).ok_or(format!("no line style {name}"))?;
+                l.thickness = style.thickness().clamp(0, 0xFFFF) as u16;
+                (l.style, l.style_name, l.style_color) = (style, None, true);
             }
         }
         l.thickness = self.thickness_wpu.unwrap_or(l.thickness);
@@ -184,6 +187,11 @@ pub struct BoxLook {
     invert: Option<bool>,
     caption_side: Option<String>,
     caption_turns: Option<u8>,
+    /// How far the caption is moved along its side, as a length or in percent of the side.
+    caption_offset_wpu: Option<i16>,
+    caption_offset_percent: Option<i16>,
+    /// 0 a length, 1 or 2 a share of 65535 (note 38), and the number.
+    caption_width: Option<(u8, u16)>,
     /// Of an equation: face, size in fiftieths of a point, color and shade.
     equation_face: Option<String>,
     equation_size_50pt: Option<u16>,
@@ -216,7 +224,9 @@ impl BoxLook {
             (b.h_flags, b.h_offset) = (side(name)?, 0);
         }
         if let Some(name) = &self.vertical {
-            (b.v_flags, b.v_offset) = (b.v_flags & 0x20 | side(name)?, 0);
+            // That of the content, for a box in a line of text.
+            let side = if name == "baseline" { 1 | 3 << 2 } else { side(name)? };
+            (b.v_flags, b.v_offset) = (b.v_flags & 0x20 | side, 0);
         }
         b.h_offset = self.x_wpu.unwrap_or(b.h_offset);
         b.v_offset = self.y_wpu.unwrap_or(b.v_offset);
@@ -268,6 +278,13 @@ impl BoxLook {
             b.caption_flags = b.caption_flags & !3 | side as u8;
         }
         b.caption_turns = self.caption_turns.map_or(b.caption_turns, |t| t & 3);
+        b.caption_width = self.caption_width.map_or(b.caption_width, |(kind, v)| (kind & 3, v));
+        if let Some(v) = self.caption_offset_wpu {
+            (b.caption_flags, b.caption_offset) = (b.caption_flags & !0x40, v);
+        }
+        if let Some(v) = self.caption_offset_percent {
+            (b.caption_flags, b.caption_offset) = (b.caption_flags | 0x40, (i32::from(v) * 0x8000 / 100).clamp(-0x8000, 0x7FFF) as i16);
+        }
         Ok(())
     }
 }
@@ -508,13 +525,13 @@ impl GraphicsCommand {
             }
             Self::InsertCustomLine { look } => {
                 let mut line = LineSpec::horizontal();
-                look.apply(&mut line)?;
+                look.apply(doc, &mut line)?;
                 doc.insert_graphics_line(&line);
                 place(doc.cursor().saturating_sub(1))
             }
             Self::ChangeGraphicsLine { token_index, look } => {
                 let mut line = doc.graphics_line_at(token_index).ok_or("there is no line at token_index")?;
-                look.apply(&mut line)?;
+                look.apply(doc, &mut line)?;
                 change(doc.set_graphics_line(token_index, &line), Ok(()))
             }
             Self::InsertStyledBox { style, text, image, look } => {

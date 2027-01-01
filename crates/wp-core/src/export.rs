@@ -1198,7 +1198,7 @@ impl FontRegistry {
                             } = prim
                             {
                                 let st = FontStyle {
-                                    family: crate::layout::DEFAULT_FONT_FAMILY.into(),
+                                    family: crate::graphics::TEXT_FAMILY.into(),
                                     size_50pt: *size_50pt,
                                     bold: *bold,
                                     italic: false,
@@ -2358,8 +2358,7 @@ fn render_ps_graphics_box(
                     y0_wpu: oy + rule.y0_wpu,
                     x1_wpu: ox + rule.x1_wpu,
                     y1_wpu: oy + rule.y1_wpu,
-                    thickness_wpu: rule.thickness_wpu,
-                    rgb: rule.rgb,
+                    ..*rule
                 };
                 emit_ps_rgb(ps, cur_rgb, (shifted.rgb[0], shifted.rgb[1], shifted.rgb[2]));
                 let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, &shifted);
@@ -2402,9 +2401,9 @@ fn render_ps_graphics_box(
     }
 
     // 3. Border rules.
-    for rule in &gbox.border_rules {
+    for rule in gbox.border_rules.iter().flat_map(crate::layout::LayoutRule::pieces) {
         emit_ps_rgb(ps, cur_rgb, (rule.rgb[0], rule.rgb[1], rule.rgb[2]));
-        let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, rule);
+        let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, &rule);
         let _ = writeln!(
             ps,
             "{} {} {} {} TF",
@@ -2475,10 +2474,10 @@ fn render_ps_page_body(
             fmt_centipt(h_c)
         );
     }
-    for rule in layout.table_rules.iter().chain(layout.footnote_rules.iter()) {
+    for rule in layout.table_rules.iter().chain(layout.footnote_rules.iter()).flat_map(crate::layout::LayoutRule::pieces) {
         let rgb = (rule.rgb[0], rule.rgb[1], rule.rgb[2]);
         emit_ps_rgb(ps, &mut cur_rgb, rgb);
-        let (rx, ry, rw, rh) = rule_rect_centipt(layout.page_height_wpu, rule);
+        let (rx, ry, rw, rh) = rule_rect_centipt(layout.page_height_wpu, &rule);
         let _ = writeln!(
             ps,
             "{} {} {} {} TF",
@@ -3211,8 +3210,7 @@ fn render_pdf_graphics_box(
                     y0_wpu: oy + rule.y0_wpu,
                     x1_wpu: ox + rule.x1_wpu,
                     y1_wpu: oy + rule.y1_wpu,
-                    thickness_wpu: rule.thickness_wpu,
-                    rgb: rule.rgb,
+                    ..*rule
                 };
                 emit_pdf_rgb(content, cur_rgb, (shifted.rgb[0], shifted.rgb[1], shifted.rgb[2]));
                 let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, &shifted);
@@ -3260,9 +3258,9 @@ fn render_pdf_graphics_box(
     // 3. Border rules.
     if !gbox.border_rules.is_empty() {
         close_text(content, in_text);
-        for rule in &gbox.border_rules {
+        for rule in gbox.border_rules.iter().flat_map(crate::layout::LayoutRule::pieces) {
             emit_pdf_rgb(content, cur_rgb, (rule.rgb[0], rule.rgb[1], rule.rgb[2]));
-            let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, rule);
+            let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, &rule);
             let _ = writeln!(
                 content,
                 "{} {} {} {} re f",
@@ -3408,10 +3406,10 @@ fn render_pdf_page_stream(
             fmt_centipt(h_c)
         );
     }
-    for rule in layout.table_rules.iter().chain(layout.footnote_rules.iter()) {
+    for rule in layout.table_rules.iter().chain(layout.footnote_rules.iter()).flat_map(crate::layout::LayoutRule::pieces) {
         let rgb = (rule.rgb[0], rule.rgb[1], rule.rgb[2]);
         emit_pdf_rgb(&mut content, &mut cur_rgb, rgb);
-        let (rx, ry, rw, rh) = rule_rect_centipt(layout.page_height_wpu, rule);
+        let (rx, ry, rw, rh) = rule_rect_centipt(layout.page_height_wpu, &rule);
         let _ = writeln!(
             content,
             "{} {} {} {} re f",

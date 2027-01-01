@@ -178,7 +178,7 @@ impl Pen<'_> {
             let (x0, x1) = (a.0.min(b.0), a.0.max(b.0));
             let (x0, x1, y0, y1) =
                 if a.1 == b.1 { (x0, (x1 - t).max(x0), y0 - t / 2, y0 - t / 2) } else { (x0 - t / 2, x0 - t / 2, y0, (y1 - t).max(y0)) };
-            let rule = LayoutRule { x0_wpu: x0, y0_wpu: y0, x1_wpu: x1, y1_wpu: y1, thickness_wpu: t, rgb: BLACK };
+            let rule = LayoutRule { x0_wpu: x0, y0_wpu: y0, x1_wpu: x1, y1_wpu: y1, thickness_wpu: t, rgb: BLACK, dash: 0, part: None };
             self.out.rules.push(rule);
         } else {
             let (y0_wpu, y1_wpu) = (self.height - a.1, self.height - b.1);

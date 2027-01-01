@@ -108,26 +108,7 @@ impl VectorScene {
                         dashed: *dashed,
                     });
                     if *arrow_end {
-                        let dx = (*x1 - *x0) as i64;
-                        let dy = (*y1 - *y0) as i64;
-                        let len = isqrt_i64(dx * dx + dy * dy).max(1);
-                        let head_len = ((*stroke_wpu).max(12) as i64 * 6).clamp(80, 220);
-                        let head_w = head_len * 2 / 3;
-                        let bx = *x1 as i64 - (dx * head_len) / len;
-                        let by = *y1 as i64 - (dy * head_len) / len;
-                        let px = (-dy * head_w) / (2 * len);
-                        let py = (dx * head_w) / (2 * len);
-                        primitives.push(VectorPrimitive::Polygon {
-                            points: vec![
-                                [*x1, *y1],
-                                [(bx + px) as i32, (by + py) as i32],
-                                [(bx - px) as i32, (by - py) as i32],
-                            ],
-                            closed: true,
-                            fill_rgb: Some(*stroke_rgb),
-                            stroke_rgb: Some(*stroke_rgb),
-                            stroke_wpu: 12,
-                        });
+                        primitives.push(arrow_head([*x0, *y0], [*x1, *y1], *stroke_rgb, *stroke_wpu));
                     }
                 }
                 VectorShape::Rect {
@@ -245,6 +226,12 @@ impl VectorScene {
                     shapes.push(VectorShape::Ellipse { cx, cy, rx, ry, fill_rgb, stroke_rgb, stroke_wpu });
                 }
                 VectorPrimitive::Polygon { points, closed: true, fill_rgb, stroke_rgb, stroke_wpu } => {
+                    if let Some(VectorShape::Line { x0, y0, x1, y1, stroke_rgb, stroke_wpu, arrow_end, .. }) = shapes.last_mut() {
+                        if *p == arrow_head([*x0, *y0], [*x1, *y1], *stroke_rgb, *stroke_wpu) {
+                            *arrow_end = true;
+                            continue;
+                        }
+                    }
                     shapes.push(VectorShape::Polygon { points, fill_rgb, stroke_rgb, stroke_wpu });
                 }
                 VectorPrimitive::Polygon { points, stroke_rgb: Some(stroke_rgb), stroke_wpu, .. } => {
@@ -269,6 +256,24 @@ impl VectorScene {
             }
         }
         Some(Self { width_wpu: vg.width_wpu, height_wpu: vg.height_wpu, bg_rgb, shapes })
+    }
+}
+
+/// The head of an arrow that ends at `b`.
+fn arrow_head(a: [i32; 2], b: [i32; 2], rgb: [u8; 3], stroke_wpu: i32) -> VectorPrimitive {
+    let [dx, dy] = [0, 1].map(|i| i64::from(b[i] - a[i]));
+    let len = isqrt_i64(dx * dx + dy * dy).max(1);
+    let long = (i64::from(stroke_wpu.max(12)) * 6).clamp(80, 220);
+    let wide = long * 2 / 3;
+    let base = [i64::from(b[0]) - dx * long / len, i64::from(b[1]) - dy * long / len];
+    let side = [-dy * wide / (2 * len), dx * wide / (2 * len)];
+    let corner = |sign: i64| [(base[0] + sign * side[0]) as i32, (base[1] + sign * side[1]) as i32];
+    VectorPrimitive::Polygon {
+        points: vec![b, corner(1), corner(-1)],
+        closed: true,
+        fill_rgb: Some(rgb),
+        stroke_rgb: Some(rgb),
+        stroke_wpu: 12,
     }
 }
 

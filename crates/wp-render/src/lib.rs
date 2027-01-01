@@ -9,6 +9,7 @@ pub mod font;
 mod ft_ffi;
 pub mod local_time;
 pub mod renderer;
+mod rules;
 mod sheet;
 pub mod show_symbols;
 pub mod t1;

@@ -176,3 +176,74 @@ fn macros_edit_boxes_and_lines_that_are_there() {
     // WP's own style is used by nothing else and can be put back.
     assert!(!doc.delete_graphics_style(wp_core::graphics_styles::StyleSort::Box, "No such style"));
 }
+
+/// WP 8.1's print: a box 900 by 1300 at 1500, 1500 with a caption on each side, in each direction.
+#[test]
+fn a_caption_stands_21_beside_its_box_and_turns_as_a_whole() {
+    for side in 0..4u8 {
+        for turns in 0..4u8 {
+            let mut doc = Document::new();
+            let at = doc.insert_box_named("Figure").unwrap();
+            doc.change_box(at, |b| {
+                b.set_anchor(0);
+                (b.h_flags, b.v_flags, b.h_offset, b.v_offset) = (0, 0, 1500, 1500);
+                (b.width, b.height) = ((0, 900), (0, 1300));
+                (b.caption_flags, b.caption_turns, b.caption_width) = (b.caption_flags & !3 | side, turns, (2, 0xFFFF));
+            });
+            doc.set_box_caption(at, "Abcd efgh ijkl mnop");
+            let out = layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default());
+            let boxes = &out.pages[0].graphics_boxes;
+            let (frame, rest) = boxes.split_first().unwrap();
+            assert_eq!((frame.width_wpu, frame.height_wpu), (900, 1300));
+            // The extent of the lines, level or turned.
+            let [x, y, w, h] = match rest {
+                [turned] => {
+                    assert_eq!(turned.text_turns, turns);
+                    [turned.x_wpu, turned.y_wpu, turned.width_wpu, turned.height_wpu]
+                }
+                _ => {
+                    assert_eq!(turns, 0);
+                    let lines = &frame.caption_lines;
+                    let (first, last) = (&lines[0], lines.last().unwrap());
+                    let w = lines.iter().map(|l| l.width_wpu).max().unwrap();
+                    [first.x_start_wpu, first.y_top_wpu, w, last.y_top_wpu + last.line_height_wpu - first.y_top_wpu]
+                }
+            };
+            match side {
+                0 => assert_eq!((x, x + w + 21, y), (1500, frame.x_wpu, 1500)),
+                1 => assert_eq!((x, y), (1500 + 900 + 21, 1500)),
+                2 => assert_eq!((x, y, y + h + 21), (1500, 1500, frame.y_wpu)),
+                _ => assert_eq!((x, y), (1500, 1500 + 1300 + 21)),
+            }
+            assert!(if turns & 1 == 1 { h <= 1300 } else { w <= 900 }, "{side} {turns}");
+        }
+    }
+}
+
+/// WP 8.1's print: where the line after a box 600 high in a line of text begins, and the box itself.
+#[test]
+fn a_box_in_a_line_stands_by_its_edge_or_its_middle_on_the_baseline() {
+    for (style, place, down, top) in [
+        ("Text Box", 1, 600, 0),
+        ("Text Box", 1 | 1 << 2, 645, 0),
+        ("Text Box", 1 | 2 << 2, 600, 0),
+        ("Equation", 1 | 1 << 2, 645, 0),
+    ] {
+        let mut doc = Document::new();
+        doc.insert_str("aaa");
+        let at = doc.insert_box_named(style).unwrap();
+        doc.change_box(at, |b| {
+            b.set_anchor(2);
+            (b.v_flags, b.width, b.height) = (place, (0, 1000), (0, 600));
+        });
+        doc.insert_str("bbb\nAfter");
+        let out = layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default());
+        let page = &out.pages[0];
+        let (b, line) = (&page.graphics_boxes[0], &page.lines[0]);
+        assert_eq!(b.y_wpu - line.y_top_wpu, top, "{style} {place}");
+        let baseline = line.baseline_y_wpu - b.y_wpu;
+        let want = match place >> 2 { 1 => 600, 2 => 300, _ => baseline };
+        assert_eq!(baseline, want, "{style} {place}");
+        assert!((page.lines[1].y_top_wpu - line.y_top_wpu - down).abs() <= 2, "{style} {place}: {}", page.lines[1].y_top_wpu);
+    }
+}

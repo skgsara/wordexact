@@ -210,9 +210,10 @@ pub fn box_caption(b: &BoxSpec, text: &str) -> Option<CaptionChoice> {
     let turns = [(250, 24, DEGREES[0]), (250, 54, DEGREES[1]), (250, 84, DEGREES[2]), (250, 114, DEGREES[3])];
     let turn = form.radios(&turns, usize::from(b.caption_turns & 3));
     form.frame(5, 168, 390, 56, "Caption Width");
-    let fixed = b.caption_width.0 & 3 == 0;
-    let share = i64::from(b.caption_width.1) * 100 / 0xFFFF;
-    let chosen = if fixed { 1 } else if share < 100 { 2 } else { 0 };
+    let kind_now = b.caption_width.0 & 3;
+    let fixed = kind_now == 0;
+    let share = (i64::from(b.caption_width.1) * 100 + 0x7FFF) / 0xFFFF;
+    let chosen = [1, 2, 0][usize::from(kind_now.min(2))];
     let width = form.radios(&[(10, 176, "Auto Width"), (120, 176, "Fixed:"), (250, 176, "Percent:")], chosen);
     let width_length = form.length(184, 176, 56, "", if fixed { b.caption_width.1.into() } else { 0 });
     let width_percent = form.number(326, 176, 50, "", if chosen == 2 { share } else { 100 });
@@ -238,7 +239,7 @@ pub fn box_caption(b: &BoxSpec, text: &str) -> Option<CaptionChoice> {
     out.caption_width = match width.chosen() {
         1 => (0, wpu(&width_length, 120, 24_000, b.caption_width.1.into()) as u16),
         2 if chosen == 2 && whole(&width_percent, 1, 100, share) == share => b.caption_width,
-        2 => (2, (whole(&width_percent, 1, 100, 100) * 0xFFFF / 100) as u16),
+        2 => (1, (whole(&width_percent, 1, 100, 100) * 0xFFFF / 100) as u16),
         _ => (2, 0xFFFF),
     };
     Some(CaptionChoice { spec: out, text: caption.value() })

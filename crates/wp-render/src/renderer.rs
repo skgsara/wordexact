@@ -1,5 +1,6 @@
 //! Software page and Reveal Codes split-pane renderer driven by `wp-core` WPU layout.
 
+use crate::rules::{rule_pixels, Screen};
 use crate::buffer::PixelBuffer;
 use crate::font::{FontCatalog, RasterMode};
 use crate::sheet::{
@@ -1607,16 +1608,9 @@ impl PageRenderer {
                         let [r, g, b] = rule.rgb;
                         (table_rule_px(rule.thickness_wpu, scale, config.dpi), [r, g, b, 255])
                     };
-                    if rule.y0_wpu == rule.y1_wpu {
-                        let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
-                        let x1 = wpu_to_screen_x(rule.x0_wpu.max(rule.x1_wpu));
-                        let y0 = wpu_to_screen_y(rule.y0_wpu);
-                        buf.fill_rect_clipped(x0, y0, (x1 - x0) + thick, thick, rgba, doc_clip);
-                    } else {
-                        let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
-                        let y0 = wpu_to_screen_y(rule.y0_wpu.min(rule.y1_wpu));
-                        let y1 = wpu_to_screen_y(rule.y0_wpu.max(rule.y1_wpu));
-                        buf.fill_rect_clipped(x0, y0, thick, (y1 - y0) + thick, rgba, doc_clip);
+                    let screen = Screen { x: &wpu_to_screen_x, y: &wpu_to_screen_y, len: &|v| scale.wpu_to_px(v, config.dpi) };
+                    for [x, y, w, h] in rule_pixels(rule, &screen, thick) {
+                        buf.fill_rect_clipped(x, y, w, h, rgba, doc_clip);
                     }
                 }
             }
@@ -2490,16 +2484,16 @@ impl PageRenderer {
                 .wpu_to_px(rule.thickness_wpu.max(12), dpi)
                 .max(1);
             let rgba = [rule.rgb[0], rule.rgb[1], rule.rgb[2], 255];
-            if rule.y0_wpu == rule.y1_wpu {
-                let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
-                let x1 = wpu_to_screen_x(rule.x0_wpu.max(rule.x1_wpu));
-                let y0 = wpu_to_screen_y(rule.y0_wpu);
-                buf.fill_rect_clipped(x0, y0, (x1 - x0) + thick, thick, rgba, doc_clip);
-            } else {
-                let x0 = wpu_to_screen_x(rule.x0_wpu.min(rule.x1_wpu));
-                let y0 = wpu_to_screen_y(rule.y0_wpu.min(rule.y1_wpu));
-                let y1 = wpu_to_screen_y(rule.y0_wpu.max(rule.y1_wpu));
-                buf.fill_rect_clipped(x0, y0, thick, (y1 - y0) + thick, rgba, doc_clip);
+            // The lower and right edges stand by the size of the box in whole pixels.
+            let (top, left, len) = (wpu_to_screen_y(gbox.y_wpu), wpu_to_screen_x(gbox.x_wpu), |v: i32| scale.wpu_to_px(v, dpi));
+            let inside = |v: i32, size: i32| if v > size / 2 { len(size) - len(size - v) } else { len(v) };
+            let screen = Screen {
+                x: &|v| left + inside(v - gbox.x_wpu, gbox.width_wpu),
+                y: &|v| top + inside(v - gbox.y_wpu, gbox.height_wpu),
+                len: &len,
+            };
+            for [x, y, w, h] in rule_pixels(rule, &screen, thick) {
+                buf.fill_rect_clipped(x, y, w, h, rgba, doc_clip);
             }
         }
 
@@ -4551,7 +4545,7 @@ mod tests {
     #[test]
     fn the_first_line_of_a_table_cell_is_counted_from_the_rule_above_it() {
         let px = |v: i32| Wpu(v).to_pixels(100);
-        let rule = |y: i32| LayoutRule { x0_wpu: 1200, y0_wpu: y, x1_wpu: 9000, y1_wpu: y, thickness_wpu: 12, rgb: [0, 0, 0] };
+        let rule = |y: i32| LayoutRule { x0_wpu: 1200, y0_wpu: y, x1_wpu: 9000, y1_wpu: y, thickness_wpu: 12, rgb: [0, 0, 0], dash: 0, part: None };
         let rules = [rule(2197), rule(2569), rule(3389)];
         let baseline = |y_top: i32| px(y_top + 181) + rows(y_top, 224, 181, &rules).shift;
         // Rule rows 183, 214 and 282; the text starts 9 rows below each.
