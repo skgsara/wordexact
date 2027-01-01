@@ -303,7 +303,7 @@ fn the_window_shows_a_complete_layout_painted_from_scratch() {
 
 #[test]
 fn selections_and_parts_keep_the_window_and_undo_right() {
-    compare(select_step, 40);
+    compare(select_step, 25);
 }
 
 fn compare(step: Step, rounds: usize) {

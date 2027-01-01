@@ -2575,7 +2575,7 @@ impl Document {
                 || rv.note_number_step().is_some()
                 || rv.note_numbering().is_some()
                 || rv.hidden_text().is_some()
-                || rv.endnote_placement().is_some())
+                || rv.is_endnote_placement())
     }
 
     /// After an edit that added or removed a note, write the numbers of all notes anew.
@@ -2634,8 +2634,6 @@ impl Document {
                 seq[slot(kind)] = crate::note_options::stepped(seq[slot(kind)], step, 0);
             } else if let Some((kind, method)) = rv.note_numbering() {
                 methods[slot(kind)] = method;
-            } else if rv.endnote_placement() == Some(true) {
-                seq[1] = 0;
             } else if let Some((kind, pid)) = rv.note_on().filter(|_| !unseen) {
                 seq[slot(kind)] += 1;
                 let text = methods[slot(kind)].format_number(seq[slot(kind)]);
@@ -4675,9 +4673,13 @@ impl Document {
     /// Insert an Endnote Placement (`0xD3 0x14/0x15`) marker at the cursor.
     pub fn insert_endnote_placement(&mut self, restart_numbering: bool) {
         self.insert_tokens(&[
-            Token::RawVariable(RawVariableFunction::endnote_placement_on(restart_numbering)),
+            Token::RawVariable(RawVariableFunction::endnote_placement_on()),
             Token::RawVariable(RawVariableFunction::endnote_placement_off()),
         ]);
+        if restart_numbering {
+            // WP 8.1 restarts the numbers with a code of its own.
+            self.set_note_number(crate::codes::NoteKind::Endnote, 1);
+        }
     }
 
     /// Insert a Footnote (`0xD8 0x03`) or Endnote (`0xD8 0x04`) Set Number token at the cursor.

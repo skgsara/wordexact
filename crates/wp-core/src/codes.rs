@@ -1079,7 +1079,7 @@ impl RawVariableFunction {
         if let Some((kind, _pid)) = self.note_on() {
             return Some(kind.reveal_name().to_string());
         }
-        if self.endnote_placement().is_some() {
+        if self.is_endnote_placement() {
             return Some("Endnote Place".to_string());
         }
         if let Some((kind, val)) = self.note_set_number() {
@@ -2315,14 +2315,9 @@ impl RawVariableFunction {
         Self::style_off_marker(0x0B)
     }
 
-    /// Decode Endnote Placement On (`0xD3 0x14`, live-verified `p_ftn2.wpd`), returning `restart_numbering`.
-    pub fn endnote_placement(&self) -> Option<bool> {
-        if self.group == 0xD3 && self.subgroup == 0x14 {
-            let restart = self.body.get(4).copied().unwrap_or(0) != 0;
-            Some(restart)
-        } else {
-            None
-        }
+    /// Returns `true` for Endnote Placement On (`0xD3 0x14`).
+    pub fn is_endnote_placement(&self) -> bool {
+        self.group == 0xD3 && self.subgroup == 0x14
     }
 
     /// Returns `true` for Endnote Placement Off (`0xD3 0x15`).
@@ -2330,14 +2325,14 @@ impl RawVariableFunction {
         self.group == 0xD3 && self.subgroup == 0x15
     }
 
-    /// Build Endnote Placement On (`0xD3 0x14`, 22 B matching live `p_ftn2.wpd`).
-    pub fn endnote_placement_on(restart_numbering: bool) -> Self {
-        let r = u8::from(restart_numbering);
+    /// Build Endnote Placement On (`0xD3 0x14`, 22 B matching live `p_ftn2.wpd`). Whether the numbers restart is not
+    /// in it: WP writes a code that sets the number behind it.
+    pub fn endnote_placement_on() -> Self {
         RawVariableFunction::new(
             0xD3,
             0x14,
             vec![
-                0x03, 0x00, 0x00, 0x01, r, 0x00, 0x00, 0xE0, 0x00, 0x00, 0x00, 0xC0, 0x01, 0xE0,
+                0x03, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xE0, 0x00, 0x00, 0x00, 0xC0, 0x01, 0xE0,
                 0x00,
             ],
         )

@@ -142,3 +142,71 @@ fn a_formatted_page_number_hides_the_number_cached_in_it() {
     let texts: Vec<String> = page.lines.iter().chain(&page.footer_lines).map(LayoutLine::text).collect();
     assert_eq!(texts, ["No 1!"; 3]);
 }
+
+/// WP prints Header A and B over each other, and so Footer A and B: both headers begin at the top margin, both
+/// footers end at the bottom margin, and the text begins below the higher one.
+#[test]
+fn two_headers_share_the_top_and_two_footers_the_foot() {
+    use HeaderFooterKind::*;
+    let page = |parts: &[(HeaderFooterKind, &str)]| {
+        let mut doc = Document::new();
+        for &(kind, text) in parts {
+            let tokens: Vec<Token> =
+                text.chars().map(|c| if c == '\n' { Token::HardReturn } else { Token::Char(c) }).collect();
+            doc.insert_header_footer(kind, HeaderFooterOccurrence::Every, &tokens);
+        }
+        doc.insert_str("body");
+        lay(&doc).pages[0].clone()
+    };
+    let one = page(&[(HeaderB, "a\nb"), (FooterA, "c\nd")]);
+    let two = page(&[(HeaderA, "x"), (HeaderB, "a\nb"), (FooterA, "c\nd"), (FooterB, "y")]);
+    assert_eq!(top(&two.header_lines, "x"), top(&two.header_lines, "a"));
+    assert_eq!(top(&two.footer_lines, "y"), top(&two.footer_lines, "d"));
+    assert_eq!(top(&one.footer_lines, "d"), top(&two.footer_lines, "d"));
+    assert_eq!((one.body_top_wpu, one.body_bottom_wpu), (two.body_top_wpu, two.body_bottom_wpu));
+}
+
+#[test]
+fn an_advance_in_the_second_header_counts_from_the_top_of_the_page() {
+    let mut doc = Document::new();
+    let advance = Token::RawVariable(RawVariableFunction::advance_code(wp_core::AdvanceKind::FromTopEdge, 2160));
+    doc.insert_header_footer(HeaderFooterKind::HeaderA, HeaderFooterOccurrence::Every, &chars("a"));
+    doc.insert_header_footer(HeaderFooterKind::HeaderB, HeaderFooterOccurrence::Every, &[advance, Token::Char('b')]);
+    assert_eq!(top(&lay(&doc).pages[0].header_lines, "b"), 2160);
+}
+
+/// Footnotes below the text begin one line below it, whatever the line spacing of the text.
+#[test]
+fn notes_below_the_text_do_not_follow_its_line_spacing() {
+    let gap = |spacing: f64| {
+        let mut doc = Document::new();
+        let mut options = doc.note_options_at_cursor(NoteKind::Footnote);
+        options.below_text = true;
+        doc.set_note_options(NoteKind::Footnote, &options, doc.hard_page_start());
+        doc.insert_line_spacing(spacing);
+        doc.insert_str("one");
+        doc.insert_footnote(&chars("foot"));
+        doc.insert_str("\ntail");
+        let page = lay(&doc).pages[0].clone();
+        top(&page.footnote_lines, "foot") - top(&page.lines, "tail")
+    };
+    assert_eq!(gap(2.0), gap(1.0));
+    assert_eq!(gap(1.5), gap(1.0));
+}
+
+/// WP restarts the endnotes with a code that sets their number; the placement code is the same with and without.
+#[test]
+fn endnotes_restart_by_a_number_of_their_own() {
+    let mut doc = Document::new();
+    doc.insert_endnote_placement(true);
+    let bytes: Vec<Vec<u8>> = doc
+        .tokens()
+        .iter()
+        .filter_map(|t| match t {
+            Token::RawVariable(v) if matches!(v.group, 0xD3 | 0xD8) => Some([&[v.group, v.subgroup], v.body.as_slice()].concat()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bytes[0][..8], [0xD3, 0x14, 3, 0, 0, 1, 0, 0]);
+    assert_eq!(bytes.last().unwrap()[..2], [0xD8, 0x08]);
+}

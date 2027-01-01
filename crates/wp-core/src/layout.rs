@@ -1790,8 +1790,8 @@ impl LayoutState {
             cap_area: None,
             box_frame: None,
             beside_boxes: Rc::default(),
-        region_top_wpu: 0,
-        footer_origin_wpu: None,
+            region_top_wpu: 0,
+            footer_origin_wpu: None,
             size_before_pair: None,
         }
     }
@@ -2076,7 +2076,6 @@ impl LayoutState {
         }
     }
 
-    /// Apply the codes in table cells that stay in force after their cell.
     /// The page number in its format: `Page 3 of 7`.
     fn formatted_page_number(&self, page: u32, total_pages: usize, uses_total_pages: &mut bool) -> String {
         let fmt = self.page_number_format.as_deref().unwrap_or("\u{F920}");
@@ -2107,6 +2106,7 @@ impl LayoutState {
         self.delayed_codes.extend(found.into_values());
     }
 
+    /// Apply the codes in table cells that stay in force after their cell.
     fn apply_table_codes(&mut self, doc: &Document, tokens: &TokenBuffer, range: std::ops::Range<usize>) {
         let mut undo_depth = 0usize;
         for tok in tokens.iter_range(range.start..range.end.min(tokens.len())) {
@@ -4440,11 +4440,12 @@ fn layout_subdocument(
                 current.push(advance::gap(tok_index, end_sub, fb));
             }
             cur_sub_wpu = end_sub;
-            // The text stands as if it began at the top margin, also in a footer or a note.
-            let origin = state.margin_top_wpu;
             let area = (start_y_wpu, start_y_wpu + state.page_height_wpu);
-            let foot = start_y_wpu + state.page_height_wpu - state.margin_bottom_wpu - origin;
-            y_top_wpu = advance::vertical(kind, amount, y_top_wpu, area, foot, origin - start_y_wpu);
+            // A header counts from the top of the page. A footer or a note stands as if it began at the top margin.
+            let at_foot = page_state.footer_origin_wpu.is_some() || note_num_override.is_some();
+            let origin = if at_foot { state.margin_top_wpu - start_y_wpu } else { 0 };
+            let foot = state.page_height_wpu - state.margin_bottom_wpu - origin;
+            y_top_wpu = advance::vertical(kind, amount, y_top_wpu, area, foot, origin);
             continue;
         }
         let spacing_before = state.line_spacing_fp16;
@@ -4794,7 +4795,7 @@ fn compute_page_chrome(
     let mut header_separator_y_wpu = None;
     let mut footer_separator_y_wpu = None;
 
-    // Active headers (Header A, Header B).
+    // Active headers (Header A, Header B). Both begin at the top margin: WP prints them over each other.
     let mut header_lines = Vec::new();
     let (mut rules, mut fills) = (Vec::new(), Vec::new());
     let mut hdr_y = state.margin_top_wpu;
@@ -4813,13 +4814,18 @@ fn compute_page_chrome(
                         initial_size_50pt,
                         disp_num,
                         total_pages,
-                        hdr_y,
+                        state.margin_top_wpu,
                         metrics,
                         options,
                         uses_total_pages,
                         None,
                     );
-                    hdr_y = header.end_y_wpu;
+                    if let Some(first) = header.lines.first().filter(|_| doc.baseline_placement()) {
+                        let up = state.margin_top_wpu - first.baseline_y_wpu;
+                        shift_lines_y(&mut header.lines, up);
+                        shift_rects_rules(&mut header.fills, &mut header.rules, 0, up);
+                    }
+                    hdr_y = hdr_y.max(header.end_y_wpu);
                     on_page::belong_to(&mut header.lines, pid);
                     header_lines.append(&mut header.lines);
                     rules.append(&mut header.rules);
@@ -4828,18 +4834,13 @@ fn compute_page_chrome(
             }
         }
     }
-    if let Some(first) = header_lines.first().filter(|_| doc.baseline_placement()) {
-        let up = state.margin_top_wpu - first.baseline_y_wpu;
-        shift_lines_y(&mut header_lines, up);
-        shift_rects_rules(&mut fills, &mut rules, 0, up);
-    }
     if !header_lines.is_empty() {
         let sep_y = hdr_y + state.header_distance_wpu;
         header_separator_y_wpu = Some(sep_y);
         body_top_wpu = body_top_wpu.max(sep_y);
     }
 
-    // Active footers (Footer A, Footer B), measured from y=0 and shifted flush above bottom margin.
+    // Active footers (Footer A, Footer B), measured from y=0 and shifted flush above bottom margin, each by itself.
     let mut footer_lines = Vec::new();
     let (mut footer_rules, mut footer_fills) = (Vec::new(), Vec::new());
     let mut ftr_h = 0i32;
@@ -4859,13 +4860,16 @@ fn compute_page_chrome(
                         initial_size_50pt,
                         disp_num,
                         total_pages,
-                        ftr_h,
+                        0,
                         metrics,
                         options,
                         uses_total_pages,
                         None,
                     );
-                    ftr_h = footer.end_y_wpu;
+                    ftr_h = ftr_h.max(footer.end_y_wpu);
+                    // From the foot, so far.
+                    shift_lines_y(&mut footer.lines, -footer.end_y_wpu);
+                    shift_rects_rules(&mut footer.fills, &mut footer.rules, 0, -footer.end_y_wpu);
                     on_page::belong_to(&mut footer.lines, pid);
                     footer_lines.append(&mut footer.lines);
                     footer_rules.append(&mut footer.rules);
@@ -4916,9 +4920,10 @@ fn compute_page_chrome(
     }
 
     if !footer_lines.is_empty() {
-        let footer_top_y = state.page_height_wpu - state.margin_bottom_wpu - ftr_h;
-        shift_lines_y(&mut footer_lines, footer_top_y);
-        shift_rects_rules(&mut footer_fills, &mut footer_rules, 0, footer_top_y);
+        let foot = state.page_height_wpu - state.margin_bottom_wpu;
+        let footer_top_y = foot - ftr_h;
+        shift_lines_y(&mut footer_lines, foot);
+        shift_rects_rules(&mut footer_fills, &mut footer_rules, 0, foot);
         rules.append(&mut footer_rules);
         fills.append(&mut footer_fills);
         let sep_y = footer_top_y - state.footer_distance_wpu;
@@ -8039,7 +8044,7 @@ fn layout_single_page(
                         || rv.block_protect().is_some()
                         || rv.force_page().is_some()
                         || rv.note_on().is_some()
-                        || rv.endnote_placement().is_some()
+                        || rv.is_endnote_placement()
                         || rv.comment_pid().is_some()
                         || rv.bookmark_pid().is_some()
                         || (rv.group, rv.subgroup) == (0xD4, 0x34)
@@ -8654,7 +8659,7 @@ fn layout_single_page(
                     };
                     number_text = Some((idx, expanded.chars().rev().collect()));
                 }
-                if let Some(restart) = rv.endnote_placement() {
+                if rv.is_endnote_placement() {
                     if !current.is_empty() {
                         let fb = default_metrics_for(&state, metrics);
                         finalize_line_core(
@@ -8709,9 +8714,6 @@ fn layout_single_page(
                     if endnote_lines.len() > notes_before && !overflowed_en {
                         // The text goes on right below the last note.
                         y_top_wpu -= state.footnote_options.endnote_space_wpu.max(0);
-                    }
-                    if restart {
-                        state.endnote_seq = 1;
                     }
                     skip_endnote_place_off = true;
                     let after_place = (idx + 1..tokens.len())
@@ -10738,8 +10740,14 @@ fn layout_single_page(
             let ends_with_endnote = endnote_lines.iter().map(line_bottom).max() == Some(content_end_y);
             let after_endnotes =
                 if ends_with_endnote { default_metrics_for(&state, metrics).line_height_wpu } else { 0 };
+            // The line spacing of the last line of text does not hold for the notes below it.
+            let last = lines.last().filter(|l| line_bottom(l) == content_end_y && !ends_with_endnote && l.cell.is_none());
+            let spaced = last.map_or(0, |l| {
+                let height = i64::from(l.line_height_wpu);
+                l.line_height_wpu - div_round_i64(height * 65_536, i64::from(state.line_spacing_fp16.max(1))) as i32
+            });
             let fn_block_top = match state.footnote_options.below_text {
-                true => (content_end_y + after_endnotes).min(at_foot),
+                true => (content_end_y + after_endnotes - spaced).min(at_foot),
                 false => at_foot,
             };
             if !page_footnotes.is_empty() {
