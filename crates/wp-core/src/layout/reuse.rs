@@ -260,6 +260,10 @@ pub(super) struct LayoutScratch {
     table_flow: RefCell<Option<TableFlow>>,
     regions: RefCell<BTreeMap<RegionKey, Region>>,
     watermarks: RefCell<Vec<Watermark>>,
+    /// Line ends of plain paragraphs from earlier layouts, lent by `PagedLayout` for one page.
+    pub(super) kept: RefCell<Option<kept_lines::KeptLines>>,
+    /// The page is wanted for its size and its end only, so kept lines may be placed without glyphs.
+    pub(super) sparse: std::cell::Cell<bool>,
 }
 
 impl LayoutScratch {

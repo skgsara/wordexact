@@ -32,6 +32,7 @@ use reuse::{LayoutScratch, LineTops, PendingLine, WatermarkText};
 mod boxes;
 mod column_notes;
 mod indent;
+mod kept_lines;
 mod measure;
 mod page_end;
 mod paged;
@@ -1886,6 +1887,21 @@ impl LayoutState {
             Some(indents) => self.indents = indents,
             None => self.start_paragraph(),
         }
+    }
+
+    /// Text of the page itself with nothing around it that `kept_lines` cannot answer for: no
+    /// column, cell, note, border, hyperlink or hidden text.
+    fn is_plain_body(&self) -> bool {
+        self.table_cell.is_none()
+            && self.active_columns.is_none()
+            && self.note_column.is_none()
+            && self.box_frame.is_none()
+            && self.border.is_none()
+            && self.open_border.is_none()
+            && self.active_hyperlink.is_none()
+            && self.table_resume.is_none()
+            && self.parallel_resume.is_empty()
+            && self.merge.is_plain()
     }
 
     /// Indents last to the end of their paragraph, where new paragraph format codes take over.
@@ -6513,6 +6529,8 @@ struct SinglePageOutcome {
     ended_by_overflow: bool,
     max_inspected_tok: usize,
     page_uses_total_pages: bool,
+    /// Lines of the page were placed from `kept_lines` and have no glyphs.
+    sparse: bool,
 }
 
 /// How thick the line above the footnotes is drawn.
@@ -6967,10 +6985,18 @@ fn layout_single_page(
     let mut max_inspected_tok = page_start_tok;
     let mut page_uses_total_pages = false;
 
+    // Line ends of plain paragraphs are kept, and used if the page is not to be shown.
+    let keeps_lines = scratch.kept.borrow().is_some() && !options.enable_kerning;
+    let places_kept = keeps_lines && scratch.sparse.get() && cursor_tok.is_none();
+
     loop {
         let mut state = page_entry_state.clone();
         let mut suppress_mask = 0u8;
         let mut f1_skip_depth = f1_skip_depth_at_page_start;
+        let mut new_run: Option<kept_lines::NewRun> = None;
+        // The run being made goes on with the lines of one kept before.
+        let mut joins_run = false;
+        let mut sparse = false;
 
         // Pre-scan leading non-visible formatting tokens before the first content token or break
         // so page chrome (headers, footers, page numbers, top/bottom margins, paper size) takes
@@ -7408,6 +7434,26 @@ fn layout_single_page(
             }
         }
 
+        // Whether a line of height `lh` (before line spacing) leaves the page.
+        let overflows_page = |lines_empty: bool,
+                              y_top: i32,
+                              lh: i32,
+                              footnotes: &[Vec<LayoutLine>],
+                              earlier_footnotes: usize,
+                              state: &LayoutState|
+         -> bool {
+            if lines_empty {
+                return false;
+            }
+            let (earlier, new) = footnotes.split_at(earlier_footnotes.min(footnotes.len()));
+            let gap = NoteSpace::of(&state.footnote_options);
+            !footnotes_allow_line(
+                footnote_block_height_wpu(earlier, gap),
+                new,
+                gap,
+                chrome.body_bottom_wpu - (y_top + lh) - state.open_border.as_ref().map_or(0, |b| b.foot()),
+            )
+        };
         let check_overflow = |lines_empty: bool,
                               y_top: i32,
                               items: &[PendingItem],
@@ -7421,19 +7467,16 @@ fn layout_single_page(
                 return false;
             }
             let (_, _, lh) = compute_line_height_and_baseline(items, spacing_fp16, fb);
-            let (earlier, new) = footnotes.split_at(earlier_footnotes.min(footnotes.len()));
-            let gap = NoteSpace::of(&state.footnote_options);
-            !footnotes_allow_line(
-                footnote_block_height_wpu(earlier, gap),
-                new,
-                gap,
-                chrome.body_bottom_wpu - (y_top + lh) - state.open_border.as_ref().map_or(0, |b| b.foot()),
-            )
+            overflows_page(lines_empty, y_top, lh, footnotes, earlier_footnotes, state)
         };
 
         while idx < tokens.len() {
             max_inspected_tok = max_inspected_tok.max(idx);
             let tok = page_end::wake(&tokens[idx]);
+            // A run of kept lines is plain characters up to a hard return.
+            if new_run.is_some() && !matches!(&tokens[idx], Token::Char(_) | Token::HardReturn) {
+                new_run = None;
+            }
 
             if let Token::RawFixed { code: 0xF1, payload } = tok {
                 if let Some(&sub) = payload.first() {
@@ -8430,6 +8473,9 @@ fn layout_single_page(
                         next_page_f1 = line_start_f1;
                         break;
                     }
+                    let kept_h = new_run
+                        .as_ref()
+                        .map(|_| compute_line_height_and_baseline(&current, line_spacing_fp16, fb).2);
                     finalize_line_core(
                         &mut lines,
                         &mut y_top_wpu,
@@ -8447,6 +8493,13 @@ fn layout_single_page(
                         &mut cursor_pos,
                         Some((&mut hyperlinks, &hyperlink_defs)),
                     );
+                    if let (Some(mut run), Some(h), Some(line)) = (new_run.take(), kept_h, lines.last()) {
+                        if run.add(line, idx, idx + 1, h, true) {
+                            if let Some(kept) = scratch.kept.borrow_mut().as_mut() {
+                                kept.keep(run, &mut state);
+                            }
+                        }
+                    }
                     cur_sub_wpu = 0;
                     last_char = None;
                     last_break_after = None;
@@ -8666,6 +8719,137 @@ fn layout_single_page(
                 _ => {}
             }
 
+            // Plain characters at the start of a line: their lines may be known from an earlier
+            // layout (`kept_lines`), or are kept for the next one.
+            let joins = std::mem::take(&mut joins_run);
+            if !joins && new_run.is_some() {
+                // The run goes on with this character.
+            } else if keeps_lines
+                && current.is_empty()
+                && last_break_after.is_none()
+                && matches!(&tokens[idx], Token::Char(_))
+                && active_exclusions.is_empty()
+                && page_boxes.is_empty()
+                && graphics_boxes.is_empty()
+                && boxes_top.is_none()
+                && !empty_to_page_end
+                && !cancel_next_hyphen
+                && active_hyperlink_slot.is_none()
+                && merge_text.as_ref().is_none_or(|m| m.0 != idx)
+                && number_text.as_ref().is_none_or(|n| n.0 != idx)
+                && state.is_plain_body()
+            {
+                let frame = kept_lines::LineFrame {
+                    left: line_margin_left,
+                    right: line_margin_right,
+                    just: line_just,
+                    spacing_fp16: line_spacing_fp16,
+                };
+                let found = if places_kept {
+                    scratch.kept.borrow().as_ref().and_then(|k| k.find(idx, &mut state, frame))
+                } else {
+                    None
+                };
+                if let Some((run, first, count)) = found {
+                    let mut page_full = false;
+                    let line_indents = state.indents;
+                    for i in first..count {
+                        let Some(l) = scratch.kept.borrow().as_ref().map(|k| k.line(run, i)) else {
+                            break;
+                        };
+                        // The token the layout was at when it ended this line.
+                        idx = l.seen;
+                        max_inspected_tok = max_inspected_tok.max(idx);
+                        if !l.last {
+                            state.indents.first_line = false;
+                        }
+                        if overflows_page(
+                            lines.is_empty(),
+                            y_top_wpu,
+                            l.raw_height_wpu,
+                            &page_footnotes,
+                            line_start_footnotes_len,
+                            &state,
+                        ) {
+                            page_ended_by_overflow = true;
+                            next_page_start_tok = if line_start_tok <= page_start_tok {
+                                idx + 1
+                            } else {
+                                line_start_tok
+                            };
+                            page_footnotes.truncate(line_start_footnotes_len);
+                            next_page_state = line_start_state.clone();
+                            next_page_f1 = line_start_f1;
+                            page_full = true;
+                            break;
+                        }
+                        lines.push(LayoutLine {
+                            line_index: lines.len(),
+                            start_token: line_start_tok,
+                            end_token: l.end,
+                            x_start_wpu: line_margin_left,
+                            y_top_wpu,
+                            baseline_y_wpu: y_top_wpu + l.baseline_wpu,
+                            line_height_wpu: l.height_wpu,
+                            width_wpu: 0,
+                            margin_left_wpu: line_margin_left,
+                            margin_right_wpu: line_margin_right,
+                            justification: line_just,
+                            ended_by: if l.last { LineBreakKind::HardReturn } else { LineBreakKind::SoftReturn },
+                            glyphs: Vec::new(),
+                            tab_ends: Vec::new(),
+                            boxes: Vec::new(),
+                            end_x_wpu: line_margin_left,
+                            grown_wpu: 0,
+                        });
+                        y_top_wpu += l.height_wpu;
+                        sparse = true;
+                        if let Some(new) = &mut new_run {
+                            new.add_placed(&l);
+                        }
+                        if l.last {
+                            y_top_wpu += state.space_below_paragraph(&lines);
+                            state.start_paragraph();
+                            line_start_state = state.clone();
+                        } else {
+                            let start_state = std::mem::replace(&mut line_start_state, state.clone());
+                            paragraph_lines.push(LineStart {
+                                token: line_start_tok,
+                                state: start_state,
+                                f1: line_start_f1,
+                                footnotes: line_start_footnotes_len,
+                            });
+                        }
+                        line_start_tok = l.next;
+                        line_start_f1 = f1_skip_depth;
+                        line_start_footnotes_len = page_footnotes.len();
+                        (line_margin_left, line_margin_right) = state.line_margins();
+                        line_just = state.justification;
+                        line_spacing_fp16 = state.line_spacing_fp16;
+                        idx = l.next;
+                    }
+                    let joined = new_run.take();
+                    if page_full {
+                        break;
+                    }
+                    if let (Some(run), Some(kept)) = (joined, scratch.kept.borrow_mut().as_mut()) {
+                        // The state is that of the hard return but for the new paragraph's indents.
+                        let indents = std::mem::replace(&mut state.indents, line_indents);
+                        kept.keep(run, &mut state);
+                        state.indents = indents;
+                    }
+                    // As after any hard return.
+                    cur_sub_wpu = 0;
+                    last_char = None;
+                    last_break_state = state.clone();
+                    last_break_f1 = f1_skip_depth;
+                    last_break_footnotes_len = page_footnotes.len();
+                    continue;
+                }
+                // A run that was to go on with kept lines ends here instead.
+                new_run = (!joins).then(|| kept_lines::NewRun::new(idx, frame, state.indents.first_line));
+            }
+
             let max_sub = (page_width_wpu - line_margin_left - line_margin_right).max(MIN_LINE_WPU) as i64
                 * SUB_WPU_PER_WPU;
             let eff_cur_sub = current.end_sub(None, max_sub);
@@ -8815,6 +8999,9 @@ fn layout_single_page(
                 }
                 if let Some(break_after) = last_break_after {
                     let head_slice = &current[..break_after + 1];
+                    let kept_h = new_run
+                        .as_ref()
+                        .map(|_| compute_line_height_and_baseline(head_slice, line_spacing_fp16, fb).2);
                     if check_overflow(
                         lines.is_empty(),
                         y_top_wpu,
@@ -8905,6 +9092,34 @@ fn layout_single_page(
                     cur_sub_wpu = current.iter().map(|it| it.sub_wpu_width).sum();
                     last_break_after = current.iter().rposition(|it| it.can_break_after);
                     let _ = resume_tok;
+                    if let Some(h) = kept_h {
+                        // A run is kept only if each of its lines starts as a page would start
+                        // there: with words carried over that fit on it.
+                        let room = max_sub_of(page_width_wpu, line_margin_left, line_margin_right);
+                        let fits = current.is_empty() || current.end_sub(None, room) <= room;
+                        let kept = new_run.as_mut().zip(lines.last());
+                        if !fits || !kept.is_some_and(|(run, line)| run.add(line, idx, line_start_tok, h, false)) {
+                            new_run = None;
+                        } else if places_kept {
+                            // The rest of the paragraph may be known from here on.
+                            let frame = kept_lines::LineFrame {
+                                left: line_margin_left,
+                                right: line_margin_right,
+                                just: line_just,
+                                spacing_fp16: line_spacing_fp16,
+                            };
+                            let kept = scratch.kept.borrow();
+                            if kept.as_ref().is_some_and(|k| k.find(line_start_tok, &mut state, frame).is_some()) {
+                                current.clear();
+                                cur_sub_wpu = 0;
+                                last_break_after = None;
+                                last_char = None;
+                                idx = line_start_tok;
+                                joins_run = true;
+                                continue;
+                            }
+                        }
+                    }
                 } else {
                     if check_overflow(
                         lines.is_empty(),
@@ -8927,6 +9142,9 @@ fn layout_single_page(
                         next_page_f1 = line_start_f1;
                         break;
                     }
+                    let kept_h = new_run
+                        .as_ref()
+                        .map(|_| compute_line_height_and_baseline(&current, line_spacing_fp16, fb).2);
                     let end_tok = current.last().map(|it| it.token_index + 1).unwrap_or(idx);
                     finalize_line_core(
                         &mut lines,
@@ -8974,6 +9192,33 @@ fn layout_single_page(
                     }
                     line_just = state.justification;
                     line_spacing_fp16 = state.line_spacing_fp16;
+                    if let Some(h) = kept_h {
+                        // A run is kept only if each of its lines starts as a page would start
+                        // there: with words carried over that fit on it.
+                        let fits = current.is_empty();
+                        let kept = new_run.as_mut().zip(lines.last());
+                        if !fits || !kept.is_some_and(|(run, line)| run.add(line, idx, line_start_tok, h, false)) {
+                            new_run = None;
+                        } else if places_kept {
+                            // The rest of the paragraph may be known from here on.
+                            let frame = kept_lines::LineFrame {
+                                left: line_margin_left,
+                                right: line_margin_right,
+                                just: line_just,
+                                spacing_fp16: line_spacing_fp16,
+                            };
+                            let kept = scratch.kept.borrow();
+                            if kept.as_ref().is_some_and(|k| k.find(line_start_tok, &mut state, frame).is_some()) {
+                                current.clear();
+                                cur_sub_wpu = 0;
+                                last_break_after = None;
+                                last_char = None;
+                                idx = line_start_tok;
+                                joins_run = true;
+                                continue;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -9371,6 +9616,7 @@ fn layout_single_page(
             ended_by_overflow: page_ended_by_overflow,
             max_inspected_tok,
             page_uses_total_pages,
+            sparse,
         };
     }
 }

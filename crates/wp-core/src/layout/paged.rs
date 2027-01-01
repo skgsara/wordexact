@@ -89,6 +89,16 @@ pub struct PagedLayout {
     /// The pages of the last window. They keep the lines they have until the window has moved
     /// on, so that scrolling does not lay them out for every frame.
     window: Range<usize>,
+    /// The pages that the view being made will show; pages laid out on the way to them are
+    /// wanted for their size and their end only.
+    wanted: Range<usize>,
+    /// Line ends of plain paragraphs, so that pages whose breaks have moved are not measured
+    /// again character by character.
+    kept: kept_lines::KeptLines,
+    /// Do not use `kept`; for tests that compare with it.
+    plain: bool,
+    /// Pages that got lines from `kept`: work saved.
+    placed: usize,
 }
 
 /// Formatting in force at the caret, for the property bar and the status line.
@@ -130,6 +140,10 @@ impl Default for PagedLayout {
             total_passes: 0,
             laid_out: 0,
             window: 0..0,
+            wanted: 0..0,
+            kept: kept_lines::KeptLines::default(),
+            plain: false,
+            placed: 0,
         }
     }
 }
@@ -165,7 +179,54 @@ impl PagedLayout {
 
     /// Forget everything, for a document that was replaced.
     pub fn invalidate(&mut self) {
-        *self = Self::default();
+        *self = Self { plain: self.plain, ..Self::default() };
+    }
+
+    /// A layout that measures every line of every page it lays out, to compare with one that
+    /// places the lines it knows.
+    #[doc(hidden)]
+    pub fn without_kept_lines() -> Self {
+        Self { plain: true, ..Self::default() }
+    }
+
+    /// Pages laid out so far whose lines were known from an earlier layout.
+    #[doc(hidden)]
+    pub fn pages_from_kept_lines(&self) -> usize {
+        self.placed
+    }
+
+    /// Where the exact pages of `other` are not those of `self`: start, state, what they read,
+    /// their text and their size. Lines are compared only where both have them.
+    #[doc(hidden)]
+    pub fn same_pages_as(&self, other: &Self) -> Result<(), String> {
+        if self.head.len() != other.head.len() {
+            return Err(format!("{} pages, not {}", self.head.len(), other.head.len()));
+        }
+        for (i, (a, b)) in self.head.iter().zip(&other.head).enumerate() {
+            let what = if a.entry != b.entry {
+                "entry"
+            } else if a.before != b.before {
+                "token before"
+            } else if a.max_inspected != b.max_inspected {
+                "tokens read"
+            } else if a.uses_total != b.uses_total {
+                "page count used"
+            } else if a.text != b.text {
+                "text"
+            } else if outline_of(&a.page) != outline_of(&b.page) {
+                "size"
+            } else if a.detailed && b.detailed && a.page.lines != b.page.lines {
+                "lines"
+            } else {
+                continue;
+            };
+            let read = (a.max_inspected, b.max_inspected);
+            return Err(format!("page {i}: {what} ({:?} / {:?}, read {read:?})", a.text, b.text));
+        }
+        if self.frontier != other.frontier {
+            return Err("the page after the last".into());
+        }
+        Ok(())
     }
 
     /// The layout has reached the end of the document.
@@ -274,12 +335,15 @@ impl PagedLayout {
                 doc_id: doc.doc_id(),
                 est_total: if same { self.est_total } else { 1 },
                 laid_out: self.laid_out,
+                plain: self.plain,
+                placed: self.placed,
                 ..Self::default()
             };
             return;
         };
         self.revision = rev;
         self.total_passes = 0;
+        self.kept.edit(lo, old_end, delta);
         // The first page that read up to the edit must be laid out again; those after it wait.
         let keep = self
             .head
@@ -366,6 +430,9 @@ impl PagedLayout {
         true
     }
 
+    /// Lay out page `page`. With `sparse` the page is wanted for its size and its end only: lines
+    /// known from `kept` are then placed without glyphs, and the page must get its lines from
+    /// another layout before it is shown (`SinglePageOutcome::sparse`).
     fn lay_out(
         &mut self,
         page: usize,
@@ -374,8 +441,15 @@ impl PagedLayout {
         metrics: &dyn FontMetricsProvider,
         cursor: Option<usize>,
         scratch: &LayoutScratch,
+        sparse: bool,
     ) -> SinglePageOutcome {
         self.laid_out += 1;
+        // The kept lines belong to the tokens that `sync` has seen.
+        let current = self.revision == doc.revision() && self.doc_id == doc.doc_id();
+        if current && !self.plain {
+            *scratch.kept.borrow_mut() = Some(std::mem::take(&mut self.kept));
+        }
+        scratch.sparse.set(sparse);
         let mut out = layout_single_page(
             doc,
             doc.tokens(),
@@ -391,6 +465,10 @@ impl PagedLayout {
             cursor,
             scratch,
         );
+        scratch.sparse.set(false);
+        if let Some(kept) = scratch.kept.borrow_mut().take() {
+            self.kept = kept;
+        }
         drop_foreign_cursor(&mut out, entry.tok, doc.tokens().len());
         out
     }
@@ -409,17 +487,28 @@ impl PagedLayout {
         let Some(entry) = self.frontier.take() else {
             return;
         };
-        let out = self.lay_out(self.head.len(), &entry, doc, metrics, cursor, scratch);
+        // A page that is likely to be shown is laid out with everything, once: those of the
+        // view being made or of the last window, and the one that should hold the caret. A
+        // wrong guess costs a second layout of the page and changes nothing else.
+        let index = self.head.len();
+        let within = |r: &Range<usize>| !r.is_empty() && index + 1 >= r.start && index <= r.end;
+        let a_page = entry.tok / index.max(1);
+        let holds_caret = cursor.is_some_and(|c| index == 0 || c - entry.tok.min(c) <= a_page + a_page / 2);
+        let sparse = !within(&self.wanted) && !within(&self.window) && !holds_caret;
+        let cursor = cursor.filter(|_| !sparse);
+        let out = self.lay_out(index, &entry, doc, metrics, cursor, scratch, sparse);
         let (next, more) = next_page_entry(doc, &out);
         let text = text_span(&out.page_layout);
+        let page = if out.sparse { outline_of(&out.page_layout) } else { out.page_layout };
+        self.placed += usize::from(out.sparse);
         self.head.push(Slot {
             before: page_end::token_before(doc.tokens(), entry.tok),
             entry,
             max_inspected: out.max_inspected_tok,
             uses_total: out.page_uses_total_pages,
             clean: true,
-            page: Arc::new(out.page_layout),
-            detailed: true,
+            page: Arc::new(page),
+            detailed: !out.sparse,
             lost_cursor: false,
             text,
             after: After::Next,
@@ -527,6 +616,7 @@ impl PagedLayout {
             metrics,
             cursor,
             &LayoutScratch::default(),
+            false,
         );
         self.head[page].page = Arc::new(out.page_layout);
         self.head[page].detailed = true;
@@ -615,6 +705,7 @@ impl PagedLayout {
         want: Range<usize>,
     ) -> DocumentLayout {
         self.sync(doc, options);
+        self.wanted = want.clone();
         let cursor = loop {
             let cursor = self.place_cursor(doc, metrics);
             let at = cursor.map_or(0, |c| c.page_index);
@@ -647,6 +738,7 @@ impl PagedLayout {
             }
             break cursor;
         };
+        self.wanted = 0..0;
         let mut pages: Vec<_> = self.head.iter().map(|s| Arc::clone(&s.page)).collect();
         let total_pages = self.page_count(doc);
         if let (true, Some(last)) = (pages.len() < total_pages, pages.last()) {
@@ -905,7 +997,7 @@ mod tests {
                 };
                 read += 1;
                 let scratch = LayoutScratch::default();
-                let slow = paged.lay_out(p, &entry, &doc, &FallbackMetrics, Some(tok), &scratch);
+                let slow = paged.lay_out(p, &entry, &doc, &FallbackMetrics, Some(tok), &scratch, false);
                 if Some(fast) != slow.page_layout.cursor {
                     let (name, slow) = (path.display(), slow.page_layout.cursor);
                     bad.push(format!("{name} page {p} token {tok}: {fast:?}, not {slow:?}"));

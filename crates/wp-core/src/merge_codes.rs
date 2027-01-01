@@ -168,6 +168,11 @@ impl MergeView {
         Self { display: merge_display(prefix), ..Self::default() }
     }
 
+    /// Nothing is hidden and no command is open, so plain characters are shown as they are.
+    pub(crate) fn is_plain(&self) -> bool {
+        self.hidden == 0 && !self.opening
+    }
+
     pub(crate) fn show(&mut self, tok: &Token) -> MergeShown {
         let opening = std::mem::replace(&mut self.opening, false);
         match tok {
