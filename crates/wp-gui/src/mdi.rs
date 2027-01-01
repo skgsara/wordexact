@@ -10,7 +10,7 @@ use crate::SCROLL_W;
 use fltk::app;
 use fltk::button::Button;
 use fltk::draw;
-use fltk::enums::{Align, Color, Damage, Event, Font, FrameType};
+use fltk::enums::{Align, Color, ColorDepth, Damage, Event, Font, FrameType};
 use fltk::frame::Frame;
 use fltk::group::{Flex, Group};
 use fltk::prelude::*;
@@ -546,6 +546,9 @@ impl MdiWorkspace {
             let mut tl = title_label.clone();
             let mut bmax = btn_max.clone();
             let mut bclose = btn_close.clone();
+            // Pictures of the documents in the frames that are not the active one.
+            type Preview = ((usize, Option<(u64, u64, i32, i32)>, i32, i32), Vec<u8>);
+            let previews: Rc<RefCell<Vec<Preview>>> = Rc::new(RefCell::new(Vec::new()));
             group.draw(move |grp| {
                 let (mode, count, active, labels) = match st_rc.try_borrow() {
                     Ok(st) => (
@@ -596,15 +599,32 @@ impl MdiWorkspace {
                             Align::Left | Align::Inside,
                         );
                         draw::pop_clip();
-                        // White interior preview for inactive cascaded window.
+                        // The frame's own document, drawn by wp-render and kept until it changes.
                         if mode != MdiMode::Minimized {
-                            draw::draw_rect_fill(
-                            gx + f.body_rect.x,
-                            gy + f.body_rect.y,
-                            f.body_rect.w,
-                                f.body_rect.h,
-                                Color::White,
-                            );
+                            let (bx, by) = (gx + f.body_rect.x, gy + f.body_rect.y);
+                            let (bw, bh) = (f.body_rect.w.max(1), f.body_rect.h.max(1));
+                            let stamp = st_rc.try_borrow().ok().and_then(|st| st.document_stamp(f.doc_index));
+                            let key = (f.doc_index, stamp, bw, bh);
+                            let mut cache = previews.borrow_mut();
+                            if !cache.iter().any(|(k, _)| *k == key) {
+                                cache.retain(|(k, _)| k.0 != f.doc_index);
+                                let drawn = st_rc
+                                    .try_borrow()
+                                    .ok()
+                                    .and_then(|st| st.render_inactive_view(f.doc_index, bw as u32, bh as u32));
+                                if let Some(buf) = drawn {
+                                    cache.push((key, buf.as_bytes().to_vec()));
+                                }
+                                // No more pictures than frames.
+                                let extra = cache.len().saturating_sub(count.max(1));
+                                cache.drain(..extra);
+                            }
+                            match cache.iter().find(|(k, _)| *k == key) {
+                                Some((_, rgba)) => {
+                                    let _ = draw::draw_image(rgba, bx, by, bw, bh, ColorDepth::Rgba8);
+                                }
+                                None => draw::draw_rect_fill(bx, by, bw, bh, Color::White),
+                            }
                         }
                     }
                 }

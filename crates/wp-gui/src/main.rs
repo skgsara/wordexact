@@ -1521,6 +1521,27 @@ fn main() {
                 // A click on a button, list or check mark changes it, whatever the command does.
                 CHROME_SIG.set(String::new());
             }
+            // Paste Special waits for the text of the clipboard; any other command ends the wait.
+            if !matches!(action, UiAction::PasteText(_) | UiAction::ShowPasteSpecialDialog) {
+                st_rc.borrow_mut().forget_unformatted_paste();
+            }
+            // Select mode (F8): a typed character or Enter extends the selection through the
+            // next such character, as in WP.
+            if st_rc.borrow().select_mode() {
+                let through = match &action {
+                    UiAction::InsertText(t) if t.chars().count() == 1 => t.chars().next(),
+                    UiAction::InsertHardReturn => Some('\n'),
+                    _ => None,
+                };
+                if let Some(ch) = through {
+                    st_rc.borrow_mut().extend_selection_through(ch);
+                    if let Some(mut handles) = chrome_rc.borrow().clone() {
+                        handles.sync(&st_rc);
+                        handles.canvas.redraw();
+                    }
+                    return;
+                }
+            }
             if !moving && !matches!(action, UiAction::ToggleSelectMode) {
                 st_rc.borrow_mut().end_select_mode();
             }

@@ -592,6 +592,29 @@ impl AppState {
         Ok(self.active_session)
     }
 
+    /// Document, revision and scroll position of the document in window `index`: what its
+    /// picture in a tiled or cascaded frame depends on.
+    pub fn document_stamp(&self, index: usize) -> Option<(u64, u64, i32, i32)> {
+        let s = self.sessions.get(index)?;
+        Some((s.document.doc_id(), s.document.revision(), s.scroll_x_px, s.scroll_y_px))
+    }
+
+    /// The document in window `index` drawn by wp-render as its own frame shows it, without a
+    /// caret or selection: what a tiled or cascaded frame that is not the active one holds.
+    pub fn render_inactive_view(&self, index: usize, width_px: u32, height_px: u32) -> Option<PixelBuffer> {
+        let s = self.sessions.get(index)?;
+        if width_px < 8 || height_px < 8 {
+            return None;
+        }
+        let mut cfg = self.config;
+        s.apply_view_to_config(&mut cfg);
+        cfg.width_px = width_px;
+        cfg.height_px = height_px;
+        cfg.show_cursor = false;
+        cfg.selection = None;
+        Some(self.renderer.render(&s.document, &cfg))
+    }
+
     // ---- Editing windows of headers, footers, watermarks, notes and comments ----
 
     /// Whether the active window edits a part of another document.
@@ -3037,6 +3060,40 @@ impl AppState {
     /// Edit > Paste Special, unformatted text: the next paste takes the text without its codes.
     pub fn paste_unformatted_next(&mut self) {
         self.paste_plain_next = true;
+    }
+
+    /// The paste that Paste Special asked for did not come (the clipboard was empty): the
+    /// setting does not wait for a later paste.
+    pub fn forget_unformatted_paste(&mut self) {
+        self.paste_plain_next = false;
+    }
+
+    /// Whether F8's select mode is on.
+    pub fn select_mode(&self) -> bool {
+        self.select_mode
+    }
+
+    /// Select mode: a typed character extends the selection through the next place that
+    /// character stands at, Enter through the next hard return, as in WP 8.1. Returns `false`
+    /// when there is none after the cursor.
+    pub fn extend_selection_through(&mut self, ch: char) -> bool {
+        let doc = self.document();
+        let (from, len) = (doc.cursor(), doc.tokens().len());
+        let hit = |t: &Token| match ch {
+            '\n' => t.is_paragraph_end(),
+            ' ' => matches!(&*t.typed(), Token::Char(' ') | Token::HardSpace),
+            _ => *t == Token::Char(ch),
+        };
+        let Some(at) = (from..len).find(|&i| hit(&doc.tokens()[i])) else { return false };
+        let s = self.active_mut();
+        if s.selection_anchor.is_none() {
+            s.selection_anchor = Some(from);
+        }
+        s.document.set_cursor(at + 1);
+        s.preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render_at_caret();
+        true
     }
 
     /// The edits that can be undone and redone, each named after what it did; the next one to
@@ -6509,6 +6566,60 @@ mod tests {
         // Restoring is one step for Undo.
         assert!(state.undo());
         assert_eq!(state.document().plain_text(), "one ");
+    }
+
+    /// A frame that is not the active one shows its own document, drawn by wp-render.
+    #[test]
+    fn an_inactive_frame_is_drawn_from_its_own_document() {
+        let mut state = test_state("first document", false);
+        state.new_document_tab();
+        assert_eq!(state.active_document_index(), 1);
+        let ink = |b: &PixelBuffer| b.as_bytes().chunks_exact(4).filter(|p| p[..3] == [0, 0, 0]).count();
+        let first = state.render_inactive_view(0, 900, 300).unwrap();
+        let second = state.render_inactive_view(1, 900, 300).unwrap();
+        assert_eq!((first.width(), first.height()), (900, 300));
+        assert!(ink(&first) > 50, "the text of the first document");
+        assert_eq!(ink(&second), 0, "the empty second document");
+        assert_ne!(state.document_stamp(0), state.document_stamp(1));
+        let before = state.document_stamp(1);
+        state.insert_text("x");
+        assert_ne!(state.document_stamp(1), before);
+        assert!(state.render_inactive_view(2, 900, 300).is_none());
+    }
+
+    /// In select mode a typed letter takes the selection through its next occurrence, as WP
+    /// does ("one two three four", F8, t: "one t"; r: "one two thr").
+    #[test]
+    fn typing_in_select_mode_extends_the_selection_to_that_character() {
+        let mut state = test_state("one two three four\nnext", false);
+        state.move_doc_start(false);
+        state.toggle_select_mode();
+        assert!(state.extend_selection_through('t'));
+        let sel = |s: &AppState| s.normalized_selection().map(|(a, b)| s.document().plain_text_range(a, b));
+        assert_eq!(sel(&state).as_deref(), Some("one t"));
+        assert!(state.extend_selection_through('r'));
+        assert_eq!(sel(&state).as_deref(), Some("one two thr"));
+        assert!(state.extend_selection_through('\n'));
+        assert_eq!(sel(&state).as_deref(), Some("one two three four\n"));
+        assert!(!state.extend_selection_through('q'));
+        assert_eq!(sel(&state).as_deref(), Some("one two three four\n"));
+        assert_eq!(state.document().plain_text(), "one two three four\nnext");
+    }
+
+    #[test]
+    fn a_paste_special_that_no_paste_follows_is_forgotten() {
+        let mut state = test_state("", false);
+        state.insert_text("bold");
+        state.select_all();
+        state.toggle_attribute(Attribute::Bold);
+        state.select_all();
+        let text = state.copy().unwrap();
+        state.move_doc_end(false);
+        state.paste_unformatted_next();
+        state.forget_unformatted_paste();
+        state.paste(&text);
+        let codes = state.document().reveal_codes_string();
+        assert!(codes.ends_with("[Bold Off][Bold On]bold[Bold Off]"), "{codes}");
     }
 
     #[test]

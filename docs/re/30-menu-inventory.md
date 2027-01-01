@@ -72,7 +72,7 @@ the subject of the other notes.
 | Cut | Ctrl+X | working |  |
 | Copy | Ctrl+C | working |  |
 | Paste | Ctrl+V | working |  |
-| Paste Special... |  | shallow | WordPerfect text or unformatted text; WP lists more formats |
+| Paste Special... |  | shallow | WordPerfect text or unformatted text; WP lists more formats. The choice holds for the paste it starts only |
 | Append |  | working |  |
 | Repeat Next Action... |  | shallow | repeats the next typing, deleting or cursor key; not a command chosen from a menu |
 | Convert Case > lowercase |  | working |  |
@@ -84,7 +84,7 @@ the subject of the other notes.
 | Select > All |  | working | Ctrl+A in WP too (pressed live) |
 | Select > Tabular Column |  | missing |  |
 | Select > Rectangle |  | missing |  |
-| Select > Table |  | missing |  |
+| Select > Table |  | missing | WP selects whole cells; see "Commands looked at in live WP" |
 | Edit Graphic Box... | Shift+F11 | working |  |
 | Edit Graphic Line... |  | missing |  |
 | Find and Replace... | Ctrl+F2 | working | F2 opens it too in WP |
@@ -187,7 +187,7 @@ the subject of the other notes.
 | Page > Center... |  | working |  |
 | Page > Suppress... |  | working |  |
 | Page > Delay Codes... |  | working |  |
-| Page > Force Page... |  | working | WP's code, see note 32 |
+| Page > Force Page... |  | working | WP's code, see note 32; None changes nothing, as in WP |
 | Page > Page Numbering > Numbering... |  | working |  |
 | Page > Page Numbering > Insert Page Number > Page Number | Ctrl+P | working |  |
 | Page > Page Numbering > Insert Page Number > Secondary Number |  | working |  |
@@ -257,8 +257,8 @@ the subject of the other notes.
 | Command | Key shown in the menu | wordexact | Note |
 |---|---|---|---|
 | Cascade |  | working |  |
-| Tile Top to Bottom |  | shallow | frames are tiled, but only the active document shows its text |
-| Tile Side by Side |  | shallow | frames are tiled, but only the active document shows its text |
+| Tile Top to Bottom |  | working | every frame shows its own document |
+| Tile Side by Side |  | working | every frame shows its own document |
 | Minimize All |  | working | titles at the bottom of the workspace; a click brings a document back |
 | Close All |  | working |  |
 
@@ -296,10 +296,10 @@ the subject of the other notes.
 | Insert | 46 | 23 | 8 | 15 |
 | Format | 51 | 40 | 3 | 8 |
 | Tools | 32 | 15 | 9 | 8 |
-| Window | 5 | 3 | 2 | 0 |
+| Window | 5 | 5 | 0 | 0 |
 | Help | 6 | 1 | 1 | 4 |
 | Program (control window) | 8 | 3 | 2 | 3 |
-| **All** | 216 | 121 | 36 | 59 |
+| **All** | 216 | 123 | 34 | 59 |
 
 Format > Page > Page Setup repeats the four commands of File > Page Setup; they are counted in both
 places, because both are in WP's menus.
@@ -349,6 +349,11 @@ listed a document twice after its name changed, for the same reason.
   Font, Format, Graphics, Hyperlink Tools, Legal and more, each with a check box.
 - **Guidelines** has check boxes Table, Margins, Columns, Headers/Footers and Use as Default.
 - **Show ¶**: see the section below.
+- **Select > Table** (cursor in a table of one row with "a1" and "b1") showed all three cells in
+  reverse video, whole cells and not only their text. Typing `Z` then emptied every cell and put
+  the `Z` into the cell of the cursor; the table stayed. wordexact selects a run of text between
+  two places, so this needs a selection of cells and was not built. Tabular Column and Rectangle
+  were grey in WP's menu without a selection.
 - The Format menu's letter is r (Fo_r_mat).
 
 ## Show ¶
@@ -383,6 +388,30 @@ and table cells (only body lines are marked); whether WP marks a double indent l
 not looked at (wordexact does). Where two indents follow each other without text between them and
 the tab stops are not the default ones, the second mark can stand at the wrong stop (the layout
 tells where a left tab ends, not where an indent ends).
+
+## Faults looked at on 2027-01-01
+
+- **Force Page > None.** In live WP the dialog opens with None chosen even when the paragraph has
+  a `[Force]` code, and OK with None leaves that code in the file (tried with the cursor in the
+  paragraph and directly behind the code). wordexact's None does nothing too; it was no fault.
+- **Select mode (F8).** In live WP, with "one two three four" and the cursor at its start, F8 and
+  then `t` selected "One t", a further `r` "One two thr", Right one more character; Delete removed
+  the selection. Enter changed nothing on a line with no hard return behind it. wordexact now
+  extends the selection through the next occurrence of a typed character, and through the next
+  hard return for Enter, instead of replacing the selection.
+- **Paste Special > Unformatted** held for the next paste whenever that came. Now any command
+  other than the paste it started ends it.
+- **Tiled and cascaded frames** other than the active one were white. They now show their
+  documents, drawn by wp-render at the size of the frame and kept until the document, its
+  scroll position or the frame changes.
+- **Letters in submenus.** With Insert > Endnote open, `p` went to Shape of the Insert menu and
+  not to Placement; with Format > Paragraph open, `b` went to Labels and not to Border/Fill. The
+  cause is in FLTK (`Fl_Widget::test_shortcut`, `fl_shortcut.cxx`): a typed letter is first
+  compared exactly with the underlined letter of every item of every open menu, innermost first,
+  and only if none matches is it tried again as a capital. An item whose underlined letter is a
+  small one ("Sha_p_e", "La_b_els") in a parent menu therefore wins over an item with that letter
+  as a capital in the open submenu. WP's letters cannot be changed and the comparison is inside
+  the bundled FLTK, so this is not repaired; the arrow keys reach every item.
 
 ## Keys pressed in live WP
 

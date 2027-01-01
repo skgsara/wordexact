@@ -698,9 +698,37 @@ class Phase14(Suite):
         return "OK (Font: Bold 14 pt; Save As copy.wpd; Print to a file; Open by name)"
 
 
+    def faults(self) -> str:
+        """Tiled frames all show their text; select mode extends to a typed character."""
+        one = self.make("f1.wpd", {"cmd": "insert_text", "text": "First document text\n" * 12})
+        two = self.make("f2.wpd", {"cmd": "insert_text", "text": "Second document text\n" * 12})
+        g = self.start("--no-reveal-codes", "--hide-cursor", one, two)
+        x, y, w, h = self.geometry(g)
+        self.menu(g, "w", "t")
+        time.sleep(0.8)
+        g.shot("tile_text")
+        half = (h - 150) // 2
+        upper = self.pixels(g, f"{w - 40}x{half - 30}+{x + 10}+{y + 130}", "black")
+        lower = self.pixels(g, f"{w - 40}x{half - 30}+{x + 10}+{y + 130 + half}", "black")
+        assert upper > 300 and lower > 300, f"text in one frame only: {upper} and {lower} black pixels"
+        g.key("ctrl+shift+F4")
+        g.exited()
+        # F8, then t and r: the selection runs through "thr"; Delete takes it.
+        sel = self.make("f3.wpd", {"cmd": "insert_text", "text": "one two three four"})
+        g = self.start("--no-reveal-codes", sel)
+        g.key("ctrl+Home", "F8")
+        g.type("tr")
+        g.key("Delete", "ctrl+s")
+        time.sleep(0.5)
+        out = subprocess.check_output([str(self.cli), "inspect", "--wpd", str(sel)], env=self.env)
+        text = json.loads(out)["plain_text"]
+        assert text == "ee four", text
+        return f"OK (tiled frames: {upper} and {lower} black pixels; F8 t r Delete leaves 'ee four')"
+
+
 CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows", "format", "bars", "symbols",
           "parts", "borders", "fit", "othercodes", "undelete",
-          "wpdialogs")
+          "wpdialogs", "faults")
 
 
 def main() -> int:
