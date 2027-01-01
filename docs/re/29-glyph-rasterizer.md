@@ -50,20 +50,20 @@ Base set, 94 ASCII glyphs, by face and pixels per em (in brackets the figures of
 
 The same five faces at 35 pixels per em: 470/470.
 
-Installed faces at 3.5, 6 and 8.4 pt (14, 25 and 35 pixels per em): WP printed 279 of the 306 faces under the name the chart asked for (the full name of the metrics file; why the other 27 were not found is in section 11.4), 261 of them at all three sizes. 10 of the 279 are WP's own character-set faces (phonetic, multinational, Arabic, box drawing, Japanese); their ASCII codes are not the standard Latin glyphs and they were left out. For the other 269:
+Installed faces at 3.5, 6 and 8.4 pt (14, 25 and 35 pixels per em): WP printed 279 of the 306 faces under the full name of the metrics file and 16 more under the name it lists them by (section 11.4); 11 were not printed. 10 of the 295 are WP's own character-set faces (phonetic, multinational, Arabic, box drawing, Japanese); their ASCII codes are not the standard Latin glyphs and they were left out. For the other 285 (in brackets the 269 of 2026-12-31 with the implementation of that day):
 
-| pixels per em | equal | 2026-12-31 |
+| pixels per em | equal | 2026-12-31 (269 faces) |
 |---|---|---|
-| 14 | 23,643 / 23,654 | 22,175 |
-| 25 | 25,137 / 25,158 | 25,022 |
-| 35 | 25,137 / 25,158 | 25,077 |
-| all | 73,917 / 73,970, 262 faces complete | 72,274, 51 faces |
+| 14 | 25,053 / 25,064 | 22,175 / 23,654 |
+| 25 | 26,641 / 26,662 | 25,022 / 25,158 |
+| 35 | 26,641 / 26,662 | 25,077 / 25,158 |
+| all | 78,335 / 78,388, 278 faces complete | 72,274 / 73,970, 51 faces |
 
 None of the 53 that are left is a difference of the rasterizer:
 - 41 are characters the face does not have, for which WP prints a glyph of another face and wordexact's dump prints nothing: Bell Centennial Address `%` `[` `\` `]`, Charlesworth Bold `"` `#` `<` `=` `>` `@` `\` `^` `|` `~`, OCR-A `_` `` ` `` `~` (each at every size printed).
 - 12 are code 39 in four of WP's symbol faces (Greek Century, Greek Courier, Hebrew David, Math Extended), where the code does not mean `quoteright`.
 
-So every glyph that a face has and that WP printed from it is equal: 73,917 here and 3,290 in the base set.
+So every glyph that a face has and that WP printed from it is equal: 78,335 here and 3,290 in the base set.
 
 The free fonts bundled in this repository, printed by WP (section 11): **7,896 of 7,896** (12 faces, 94 glyphs, 12, 14, 16, 25, 33, 35 and 50 pixels per em). These faces were never looked at while the rules were found. Before section 10 the figure was 7,769 (all 127 differences at 12 to 16 pixels per em). The bitmaps are committed and `cargo test` compares them (`crates/wp-render/tests/wp_glyphs.rs`).
 

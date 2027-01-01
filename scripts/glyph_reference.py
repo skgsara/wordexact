@@ -58,6 +58,27 @@ GLYPHS = REF / "glyphs"
 BASE_FACES = ("wpro____", "wphv____", "wpco____", "hum521c", "arrusn")
 BASE_SIZES = "3,3.5,4,6,8,12"
 CODES = list(range(33, 127))
+# Installed faces that WP lists under another name than the full name of their metrics file
+# (family, then width, then weight): found by asking for the rearranged name and checking the
+# font WP printed with (docs/re/29-glyph-rasterizer.md, section 11.4).
+WP_NAMES = {
+    "0374a___": "Swiss 721 Extended Black",
+    "brhrdbc": "Bernhard Condensed Bold",
+    "coopbla": "Bitstream Cooper Headline Black",
+    "du801sbi": "Dutch 801 Semi- Bold Italic",
+    "fenicen": "ITC Fenice",
+    "futurabc": "Futura Condensed Bold",
+    "futuramc": "Futura Condensed Medium",
+    "geo703bc": "Geometric Slabserif 703 Condensed Bold",
+    "geo703mc": "Geometric Slabserif 703 Condensed Medium",
+    "hum521bc": "Humanist 521 Condensed Bold",
+    "korinabi": "ITC Korinna Bold Kursiv",
+    "korinan": "ITC Korinna",
+    "lithogrl": "Lithograph Light",
+    "wpcp____": "Cooper-WP Black",
+    "zurchbc": "Zurich Condensed Bold",
+    "zurchbci": "Zurich Condensed Bold Italic",
+}
 # The free fonts: bundled files, and the lab copy of WP's font directories that knows them.
 FREE_DIR = REPO_ROOT / "crates/wp-render/assets/fonts/tex-gyre"
 FREE_LAB = REF / "free_fonts"
@@ -225,6 +246,8 @@ def faces() -> dict[str, dict]:
         out[stem] = {"key": stem, "font_name": get("FontName"), "full_name": get("FullName"),
                      "family": get("FamilyName"), "weight": get("Weight"),
                      "italic": get("ItalicAngle") not in ("0", "0.0", "0.00", ""), "pfb": str(slot[".pfb"])}
+        if stem in WP_NAMES:
+            out[stem]["wp_name"] = WP_NAMES[stem]
     return out
 
 
@@ -309,13 +332,13 @@ def collect(args) -> int:
                 for page in info["page_list"]:
                     for r in page["runs"]:
                         by_size.setdefault(r["size"], r["font"])
-                want = squeeze(f["full_name"])
+                want = squeeze(f.get("wp_name", f["full_name"]))
                 for s in sizes:
                     font = by_size.get(s // 3) or by_size.get((s + 1) // 3) or by_size.get((s + 2) // 3)
                     used = squeeze(re.sub(r"\d{4}$", "", font or ""))
                     # WP adds "Regular" to some names; another face means WP did not know the name.
                     if not font or used not in (want, want + "regular"):
-                        print(f"collect: {f['key']} {s / 50:g} pt: WP used '{font}', wanted '{f['full_name']}'", flush=True)
+                        print(f"collect: {f['key']} {s / 50:g} pt: WP used '{font}', wanted '{f.get('wp_name', f['full_name'])}'", flush=True)
                         bad += 1
                         continue
                     glyphs = info["fonts"][font]["glyphs"]
