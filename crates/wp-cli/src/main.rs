@@ -144,6 +144,10 @@ enum Subcommands {
         /// Kerning is off anyway; accepted for older scripts.
         #[arg(long, conflicts_with = "kerning")]
         no_kerning: bool,
+        /// Use the fonts of a PostScript printer, as WordPerfect does when one is chosen: text in
+        /// printer fonts then has other widths, and its lines and pages can end elsewhere.
+        #[arg(long)]
+        postscript_printer: bool,
         #[arg(long)]
         embed_fonts: bool,
         #[arg(long)]
@@ -169,6 +173,10 @@ enum Subcommands {
         /// Kerning is off anyway; accepted for older scripts.
         #[arg(long, conflicts_with = "kerning")]
         no_kerning: bool,
+        /// Use the fonts of a PostScript printer, as WordPerfect does when one is chosen: text in
+        /// printer fonts then has other widths, and its lines and pages can end elsewhere.
+        #[arg(long)]
+        postscript_printer: bool,
         #[arg(long)]
         embed_fonts: bool,
         #[arg(long)]
@@ -498,6 +506,12 @@ fn warn_off_page(layout: &wp_core::DocumentLayout) {
     if let Some(w) = layout.off_page_warning() {
         eprintln!("warning: {w}");
     }
+}
+
+fn print_options(enable_kerning: bool, postscript_printer: bool) -> LayoutOptions {
+    use wp_core::OutputDevice::{PostScriptPrinter, Printer};
+    let device = if postscript_printer { PostScriptPrinter } else { Printer };
+    LayoutOptions { enable_kerning, device, ..LayoutOptions::default() }
 }
 
 fn build_renderer(font_dirs: &[PathBuf]) -> PageRenderer {
@@ -859,6 +873,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             font_dirs,
             kerning,
             no_kerning: _,
+            postscript_printer,
             embed_fonts,
             pages,
             reverse,
@@ -868,7 +883,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             let bytes = fs::read(&wpd)?;
             let doc = Document::from_wpd_bytes(&bytes)?;
             let renderer = build_renderer(&font_dirs);
-            let doc_layout = renderer.layout_document(&doc, kerning);
+            let doc_layout = renderer.layout_document_with_options(&doc, &print_options(kerning, postscript_printer));
             let page_subset = match pages.as_deref() {
                 Some(spec) => PageSubset::parse(spec)?,
                 None => PageSubset::All,
@@ -917,6 +932,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             font_dirs,
             kerning,
             no_kerning: _,
+            postscript_printer,
             embed_fonts,
             pages,
             reverse,
@@ -926,7 +942,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             let bytes = fs::read(&wpd)?;
             let doc = Document::from_wpd_bytes(&bytes)?;
             let renderer = build_renderer(&font_dirs);
-            let doc_layout = renderer.layout_document(&doc, kerning);
+            let doc_layout = renderer.layout_document_with_options(&doc, &print_options(kerning, postscript_printer));
             let page_subset = match pages.as_deref() {
                 Some(spec) => PageSubset::parse(spec)?,
                 None => PageSubset::All,
@@ -1539,7 +1555,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 let bytes = fs::read(&wpd_path)?;
                 let (doc, _) = wp_core::import_document(&bytes, None, Some(&wpd_path), None)?;
                 let renderer = build_renderer(&font_dirs);
-                let layout = renderer.layout_document(&doc, true);
+                let layout = renderer.layout_for_print(&doc, false);
                 let payload_format = match format.to_ascii_lowercase().as_str() {
                     "pdf" => wp_core::PrintPayloadFormat::Pdf,
                     _ => wp_core::PrintPayloadFormat::PostScript,

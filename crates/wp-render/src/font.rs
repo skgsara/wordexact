@@ -17,10 +17,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wp_core::afm::{unicode_to_adobe_glyph_name, AfmHeader, AfmMetrics};
 use wp_core::export::{EmbeddedType1Font, FontEmbedProvider};
-use wp_core::font_choice::{LINE_PRINTER, PRINTER_TIMES, PRINTER_UNIVERS};
+use wp_core::font_choice::{LINE_PRINTER, PRINTER_COURIER, PRINTER_TIMES, PRINTER_UNIVERS};
 use wp_core::layout::{
     line_metrics_from_afm, line_metrics_from_em, FallbackMetrics, FontLineMetrics,
-    FontMetricsProvider, FontName, FontStyle,
+    FontMetricsProvider, FontName, FontStyle, OutputDevice,
 };
 
 /// Deterministic monochrome load flags matching live WP 8.1 X11 1-bit rendering.
@@ -437,7 +437,9 @@ pub struct FontCatalog {
     uses_bundled: bool,
     /// Single-entry MRU lookup cache for consecutive identical `FontStyle` queries.
     last_resolve: RefCell<Option<(FontName, bool, bool, Option<usize>)>>,
-    last_line: std::cell::Cell<Option<(FontStyle, FontLineMetrics)>>,
+    last_line: std::cell::Cell<Option<(FontStyle, OutputDevice, FontLineMetrics)>>,
+    /// Metrics of the fonts of a PostScript printer, by index in `bundled_fonts::FACES`.
+    core_fonts: RefCell<HashMap<usize, Option<Rc<AfmMetrics>>>>,
     /// Bounded `(family, bold, italic) -> Option<slot_id>` cache.
     resolve_cache: RefCell<HashMap<(FontName, bool, bool), Option<usize>>>,
     /// Bounded `O(1)` packed glyph bitmap LRU cache.
@@ -486,6 +488,7 @@ impl FontCatalog {
             uses_bundled: false,
             last_resolve: RefCell::new(None),
             last_line: Default::default(),
+            core_fonts: Default::default(),
             resolve_cache: RefCell::new(HashMap::new()),
             glyph_cache: RefCell::new(BoundedGlyphLru::new(
                 DEFAULT_GLYPH_CACHE_MAX_ENTRIES,
@@ -920,6 +923,11 @@ impl FontCatalog {
     }
 
     fn metrics_for(&self, style: &FontStyle) -> Option<Rc<AfmMetrics>> {
+        if is_postscript_font(style) {
+            let index = bundled_fonts::face_index(style);
+            let mut fonts = self.core_fonts.borrow_mut();
+            return fonts.entry(index).or_insert_with(|| bundled_fonts::FACES[index].metrics().map(Rc::new)).clone();
+        }
         let slot_id = self.resolve_slot(style)?;
         self.slots[slot_id].metrics()
     }
@@ -947,6 +955,9 @@ impl FontCatalog {
 
     /// Widths and line height of a style that do not come from the font it is drawn with.
     fn table_face(&self, style: &FontStyle) -> Option<Rc<FaceWidths>> {
+        if is_postscript_font(style) {
+            return None;
+        }
         self.metrics_table.face(style)
     }
 
@@ -1242,6 +1253,13 @@ fn is_line_printer(style: &FontStyle) -> bool {
     &*style.family == LINE_PRINTER
 }
 
+/// Whether the style is a font of the PostScript printer that the present layout is for. Times,
+/// Helvetica and Courier have the widths of the bundled fonts.
+fn is_postscript_font(style: &FontStyle) -> bool {
+    OutputDevice::postscript_fonts()
+        && [PRINTER_TIMES, PRINTER_UNIVERS, PRINTER_COURIER].iter().any(|face| style.family.starts_with(face))
+}
+
 /// Cap height and descender depth that give the baselines WP uses for the fonts of a printer.
 fn printer_vertical(style: &FontStyle) -> Option<(i32, i32)> {
     if style.family.starts_with(PRINTER_TIMES) {
@@ -1287,7 +1305,8 @@ impl FontMetricsProvider for FontCatalog {
     }
 
     fn line_metrics_wpu(&self, style: &FontStyle) -> FontLineMetrics {
-        if let Some((_, lm)) = self.last_line.get().filter(|(s, _)| s == style) {
+        let device = OutputDevice::current();
+        if let Some((.., lm)) = self.last_line.get().filter(|(s, d, _)| s == style && *d == device) {
             return lm;
         }
         let mut lm = self.line_metrics_uncached(style);
@@ -1297,7 +1316,7 @@ impl FontMetricsProvider for FontCatalog {
             lm.ascender_wpu += more;
             lm.line_height_wpu += more;
         }
-        self.last_line.set(Some((*style, lm)));
+        self.last_line.set(Some((*style, device, lm)));
         lm
     }
 

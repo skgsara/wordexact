@@ -3888,6 +3888,7 @@ impl AppState {
             &LayoutOptions {
                 enable_kerning: self.config.enable_kerning,
                 size_ratios: self.config.size_ratios,
+                device: wp_core::OutputDevice::Printer,
                 ..LayoutOptions::default()
             },
         );
@@ -3916,6 +3917,7 @@ impl AppState {
             &LayoutOptions {
                 enable_kerning: self.config.enable_kerning,
                 size_ratios: self.config.size_ratios,
+                device: wp_core::OutputDevice::Printer,
                 ..LayoutOptions::default()
             },
         );
@@ -4619,9 +4621,15 @@ impl AppState {
         &self,
         opts: &wp_core::PrintJobOptions,
     ) -> Result<wp_core::PrintJobReport, String> {
-        let layout = self
-            .renderer
-            .layout_document(&self.active().document, self.config.enable_kerning);
+        let layout = self.renderer.layout_document_with_options(
+            &self.active().document,
+            &LayoutOptions {
+                enable_kerning: self.config.enable_kerning,
+                size_ratios: self.config.size_ratios,
+                device: wp_core::OutputDevice::Printer,
+                ..LayoutOptions::default()
+            },
+        );
         let provider: Option<&dyn wp_core::FontEmbedProvider> =
             if opts.export_options.font_embed_mode == FontEmbedMode::EmbedType1 {
                 Some(self.renderer.catalog())

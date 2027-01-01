@@ -9,7 +9,8 @@ use wp_core::merge_codes::MergeCode;
 use std::path::PathBuf;
 use wp_core::layout::{
     equation_origin_wpu, layout_document_pages, DocumentLayout, FontMetricsProvider, FontStyle,
-    LayoutBoxContent, LayoutGraphicsBox, LayoutLine, LayoutOptions, LayoutRule, PageLayout, PagedLayout,
+    LayoutBoxContent, LayoutGraphicsBox, LayoutLine, LayoutOptions, LayoutRule, OutputDevice, PageLayout,
+    PagedLayout,
 };
 use wp_core::{
     arc_polygon_points, rounded_rect_polygon_points, subdivide_cubic_bezier, Attribute,
@@ -814,6 +815,14 @@ impl PageRenderer {
         )
     }
 
+    /// The document as WP prints it: lines and pages end as in the window, and letters advance by
+    /// whole dots of 1/300 inch. For export and printing.
+    pub fn layout_for_print(&self, doc: &Document, enable_kerning: bool) -> DocumentLayout {
+        let options =
+            LayoutOptions { enable_kerning, device: OutputDevice::Printer, ..LayoutOptions::default() };
+        self.layout_document_with_options(doc, &options)
+    }
+
     /// Return the linked FreeType `(major, minor, patch)` version, if initialized.
     pub fn freetype_version(&self) -> Option<(i32, i32, i32)> {
         self.catalog.freetype_version()
@@ -837,7 +846,7 @@ impl PageRenderer {
         enable_kerning: bool,
         options: &wp_core::ExportOptions,
     ) -> Result<Vec<u8>, wp_core::ExportError> {
-        let layout = self.layout_document(doc, enable_kerning);
+        let layout = self.layout_for_print(doc, enable_kerning);
         let fonts: Option<&dyn wp_core::FontEmbedProvider> =
             if options.font_embed_mode == wp_core::FontEmbedMode::EmbedType1 {
                 Some(&self.catalog)
@@ -855,7 +864,7 @@ impl PageRenderer {
         enable_kerning: bool,
         options: &wp_core::ExportOptions,
     ) -> Result<Vec<u8>, wp_core::ExportError> {
-        let layout = self.layout_document(doc, enable_kerning);
+        let layout = self.layout_for_print(doc, enable_kerning);
         let fonts: Option<&dyn wp_core::FontEmbedProvider> =
             if options.font_embed_mode == wp_core::FontEmbedMode::EmbedType1 {
                 Some(&self.catalog)

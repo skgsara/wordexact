@@ -37,11 +37,13 @@ mod measure;
 mod page_end;
 mod paged;
 mod para_border;
+mod printed;
 mod style_end;
 use column_notes::ColumnNotes;
 use indent::{Indents, ParagraphFormat};
 use page_end::LineStart;
 pub use paged::{CaretFormat, PagedLayout};
+pub use printed::OutputDevice;
 use style_end::OpenStyle;
 use measure::{
     advance_sub, overflows, space_sub, spacing_extra, spaced, spaces_end_line, tab_starts_line, DEFAULT_HZONE_RIGHT_256,
@@ -446,6 +448,9 @@ pub struct LayoutOptions {
     /// Relative size attribute ratios (`Preferences -> Font`, defaults match live WP 8.1).
     #[serde(default)]
     pub size_ratios: crate::prefs::SizeAttributeRatios,
+    /// Window or print: the letters of a line stand at slightly different places.
+    #[serde(default)]
+    pub device: OutputDevice,
 }
 
 impl Default for LayoutOptions {
@@ -456,6 +461,7 @@ impl Default for LayoutOptions {
             tab_interval_wpu: DEFAULT_TAB_INTERVAL_WPU,
             enable_kerning: false,
             size_ratios: crate::prefs::SizeAttributeRatios::default(),
+            device: OutputDevice::default(),
         }
     }
 }
@@ -2563,6 +2569,19 @@ fn finalize_line_core(
     } else {
         vec![None; items.len()]
     };
+    let in_print = printed::active().then(|| {
+        let natural: Vec<i64> = (0..vis_end)
+            .map(|i| tab_widths_override[i].unwrap_or(items[i].sub_wpu_width))
+            .map(|sub| div_round_i64(sub, SUB_WPU_PER_WPU))
+            .collect();
+        let stretch = just == Justification::All
+            || matches!(ended_by, LineBreakKind::SoftReturn | LineBreakKind::SoftPage);
+        printed::place(&items[..vis_end], &natural, i64::from(avail_w_wpu), just, stretch)
+    });
+    if let Some(p) = &in_print {
+        x_offset_wpu = p.offset as i32;
+        run_sub = p.offset * SUB_WPU_PER_WPU;
+    }
 
     for (i, it) in items.iter().enumerate() {
         let gx = ml + div_round_i64(run_sub, SUB_WPU_PER_WPU) as i32;
@@ -2605,6 +2624,10 @@ fn finalize_line_core(
             step += extra_per_letter_sub;
             stretched = true;
         }
+        if let Some(&wpu) = in_print.as_ref().and_then(|p| p.steps.get(i)) {
+            step = wpu * SUB_WPU_PER_WPU;
+            stretched = true;
+        }
 
         if i < vis_end {
             if let Some(ref tm) = it.tab_meta {
@@ -2614,7 +2637,15 @@ fn finalize_line_core(
                     // WP 8.1 sets the dots on a grid that starts at the left edge of the paper:
                     // every place from the end of the text on that has room for a dot.
                     let mut dx = gx + (tm.dot_step_wpu - gx.rem_euclid(tm.dot_step_wpu)) % tm.dot_step_wpu;
-                    while dx + tm.dot_adv_wpu <= end_gx {
+                    let (mut dot_step, mut dot_room) = (tm.dot_step_wpu, tm.dot_adv_wpu);
+                    if in_print.is_some() {
+                        // In print the grid starts at the left margin, and there is a space at both ends.
+                        let space = printed::dots(i64::from(tm.dot_step_wpu - tm.dot_adv_wpu)) as i32;
+                        dot_step = printed::dots(i64::from(tm.dot_adv_wpu)) as i32 + space;
+                        dot_room = dot_step;
+                        dx = ml + (gx + space - ml + dot_step - 1).div_euclid(dot_step) * dot_step;
+                    }
+                    while dx + dot_room <= end_gx {
                         glyphs.push(PositionedGlyph {
                             token_index: it.token_index,
                             ch: tm.dot_leader_char,
@@ -2636,7 +2667,7 @@ fn finalize_line_core(
                             color_rgb: tm.dot_dec.color_rgb,
                             highlight_rgb: tm.dot_dec.highlight_rgb,
                         });
-                        dx += tm.dot_step_wpu;
+                        dx += dot_step;
                     }
                 }
             } else if let Some((ch, ref style, dec)) = it.glyph {
@@ -2696,7 +2727,7 @@ fn finalize_line_core(
         }
     }
 
-    let final_w_wpu = if has_tab_meta {
+    let final_w_wpu = if has_tab_meta || in_print.is_some() {
         div_round_i64(run_sub - x_offset_wpu as i64 * SUB_WPU_PER_WPU, SUB_WPU_PER_WPU) as i32
     } else {
         vis_w_wpu
@@ -2717,7 +2748,9 @@ fn finalize_line_core(
             } else {
                 it.sub_wpu_width
             };
-            if it.kind == PendingKind::Space && extra_per_space_sub != 0 {
+            if let Some(p) = &in_print {
+                step = p.steps[i] * SUB_WPU_PER_WPU;
+            } else if it.kind == PendingKind::Space && extra_per_space_sub != 0 {
                 step += extra_per_space_sub;
                 if hseen < extra_space_rem {
                     step += 1;
@@ -10080,6 +10113,7 @@ pub fn layout_document_pages(
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
 ) -> DocumentLayout {
+    let _device = printed::DeviceScope::new(options.device);
     let mut printed = 1;
     let (mut layout, uses_total_pages) = layout_all_pages_pass(doc, metrics, options, printed);
     for _ in 0..MAX_TOTAL_PAGE_PASSES {

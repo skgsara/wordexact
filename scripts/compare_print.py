@@ -20,8 +20,13 @@ page by page:
   shapes   other drawings and pictures, counted only, not compared
 
 Positions are in WPU (1/1200 inch) from the upper left corner of the page.
-Letters of WP's symbol fonts are left out of the text (their codes do not name a
-character); `symbols` counts them on both sides.
+The codes of WP's symbol fonts do not name a character: such a letter counts as equal
+to any one letter, or to none (wordexact draws some as shapes). `symbols` counts them.
+
+WP prints with its driver "Passthru PostScript". Text in printer fonts then has the
+widths of Times, Helvetica and Courier, and lines and pages end by these; the window
+without a printer uses other widths. So wordexact exports with `--postscript-printer`,
+the same choice (`--no-printer` leaves it out).
 
   python3 scripts/compare_print.py print   [--sets fixtures native shipped]
   python3 scripts/compare_print.py compare [--sets ...] [--out report.json] [--show NAME]
@@ -33,12 +38,12 @@ from __future__ import annotations
 
 import argparse
 import collections
-import difflib
 import hashlib
 import json
 import os
 import pickle
 import re
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -452,21 +457,49 @@ SAME = str.maketrans({"\u2019": "'", "\u2018": "`", "\u00ad": "-", "\u201a": ","
 
 
 def lines_of(page: dict) -> list[dict]:
-    """Letters grouped by baseline, each line from left to right; symbols left out."""
+    """Letters grouped by baseline, each line from left to right. A watermark's large letters make a
+    line of their own. A letter of a symbol font is an OTHER."""
     rows: dict[int, list] = collections.defaultdict(list)
+    large = []
+    usual = statistics.median([g[3] for g in page["glyphs"]] or [0])
     for g in page["glyphs"]:
-        if not g[6]:
+        if g[3] > 3 * usual:
+            large.append(g)
+        else:
             rows[round(g[1])].append(g)
-    out = []
+    out = [line_of(large)] if large else []
     keys = sorted(rows)
     while keys:
         y = keys.pop(0)
         row = rows[y]
         while keys and keys[0] - y <= 1:  # halves that were rounded apart
             row = row + rows[keys.pop(0)]
-        row.sort(key=lambda g: g[0])
-        out.append({"y": row[0][1], "text": "".join(g[2] for g in row).translate(SAME), "g": row})
+        out.append(line_of(row))
     return out
+
+
+OTHER = "\ufffc"
+
+
+def line_of(row: list[tuple]) -> dict:
+    row.sort(key=lambda g: g[0])
+    return {"y": row[0][1], "text": "".join(OTHER if g[6] else g[2] for g in row).translate(SAME), "g": row}
+
+
+def same_text(wp: dict, us: dict) -> list[tuple] | None:
+    """Pairs of the letters of two lines with the same text. A letter WP prints from a symbol font is
+    any letter here, or none (wordexact draws some as shapes)."""
+    if wp["text"] == us["text"]:
+        return list(zip(wp["g"], us["g"]))
+    if OTHER not in wp["text"] and OTHER not in us["text"]:
+        return None
+    a, b = wp["text"], us["text"]
+    if len(a) == len(b):
+        if all(x == y or OTHER in (x, y) for x, y in zip(a, b)):
+            return list(zip(wp["g"], us["g"]))
+        return None
+    kept = [g for g, c in zip(wp["g"], a) if c != OTHER]
+    return list(zip(kept, us["g"])) if kept and a.replace(OTHER, "") == b else None
 
 
 def joined(rects: list[tuple]) -> list[tuple]:
@@ -511,42 +544,40 @@ def compare_pages(wp: list[dict], us: list[dict]) -> tuple[collections.Counter, 
         n["symbols"] += sum(g[6] for g in b["glyphs"])
         n["shapes"] += len(b["shapes"])
         lb = lines_of(b)
-        left = collections.defaultdict(list)
-        for ln in lb:
-            left[ln["text"]].append(ln)
+        rest = list(lb)
         lost = []
         for ln in la:
             n["letters"] += len(ln["text"])
-            got = left.get(ln["text"])
-            if not got:
+            other = min((o for o in rest if o["text"] == ln["text"]), key=lambda o: abs(o["y"] - ln["y"]), default=None)
+            pairs = same_text(ln, other) if other else None
+            if pairs is None:
+                for other in sorted(rest, key=lambda o: abs(o["y"] - ln["y"])):
+                    pairs = same_text(ln, other)
+                    if pairs is not None:
+                        break
+            if pairs is None:
                 lost.append(ln)
                 continue
-            other = min(got, key=lambda o: abs(o["y"] - ln["y"]))
-            got.remove(other)
+            rest.remove(other)
             n["text"] += 1
             dy = other["y"] - ln["y"]
             n["base"] += abs(dy) <= 2
             if abs(dy) > 2:
                 notes.append(f"p{no} y {ln['y']:.0f} baseline {dy:+.0f}: {ln['text'][:50]!r}")
-            firsts = [0] + [i for i in range(1, len(ln["g"])) if ln["g"][i][7]]
-            bad = []
-            for i in firsts:
-                dx = other["g"][i][0] - ln["g"][i][0]
-                n["words"] += 1
-                n["at"] += abs(dx) <= 2
-                if abs(dx) > 2:
-                    bad.append(dx)
-            if bad:
-                notes.append(f"p{no} y {ln['y']:.0f} {len(bad)} of {len(firsts)} words off, first {bad[0]:+.0f}, "
-                             f"most {max(bad, key=abs):+.0f}: {ln['text'][:50]!r}")
-            for p, q in zip(ln["g"], other["g"]):
+            firsts = [(p, q) for k, (p, q) in enumerate(pairs) if k == 0 or p[7]]
+            off = [q[0] - p[0] for p, q in firsts if abs(q[0] - p[0]) > 2]
+            n["words"] += len(firsts)
+            n["at"] += len(firsts) - len(off)
+            if off:
+                notes.append(f"p{no} y {ln['y']:.0f} {len(off)} of {len(firsts)} words off, first {off[0]:+.0f}, "
+                             f"most {max(off, key=abs):+.0f}: {ln['text'][:50]!r}")
+            for p, q in pairs:
                 n["face_of"] += 1
                 n["face"] += abs(p[3] - q[3]) <= 1.01 and p[4:6] == q[4:6]
-        rest = [o for v in left.values() for o in v]
         for ln in lost:
             near = min(rest, key=lambda o: abs(o["y"] - ln["y"]), default=None)
-            notes.append(f"p{no} y {ln['y']:.0f} no such line: {ln['text'][:60]!r}; nearest {near['y']:.0f} {near['text'][:60]!r}"
-                         if near else f"p{no} y {ln['y']:.0f} no such line: {ln['text'][:60]!r}")
+            notes.append(f"p{no} y {ln['y']:.0f} no such line: {ln['text'][:60]!r}"
+                         + (f"; nearest {near['y']:.0f} {near['text'][:60]!r}" if near else ""))
         rb = joined(b["rects"])
         n["our_rules"] += len(rb)
         for r in ra:
@@ -594,7 +625,7 @@ def print_missing(files: list[dict], name: str, batch: int = 10) -> None:
 
 
 def one(job: tuple) -> dict:
-    f, cli, env, cwd, show = job
+    f, cli, env, cwd, show, extra = job
     row = {"set": f["set"], "name": f["name"]}
     if not cached(f).exists():
         return row | {"error": "not printed yet"}
@@ -603,7 +634,7 @@ def one(job: tuple) -> dict:
         return row | {"error": "WP printed nothing"}
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "o.ps"
-        r = subprocess.run([str(cli), "export-ps", "--wpd", str(f["path"]), "--out", str(out)],
+        r = subprocess.run([str(cli), "export-ps", "--wpd", str(f["path"]), "--out", str(out), *extra],
                            env=env, cwd=cwd, capture_output=True, text=True, timeout=600)
         if r.returncode:
             return row | {"error": r.stderr.strip()[-200:]}
@@ -622,7 +653,8 @@ def compare(files: list[dict], args) -> int:
         env["WORDEXACT_METRICS"] = "/nonexistent"
         cwd = tempfile.gettempdir()
     cli = args.wp_cli.resolve()
-    jobs = [(f, cli, env, cwd, bool(args.show)) for f in files if not args.show or args.show in f["name"]]
+    extra = [] if args.no_printer else ["--postscript-printer"]
+    jobs = [(f, cli, env, cwd, bool(args.show), extra) for f in files if not args.show or args.show in f["name"]]
     with ProcessPoolExecutor(args.jobs) as pool:
         rows = list(pool.map(one, jobs))
     total: dict[str, collections.Counter] = {}
@@ -667,6 +699,9 @@ def main() -> int:
     ap.add_argument("--per-file", action="store_true", help="one row for each file")
     ap.add_argument("--show", metavar="NAME", help="only files whose name contains NAME, with every difference")
     ap.add_argument("--as-users", action="store_true", help="without Corel's fonts and metrics, as users have it")
+    ap.add_argument("--no-printer", action="store_true",
+                    help="export without `--postscript-printer`: printer fonts as WP's window has them "
+                         "when no printer is chosen")
     ap.add_argument("--container", default=f"wx3_canvas_print_{os.getpid()}", help="name of the print container")
     args = ap.parse_args()
     files = collect(args.sets)

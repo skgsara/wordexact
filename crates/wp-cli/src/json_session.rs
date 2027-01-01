@@ -2703,6 +2703,7 @@ impl JsonSession {
                     &LayoutOptions {
                         enable_kerning: self.config.enable_kerning,
                         size_ratios: self.config.size_ratios,
+                        device: wp_core::OutputDevice::Printer,
                         ..LayoutOptions::default()
                     },
                 );
@@ -2762,6 +2763,7 @@ impl JsonSession {
                     &LayoutOptions {
                         enable_kerning: self.config.enable_kerning,
                         size_ratios: self.config.size_ratios,
+                        device: wp_core::OutputDevice::Printer,
                         ..LayoutOptions::default()
                     },
                 );
@@ -4204,7 +4206,7 @@ impl JsonSession {
             } => {
                 let dl = self
                     .renderer
-                    .layout_document(&self.doc, self.config.enable_kerning);
+                    .layout_for_print(&self.doc, self.config.enable_kerning);
                 let payload_format = match format.as_deref().unwrap_or("ps").to_ascii_lowercase().as_str() {
                     "pdf" => wp_core::PrintPayloadFormat::Pdf,
                     _ => wp_core::PrintPayloadFormat::PostScript,

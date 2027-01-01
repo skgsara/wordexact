@@ -5,6 +5,8 @@
 //! descriptor in the test files; see `docs/re/27-line-breaking.md`. The scores WP gives the faces are not known, so
 //! the choice for other names is a guess by kind of font.
 
+use crate::layout::OutputDevice;
+
 /// Fonts built into a printer. WP lays them out with widths of its own, and with these names it
 /// does not matter which font draws them. A name can end in ` Bold`, ` Italic` or ` Bold Italic`.
 pub const PRINTER_TIMES: &str = "Printer Times";
@@ -20,6 +22,9 @@ pub const LINE_PRINTER: &str = "Line Printer";
 /// point and from 4.1 to 4.72 point, and the 12 point one from 11.1 point on and up to 3.96 point;
 /// between these the descriptors differ, and the sizes here are those of the first one.
 pub fn printer_size(family: &str, size_50pt: u32) -> u32 {
+    if OutputDevice::postscript_fonts() {
+        return size_50pt;
+    }
     match family {
         PRINTER_COURIER if matches!(size_50pt, 199..=236 | 296..=527) => 500,
         PRINTER_COURIER => 600,
@@ -46,6 +51,15 @@ pub fn layout_face(data: &[u8], name: Option<&str>) -> Option<String> {
     if data[20..22] == [0x00, 0x10] {
         // One group of fonts 0.39 em wide on average is called bold but has the regular widths.
         let bold = bold && !(data[0] == 0x27 && data[10] != 0);
+        if OutputDevice::postscript_fonts() {
+            // Seen in WP's print: one font of class 5 (`Clarendon Cd Bold`) comes out in Courier Bold.
+            let face = match (fixed || kind & 0x0F == 5, sans) {
+                (true, _) => PRINTER_COURIER,
+                (false, true) => PRINTER_UNIVERS,
+                (false, false) => PRINTER_TIMES,
+            };
+            return Some(styled(face, bold, italic));
+        }
         return Some(match (fixed, sans) {
             // Average width of 16.67 letters to the inch; Courier has 0x3C.
             (true, true) if data[0] < 0x3C => LINE_PRINTER.to_owned(),
