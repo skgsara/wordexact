@@ -72,6 +72,9 @@ Out and in again: `.doc` to WP codes to `.docx` or RTF and back gives the same 2
 converted without problems", with the text, attributes, fonts, notes, headers, columns and (5.1) the
 table with its joined cells in place.
 
+Word 6: WP's filter `outww6` wrote our sample as a Word 6 file without the compound file around it
+(some letters changed, as above). wordexact reads its text, attributes, alignment, indents and tab stops.
+
 25 files of the public corpus went through all writers and back. No word was lost; some
 files gain the numbers of their lists, which are codes in WP and text elsewhere. 26 of them, as
 `.docx`, were opened in LibreOffice: every one opened, and 14 had the same number of pages. The others have
@@ -170,6 +173,10 @@ wordexact reads CSV, WK1/WKS, XLS (Excel 2 to 2003) and XLSX, with number format
 column widths and named ranges, and uses the results stored with formulas. In WP only a WK1 file
 was tried. WP shows 0.25 in the format 0.00% as `2.5e-`;
 wordexact shows `25.00%`.
+
+Macros: the window records `ImportSetSource (Spreadsheet!)`, `ImportSetDestination (WPTable!)`,
+`ImportSetFileName`, `ImportSetRange` and `ImportDoLink ()`. WP 8.1 played the same lines and made the
+same link.
 
 A linked path is not followed silently: links are read only on Update, on Edit, or on opening if the
 user has set Update on Retrieve. Network shares, addresses with a scheme, `/dev`, `/proc`, `/sys`,

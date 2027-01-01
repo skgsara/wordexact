@@ -247,3 +247,32 @@ fn plain_commands_of_the_shipped_macros() {
     let (_, run) = play("StyleSystemOn (BoxTextStyle!)\n");
     assert_eq!(run.unknown_commands.len(), 1, "a system style that is not built is reported");
 }
+
+/// The commands that the window records for Insert > Spreadsheet/Database, and FileSave with the
+/// names of WP's formats.
+#[test]
+fn spreadsheets_and_formats_by_macro() {
+    let dir = std::env::temp_dir().join(format!("wx_macro_files_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |n: &str| dir.join(n).display().to_string();
+    std::fs::write(at("s.csv"), "Item,Count\nPens,12\n").unwrap();
+    let source = format!(
+        "ImportSetSource (Spreadsheet!)\nImportSetDestination (TabbedText!)\nImportSetFileName (\"{0}\")\nImportSetRange (\"A1:B2\")\n\
+         ImportDoLink ()\nFileSave (\"{1}\"; ASCIIStandard!; Yes!)\nFileSave (\"{2}\"; WordPerfect_51!; Yes!)\nWebPublish (\"{3}\")\n",
+        at("s.csv"),
+        at("o.txt"),
+        at("o.wp"),
+        at("o.htm")
+    );
+    let (doc, run) = play(&source);
+    assert!(run.unknown_commands.is_empty(), "{run:?}");
+    assert_eq!(wp_core::sheet_link::links(&doc).len(), 1);
+    assert_eq!(std::fs::read_to_string(at("o.txt")).unwrap(), "Item Count\nPens 12\n");
+    assert_eq!(std::fs::read(at("o.wp")).unwrap()[10..12], [0, 1]);
+    assert!(std::fs::read_to_string(at("o.htm")).unwrap().contains("Pens"));
+    let mut doc = Document::new();
+    let mut host = HeadlessMacroHost::new(&mut doc);
+    let wrong = format!("FileSave (\"{}\"; WordStar_40!)\n", at("x.ws"));
+    assert!(execute_macro(&wrong, &mut host, DEFAULT_MAX_MACRO_STEPS).is_err(), "a format that is not written");
+    let _ = std::fs::remove_dir_all(dir);
+}
