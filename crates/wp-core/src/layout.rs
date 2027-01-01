@@ -9297,7 +9297,9 @@ fn layout_single_page(
                 if let Some(on) = rv.block_protect() {
                     // WP 5.x files have starts without an end. Only the last start before an end counts.
                     let next = on.then(|| next_block_protect(tokens, idx + 1)).flatten();
-                    max_inspected_tok = max_inspected_tok.max(next.map_or(idx, |n| n.0));
+                    if on {
+                        max_inspected_tok = max_inspected_tok.max(next.map_or(tokens.len(), |n| n.0));
+                    }
                     if on && next.is_some_and(|n| n.1) {
                         idx += 1;
                         continue;

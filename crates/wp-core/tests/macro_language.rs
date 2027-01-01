@@ -247,3 +247,15 @@ fn plain_commands_of_the_shipped_macros() {
     let (_, run) = play("StyleSystemOn (BoxTextStyle!)\n");
     assert_eq!(run.unknown_commands.len(), 1, "a system style that is not built is reported");
 }
+
+/// Live WP 8.1 pastes with `PasteSpecial` itself, and the next `EditPaste` has the codes again.
+#[test]
+fn paste_special_pastes_the_text_alone() {
+    let (doc, _) = play(
+        "Type (\"a\")\nAttributeAppearanceToggle (Bold!)\nType (\"b\")\nAttributeAppearanceToggle (Bold!)\nType (\"c\")\n\
+         SelectAll ()\nEditCopy ()\nPosDocBottom ()\nHardReturn ()\nPasteSpecial (OnlyText!)\nHardReturn ()\n\
+         PasteSpecial (OnlyFunctions!)\nEditPaste ()\n",
+    );
+    let codes = doc.reveal_codes_string();
+    assert!(codes.ends_with("[HRt]abc[HRt]a[Bold On]b[Bold Off]c"), "{codes}");
+}

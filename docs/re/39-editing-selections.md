@@ -149,7 +149,8 @@ and while a part is edited; what WP does there was not looked at.
 ## 9. Paste Special and Repeat Next Action
 
 Paste Special has two choices, *WordPerfect formatted text* and *Unformatted Text Only*, with text on the
-clipboard. The macro command `PasteSpecial` has a third, `OnlyFunctions!`: the codes without the text.
+clipboard. The macro command `PasteSpecial` pastes at once, and has a third choice, `OnlyFunctions!`, which left nothing
+behind from a text with bold letters.
 
 Repeat Next Action holds for the next command, whether from a key, a menu or a button: Paste came eight
 times, Ctrl+D wrote the date eight times, and Bold was switched eight times. A command with a dialog opens it
