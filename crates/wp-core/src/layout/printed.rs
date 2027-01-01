@@ -5,9 +5,10 @@
 //! printed line stand elsewhere than those of the same line in the window. The rules were read
 //! from WP's own PostScript; see `docs/re/09-postscript-pdf-export.md`, section 1.6.
 
-use super::{div_round_i64, Justification, PendingItem, PendingKind, TabTarget, SUB_WPU_PER_WPU};
+use super::{div_round_i64, FontStyle, Justification, PendingItem, PendingKind, TabTarget, SUB_WPU_PER_WPU};
 use crate::codes::TabAlign;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 /// What a layout is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -40,6 +41,72 @@ thread_local! {
     static DEVICE: Cell<OutputDevice> = const { Cell::new(OutputDevice::Screen) };
 }
 
+thread_local! {
+    static OWN_SPACES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether WP prints the spaces of a font of the PostScript printer with that font's own width instead of
+/// a ninth of the size (in 1/50 point). This begins with the line behind the first letter that had to
+/// come from a symbol font, and lasts to the end of the document, whatever font codes follow. Lines
+/// still end where they would with the usual spaces.
+fn own_spaces(style: &FontStyle) -> bool {
+    OWN_SPACES.get() && OutputDevice::postscript_fonts() && is_printer_face(&style.family)
+}
+
+thread_local! {
+    /// Widths in 1/1000 em of letters in fonts of the PostScript printer, whose places are not rounded.
+    static EXACT: RefCell<HashMap<(FontStyle, char), i32>> = RefCell::new(HashMap::new());
+}
+
+/// Remembers the width of a letter that is being set.
+pub(super) fn note_width(style: &FontStyle, ch: char, em: i32) {
+    if OutputDevice::postscript_fonts() && is_printer_face(&style.family) {
+        EXACT.with_borrow_mut(|m| m.insert((*style, ch), em));
+    }
+}
+
+/// What rounding to whole WPU took from the width of a letter.
+fn lost_in_rounding(item: &PendingItem) -> i64 {
+    let Some((ch, style, _)) = &item.glyph else { return 0 };
+    if !OutputDevice::postscript_fonts() || !is_printer_face(&style.family) {
+        return 0;
+    }
+    let em = match item.kind {
+        PendingKind::Space => own_space_em(style),
+        _ => match EXACT.with_borrow(|m| m.get(&(*style, *ch)).copied()) {
+            Some(em) => i64::from(em),
+            None => return 0,
+        },
+    };
+    let sub = em * i64::from(style.size_50pt);
+    sub - div_round_i64(sub, SUB_WPU_PER_WPU) * SUB_WPU_PER_WPU
+}
+
+/// Width of the space that a font of the PostScript printer has itself, in 1/1000 em.
+fn own_space_em(style: &FontStyle) -> i64 {
+    match &*style.family {
+        f if f.starts_with(crate::font_choice::PRINTER_TIMES) => 250,
+        f if f.starts_with(crate::font_choice::PRINTER_UNIVERS) => 278,
+        _ => 600,
+    }
+}
+
+/// Notes what a finished line does to the spaces of those behind it.
+fn see_symbols(items: &[PendingItem]) {
+    let symbol = |it: &PendingItem| {
+        it.glyph.as_ref().is_some_and(|(ch, _, _)| crate::export::unicode_to_winansi_opt(*ch).is_none())
+    };
+    if !OWN_SPACES.get() && items.iter().any(symbol) {
+        OWN_SPACES.set(true);
+    }
+}
+
+/// To be called when the layout of a document begins.
+pub(super) fn start_document() {
+    OWN_SPACES.set(false);
+    EXACT.with_borrow_mut(HashMap::clear);
+}
+
 /// Lays out for `device` until dropped.
 pub(super) struct DeviceScope(OutputDevice);
 
@@ -69,12 +136,22 @@ fn is_printer_face(family: &str) -> bool {
 
 /// Advance of a letter in print, in WPU.
 pub(super) fn advance(item: &PendingItem) -> i64 {
+    if item.kind == PendingKind::Space {
+        if let Some((_, style, _)) = item.glyph.as_ref().filter(|(_, style, _)| own_spaces(style)) {
+            return div_round_i64(own_space_em(style) * i64::from(style.size_50pt), SUB_WPU_PER_WPU);
+        }
+    }
     let wpu = div_round_i64(item.sub_wpu_width, SUB_WPU_PER_WPU);
     if item.glyph.is_some() && unit(item) == DOT { dots(wpu) } else { wpu }
 }
 
+/// Advance and following space of the dots of a dot leader.
+pub(super) fn leader(style: &FontStyle, dot: i64, space: i64) -> (i64, i64) {
+    if is_printer_face(&style.family) { (dot, space) } else { (dots(dot), dots(space)) }
+}
+
 /// Rounded to whole dots, halves up.
-pub(super) fn dots(wpu: i64) -> i64 {
+fn dots(wpu: i64) -> i64 {
     (wpu + DOT / 2).div_euclid(DOT) * DOT
 }
 
@@ -85,7 +162,14 @@ fn unit(item: &PendingItem) -> i64 {
     }
 }
 
-/// The widths of the items of a line in print, and where its text begins.
+/// Lower edge of an underline below the baseline and its thickness, and lower edge of a strikeout above
+/// the baseline, for text of a size, in WPU. The underline is the same at every size: its middle is 24
+/// WPU below the baseline (that of the second one 48). The strikeout is a quarter of the size up.
+pub(super) fn bars(size_50pt: u32) -> (i32, i32, i32) {
+    (30, 12, (size_50pt / 3 / 4) as i32 - 5)
+}
+
+/// The widths of the items of a line in print, and where its text begins, in 1/3000 WPU.
 pub(super) struct PrintedLine {
     pub(super) offset: i64,
     pub(super) steps: Vec<i64>,
@@ -147,7 +231,21 @@ pub(super) fn place(
             _ => {}
         }
     }
-    PrintedLine { offset, steps }
+    see_symbols(items);
+    // Letters of the printer's fonts stand where the sum of the exact widths puts them.
+    let mut ahead = 0;
+    for (step, it) in steps.iter_mut().zip(items) {
+        *step *= SUB_WPU_PER_WPU;
+        if it.kind == PendingKind::Tab {
+            *step -= ahead;
+            ahead = 0;
+        } else {
+            let lost = lost_in_rounding(it);
+            *step += lost;
+            ahead += lost;
+        }
+    }
+    PrintedLine { offset: offset * SUB_WPU_PER_WPU, steps }
 }
 
 fn take_away(items: &[PendingItem], steps: &mut [i64], from: usize, over: i64) {
@@ -178,6 +276,12 @@ fn widen(items: &[PendingItem], steps: &mut [i64], from: usize, mut spare: i64) 
     let Some(&first) = letters.first() else { return };
     let unit = unit(&items[first]);
     let (n, between) = (spaces.len() as i64, letters.len() as i64 - 1);
+    if items[first].glyph.as_ref().is_some_and(|(_, style, _)| own_spaces(style)) {
+        // With spaces of the font's own width WP widens all letters alike.
+        let each = spare / letters.len() as i64;
+        letters.iter().for_each(|&i| steps[i] += each);
+        return;
+    }
     // Spaces do not grow without end; what is left then goes between all letters.
     let over = spare - n * super::MAX_SPACE_STRETCH_WPU;
     if over > 0 && between > 0 {

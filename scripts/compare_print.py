@@ -59,12 +59,15 @@ import wp_print_reference as wpr  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE = REPO_ROOT / "reference" / "canvas_work" / "print"
 SETS = ("fixtures", "native", "shipped")
-PARSER_VERSION = 5
+PARSER_VERSION = 7
 
 # ------------------------------------------------------------ reading PostScript
 
 TOKEN = re.compile(rb"\((?:\\.|[^\\()])*\)|%[^\n]*|<[0-9A-Fa-f\s]*>|[\[\]{}]|/?[^\s\[\]{}()<>/%]+|/", re.S)
 NUMBER = re.compile(rb"-?\d+(?:\.\d*)?|-?\.\d+")
+
+
+DOT = 4  # WPU, 1/300 inch
 
 
 class Page:
@@ -117,33 +120,61 @@ NAMES = dict(zip(
     "threequarters questiondown AE Eth multiply Oslash Thorn germandbls ae eth divide oslash thorn".split()))
 
 
-def core_widths(name: str) -> dict[int, float]:
-    """Advance by character code, in 1/1000 em, of one of the printer's own faces."""
+def character(glyph: str) -> str | None:
+    """The character of a glyph name such as `eacute` or `endash`."""
+    if len(glyph) == 1:
+        return glyph
+    if not CHARACTERS:
+        CHARACTERS.update({name: ch for ch, name in NAMES.items()})
+        CHARACTERS.update(ASCII)
+        for b in range(0xA0, 0x180):
+            words = unicodedata.name(chr(b), "").split()
+            if len(words) == 6 and words[0] == "LATIN":
+                CHARACTERS[(words[3] if words[1] == "CAPITAL" else words[3].lower()) + words[5].lower()] = chr(b)
+        for ch in "\xc4\xcb\xcf\xd6\xdc\xe4\xeb\xef\xf6\xfc\xff":
+            CHARACTERS[unicodedata.normalize("NFD", ch)[0] + "dieresis"] = ch
+        CHARACTERS["Aring"], CHARACTERS["aring"] = "\xc5", "\xe5"
+    return CHARACTERS.get(glyph)
+
+
+ASCII = dict(zip("space exclam quotedbl numbersign dollar percent ampersand quoteright parenleft parenright asterisk plus comma "
+                 "hyphen period slash zero one two three four five six seven eight nine colon semicolon less equal greater "
+                 "question at bracketleft backslash bracketright asciicircum underscore quoteleft braceleft bar braceright "
+                 "asciitilde".split(), " !\"#$%&'()*+,-./0123456789:;<=>?@[\\]^_`{|}~"))
+CHARACTERS: dict[str, str] = {}
+
+
+def encoding(data: bytes) -> dict[int, str]:
+    """Glyph names by code of the printer's own faces: `WPen` in WP's prolog, a list of names with
+    numbers that say at which code the next name stands, over Adobe's standard encoding."""
+    out = {c: n for c, (n, _) in adobe("Times-Roman")[0].items()}
+    m = re.search(rb"/WPen StandardEncoding 256 array copy def 0\s*\[(.*?)\]", data, flags=re.S)
+    at = 0
+    for t in re.findall(rb"/?[A-Za-z0-9]+", m.group(1) if m else b""):
+        if t[:1] == b"/":
+            out[at] = t[1:].decode()
+            at += 1
+        else:
+            at = int(t)
+    return out
+
+
+def adobe(name: str) -> tuple[dict, dict]:
+    """(name, width) by code in the standard encoding, and width by name, of a core face."""
     if name not in CORE:
-        by_code, by_name = {}, {}
         f = URW / (URW_FILES.get(name, "NimbusRoman-Regular") + ".afm")
         if not f.is_file():
             sys.exit(f"{f} is missing: install Ghostscript's fonts (fonts-urw-base35)")
+        by_code, by_name = {}, {}
         for m in re.finditer(r"^C (-?\d+) ; WX (\d+) ; N (\S+) ;", f.read_text("latin-1"), flags=re.M):
             by_name[m[3]] = float(m[2])
             if int(m[1]) >= 0:
-                by_code[int(m[1])] = float(m[2])
-        out = {c: w for c, w in by_code.items() if c < 127}
-        for c in (*range(128, 256), 39, 96):
-            ch = bytes([c]).decode("cp1252", "replace")
-            glyph = NAMES.get(ch) or {39: "quoteright", 96: "quoteleft"}.get(c)
-            if not glyph:
-                words = unicodedata.name(ch, "").split()
-                if len(words) == 6 and words[0] == "LATIN":
-                    mark = {"DIAERESIS": "dieresis", "CEDILLA": "cedilla"}.get(words[5], words[5].lower())
-                    glyph = (words[3] if words[1] == "CAPITAL" else words[3].lower()) + {"ring": "ring"}.get(mark, mark)
-            if glyph in by_name:
-                out[c] = by_name[glyph]
-        CORE[name] = out
+                by_code[int(m[1])] = (m[3], float(m[2]))
+        CORE[name] = (by_code, by_name)
     return CORE[name]
 
 
-CORE: dict[str, dict[int, float]] = {}
+CORE: dict[str, tuple[dict, dict]] = {}
 
 
 class WpPage:
@@ -151,8 +182,8 @@ class WpPage:
 
     IDENT = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 
-    def __init__(self, fonts: dict) -> None:
-        self.page, self.fonts = Page(), fonts
+    def __init__(self, fonts: dict, codes: dict[int, str]) -> None:
+        self.page, self.fonts, self.encoding = Page(), fonts, codes
         self.ctm, self.saved = self.IDENT, []
         self.stack: list = []
         self.path: list[list[tuple]] = []
@@ -178,7 +209,8 @@ class WpPage:
 
     def show(self, raw: bytes, per: float = 0.0, wide: float = 0.0, code: int = -1) -> None:
         if self.core:
-            adv = {c: w * self.size / 1000 for c, w in core_widths(self.font).items()}
+            by_name = adobe(self.font)[1]
+            adv = {c: by_name.get(n, 0) * self.size / 1000 for c, n in self.encoding.items()}
         else:
             adv = self.fonts.get(self.font, {})
         bold, italic, symbol = face_of(self.font)
@@ -188,7 +220,10 @@ class WpPage:
                 self.word = True
             else:
                 px, py = self.at(x, y)
-                self.page.glyphs.append((px, py, bytes([c]).decode("cp1252", "replace"), self.size, bold, italic, symbol,
+                ch = bytes([c]).decode("cp1252", "replace")
+                if self.core:
+                    ch = character(self.encoding.get(c, "")) or "?"
+                self.page.glyphs.append((px, py, ch, self.size, bold, italic, symbol,
                                          self.word))
                 self.word = False
             x += adv.get(c, 0) + per + (wide if c == code else 0)
@@ -217,7 +252,9 @@ class WpPage:
                 self.rect(x0 - h, y0 - h, x0 + h, y1 + h)
                 self.rect(x1 - h, y0 - h, x1 + h, y1 + h)
             elif not stroke and axis and len(pts) == 4:
-                self.rect(x0, y0, x1, y1)
+                # WP leaves out the last dot of a filled bar on the right and below: a PostScript
+                # printer also inks the dots that an edge only touches.
+                self.rect(x0, y0 - DOT, x1 + DOT, y1)
             else:
                 self.page.shapes.append((x0, y0, x1, y1))
 
@@ -232,6 +269,7 @@ class WpPage:
     def run(self, data: bytes) -> dict:
         st = self.stack
         skip_hex = False
+        data = re.sub(rb"%%BeginData.*?%%EndData", b"", data, flags=re.S)
         for m in TOKEN.finditer(data):
             t = m.group(0)
             c = t[0]
@@ -364,6 +402,11 @@ class WpPage:
                     self.page.shapes.append((*self.at(0, 0), *self.at(0, 0)))
                 while st and not isinstance(st[-1], tuple):
                     st.pop()
+            elif op == "beginimage":
+                # One row of a picture; what stands behind it up to `endimage` is its data.
+                while st and not isinstance(st[-1], tuple):
+                    st.pop()
+                self.page.shapes.append((*self.at(0, 0), *self.at(0, 0)))
             elif op in ("g", "gd"):
                 self.pop(1)
             if len(st) > 400:
@@ -388,10 +431,10 @@ def read_wp(path: Path) -> list[dict]:
     for m in re.finditer(rb"^/(\S+)\s+findfont begin\s*$(.*?)^end\s*$", data, flags=re.M | re.S):
         for w in re.finditer(rb"Widths (\d+) \[(-?[\d.]+) ", m.group(2)):
             fonts[m.group(1).decode("latin-1")][int(w.group(1))] = float(w.group(2))
-    pages = []
+    pages, codes = [], encoding(data)
     for chunk in re.split(rb"^%%Page: .*$", data[data.find(b"%%EndSetup"):], flags=re.M)[1:]:
         chunk = chunk.split(b"%%PageTrailer")[0]
-        pages.append(WpPage(fonts).run(chunk))
+        pages.append(WpPage(fonts, codes).run(chunk))
     kept.write_bytes(pickle.dumps(pages))
     return pages
 
@@ -604,19 +647,26 @@ def collect(sets: list[str]) -> list[dict]:
 
 
 def cached(f: dict) -> Path:
-    return CACHE / (f["sha"][:16] + ".ps")
+    return CACHE / (f["sha"][:16] + ".reflow.ps")
 
 
-def print_missing(files: list[dict], name: str, batch: int = 10) -> None:
+def print_missing(files: list[dict], name: str, shard: tuple[int, int], batch: int = 10) -> None:
+    """Prints what is not in the cache. WP keeps the line and page ends stored in a file where it sees
+    no reason to lay the text out again, so they are taken out first."""
     CACHE.mkdir(parents=True, exist_ok=True)
     todo = list({f["sha"]: f for f in files if not cached(f).exists()}.values())
     todo.sort(key=lambda f: f["path"].stat().st_size)
+    todo = todo[shard[0]::shard[1]]
     for k in range(0, len(todo), batch):
         group = todo[k:k + batch]
         with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
-            got = wpr.print_files([f["path"] for f in group], Path(tmp), name=name)
+            bare = {}
+            for i, f in enumerate(group):
+                bare[f["sha"]] = Path(tmp) / f"{i}.wpd"
+                bare[f["sha"]].write_bytes(real.without_soft_ends(f["path"].read_bytes()))
+            got = wpr.print_files(list(bare.values()), Path(tmp) / "ps", name=name)
             for f in group:
-                ps = got[f["path"]]
+                ps = got[bare[f["sha"]]]
                 if ps:
                     os.replace(ps, cached(f))
                 else:
@@ -640,7 +690,7 @@ def one(job: tuple) -> dict:
             return row | {"error": r.stderr.strip()[-200:]}
         us = read_ours(out)
     n, notes = compare_pages(wp, us)
-    return row | {"n": dict(n), "notes": notes if show else notes[:400]}
+    return row | {"n": dict(n), "notes": notes if show else notes[:20000]}
 
 
 COLUMNS = (("pages", "wp_pages"), ("text", "lines"), ("base", "text"), ("at", "words"), ("face", "face_of"),
@@ -702,11 +752,13 @@ def main() -> int:
     ap.add_argument("--no-printer", action="store_true",
                     help="export without `--postscript-printer`: printer fonts as WP's window has them "
                          "when no printer is chosen")
+    ap.add_argument("--shard", default="1/1", help="K/N: with `print`, the K-th of N equal parts, to run N side by side")
     ap.add_argument("--container", default=f"wx3_canvas_print_{os.getpid()}", help="name of the print container")
     args = ap.parse_args()
     files = collect(args.sets)
     if args.step == "print":
-        print_missing(files, args.container)
+        k, n = (int(x) for x in args.shard.split("/"))
+        print_missing(files, args.container, (k - 1, n))
         return 0
     return compare(files, args)
 

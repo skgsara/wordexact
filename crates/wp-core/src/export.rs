@@ -977,7 +977,7 @@ fn decoration_rules_centipt(
     }
     if g.strikeout {
         let y_c = page_y_centipt(page_height_wpu, g.baseline_y_wpu - g.strikeout_offset_wpu);
-        rules.push((x_c, y_c, w_c, thick_c));
+        rules.push((x_c, y_c, w_c, wpu_to_centipt(10)));
     }
     rules
 }

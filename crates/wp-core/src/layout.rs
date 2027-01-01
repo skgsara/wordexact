@@ -2579,8 +2579,8 @@ fn finalize_line_core(
         printed::place(&items[..vis_end], &natural, i64::from(avail_w_wpu), just, stretch)
     });
     if let Some(p) = &in_print {
-        x_offset_wpu = p.offset as i32;
-        run_sub = p.offset * SUB_WPU_PER_WPU;
+        x_offset_wpu = (p.offset / SUB_WPU_PER_WPU) as i32;
+        run_sub = p.offset;
     }
 
     for (i, it) in items.iter().enumerate() {
@@ -2624,8 +2624,8 @@ fn finalize_line_core(
             step += extra_per_letter_sub;
             stretched = true;
         }
-        if let Some(&wpu) = in_print.as_ref().and_then(|p| p.steps.get(i)) {
-            step = wpu * SUB_WPU_PER_WPU;
+        if let Some(&sub) = in_print.as_ref().and_then(|p| p.steps.get(i)) {
+            step = sub;
             stretched = true;
         }
 
@@ -2639,11 +2639,15 @@ fn finalize_line_core(
                     let mut dx = gx + (tm.dot_step_wpu - gx.rem_euclid(tm.dot_step_wpu)) % tm.dot_step_wpu;
                     let (mut dot_step, mut dot_room) = (tm.dot_step_wpu, tm.dot_adv_wpu);
                     if in_print.is_some() {
-                        // In print the grid starts at the left margin, and there is a space at both ends.
-                        let space = printed::dots(i64::from(tm.dot_step_wpu - tm.dot_adv_wpu)) as i32;
-                        dot_step = printed::dots(i64::from(tm.dot_adv_wpu)) as i32 + space;
-                        dot_room = dot_step;
-                        dx = ml + (gx + space - ml + dot_step - 1).div_euclid(dot_step) * dot_step;
+                        // In print the grid starts at the left margin, and there is a space before the
+                        // first dot and room for one more behind the last.
+                        let natural = div_round_i64(i64::from(tm.dot_style.size_50pt), 9).max(1);
+                        let gaps = div_round_i64(i64::from(tm.dot_step_wpu - tm.dot_adv_wpu), natural);
+                        let (dot, space) = printed::leader(&tm.dot_style, i64::from(tm.dot_adv_wpu), natural);
+                        dot_step = (dot + gaps * space).max(1) as i32;
+                        // A dot can reach into the one in which the text begins.
+                        dot_room = 2 * dot as i32 - 3;
+                        dx = ml + (gx + space as i32 - ml + dot_step - 1).div_euclid(dot_step) * dot_step;
                     }
                     while dx + dot_room <= end_gx {
                         glyphs.push(PositionedGlyph {
@@ -2671,6 +2675,12 @@ fn finalize_line_core(
                     }
                 }
             } else if let Some((ch, ref style, dec)) = it.glyph {
+                let lm = &it.line_metrics;
+                let bars = if in_print.is_some() {
+                    printed::bars(style.size_50pt)
+                } else {
+                    (lm.underline_offset_wpu, lm.underline_thickness_wpu, lm.strikeout_offset_wpu)
+                };
                 let advance_wpu = if stretched {
                     let next_gx = ml + div_round_i64(run_sub + step, SUB_WPU_PER_WPU) as i32;
                     (next_gx - gx).max(0)
@@ -2692,9 +2702,9 @@ fn finalize_line_core(
                     reverse_video: dec.reverse_video,
                     outline: dec.outline,
                     shadow: dec.shadow,
-                    underline_offset_wpu: it.line_metrics.underline_offset_wpu,
-                    underline_thickness_wpu: it.line_metrics.underline_thickness_wpu,
-                    strikeout_offset_wpu: it.line_metrics.strikeout_offset_wpu,
+                    underline_offset_wpu: bars.0,
+                    underline_thickness_wpu: bars.1,
+                    strikeout_offset_wpu: bars.2,
                     color_rgb: dec.color_rgb,
                     highlight_rgb: dec.highlight_rgb,
                 });
@@ -2749,7 +2759,7 @@ fn finalize_line_core(
                 it.sub_wpu_width
             };
             if let Some(p) = &in_print {
-                step = p.steps[i] * SUB_WPU_PER_WPU;
+                step = p.steps[i];
             } else if it.kind == PendingKind::Space && extra_per_space_sub != 0 {
                 step += extra_per_space_sub;
                 if hseen < extra_space_rem {
@@ -2917,6 +2927,7 @@ fn make_char_pending_item(
     } else {
         advance_sub(em, style.size_50pt)
     };
+    printed::note_width(&style, draw_ch, em);
     let lm = state.line_metrics(metrics, &style);
     let dec = Decorations::from_state(state);
     PendingItem {
@@ -9827,7 +9838,8 @@ fn layout_single_page(
                 footnote_rules.push(LayoutRule {
                     x0_wpu: page_margin_left,
                     y0_wpu: sep_y,
-                    x1_wpu: page_margin_left + state.footnote_options.separator_width_wpu,
+                    // A rule is drawn as long as it is, and its thickness more.
+                    x1_wpu: page_margin_left + state.footnote_options.separator_width_wpu - 12,
                     y1_wpu: sep_y,
                     thickness_wpu: 12,
                     rgb: [0, 0, 0],
@@ -10036,6 +10048,7 @@ fn layout_all_pages_pass(
     options: &LayoutOptions,
     estimated_total_pages: usize,
 ) -> (DocumentLayout, bool) {
+    printed::start_document();
     let tokens = doc.tokens();
     let cursor_tok = doc.cursor();
     let mut state = LayoutState::from_document(doc, options);
