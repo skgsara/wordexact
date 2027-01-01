@@ -185,6 +185,16 @@ impl UndoLog {
         self.redo.len()
     }
 
+    /// The edits that can be undone, the latest first.
+    pub fn undo_entries(&self) -> impl Iterator<Item = &UndoEntry> {
+        self.undo.iter().rev()
+    }
+
+    /// The edits that can be redone, the next one first.
+    pub fn redo_entries(&self) -> impl Iterator<Item = &UndoEntry> {
+        self.redo.iter().rev()
+    }
+
     pub fn estimated_bytes(&self) -> usize {
         self.undo_bytes.saturating_add(self.redo_bytes)
     }
@@ -204,4 +214,33 @@ fn estimate_packet_bytes(pkt: &PrefixPacket) -> usize {
 fn estimate_prefix_bytes(prefix: &WpdPrefix) -> usize {
     size_of::<WpdPrefix>()
         + prefix.packets.iter().map(estimate_packet_bytes).sum::<usize>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_history_lists_the_latest_edit_first() {
+        let mut doc = Document::new();
+        let mut log = UndoLog::default();
+        for word in ["one", "two", "three"] {
+            doc.begin_undo_capture();
+            doc.insert_str(word);
+            log.push(doc.finish_undo_capture(None, None).expect("an edit"));
+        }
+        let typed = |e: &UndoEntry| {
+            let chars = e.token_patches.iter().flat_map(|p| p.inserted.iter());
+            chars.filter_map(|t| t.to_plain_text()).collect::<String>()
+        };
+        let undo: Vec<String> = log.undo_entries().map(typed).collect();
+        assert_eq!(undo, ["three", "two", "one"]);
+        assert_eq!(log.redo_entries().count(), 0);
+        let mut sel = None;
+        log.undo(&mut doc, &mut sel);
+        log.undo(&mut doc, &mut sel);
+        let redo: Vec<String> = log.redo_entries().map(typed).collect();
+        assert_eq!(redo, ["two", "three"], "the next edit to redo comes first");
+        assert_eq!(log.undo_entries().map(typed).collect::<Vec<_>>(), ["one"]);
+    }
 }

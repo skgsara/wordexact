@@ -83,3 +83,8 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 
 ## Phase 12 (speed and memory)
 - [28-performance.md](28-performance.md) — Page-by-page layout, drawing once per frame, the random tests that compare with work done from scratch, and the measured comparison with WP 8.1.
+
+## Phase 14 (features and interface)
+- [30-menu-inventory.md](30-menu-inventory.md) — Every command in the menus of live WP 8.1 with its key, mapped to working, shallow or missing in wordexact, and the keys pressed in the live program.
+- [31-filename-code.md](31-filename-code.md) — The file name code of Insert > Other > Filename, read from files made in live WP 8.1 and checked in both directions.
+- [32-format-menu-codes.md](32-format-menu-codes.md) — Line Height, Force Page, Word/Letter Spacing and Paragraph Format as WP 8.1 writes them, and the bytes of Overstrike and Line Numbering.

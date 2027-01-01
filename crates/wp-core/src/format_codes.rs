@@ -1,0 +1,299 @@
+//! Writers for formatting codes of the Format menu whose readers and layout already exist:
+//! Line Height (`0xD3 0x00`), Force Page (`0xD3 0x13`), Word and Letter Spacing (`0xD4 0x23`) and
+//! Paragraph Format (`0xD3 0x0A..=0x0D`).
+//!
+//! Every layout below was read from files made in live WP 8.1 (docs/re/32-format-menu-codes.md).
+//! Each code holds the new value, then the value that was in force before it.
+
+use crate::codes::{ForcedPage, RawVariableFunction, Token};
+use crate::document::Document;
+
+/// What Format > Paragraph > Format sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParagraphFormatSpec {
+    /// Further indent of the first line, in WPU.
+    pub first_line_wpu: i16,
+    /// Spacing between paragraphs in 1/65536 lines (`0x1_0000` is 1).
+    pub spacing_fp16: u32,
+    pub left_adjust_wpu: i16,
+    pub right_adjust_wpu: i16,
+}
+
+impl Default for ParagraphFormatSpec {
+    fn default() -> Self {
+        Self {
+            first_line_wpu: 0,
+            spacing_fp16: 0x1_0000,
+            left_adjust_wpu: 0,
+            right_adjust_wpu: 0,
+        }
+    }
+}
+
+fn code(group: u8, subgroup: u8, new: &[u8], old: &[u8]) -> RawVariableFunction {
+    let mut body = vec![0x00];
+    body.extend((new.len() as u16).to_le_bytes());
+    body.extend_from_slice(new);
+    body.extend_from_slice(old);
+    RawVariableFunction::new(group, subgroup, body)
+}
+
+/// Line Height: `0` is automatic, anything else the fixed height in WPU.
+pub fn line_height_code(new_wpu: u16, old_wpu: u16) -> RawVariableFunction {
+    code(0xD3, 0x00, &new_wpu.to_le_bytes(), &old_wpu.to_le_bytes())
+}
+
+/// Force Page: 0 even, 1 odd, 2 a new page.
+pub fn force_page_code(force: ForcedPage) -> RawVariableFunction {
+    let value = match force {
+        ForcedPage::Even => 0,
+        ForcedPage::Odd => 1,
+        ForcedPage::New => 2,
+    };
+    code(0xD3, 0x13, &[value], &[])
+}
+
+/// Word and Letter Spacing as (letter, word): `0` is Normal, `100` WordPerfect Optimal, any
+/// other value that percent of the optimal width.
+pub fn letter_word_spacing_code(new: (u16, u16), old: (u16, u16)) -> RawVariableFunction {
+    let pair = |(letter, word): (u16, u16)| [letter.to_le_bytes(), word.to_le_bytes()].concat();
+    code(0xD4, 0x23, &pair(new), &pair(old))
+}
+
+/// The paragraph format codes for what differs between `old` and `new`, in WP's order.
+pub fn paragraph_format_codes(
+    new: &ParagraphFormatSpec,
+    old: &ParagraphFormatSpec,
+) -> Vec<RawVariableFunction> {
+    let mut out = Vec::new();
+    if new.spacing_fp16 != old.spacing_fp16 {
+        out.push(code(0xD3, 0x0A, &new.spacing_fp16.to_le_bytes(), &old.spacing_fp16.to_le_bytes()));
+    }
+    let lengths = [
+        (0x0B, new.first_line_wpu, old.first_line_wpu),
+        (0x0C, new.left_adjust_wpu, old.left_adjust_wpu),
+        (0x0D, new.right_adjust_wpu, old.right_adjust_wpu),
+    ];
+    for (subgroup, new, old) in lengths {
+        if new != old {
+            out.push(code(0xD3, subgroup, &new.to_le_bytes(), &old.to_le_bytes()));
+        }
+    }
+    out
+}
+
+fn new_value(rv: &RawVariableFunction, group: u8, subgroup: u8) -> Option<&[u8]> {
+    if (rv.group, rv.subgroup) != (group, subgroup) {
+        return None;
+    }
+    Some(rv.non_deletable_and_deletable()?.0)
+}
+
+impl Document {
+    /// Codes in front of the cursor, the nearest first.
+    fn codes_before_cursor(&self) -> impl Iterator<Item = &RawVariableFunction> {
+        let end = self.cursor().min(self.tokens().len());
+        (0..end).rev().filter_map(|i| match &self.tokens()[i] {
+            Token::RawVariable(rv) => Some(rv),
+            _ => None,
+        })
+    }
+
+    /// The line height in force at the cursor: `0` automatic, else fixed in WPU.
+    pub fn line_height_at_cursor(&self) -> u16 {
+        self.codes_before_cursor()
+            .find_map(|rv| rv.fixed_line_height())
+            .map_or(0, |h| h.clamp(0, 0xFFFF) as u16)
+    }
+
+    /// Word and letter spacing at the cursor, as (letter, word).
+    pub fn letter_word_spacing_at_cursor(&self) -> (u16, u16) {
+        self.codes_before_cursor()
+            .find_map(|rv| rv.letter_word_spacing())
+            .unwrap_or((100, 100))
+    }
+
+    /// The paragraph format in force at the cursor.
+    pub fn paragraph_format_at_cursor(&self) -> ParagraphFormatSpec {
+        let mut spec = ParagraphFormatSpec::default();
+        let mut seen = [false; 4];
+        for rv in self.codes_before_cursor() {
+            for sub in 0x0A..=0x0Du8 {
+                let at = usize::from(sub - 0x0A);
+                let Some(data) = new_value(rv, 0xD3, sub).filter(|_| !seen[at]) else { continue };
+                seen[at] = true;
+                let short = |d: &[u8]| d.get(..2).map(|b| i16::from_le_bytes([b[0], b[1]]));
+                match sub {
+                    0x0A => {
+                        if let Some(b) = data.get(..4) {
+                            spec.spacing_fp16 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                        }
+                    }
+                    0x0B => spec.first_line_wpu = short(data).unwrap_or(0),
+                    0x0C => spec.left_adjust_wpu = short(data).unwrap_or(0),
+                    _ => spec.right_adjust_wpu = short(data).unwrap_or(0),
+                }
+            }
+            if seen == [true; 4] {
+                break;
+            }
+        }
+        spec
+    }
+
+    /// Insert `codes` at the start of the paragraph of the cursor, where WP puts paragraph and
+    /// line codes whatever the cursor's place in the paragraph. The cursor stays on its text.
+    fn insert_at_paragraph_start(&mut self, codes: Vec<RawVariableFunction>) {
+        if codes.is_empty() {
+            return;
+        }
+        let cursor = self.cursor();
+        let mut start = cursor.min(self.tokens().len());
+        while start > self.min_cursor() && !self.tokens()[start - 1].is_paragraph_end() {
+            start -= 1;
+        }
+        // After the paragraph codes that are there already, so that the codes stay in the
+        // order they were given.
+        let is_paragraph_code = |t: &Token| matches!(t, Token::RawVariable(rv) if rv.group == 0xD3);
+        while start < cursor && is_paragraph_code(&self.tokens()[start]) {
+            start += 1;
+        }
+        let count = codes.len();
+        self.set_cursor(start);
+        let tokens: Vec<Token> = codes.into_iter().map(Token::RawVariable).collect();
+        self.insert_tokens(&tokens);
+        self.set_cursor(cursor + count);
+    }
+
+    /// Format > Line > Height: automatic (`0`) or fixed, from this paragraph on.
+    pub fn set_line_height(&mut self, wpu: u16) {
+        let old = self.line_height_at_cursor();
+        if wpu != old {
+            self.insert_at_paragraph_start(vec![line_height_code(wpu, old)]);
+        }
+    }
+
+    /// Format > Page > Force Page: this paragraph starts an odd, an even or a new page.
+    pub fn insert_force_page(&mut self, force: ForcedPage) {
+        self.insert_at_paragraph_start(vec![force_page_code(force)]);
+    }
+
+    /// Format > Typesetting > Word/Letter Spacing, from the cursor on.
+    pub fn set_letter_word_spacing(&mut self, letter: u16, word: u16) {
+        let old = self.letter_word_spacing_at_cursor();
+        if (letter, word) != old {
+            self.insert_token(Token::RawVariable(letter_word_spacing_code((letter, word), old)));
+        }
+    }
+
+    /// Format > Paragraph > Format, from this paragraph on.
+    pub fn set_paragraph_format(&mut self, new: &ParagraphFormatSpec) {
+        let old = self.paragraph_format_at_cursor();
+        self.insert_at_paragraph_start(paragraph_format_codes(new, &old));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(rv: &RawVariableFunction) -> Vec<u8> {
+        // The whole code as it stands in a file: group, subgroup, size, body, size, group.
+        let size = (rv.body.len() + 7) as u16;
+        let mut out = vec![rv.group, rv.subgroup];
+        out.extend(size.to_le_bytes());
+        out.extend(&rv.body);
+        out.extend(size.to_le_bytes());
+        out.push(rv.group);
+        out
+    }
+
+    /// The codes WP 8.1 wrote for the same settings, byte for byte.
+    #[test]
+    fn the_codes_are_written_as_wp_writes_them() {
+        // Line Height fixed at 0.5", then back to automatic.
+        assert_eq!(
+            bytes(&line_height_code(600, 0)),
+            [0xD3, 0x00, 0x0E, 0x00, 0x00, 0x02, 0x00, 0x58, 0x02, 0x00, 0x00, 0x0E, 0x00, 0xD3]
+        );
+        assert_eq!(
+            bytes(&line_height_code(0, 600)),
+            [0xD3, 0x00, 0x0E, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x58, 0x02, 0x0E, 0x00, 0xD3]
+        );
+        // Force Page: Current Page Odd, Current Page Even, New Page.
+        for (force, value) in [(ForcedPage::Odd, 1), (ForcedPage::Even, 0), (ForcedPage::New, 2)] {
+            let wp = [0xD3, 0x13, 0x0B, 0x00, 0x00, 0x01, 0x00, value, 0x0B, 0x00, 0xD3];
+            assert_eq!(bytes(&force_page_code(force)), wp);
+            assert_eq!(force_page_code(force).force_page(), Some(force));
+        }
+        // Letterspacing 120% and word spacing 150% of optimal, after the default (optimal).
+        assert_eq!(
+            bytes(&letter_word_spacing_code((120, 150), (100, 100))),
+            [
+                0xD4, 0x23, 0x12, 0x00, 0x00, 0x04, 0x00, 0x78, 0x00, 0x96, 0x00, 0x64, 0x00, 0x64,
+                0x00, 0x12, 0x00, 0xD4
+            ]
+        );
+        // Both Normal, and Normal word spacing alone.
+        assert_eq!(letter_word_spacing_code((0, 0), (100, 100)).body[3..], [0, 0, 0, 0, 0x64, 0, 0x64, 0]);
+        assert_eq!(letter_word_spacing_code((100, 0), (100, 100)).body[3..7], [0x64, 0, 0, 0]);
+        // Paragraph Format: first line 0.5", spacing 2, left 0.75", right 0.25".
+        let new = ParagraphFormatSpec {
+            first_line_wpu: 600,
+            spacing_fp16: 0x2_0000,
+            left_adjust_wpu: 900,
+            right_adjust_wpu: 300,
+        };
+        let codes = paragraph_format_codes(&new, &ParagraphFormatSpec::default());
+        let wp: [&[u8]; 4] = [
+            &[0xD3, 0x0A, 0x12, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x12, 0x00, 0xD3],
+            &[0xD3, 0x0B, 0x0E, 0x00, 0x00, 0x02, 0x00, 0x58, 0x02, 0x00, 0x00, 0x0E, 0x00, 0xD3],
+            &[0xD3, 0x0C, 0x0E, 0x00, 0x00, 0x02, 0x00, 0x84, 0x03, 0x00, 0x00, 0x0E, 0x00, 0xD3],
+            &[0xD3, 0x0D, 0x0E, 0x00, 0x00, 0x02, 0x00, 0x2C, 0x01, 0x00, 0x00, 0x0E, 0x00, 0xD3],
+        ];
+        assert_eq!(codes.iter().map(bytes).collect::<Vec<_>>(), wp);
+    }
+
+    #[test]
+    fn paragraph_and_line_codes_go_to_the_start_of_the_paragraph() {
+        let mut doc = Document::new();
+        doc.insert_str("first\nsecond para");
+        let cursor = doc.cursor() - 4;
+        doc.set_cursor(cursor);
+        doc.set_paragraph_format(&ParagraphFormatSpec {
+            first_line_wpu: 600,
+            ..ParagraphFormatSpec::default()
+        });
+        doc.set_line_height(600);
+        doc.insert_force_page(ForcedPage::Odd);
+        let codes = doc.reveal_codes_string();
+        assert!(codes.ends_with("first[HRt][First Ln Ind][Ln Height][Force]second para"), "{codes}");
+        // The cursor is still in front of "para".
+        doc.insert_str("|");
+        assert!(doc.plain_text().ends_with("second |para"));
+        // What is in force is read back, and each code carries the value before it.
+        assert_eq!(doc.line_height_at_cursor(), 600);
+        assert_eq!(doc.paragraph_format_at_cursor().first_line_wpu, 600);
+        doc.set_line_height(600);
+        doc.set_paragraph_format(&ParagraphFormatSpec { first_line_wpu: 600, ..Default::default() });
+        assert_eq!(doc.reveal_codes_string(), codes.replace("second para", "second |para"), "no change, no code");
+        doc.set_line_height(0);
+        let last = doc.tokens().iter().filter_map(|t| match t {
+            Token::RawVariable(rv) if rv.fixed_line_height().is_some() => Some(rv.body.clone()),
+            _ => None,
+        });
+        assert_eq!(last.last(), Some(vec![0x00, 0x02, 0x00, 0x00, 0x00, 0x58, 0x02]));
+    }
+
+    #[test]
+    fn letter_spacing_goes_to_the_cursor_and_layout_reads_it() {
+        let mut doc = Document::new();
+        doc.insert_str("ggg ");
+        doc.set_letter_word_spacing(120, 150);
+        doc.insert_str("hhh");
+        assert_eq!(doc.reveal_codes_string(), "ggg [Wrd/Ltr Spacing]hhh");
+        assert_eq!(doc.letter_word_spacing_at_cursor(), (120, 150));
+        doc.set_letter_word_spacing(120, 150);
+        assert_eq!(doc.reveal_codes_string(), "ggg [Wrd/Ltr Spacing]hhh");
+    }
+}

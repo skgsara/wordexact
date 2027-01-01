@@ -7,7 +7,7 @@ Verifies:
 3. Ctrl+n opens Tab 3, typing updates canvas, and Ctrl+F6 cycles tabs.
 4. Cascade mode (--cascade) renders #808080 Motif backdrop (>5000 px) and #000080 navy active
    titlebar (>500 px), and clicking the exposed inactive cascaded frame switches documents.
-5. Ctrl+F4 closes tabs cleanly and Ctrl+q exits with code 0.
+5. Ctrl+F4 closes tabs cleanly and Shift+Ctrl+F4 exits with code 0.
 
 All screenshots and scratch files live strictly inside gitignored reference/phase7_mdi_verify/.
 """
@@ -278,17 +278,17 @@ def main() -> int:
             assert "[1/3]" in title_cycled, f"Expected Ctrl+F6 wrap to [1/3], got {title_cycled!r}"
             print(f"[3/5] Ctrl+n/type/Ctrl+F6: typed_diff={typed_diff} px, cycled={title_cycled!r} -> OK")
 
-            # Check 5a: Close Tab 1 (clean) and Tab 3 (dirty) via Ctrl+F4, then Ctrl+q.
+            # Check 5a: Close Tab 1 (clean) and Tab 3 (dirty) via Ctrl+F4, then Shift+Ctrl+F4.
             subprocess.run(["xdotool", "key", "--window", wid, "ctrl+F4"], env=env, check=True)
             time.sleep(0.4)
             title_after_close1 = get_window_title(wid, env)
             assert "[1/2]" in title_after_close1, f"Expected [1/2] after closing clean Tab 1, got {title_after_close1!r}"
 
             # Quit cleanly (Tab 3 is dirty -> answer No if modal appears).
-            subprocess.run(["xdotool", "key", "--window", wid, "ctrl+q"], env=env, check=True)
+            subprocess.run(["xdotool", "key", "--window", wid, "ctrl+shift+F4"], env=env, check=True)
             dismiss_unsaved_dialog(env, wid, proc.pid, timeout=2.5)
             rc = proc.wait(timeout=5.0)
-            assert rc == 0, f"Expected clean Ctrl+q exit 0, got {rc}"
+            assert rc == 0, f"Expected clean Shift+Ctrl+F4 exit 0, got {rc}"
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -346,14 +346,14 @@ def main() -> int:
             )
 
             subprocess.run(
-                ["xdotool", "key", "--window", cwid, "ctrl+q"],
+                ["xdotool", "key", "--window", cwid, "ctrl+shift+F4"],
                 env=env,
                 check=False,
                 stderr=subprocess.DEVNULL,
             )
             rc_c = proc_c.wait(timeout=5.0)
-            assert rc_c == 0, f"Expected clean Ctrl+q exit 0 in cascade mode, got {rc_c}"
-            print("[5/5] Ctrl+F4 close & Ctrl+q clean exit=0 -> OK")
+            assert rc_c == 0, f"Expected clean Shift+Ctrl+F4 exit 0 in cascade mode, got {rc_c}"
+            print("[5/5] Ctrl+F4 close & Shift+Ctrl+F4 clean exit=0 -> OK")
         finally:
             if proc_c.poll() is None:
                 proc_c.terminate()

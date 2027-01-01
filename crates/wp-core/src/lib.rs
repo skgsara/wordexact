@@ -14,6 +14,8 @@ pub mod dates;
 pub mod document;
 pub mod equation;
 pub mod export;
+pub mod filename;
+pub mod format_codes;
 pub mod font_choice;
 pub mod gap_buffer;
 pub mod generate;

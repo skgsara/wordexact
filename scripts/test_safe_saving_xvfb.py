@@ -152,13 +152,13 @@ class Suite:
         before = d.read_bytes()
         g = self.start(d)
         g.type("EDITONE ")
-        g.key("ctrl+q")
+        g.key("ctrl+shift+F4")
         g.dialog("WordPerfect")
         g.shot("prompt")
         g.key("Escape")
         g.no_dialog()
         assert g.alive() and d.read_bytes() == before, "Escape must cancel"
-        g.key("ctrl+q")
+        g.key("ctrl+shift+F4")
         g.dialog("WordPerfect")
         g.key("Return")
         assert g.exited() == 0
@@ -166,7 +166,7 @@ class Suite:
         saved = d.read_bytes()
         g = self.start(d)
         g.type("EDITTWO ")
-        g.key("ctrl+q")
+        g.key("ctrl+shift+F4")
         g.dialog("WordPerfect")
         g.key("alt+n")
         assert g.exited() == 0
@@ -196,7 +196,7 @@ class Suite:
             assert sorted(p.name for p in mnt.iterdir()) == ["doc.wpd", "filler"]
             self.answer_error(g)
             # Yes at the prompt with a save that fails must keep the document open.
-            g.key("ctrl+q")
+            g.key("ctrl+shift+F4")
             g.dialog("WordPerfect")
             g.key("Return")
             time.sleep(0.8)
@@ -209,7 +209,7 @@ class Suite:
             time.sleep(0.8)
             g.no_dialog()
             assert "word word" in self.text(d)
-            g.key("ctrl+q")
+            g.key("ctrl+shift+F4")
             assert g.exited() == 0
             return None
         finally:
@@ -237,7 +237,7 @@ class Suite:
         g.key("Escape")
         g.no_dialog()
         assert d.read_bytes() == WP51, "Cancel must leave the WP 5.1 file alone"
-        g.key("ctrl+q")
+        g.key("ctrl+shift+F4")
         g.dialog("WordPerfect")
         g.key("Return")
         g.dialog("Save Format")
@@ -251,7 +251,7 @@ class Suite:
         assert d.read_bytes()[8:12] == bytes([1, 10, 2, 1]), "Return writes WordPerfect 6/7/8"
         g.key("ctrl+s")  # already in WordPerfect format: no more questions
         g.no_dialog()
-        g.key("ctrl+q")
+        g.key("ctrl+shift+F4")
         assert g.exited() == 0
 
     def recovery(self) -> None:
@@ -293,7 +293,7 @@ class Suite:
         time.sleep(1.0)
         assert g2.windows() == [g2.main]
         g2.run("windowfocus", "--sync", g2.main)
-        g2.key("ctrl+q")
+        g2.key("ctrl+shift+F4")
         assert g2.exited() == 0
         g.dialog("Timed Backup")
         g.key("Return")
@@ -311,12 +311,12 @@ class Suite:
         g.shot("recovered_save_as")
         g.key("Escape")
         g.no_dialog()
-        g.key("ctrl+q")
+        g.key("ctrl+shift+F4")
         g.dialog("WordPerfect")
         g.key("alt+n")
         assert g.exited() == 0
         other.run("windowfocus", "--sync", other.main)
-        other.key("ctrl+q")
+        other.key("ctrl+shift+F4")
         other.dialog("WordPerfect")
         other.key("alt+n")
         assert other.exited() == 0
@@ -325,7 +325,7 @@ class Suite:
         g = self.start(self.doc("last.wpd"))
         time.sleep(0.5)
         assert g.windows() == [g.main], "nothing to offer after clean exits"
-        g.key("ctrl+q")
+        g.key("ctrl+shift+F4")
         assert g.exited() == 0
 
     # ---- 5. The file was changed by another window; default preferences ----

@@ -1238,9 +1238,10 @@ pub fn show_font_dialog(
     out
 }
 
-pub fn show_word_count_dialog(stats: DocumentStats) {
+pub fn show_document_info_dialog(path: Option<&str>, stats: DocumentStats, wpu_info: &str) {
+    let p = path.unwrap_or("(unsaved buffer)");
     let msg = format!(
-        "Pages: {}\nWords: {}\nCharacters: {}\nVisual lines: {}\nTokens: {}\nFormatting codes: {}\nWPD prefix packets: {}",
+        "File: {p}\n{wpu_info}\n\nPages: {}\nWords: {}\nCharacters: {}\nLines: {}\n\nTokens: {}  |  Codes: {}  |  Packets: {}",
         stats.pages,
         stats.words,
         stats.characters,
@@ -1249,36 +1250,377 @@ pub fn show_word_count_dialog(stats: DocumentStats) {
         stats.formatting_codes,
         stats.packet_count
     );
-    show_info_window("Word Count", &msg, 280, 195);
+    show_info_window("Document Information", &msg, 440, 240);
 }
 
-pub fn show_document_info_dialog(path: Option<&str>, stats: DocumentStats, wpu_info: &str) {
-    let p = path.unwrap_or("(unsaved buffer)");
-    let msg = format!(
-        "File: {p}\n{wpu_info}\n\nPages: {}  |  Tokens: {}  |  Codes: {}  |  Packets: {}",
-        stats.pages, stats.tokens, stats.formatting_codes, stats.packet_count
-    );
-    show_info_window("Document Information", &msg, 440, 175);
+/// A small modal window with a row of buttons; returns the index of the button pressed.
+fn run_buttons(win: &mut Window, buttons: &mut [&mut Button]) -> Option<usize> {
+    let pressed: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
+    for (i, b) in buttons.iter_mut().enumerate() {
+        let mut w = win.clone();
+        let p = Rc::clone(&pressed);
+        b.set_callback(move |_| {
+            p.set(Some(i));
+            w.hide();
+        });
+    }
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    pressed.get()
+}
+
+/// Edit > Paste Special: `Some(true)` for unformatted text, `Some(false)` for WordPerfect text.
+pub fn show_paste_special_dialog() -> Option<bool> {
+    let mut win = Window::default().with_size(300, 150).with_label("Paste Special");
+    win.make_modal(true);
+    let _ = Frame::new(12, 8, 276, 20, "Paste the clipboard as:").with_align(Align::Left | Align::Inside);
+    let mut formatted = RadioRoundButton::new(24, 34, 250, 22, "WordPerfect text");
+    let unformatted = RadioRoundButton::new(24, 58, 250, 22, "Unformatted text");
+    formatted.set_value(true);
+    let mut ok = Button::new(122, 108, 78, 26, "OK");
+    let mut cancel = Button::new(210, 108, 78, 26, "Cancel");
+    match run_buttons(&mut win, &mut [&mut ok, &mut cancel]) {
+        Some(0) => Some(unformatted.value()),
+        _ => None,
+    }
+}
+
+/// What the Undo/Redo History dialog asks for: so many entries, undone or redone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryRequest {
+    pub count: usize,
+    pub redo: bool,
+}
+
+/// Edit > Undo/Redo History, laid out as WP's: the two lists with the next entry on top, and
+/// Undo, Redo and Close. Choosing an entry takes the ones above it along.
+pub fn show_undo_history_dialog(undo: &[&str], redo: &[&str]) -> Option<HistoryRequest> {
+    let mut win = Window::default().with_size(320, 230).with_label("Undo/Redo History");
+    win.make_modal(true);
+    let _ = Frame::new(10, 6, 100, 18, "Undo:").with_align(Align::Left | Align::Inside);
+    let _ = Frame::new(125, 6, 100, 18, "Redo:").with_align(Align::Left | Align::Inside);
+    let mut undo_list = HoldBrowser::new(10, 26, 108, 150, "");
+    let mut redo_list = HoldBrowser::new(125, 26, 108, 150, "");
+    undo.iter().for_each(|n| undo_list.add(n));
+    redo.iter().for_each(|n| redo_list.add(n));
+    if !undo.is_empty() {
+        undo_list.select(1);
+    }
+    if !redo.is_empty() {
+        redo_list.select(1);
+    }
+    let mut undo_btn = Button::new(242, 26, 68, 24, "Undo");
+    let mut redo_btn = Button::new(242, 56, 68, 24, "Redo");
+    let mut close = Button::new(10, 194, 68, 26, "Close");
+    if undo.is_empty() {
+        undo_btn.deactivate();
+    }
+    if redo.is_empty() {
+        redo_btn.deactivate();
+    }
+    match run_buttons(&mut win, &mut [&mut undo_btn, &mut redo_btn, &mut close]) {
+        Some(0) => Some(HistoryRequest {
+            count: undo_list.value().max(1) as usize,
+            redo: false,
+        }),
+        Some(1) => Some(HistoryRequest {
+            count: redo_list.value().max(1) as usize,
+            redo: true,
+        }),
+        _ => None,
+    }
+}
+
+/// Edit > Repeat Next Action: how many times. WP's dialog starts at 8.
+pub fn show_repeat_dialog() -> Option<u32> {
+    let mut win = Window::default().with_size(300, 110).with_label("Repeat");
+    win.make_modal(true);
+    let mut times = IntInput::new(232, 14, 50, 24, "Number of Times to Repeat Next Action:");
+    times.set_value("8");
+    let ok = ReturnButton::new(14, 70, 78, 26, "OK");
+    let cancel = Button::new(208, 70, 78, 26, "Cancel");
+    win.end();
+    run_modal(win, ok, cancel).then(|| times.value().trim().parse::<u32>().unwrap_or(8).max(1))
+}
+
+/// View > Zoom, with the choices of WP's Set Zoom dialog.
+pub fn show_zoom_dialog(current: crate::state::ZoomChoice) -> Option<crate::state::ZoomChoice> {
+    use crate::state::ZoomChoice as Z;
+    let mut win = Window::default().with_size(230, 236).with_label("Set Zoom");
+    win.make_modal(true);
+    let mut group = Group::new(8, 18, 214, 164, "Zoom");
+    group.set_frame(FrameType::EngravedFrame);
+    group.set_align(Align::TopLeft);
+    let choices = [
+        ("50%", Z::Percent(50), 16, 28),
+        ("75%", Z::Percent(75), 16, 54),
+        ("100%", Z::Percent(100), 16, 80),
+        ("150%", Z::Percent(150), 16, 106),
+        ("200%", Z::Percent(200), 110, 28),
+        ("Margin Width", Z::MarginWidth, 110, 54),
+        ("Page Width", Z::PageWidth, 110, 80),
+        ("Full Page", Z::FullPage, 110, 106),
+    ];
+    let mut radios = Vec::new();
+    for (label, choice, x, y) in choices {
+        let mut r = RadioRoundButton::new(x, y, 104, 22, label);
+        r.set_value(choice == current);
+        radios.push((r, choice));
+    }
+    let mut other = RadioRoundButton::new(16, 142, 60, 22, "Other:");
+    let known = radios.iter().any(|(r, _)| r.value());
+    other.set_value(!known);
+    let _ = Frame::new(132, 142, 20, 24, "%");
+    group.end();
+    // Outside the group: Return in a field inside a group moves on to the next field instead of
+    // pressing OK.
+    let mut pct = IntInput::new(80, 142, 50, 24, "");
+    pct.set_value(&match current {
+        Z::Percent(p) => p.to_string(),
+        _ => "100".to_string(),
+    });
+    let ok = ReturnButton::new(8, 198, 70, 26, "OK");
+    let cancel = Button::new(152, 198, 70, 26, "Cancel");
+    win.end();
+    if !run_modal(win, ok, cancel) {
+        return None;
+    }
+    let picked = radios.iter().find(|(r, _)| r.value()).map(|(_, c)| *c);
+    Some(picked.unwrap_or_else(|| {
+        Z::Percent(pct.value().trim().parse::<u16>().unwrap_or(100).clamp(25, 400))
+    }))
+}
+
+/// Inches typed into a field (with or without the `"`) as WPU, 1200 to the inch.
+fn inches_to_wpu(text: &str) -> Option<i32> {
+    let v: f64 = text.trim().trim_end_matches('"').trim().parse().ok()?;
+    v.is_finite().then(|| (v * 1200.0).round() as i32)
+}
+
+fn wpu_to_inches(wpu: i32) -> String {
+    let text = format!("{:.3}", f64::from(wpu) / 1200.0);
+    format!("{}\"", text.trim_end_matches('0').trim_end_matches('.'))
+}
+
+/// Format > Line > Height, as WP's dialog: Auto, or Fixed with a height. Returns the height in
+/// WPU, `0` for Auto.
+pub fn show_line_height_dialog(current_wpu: u16) -> Option<u16> {
+    let mut win = Window::default().with_size(230, 96).with_label("Line Height");
+    win.make_modal(true);
+    let mut auto = RadioRoundButton::new(10, 12, 60, 22, "Auto");
+    let mut fixed = RadioRoundButton::new(74, 12, 62, 22, "Fixed");
+    let mut height = Input::new(140, 12, 76, 24, "");
+    auto.set_value(current_wpu == 0);
+    fixed.set_value(current_wpu != 0);
+    // WP offers the height of a 12 point line when none is set.
+    height.set_value(&wpu_to_inches(if current_wpu == 0 { 224 } else { i32::from(current_wpu) }));
+    let ok = ReturnButton::new(10, 58, 70, 26, "OK");
+    let cancel = Button::new(146, 58, 70, 26, "Cancel");
+    win.end();
+    if !run_modal(win, ok, cancel) {
+        return None;
+    }
+    if auto.value() {
+        return Some(0);
+    }
+    inches_to_wpu(&height.value()).map(|w| w.clamp(1, 0xFFFF) as u16)
+}
+
+/// Format > Page > Force Page, with WP's four choices. `Some(None)` is "None".
+pub fn show_force_page_dialog() -> Option<Option<wp_core::codes::ForcedPage>> {
+    let mut win = Window::default().with_size(210, 190).with_label("Force Page");
+    win.make_modal(true);
+    let mut group = Group::new(8, 18, 194, 122, "Force");
+    group.set_frame(FrameType::EngravedFrame);
+    group.set_align(Align::TopLeft);
+    let mut none = RadioRoundButton::new(18, 26, 170, 22, "None");
+    let odd = RadioRoundButton::new(18, 52, 170, 22, "Current Page Odd");
+    let even = RadioRoundButton::new(18, 78, 170, 22, "Current Page Even");
+    let new_page = RadioRoundButton::new(18, 104, 170, 22, "New Page");
+    none.set_value(true);
+    group.end();
+    let ok = ReturnButton::new(8, 152, 70, 26, "OK");
+    let cancel = Button::new(132, 152, 70, 26, "Cancel");
+    win.end();
+    if !run_modal(win, ok, cancel) {
+        return None;
+    }
+    Some(if odd.value() {
+        Some(wp_core::codes::ForcedPage::Odd)
+    } else if even.value() {
+        Some(wp_core::codes::ForcedPage::Even)
+    } else if new_page.value() {
+        Some(wp_core::codes::ForcedPage::New)
+    } else {
+        None
+    })
+}
+
+/// Format > Typesetting > Word/Letter Spacing: the two groups of WP's dialog. Returns
+/// (letter, word): `0` Normal, `100` WordPerfect Optimal, else percent of optimal.
+pub fn show_word_letter_spacing_dialog(current: (u16, u16)) -> Option<(u16, u16)> {
+    let mut win = Window::default()
+        .with_size(420, 180)
+        .with_label("Word Spacing and Letterspacing");
+    win.make_modal(true);
+    let side = |x: i32, title: &str, value: u16| {
+        let mut group = Group::new(x, 18, 198, 108, None);
+        group.set_label(title);
+        group.set_frame(FrameType::EngravedFrame);
+        group.set_align(Align::TopLeft);
+        let mut normal = RadioRoundButton::new(x + 10, 26, 170, 22, "Normal");
+        let mut optimal = RadioRoundButton::new(x + 10, 50, 170, 22, "WordPerfect Optimal");
+        let mut percent = RadioRoundButton::new(x + 10, 74, 128, 22, "Percent of Optimal:");
+        normal.set_value(value == 0);
+        optimal.set_value(value == 100);
+        percent.set_value(value != 0 && value != 100);
+        group.end();
+        // Outside the group, so that Return in the field presses OK.
+        let mut field = IntInput::new(x + 140, 74, 48, 24, "");
+        field.set_value(&if value == 0 { 100 } else { value }.to_string());
+        (normal, optimal, field)
+    };
+    let word = side(8, "Word Spacing", current.1);
+    let letter = side(214, "Letterspacing", current.0);
+    let ok = ReturnButton::new(8, 142, 70, 26, "OK");
+    let cancel = Button::new(342, 142, 70, 26, "Cancel");
+    win.end();
+    if !run_modal(win, ok, cancel) {
+        return None;
+    }
+    let value = |(normal, optimal, field): &(RadioRoundButton, RadioRoundButton, IntInput)| {
+        if normal.value() {
+            0
+        } else if optimal.value() {
+            100
+        } else {
+            // 0 and 100 mean Normal and Optimal; WP's field takes 50 to 250.
+            field.value().trim().parse::<u16>().unwrap_or(100).clamp(50, 250)
+        }
+    };
+    Some((value(&letter), value(&word)))
+}
+
+/// Format > Paragraph > Format, with the four fields of WP's dialog.
+pub fn show_paragraph_format_dialog(
+    current: &wp_core::format_codes::ParagraphFormatSpec,
+) -> Option<wp_core::format_codes::ParagraphFormatSpec> {
+    let mut win = Window::default().with_size(300, 216).with_label("Paragraph Format");
+    win.make_modal(true);
+    let mut first = Input::new(210, 12, 76, 24, "First Line Indent:");
+    let mut spacing = FloatInput::new(210, 42, 76, 24, "Spacing Between Paragraphs:");
+    // A frame, not a group: Return in a field inside a group moves on to the next field
+    // instead of pressing OK.
+    let mut border = Frame::new(8, 88, 284, 78, "Paragraph Adjustments");
+    border.set_frame(FrameType::EngravedFrame);
+    border.set_align(Align::TopLeft);
+    let mut left = Input::new(210, 98, 76, 24, "Left Margin Adjustment:");
+    let mut right = Input::new(210, 130, 76, 24, "Right Margin Adjustment:");
+    first.set_value(&wpu_to_inches(i32::from(current.first_line_wpu)));
+    left.set_value(&wpu_to_inches(i32::from(current.left_adjust_wpu)));
+    right.set_value(&wpu_to_inches(i32::from(current.right_adjust_wpu)));
+    let lines = f64::from(current.spacing_fp16) / 65536.0;
+    spacing.set_value(format!("{lines:.3}").trim_end_matches('0').trim_end_matches('.'));
+    let ok = ReturnButton::new(8, 178, 70, 26, "OK");
+    let cancel = Button::new(222, 178, 70, 26, "Cancel");
+    win.end();
+    if !run_modal(win, ok, cancel) {
+        return None;
+    }
+    let length = |field: &Input, old: i16| {
+        inches_to_wpu(&field.value()).map_or(old, |w| w.clamp(-32000, 32000) as i16)
+    };
+    let lines: f64 = spacing.value().trim().parse().unwrap_or(lines);
+    Some(wp_core::format_codes::ParagraphFormatSpec {
+        first_line_wpu: length(&first, current.first_line_wpu),
+        spacing_fp16: (lines.clamp(0.5, 100.0) * 65536.0).round() as u32,
+        left_adjust_wpu: length(&left, current.left_adjust_wpu),
+        right_adjust_wpu: length(&right, current.right_adjust_wpu),
+    })
+}
+
+/// View > Toolbars: which bars are shown. The names are those of WP's list; "WordPerfect 8" is
+/// its toolbar.
+pub fn show_toolbars_dialog(shown: (bool, bool, bool)) -> Option<(bool, bool, bool)> {
+    let mut win = Window::default().with_size(260, 170).with_label("Toolbars");
+    win.make_modal(true);
+    let _ = Frame::new(12, 8, 200, 20, "Available toolbars")
+        .with_align(Align::Left | Align::Inside);
+    let mut list = Frame::new(12, 30, 236, 84, "");
+    list.set_frame(FrameType::DownBox);
+    list.set_color(Color::White);
+    let mut checks = Vec::new();
+    for (i, (label, on)) in [
+        ("Property Bar", shown.1),
+        ("Application Bar", shown.2),
+        ("WordPerfect 8", shown.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut c = CheckButton::new(18, 36 + 24 * i as i32, 220, 22, label);
+        c.set_color(Color::White);
+        c.set_value(on);
+        checks.push(c);
+    }
+    let mut ok = ReturnButton::new(12, 130, 78, 26, "OK");
+    let mut cancel = Button::new(170, 130, 78, 26, "Cancel");
+    let accepted = Rc::new(Cell::new(false));
+    {
+        let mut w = win.clone();
+        let a = Rc::clone(&accepted);
+        ok.set_callback(move |_| {
+            a.set(true);
+            w.hide();
+        });
+    }
+    {
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+    }
+    win.end();
+    win.show();
+    while win.shown() {
+        app::wait();
+    }
+    accepted
+        .get()
+        .then(|| (checks[2].value(), checks[0].value(), checks[1].value()))
 }
 
 pub fn show_shortcuts_dialog() {
+    // The keys of WP 8.1 for Linux, as pressed in the live program (docs/re/30-menu-inventory.md).
     let msg = "\
-Alt+F3        Toggle Reveal Codes
-Ctrl+N/O/S    New / Open / Save (.wpd)
-Ctrl+Z / Y    Undo / Redo
-Ctrl+X/C/V    Cut / Copy / Paste
-Ctrl+A        Select All
-F6 / Ctrl+B   Bold
-F7 / Ctrl+I   Italic
-F8 / Ctrl+U   Underline
-F9            Font Information
-Ctrl+Space    Hard Space [HSpc]
-Ctrl+Enter    Hard Page [HPg]
-Shift+Arrows  Extend Selection
-Double-click  Select Word
-Triple-click  Select Line/Paragraph
-Drag Divider  Resize Reveal Codes Pane";
-    show_info_window("Keyboard Shortcuts", msg, 360, 315);
+F1  Help            F2  Find and Replace
+F3  Save As         F4  Open
+F5  Print           F6  Bold
+F7  Indent          F8  Select
+F9  Font            F10 Save
+F11 Image           F12 Table
+Shift+F4  New       Shift+F5  Full Page
+Shift+F7  Center    Shift+F9  Merge
+Shift+F11 Edit Box
+Ctrl+F1 Spell Check   Ctrl+F4 Close
+Ctrl+F5 Draft         Ctrl+F7 Hanging Indent
+Ctrl+F8 Margins       Ctrl+F9 Generate
+Ctrl+F10 Record Macro Ctrl+F11 Horizontal Line
+Shift+Ctrl (or Alt) with:
+ F1 Thesaurus   F3 Reveal Codes   F5 Page
+ F7 Flush Right F8 Styles         F9 Sort
+ F10 Play Macro F11 Text Box
+Shift+Ctrl+F4 Exit    Alt+Shift+F3 Ruler
+Ctrl+L/R/E/J  Justify Left/Right/Center/Full
+Ctrl+B/I/U    Bold/Italic/Underline
+Ctrl+Z  Undo          Shift+Ctrl+R  Redo
+Ctrl+S  Save          Shift+Ctrl+S  Save All
+Ctrl+D  Date text     Ctrl+P  Page number
+Ctrl+Q  Find QuickMark (Shift: set it)
+Ctrl+G  Go To         Ctrl+W  Symbols
+Ctrl+Enter Hard Page  Ctrl+Space Hard Space";
+    show_info_window("Keyboard Shortcuts", msg, 430, 540);
 }
 
 pub fn show_about_dialog() {
@@ -1299,6 +1641,11 @@ fn show_info_window(title: &str, body: &str, w: i32, h: i32) {
     let mut frame = Frame::new(14, 12, w - 28, h - 58, "");
     frame.set_frame(FrameType::ThinDownBox);
     frame.set_align(Align::Left | Align::Top | Align::Inside | Align::Wrap);
+    if title == "Keyboard Shortcuts" {
+        // Columns of keys line up only in a fixed-pitch font.
+        frame.set_label_font(fltk::enums::Font::Courier);
+        frame.set_label_size(12);
+    }
     frame.set_label(body);
     let mut ok = ReturnButton::new(w - 92, h - 38, 78, 26, "OK");
     {

@@ -11,7 +11,7 @@ Supports:
 - `--live-oracle`: cross-open `tests/fixtures/phase9_m2_longdoc.wpd` inside live WP 8.1 (`xwp`)
   under Docker `--tmpfs` + `Xvfb`, capture Page 1 & Page 2 screenshots.
 - `--gui-xvfb`: launch `wp-gui` under `Xvfb`, smoke-dump canvas, verify comment bubble & menus,
-  and clean `Ctrl+Q` exit `0`.
+  and clean `Shift+Ctrl+F4` exit `0`.
 """
 
 from __future__ import annotations
@@ -494,7 +494,7 @@ def run_live_oracle(wp_cli: Path, fixture: Path, out_dir: Path, font_dirs: list[
 
 
 def run_gui_xvfb(wp_gui: Path, fixture: Path, out_dir: Path, font_dirs: list[Path]) -> tuple[bool, dict]:
-    """Smoke-test wp-gui opening phase9_m2_longdoc.wpd under Xvfb and exiting cleanly on Ctrl+Q."""
+    """Smoke-test wp-gui opening phase9_m2_longdoc.wpd under Xvfb and exiting cleanly on Shift+Ctrl+F4."""
     gui_dir = out_dir / "gui_xvfb"
     gui_dir.mkdir(parents=True, exist_ok=True)
     font_args: list[str] = []
@@ -519,7 +519,7 @@ def run_gui_xvfb(wp_gui: Path, fixture: Path, out_dir: Path, font_dirs: list[Pat
     payload = json.loads(proc.stdout.strip().splitlines()[-1]) if ok_smoke and proc.stdout.strip() else {}
     smoke_ok = payload.get("ok") is True and payload.get("gui_drawn") is True
 
-    # Interactive check: launch, capture, verify Ctrl+Q exits 0.
+    # Interactive check: launch, capture, verify Shift+Ctrl+F4 exits 0.
     disp = ":93"
     xvfb = subprocess.Popen(
         ["Xvfb", disp, "-screen", "0", "1024x768x24"],
@@ -538,7 +538,7 @@ def run_gui_xvfb(wp_gui: Path, fixture: Path, out_dir: Path, font_dirs: list[Pat
         time.sleep(1.5)
         shot = gui_dir / "gui_interactive.png"
         subprocess.run(["import", "-display", disp, "-window", "root", str(shot)], check=True)
-        subprocess.run(["xdotool", "key", "ctrl+q"], env=env, check=True)
+        subprocess.run(["xdotool", "key", "ctrl+shift+F4"], env=env, check=True)
         try:
             rc = gui_proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:
