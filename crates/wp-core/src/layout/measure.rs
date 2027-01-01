@@ -34,6 +34,11 @@ fn average_width_em(metrics: &dyn FontMetricsProvider, style: &FontStyle) -> i32
     (letters + 166 * 333 + 500) / 1000
 }
 
+/// Width of the average letter of a font in WPU; see [`average_width_em`].
+pub(super) fn average_advance_wpu(metrics: &dyn FontMetricsProvider, style: &FontStyle) -> i32 {
+    (advance_sub(average_width_em(metrics, style), style.size_50pt) / SUB_WPU_PER_WPU) as i32
+}
+
 /// What Letter and Word Spacing add to a character, in WPU. Both are percentages: of the font's
 /// average letter, and of the space of [`space_sub`]. WP 8.1 rounds down.
 pub(super) fn spacing_extra(

@@ -517,3 +517,203 @@ fn the_courier_of_the_printer_has_two_sizes() {
     assert_eq!(font_choice::printer_size(font_choice::LINE_PRINTER, 350), 425);
     assert_eq!(font_choice::printer_size("Courier-WP", 350), 350);
 }
+
+/// Dot leaders as WP 8.1 shows them (screen shots of `d1` and `d_m`, 12 point Times, stops at 5000
+/// and 8000): the dots stand on a grid of one dot and one space (117) counted from the left edge of
+/// the paper, from the end of the text on, as long as a dot fits in front of what follows. In WP
+/// the first dots after `a`, `abc`, `alpha` and a tab at the margin are at 1404, 1521, 1638 and 1287,
+/// the last ones before `x` at 5000 and `yy` at 7800 at 4914 and 7722, whatever the left margin.
+#[test]
+fn dot_leaders_stand_on_a_grid_of_the_page() {
+    use wp_core::codes::{TabAlign, TabSetDef, TabStop};
+    let dots = |margin: Option<i32>, text: &str| {
+        let mut d = Document::new();
+        if let Some(m) = margin {
+            d.insert_tokens(&[Token::MarginLeft(Wpu(m))]);
+        }
+        let stops = vec![
+            TabStop { pos_wpu: 5000, align: TabAlign::Left, dot_leader: true },
+            TabStop { pos_wpu: 8000, align: TabAlign::Right, dot_leader: true },
+        ];
+        d.insert_tab_set(&TabSetDef { relative: false, stops, ..Default::default() });
+        d.insert_tokens(&[chars(text), vec![Token::Tab], chars("x"), vec![Token::Tab], chars("yy")].concat());
+        let p = &layout(&d).pages[0];
+        let line = &p.lines[0];
+        let x_of = |c: char| line.glyphs.iter().find(|g| g.ch == c).map(|g| g.x_wpu).unwrap();
+        let text_end = line.glyphs.iter().take_while(|g| g.ch != '.').last().map_or(margin.unwrap_or(1200), |g| g.x_wpu + g.advance_wpu);
+        assert_eq!(x_of('x'), 5000);
+        let found = line.glyphs.iter().filter(|g| g.ch == '.').map(|g| (g.x_wpu, g.advance_wpu)).collect::<Vec<_>>();
+        (found, text_end, x_of('y'))
+    };
+    for (margin, text) in [(None, "a"), (None, "ab"), (None, "abc"), (None, "alpha"), (None, "i"), (None, ""), (Some(1260), "a"), (Some(1260), "ab")] {
+        let (found, text_end, y) = dots(margin, text);
+        // One dot and one space of the test font (50 and 67 in WP's Times).
+        let (dot, step) = (found[0].1, found[1].0 - found[0].0);
+        assert!(step > dot && found.iter().all(|d| d.0 % step == 0 && d.1 == dot), "{margin:?} {text:?}: {found:?}");
+        let xs: Vec<i32> = found.iter().map(|d| d.0).collect();
+        assert_eq!(xs[0], (text_end + step - 1) / step * step, "first dot after {text:?} ending at {text_end}");
+        let last_before_x = (5000 - dot) / step * step;
+        assert!(xs.contains(&last_before_x) && !xs.contains(&(last_before_x + step)), "{xs:?}");
+        assert_eq!(xs.last(), Some(&((y - dot) / step * step)));
+        let before_x = xs.iter().filter(|&&x| x < 5000).count() as i32;
+        assert_eq!(before_x, (last_before_x - xs[0]) / step + 1, "no place is left out");
+    }
+    // The grid does not move with the margin.
+    let (at_1200, at_1260) = (dots(None, "").0, dots(Some(1260), "").0);
+    assert!(at_1260.len() > 40 && at_1260.iter().all(|d| at_1200.contains(d)), "{at_1260:?}");
+}
+
+/// Text before a right or decimal tab stop that is wider than the room goes back to the leftmost
+/// place WP's printer reaches, 348 from the paper edge, then grows to the right and wraps at the
+/// margin (line walk of `ur`: 28 words of `ab` end at 7449, of 36 the first 34 end at 8985).
+#[test]
+fn text_too_wide_for_a_right_tab_starts_at_the_printer_edge() {
+    use wp_core::codes::{TabAlign, TabSetDef, TabStop};
+    let lines = |align, words: usize| {
+        let mut d = Document::new();
+        if let Some(align) = align {
+            let stops = vec![TabStop { pos_wpu: 7000, align, dot_leader: false }];
+            d.insert_tab_set(&TabSetDef { relative: false, stops, ..Default::default() });
+            d.insert_tokens(&[Token::Tab]);
+        }
+        d.insert_tokens(&chars(vec!["ab"; words].join(" ").as_str()));
+        let p = &layout(&d).pages[0];
+        let ends = |l: &LayoutLine| (l.glyphs.first().map_or(0, |g| g.x_wpu), l.glyphs.last().map_or(0, |g| g.x_wpu + g.advance_wpu));
+        p.lines.iter().map(ends).collect::<Vec<_>>()
+    };
+    let (one, two) = (lines(None, 1)[0].1 - 1200, lines(None, 2)[0].1 - 1200);
+    let width = |words: usize| one + (two - one) * (words as i32 - 1);
+    for align in [TabAlign::Right, TabAlign::Decimal] {
+        let a = Some(align);
+        assert_eq!(lines(a, 14), [(7000 - width(14), 7000)], "{align:?}");
+        assert_eq!(lines(a, 26), [(7000 - width(26), 7000)]);
+        assert!(7000 - width(28) < 348);
+        assert_eq!(lines(a, 28), [(348, 348 + width(28))]);
+        assert_eq!(lines(a, 32), [(348, 348 + width(32))]);
+        let fit = (1..40).rev().find(|&n| 348 + width(n) <= 9000).unwrap();
+        assert_eq!(lines(a, fit + 2), [(348, 348 + width(fit)), (1200, 1200 + width(2))]);
+    }
+}
+
+fn size_code(size_50pt: u32, flags: u8) -> Token {
+    let mut rv = RawVariableFunction::font_size(size_50pt);
+    rv.body[0] = flags;
+    Token::RawVariable(rv)
+}
+
+/// Size codes with flags `0x87` and `0x86` are a pair that WP 8.1 writes itself. The second one
+/// brings back the size from before the first, whatever size it holds, and does nothing alone
+/// (documents `f_A` to `f_G`: 12 point text, a code for 24 point, text, a code for 6 point, text).
+#[test]
+fn the_second_of_two_paired_size_codes_restores_the_size() {
+    let sizes = |first: u8, second: u8| {
+        let d = doc(&[chars("aaa"), vec![size_code(1200, first)], chars("bbb"), vec![size_code(300, second)], chars("ccc\nddd")]);
+        let p = &layout(&d).pages[0];
+        let of = |c: char| p.lines.iter().flat_map(|l| &l.glyphs).find(|g| g.ch == c).map(|g| g.style.size_50pt).unwrap();
+        [of('a'), of('b'), of('c'), of('d')]
+    };
+    assert_eq!(sizes(0x80, 0x80), [600, 1200, 300, 300]);
+    assert_eq!(sizes(0x87, 0x86), [600, 1200, 600, 600], "the size written in the second code does not count");
+    assert_eq!(sizes(0x80, 0x86), [600, 1200, 1200, 1200], "alone it does nothing");
+    assert_eq!(sizes(0x87, 0x80), [600, 1200, 300, 300]);
+    assert_eq!(sizes(0x86, 0x87), [600, 600, 300, 300]);
+}
+
+/// The pairs do not nest. After two first codes one second code brings back the size from before
+/// the earlier of them, and a further second code does nothing, also after a plain size code
+/// (WP 8.1, line heights of six documents: 14 point, `87` 30, `87` 24, `86` gives 14 point again;
+/// then a plain code for 18 point and another `86` stay 18 point).
+#[test]
+fn paired_size_codes_do_not_nest() {
+    let d = doc(&[
+        vec![size_code(700, 0x80)],
+        chars("p"),
+        vec![size_code(1500, 0x87)],
+        chars("a"),
+        vec![size_code(1200, 0x87)],
+        chars("b"),
+        vec![size_code(400, 0x86)],
+        chars("c"),
+        vec![size_code(900, 0x80)],
+        chars("d"),
+        vec![size_code(350, 0x86)],
+        chars("e"),
+        vec![size_code(1000, 0x87)],
+        chars("f"),
+        vec![size_code(350, 0x86)],
+        chars("g"),
+    ]);
+    let p = &layout(&d).pages[0];
+    let of = |c: char| p.lines.iter().flat_map(|l| &l.glyphs).find(|g| g.ch == c).map(|g| g.style.size_50pt).unwrap();
+    assert_eq!("pabcdefg".chars().map(of).collect::<Vec<_>>(), [700, 1500, 1200, 700, 900, 900, 1000, 900]);
+}
+
+/// In a footer a Flush Right that only a hard return follows has the height of the font in force:
+/// a size code in front of it raises the line (footers `q_SxBFR`, `q_SxLFRzR`, `q_SxLF`, `q_SxLR`
+/// and `q_SxFLR` in WP 8.1, read from where the text of the page ends). In the text it does not.
+#[test]
+fn a_size_code_before_flush_right_raises_a_footer_line() {
+    let fr = || Token::RawVariable(RawVariableFunction::tab_action_code(TabAction::FlushRight { dot_leader: false }));
+    let (small, big) = (|| size_code(498, 0x80), || size_code(900, 0x80));
+    let footer = |tokens: Vec<Token>| {
+        let mut d = Document::new();
+        d.insert_header_footer(HeaderFooterKind::FooterA, HeaderFooterOccurrence::Every, &tokens);
+        d.insert_tokens(&chars("text"));
+        let p = &layout(&d).pages[0];
+        p.footer_lines.iter().map(|l| l.line_height_wpu).collect::<Vec<_>>()
+    };
+    let x = Token::Char('x');
+    let ret = Token::HardReturn;
+    // 9.96 point text is 190 high, an 18 point line 324.
+    assert_eq!(footer(vec![small(), x.clone(), big(), fr(), ret.clone()]), [324, 324]);
+    assert_eq!(footer(vec![small(), x.clone(), big(), fr(), ret.clone(), Token::Char('z'), ret.clone()]), [324, 324, 324]);
+    assert_eq!(footer(vec![small(), x.clone(), big(), fr()]), [190], "without a hard return the line stays");
+    assert_eq!(footer(vec![small(), x.clone(), big(), ret.clone()]), [190, 324], "without Flush Right too");
+    assert_eq!(footer(vec![small(), x.clone(), fr(), big(), ret.clone()]), [190, 324], "the code must stand in front");
+    let d = doc(&[vec![small(), x.clone(), big(), fr(), ret.clone()], chars("next")]);
+    assert_eq!(tops_and_heights(&d)[0].1, 190, "in the text of the page the line is not raised");
+}
+
+/// Lines of very small type: WP 8.1 gives them a third of the size plus 24 like all others (1, 1.5,
+/// 2, 2.28, 2.4, 2.5, 2.6 and 3 point: 40, 49, 57, 62, 64, 65, 67 and 74 in the line walk).
+#[test]
+fn lines_of_very_small_type_are_as_high_as_wp_makes_them() {
+    for (size, height) in [(50, 40), (75, 49), (100, 57), (114, 62), (120, 64), (125, 65), (130, 67), (150, 74), (200, 90)] {
+        let d = doc(&[vec![size_code(size, 0x80)], chars("x\ny")]);
+        assert_eq!(tops_and_heights(&d)[0].1, height, "size {size}");
+    }
+}
+
+/// Overstrike (`D4 29`): the characters stand over each other, each centered in the room of the
+/// widest one, which is what the code takes on the line (WP 8.1: `x`, the code, `y` end at 1489 with
+/// `a/`, 1589 with `W.` and `.W`, 1500 with `a/_`, 1456 with `il`, 1578 with `MMM`; on screen the
+/// dot stands under the middle of the `W`).
+#[test]
+fn overstruck_characters_share_the_room_of_the_widest() {
+    let line = |chars: &str| {
+        let mut d = Document::new();
+        d.insert_str("x");
+        d.insert_overstrike(chars);
+        d.insert_str("y");
+        let again = Document::from_wpd_bytes(&d.to_wpd_bytes()).expect("reload");
+        let p = &layout(&again).pages[0];
+        p.lines[0].glyphs.iter().map(|g| (g.ch, g.x_wpu, g.advance_wpu)).collect::<Vec<_>>()
+    };
+    for chars in ["a/", "W.", ".W", "a/_", "il", "MMM", "o"] {
+        let found = line(chars);
+        let (x, y) = (found[0], *found.last().unwrap());
+        let over = &found[1..found.len() - 1];
+        assert_eq!(over.iter().map(|g| g.0).collect::<String>(), chars);
+        let widest = over.iter().map(|g| g.2).max().unwrap();
+        assert_eq!(y.1, x.1 + x.2 + widest, "{chars}: the code is as wide as its widest character");
+        for g in over {
+            assert_eq!(g.1, x.1 + x.2 + (widest - g.2) / 2, "{chars}: {} is centered", g.0);
+        }
+    }
+    // The bytes WP 8.1 wrote for `a/`, with its measures, give the same characters.
+    let wp = [0x00, 0x06, 0x00, 0x61, 0x00, 0x2F, 0x00, 0x00, 0x00, 0x59, 0x00, 0x59, 0x00, 0x01, 0x00, 0xB5, 0x00, 0x2B, 0x00];
+    let code = RawVariableFunction::new(0xD4, 0x29, wp.to_vec());
+    assert_eq!(code.overstrike_chars(), Some(vec!['a', '/']));
+    let ours = RawVariableFunction::overstrike(&['a', '/']);
+    assert_eq!(ours.body[..9], wp[..9], "the part that cannot be deleted is WP's");
+}

@@ -457,6 +457,10 @@ pub enum Command {
         kind: String,
         amount_wpu: i32,
     },
+    /// Format > Typesetting > Overstrike: the characters printed over each other.
+    InsertOverstrike {
+        chars: String,
+    },
     InsertDelayCodes {
         pages: u16,
         #[serde(default)]
@@ -3204,6 +3208,11 @@ impl JsonSession {
                 };
                 self.doc.insert_center_page(m);
                 Ok(serde_json::json!({ "ok": true, "mode": mode }))
+            }
+            Command::InsertOverstrike { chars } => {
+                self.delete_active_selection();
+                self.doc.insert_overstrike(&chars);
+                Ok(serde_json::json!({ "ok": true, "chars": chars }))
             }
             Command::InsertAdvance { kind, amount_wpu } => {
                 let k = match kind.to_ascii_lowercase().as_str() {

@@ -27,8 +27,9 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
   ends beyond `W`.
 - Of several spaces at the margin two stay on the line and the others start the next one.
 - A word can be divided after a hyphen character (`84`) and at an em dash. Digits stay with the word they touch.
-- A line beside a graphics box is filled if at least 90 WPU are left for it. If not, text and empty
-  lines go below the box.
+- A line beside a graphics box is filled if the room is at least two average letters of the font wide
+  (166 WPU in 12 point Times). If not, text and empty lines go below the box. Every such room of a row
+  is filled, from the left ([note 23](23-native-graphics.md), "Text beside boxes").
 
 ### Tabs, indents and aligned text (`E0`)
 
@@ -56,7 +57,19 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
 - `E0 10` and `E0 12` are hard left tabs and stay left tabs at any stop; `E0 11` and `E0 13` take the
   kind of the stop.
 - Right, center and decimal text that is too wide for its place goes back over the text before it. Text
-  set at the margins (`E0 40`, `E0 80`) goes back to the left margin and only then wraps.
+  set at the margins (`E0 40`, `E0 80`) goes back to the left margin and only then wraps. Text at a
+  right or decimal tab stop goes back to 348 from the left edge of the paper, the leftmost place WP's
+  printer reaches, then grows to the right and wraps at the right margin (stop at 7000, words of 189
+  with spaces of 67: 26 words end at 7000, 28 at 7449, 32 at 8473, and of 36 the first 34 end at 8985).
+- Dot leaders: the dots stand on a grid that starts at the left edge of the paper. Its step is one dot
+  and one space of the font (50 + 67 = 117 in 12 point Times), whatever the left margin. A dot is set at
+  every grid place from the end of the text before the tab on (no gap is needed: `alpha` ends at 1634 and
+  the first dot is at 1638), as long as the dot itself ends at or before the text that follows (the last
+  dots before text at 5000, 7800 and 8620 are at 4914, 7722 and 8541). This is what WP's window shows
+  (pixel columns of two screen shots at 100 dpi, left margins 1200 and 1260). WP's PostScript print
+  differs: there every width is a whole number of 1/300 inch, the step is 120, the grid starts at the
+  left margin, the first dot keeps at least a space from the text (gaps of 64 and less are left empty,
+  76 and more are used) and the last one ends a whole step before the text. wordexact follows the window.
 - `D3 0A` to `0D` (paragraph spacing, first line, left and right adjustment) take effect in the next paragraph.
 - Binding offset `D1 0F` (edge u8: 0 left, 1 right, 2 top, 3 bottom; width u16) adds to the margin of its
   edge on pages with an odd number, and to that of the opposite edge on even ones. Tab stops, tables, columns,
@@ -255,13 +268,26 @@ native; 93, 266 shipped; and with Corel's faces 238, 121,443; 46, 19,883; 99, 29
   two that were printed, WP's print agrees with wordexact and not with the view WP saved.
 - Imported equations are 5 to 15% too high.
 - One file (`2be9`) has footnotes that WP prints as a single line running off the page. This is not imitated.
-- Text at a center tab that runs over the right margin: WP breaks it as if it began where all the text up
-  to the next tab, centered, would begin, so more words can stay on the line, beyond the margin.
-- Dot leaders: WP puts the dots on a grid of the page (every 7.2 pt at 12 points), wordexact begins it at the text.
+- Text at a center tab that runs over the right margin. Measured 2027-01-01 with paragraphs of `n`
+  equal words (189 wide, space 67) after a center tab at 5000, 7000 and 8000, right margin at 9000,
+  given to WP without stored line ends. WP places the text as if it began at `stop - T / 2`, where `T`
+  is the width of all the text up to the next tab or the end of the line as the file has it, and ends
+  the line at the last word that ends at or before the margin. Then it does the same again with the
+  shorter line it has just made, and again: with the stop at 7000 the first line has 15, 16, 17 words for
+  16, 18, 20 words in all (one such step), 16, 17, 17 for 22, 24, 26 (two steps), 16, 16, 17 for 28, 30,
+  32 (three steps) and 19 for 36 to 70. The steps lead towards the line that fits when it is centered
+  on the stop (15 words), which is what wordexact sets at once, but WP stops before it and the line then
+  reaches beyond the margin (17 words end at 9143). How many steps WP takes, and what it does when
+  the text is longer than a line (19 words), was not found; a file that is opened with its line ends
+  stored is not laid out again (three rounds through WP gave the same lines). Not imitated.
 - Bullets and symbols of sets 4, 5 and 6 come from fonts of other widths.
 - `planweek`: 2 pages here without Corel's faces, 1 with them; WP's window has 1 and its print 2.
-- Lines below 2.6 point are too high here (63 against 57 at 2 point, 64 against 62 at 2.28 point); from
-  2.6 point on the heights are equal.
+- Lines below 2.6 point were too high here (63 against 57 at 2 point); repaired 2027-01-01. WP's
+  lines are a third of the size plus 24 at every size tried: 40, 49, 57, 62, 64, 65, 67, 74 and 90 at
+  1, 1.5, 2, 2.28, 2.4, 2.5, 2.6, 3 and 4 point. Below 2.6 point the part of the line under the
+  baseline comes out negative, and wordexact had added its amount instead of taking it off.
+- `[Adv Right]`: `abc`, an advance of 100 to 1234 to the right or of 100 and 300 to the left, and more
+  text end where WP's lines end (11 lines). The 4 WPU seen earlier were not found again.
 
 ### Pages that differ from WP's window, measured with the cursor walk (2026-12-31)
 
@@ -270,20 +296,77 @@ native; 93, 266 shipped; and with Corel's faces 238, 121,443; 46, 19,883; 99, 29
   moves to the next page. With Corel's Roman-WP visible every line end of the page equals WP's. The
   cause was the width table of this face; with the measured widths of section 6, 444 of the
   file's 445 line ends and its page count equal WP's.
-- `44de` page 7 (9 pages here, 10 in WP): WP's text area ends at 12802, here at 12827; the footnote
-  block is 615 high in both. The footer is `[Font Size 9.96pt]`, a file name code (`D4 2E` .. `D4 2F`),
-  `[Font Size 11.46pt]`, Flush Right, hard return. Here it is 190 + 215 high, in WP 25 more. The two
-  size codes carry flags `87` and `86` (a pair WP wrote itself). With the first flag changed to `80`
-  WP's text area also ends at 12827; with other sizes written into either code WP's does not move. A
-  footer `[Font Size 9.96pt]small[Font Size 11.46pt]` and a hard return, without the pair flags and the
-  file name, takes 190 + 215 in WP as here. What the pair flags change is not known.
-- `d822`, pages with Header A (18, 20, 22, ...): WP's text starts at 1945, here at 1420. The header
-  holds a vertical graphics line (`DF 02`), five line ends `B0` whose stored bounds (`E2 00`) leave
-  1 WPU of room, a hard return and an indent. WP gives it 7 lines of 224; here it is as high as the
-  graphics line (1043). Header B, with a horizontal line (`DF 01`), is 7 lines high in both.
+- `44de` (was 9 pages here, 10 in WP; now 10): its footer is `[Font Size 9.96pt]`, a file name code,
+  `[Font Size 11.46pt]`, Flush Right, hard return, and WP gives it 215 + 215 where wordexact had
+  190 + 215. Two rules were found on 2027-01-01 with footers made for the purpose (text of the page in
+  lines 10 WPU high, so that the place where it ends gives the height of the footer to 10 WPU):
+  - In a footer, a Flush Right that only a hard return follows has the height of the font in force.
+    Footers with 9.96 point `x`, a size code, Flush Right and a hard return: with a code for 11.46
+    point the footer is 426 to 436 high (215 + 215), with one for 18 point and a second line `z`
+    966 to 976 (3 x 324). Without the hard return, without Flush Right, with a tab instead, or with
+    the code behind Flush Right the first line stays 190, as it does in the text of the page (there the
+    line was measured directly: 190). The file name code plays no part: text in its place gives the same.
+  - Size codes with flags `87` and `86` are a pair. The `86` code brings back the size that was in
+    force before the `87` code, whatever size is written in it, and does nothing if no `87` code is
+    open (12 point text, `87` 24 point, text, `86` with 6 point written in it, text: the last text is
+    12 point; with `80` in place of `87` it stays 24 point; `86` then `87`: the first does nothing).
+    The pairs do not nest: after `87` 30 point and `87` 24 point in 14 point text, one `86` gives
+    14 point again, and a second `86` does nothing, also when a plain 18 point code stands
+    between them (it stays 18 point).
+    Other low flag bits were not understood (`81`/`82` set the whole line in the last size).
+  Not explained: with the 18 point code and no second line the footer is 666 to 676 high, about 24
+  more than 2 x 324; wordexact gives 648.
+- `d822`, pages with a header that holds a paragraph box 243 below its top: WP's text starts at 1945,
+  here it started at 1420. The header is a box with 200 WPU of space around it and a hard return. WP
+  keeps text out of the space above a box too, as soon as the box is lower than the top of its
+  paragraph: the first line would end 19 above the box, so it and the next four rows stay empty
+  (`B0` codes in the file) and the two lines of the header follow below. Measured apart with boxes 300
+  to 600 below their paragraph and 120 around them (a line beside the box as soon as it reaches into
+  that space: at 330 yes, at 350 no; at 560 yes, at 600 no). Now equal: the page count is WP's 85.
+  (The earlier reading of this header as a graphics line was wrong: `DF 01` and `DF 02` are boxes.)
 - A font size code at the end of a line, before or after Flush Right, Center, a tab or an indent,
   does not raise the line in WP (10 point text, 24 point code: the line stays 190); a space after the
   code does. wordexact agrees in all 16 cases tried.
+
+### Page counts of the old files (2027-01-01)
+
+44 of the 283 old files have another page count here than in the cache of the comparison. They were
+looked at again in live WP 8.1 in two ways: the line walk (a new page begins where `?Line` falls), and
+a copy saved after `PosDocBottom`, in which the page ends of the text are counted as codes (`D0 03`,
+`06`, `08`, `09`, `16`, `19`, `1B`, `1C` and their single bytes). The second way misses pages that no
+code ends: those of a table that goes on, and pages that hold only endnotes.
+
+- **The cached count is too low where page numbers restart.** The macro of the comparison takes a
+  page for new when `?Page` changes or `?Line` falls; a page with the number and first line of the
+  page before it is not counted, and the count stops there. By the line walk `84be` has 3 pages
+  (numbers 0, 1, 2; cached 2) and `d3cc` 7 (numbers 1, 1, 2 .. 6; cached 6), as here. By the codes
+  eleven more files have the count they have here and one page less in the cache: `4d9d` 22, `1ff0` 58,
+  `2bb5` 20, `3aea` 17, `409d` 29, `67e3` 123, `7275` 18, `ae5e` 13, `b3ca` 17, `ddf1` 6, and `da95` 7
+  (cached 8). `ccb1` has 10 by the codes, 1 in the cache and 11 here. The cache was left as it is; the
+  figures of the comparison still count these files as unequal.
+- **Endnote pages are not counted by WP's cursor**, which cannot go behind the last text (`03db`: 43
+  endnotes, 4 pages of text in WP as here, 6 pages here with the notes).
+- `82d6` (54 pages in WP, 11 here): WP's own converter turns the automatic paragraph numbers of
+  WP 5.1 (`D8 01`) into `D3 0E`, `D8 06` and a number between `D4 32` and `D4 33`, and WP then ends a
+  page in front of each such paragraph and twice more inside the number (`D0 06`, `D0 16`, `D0 16` in
+  the copy it saves). Not imitated.
+- Still different by the codes (WP, here): `1fb0` 194, 216; `bf00` 121, 114; `9c13` 53, 48; `698f`
+  286, 281; `4823` 62, 66; `76ed` 36, 40; `02da` 279, 282; `0389` 88, 90; `10f3` 29, 31; `d595` 25,
+  27; `bc02` 4, 6; `7f1a` 3, 1; and one page in `621c`, `2be9`, `4c2d`, `6470`, `d521`, `2168`,
+  `2424`, `3219`, `627f`, `9317`, `95bc`, `a49f`, `b14e`, `c9c4`, `dcf8`, `efde`.
+- `7f1a`: a picture as high as the page, anchored to the page, stands behind the last text. WP ends
+  the page in front of its code and sets the picture on page 2 and the last empty line on page 3.
+  Measured apart with ten lines and then a page box at the top of the page: a box 1000 high stays,
+  and the lines before its code go below it (or beside it); a box 9000 high, which leaves no room for
+  those lines, goes to the next page with everything after its code, and the ten lines stay where
+  they were. wordexact keeps such a box on the page of its code, over the text. The rule was tried
+  and taken out again: in `24be` (boxes at the foot of a page of columns) it made a page too many,
+  because the columns do not yet give way to page boxes as WP's do.
+- Leading after a hard return (`D9 05` of WP 5.1): WP's converter writes the paragraph spacing
+  `1 + extra / line` as wordexact does. The comparison of codes finds four such values unequal in three
+  files (`76ed` 2.0 in WP and 1.858 here, `10f3` 1.602 and 1.5, `6470` 2.020 and 2.205 against 2.0):
+  the line height that is divided by is another one there. Not followed up.
+- `409d`: the left margin is equal now; its unequal line ends come from the widths of its font.
 
 ## 9. Measuring with the cursor walk
 

@@ -149,7 +149,15 @@ impl Placed {
                     2 => start + (end - start - width) / 2,
                     _ => start,
                 } + offset;
-                let dx = x.min(end - width).max(start) + reach[0] - b.x_wpu;
+                // A box wider than a room at the left margin reaches into that margin: the space
+                // at its right stays inside the room, and an offset can take it further left.
+                let outside = self.exclusion.as_ref().map_or(0, |e| e.x1_wpu - (b.x_wpu - reach[0] + width));
+                let x = if width > end - start && start == sides.0 && end < sides.1 {
+                    x.min(end - width - outside.max(0))
+                } else {
+                    x.min(end - width).max(start)
+                };
+                let dx = x + reach[0] - b.x_wpu;
                 self.layout.shift(dx, 0);
                 if let Some(e) = &mut self.exclusion {
                     e.x0_wpu += dx;
@@ -237,9 +245,16 @@ pub(super) struct RegionBoxes {
     bottom: i32,
     /// Line count and top of the line that begins with boxes, before it made room for them.
     top: Option<(usize, i32)>,
+    /// The row of rooms beside the boxes that the text is in.
+    row: BoxRow,
 }
 
 impl RegionBoxes {
+    /// Text that runs beside the boxes `outer` of its page.
+    pub(super) fn beside(outer: &[BoxExclusion]) -> Self {
+        Self { exclusions: outer.to_vec(), ..Self::default() }
+    }
+
     /// Add a graphics code. Returns the item to put in the text line, if it stands in one.
     pub(super) fn add(&mut self, g: &Graphics, at: &Place, lines: &[LayoutLine], line_is_empty: bool, y_top: i32) -> Option<PendingItem> {
         if at.depth >= 8 || at.depth > 2 && self.boxes.len() >= MAX_NESTED_BOXES {
@@ -273,8 +288,20 @@ impl RegionBoxes {
     }
 
     /// Margins of the next line beside the boxes.
-    pub(super) fn margins(&self, y_top: &mut i32, line_height: i32, page_width: i32, left: i32, right: i32) -> (i32, i32) {
-        constrain_margins_for_exclusions(&self.exclusions, y_top, line_height, page_width, left, right)
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn margins(
+        &mut self,
+        y_top: &mut i32,
+        line_height: i32,
+        page_width: i32,
+        left: i32,
+        right: i32,
+        lines: &[LayoutLine],
+        min_room: i32,
+    ) -> (i32, i32) {
+        constrain_margins_for_exclusions(
+            &self.exclusions, y_top, line_height, page_width, left, right, lines, &mut self.row, min_room,
+        )
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -772,7 +799,12 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
         flow,
         exclusion: (!inline && !through).then_some(BoxExclusion {
             x0_wpu: x - reach[0] - outside[0],
-            y0_wpu: y - reach[2] - if anchor == BoxAnchor::Page { outside[2] } else { 0 },
+            // The space above a paragraph box counts too, down from the top of its paragraph.
+            y0_wpu: if anchor == BoxAnchor::Page {
+                y - reach[2] - outside[2]
+            } else {
+                (y - reach[2] - outside[2]).max(at.paragraph_top.min(y - reach[2]))
+            },
             x1_wpu: x + w + reach[1] + outside[1],
             y1_wpu: y + h + reach[3] + outside[3],
             wrap,

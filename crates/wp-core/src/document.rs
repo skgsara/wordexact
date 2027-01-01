@@ -3354,6 +3354,15 @@ impl Document {
         pid
     }
 
+    /// Insert an Overstrike code (`0xD4 0x29`, Format > Typesetting > Overstrike): `chars` are
+    /// printed over each other, centered, in the room of the widest.
+    pub fn insert_overstrike(&mut self, chars: &str) {
+        let chars: Vec<char> = chars.chars().filter(|c| !c.is_control()).take(32).collect();
+        if !chars.is_empty() {
+            self.insert_token(Token::RawVariable(RawVariableFunction::overstrike(&chars)));
+        }
+    }
+
     /// Insert a Font Size (`0xD4 0x1B`) token at the cursor (in 1/50th points; `600` = `12 pt`).
     pub fn insert_font_size(&mut self, size_50pt: u32) {
         self.insert_token(Token::RawVariable(RawVariableFunction::font_size(
