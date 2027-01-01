@@ -193,20 +193,8 @@ New in the engine for this: `SelectMode` is a state that cursor commands respect
 `SelectWordNext`, `SelectParagraphPrevious` and so on); `PosSelectBottom`; `Typeover`;
 `LineCenterEnd`; `StyleSystemOn` for the headings; `InsertFilename`, `InsertFilenameWithPath`.
 
-Commands that the 28 shipped macros use and wordexact still does not know, found by playing
-each name alone (functions and operators left out):
-
-- dialogs and the program: `XDialog...` (19 names), `FontDlg`, `FormatMarginsDlg`, `LineSpacingDlg`,
-  `PageNumberingDlg`, `PrintDlg`, `GetString`, `AppExecute`, `ButtonBarSelect`,
-  `CloseGraphicsControlBar`, `FileExists`;
-- searching: `SearchCaseSensitive`, `SearchFindWholeWordsOnly`, `SearchInSelection`, `SearchWrap`,
-  `MatchPositionAfter`, `MatchSelection`, `MatchWithAttributes`, `MatchWithFont`,
-  `MatchWithFontSize`, `OnNotFound`, `NotFound`;
-- document operations not built: `BorderInsideSpacing`, `BorderOutsideSpacing`, `BorderSetSpacing`,
-  `TextBorderCreate`, `TextBorderEnd`, `FillColors`, `TextShade`, `ColumnsDefinition`,
-  `DefaultUnits`, `LineHeight`, `Hypertext`, `HypertextCreate`, `StyleCodes`, `StyleEditBegin`,
-  `StyleEditEnd`, `FootnoteEdit`, `EndnoteEdit`, `PosCellNext`, `PosTableCell`, `SelectCell`,
-  `TableDisableCellLocks`, `Discard`.
+The commands of the 28 shipped macros that were unknown at this point (dialogs, searching, borders,
+styles, notes, cells) have been built since; see [note 40](40-tools-menu.md), section 6.
 
 ## Lines, tabs and the clipboard in macros (live WP 8.1, 2027-01-01, third round)
 
@@ -229,5 +217,4 @@ heading at the top of a file made by WP, as in WP.
 Added in the review of this round: `StyleOn (Heading1Style!)` to `Heading5Style!`; `TabLeft (Normal!)` writes
 the hard tab `E0 10`; `Type` writes `-` as the Hyphen code `84`, as the key does; `PosCharNext`,
 `PosCharPrevious`, `DeleteCharNext` and `DeleteCharPrevious` pass codes while Reveal Codes is closed
-(note 18, section 11). Still unlike WP: `Undo` is not known, and paragraph codes such as `LineSpacing` stay at
-the cursor where WP puts them at the start of the paragraph.
+(note 18, section 11). `Undo` and the place of `LineSpacing` are in note 40.

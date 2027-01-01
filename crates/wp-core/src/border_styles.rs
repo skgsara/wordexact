@@ -629,6 +629,7 @@ mod tests {
             border_color: Some([255, 0, 0, 100]),
             fill: FillStyle::by_name("20% Fill"),
             fill_colors: Some([[0, 0, 255, 100], [0, 255, 0, 40]]),
+            ..BorderFill::default()
         };
         let code = choice.code(&mut doc, 0xD3, ParagraphBorderCode::On);
         assert_eq!(code.body.len() + 7, 0x49);

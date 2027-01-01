@@ -274,7 +274,7 @@ const ABBREVIATIONS: &[&str] = &[
     "min", "max", "misc", "ie", "eg", "viz", "ibid", "op", "cit", "seq", "ft", "lb", "lbs", "oz", "hr", "hrs", "mt", "pres",
     "dist", "div", "assn", "bros", "mfg", "intl", "natl", "univ", "ref", "refs", "supp", "stat", "cir", "ct", "cal", "mass",
     "conn", "calif", "tex", "fla", "wash", "penn", "ill", "mich", "minn", "wis", "ore", "ariz", "colo", "va", "pa", "ny",
-    "ext", "incl", "excl", "resp", "temp", "avg", "std", "orig", "anon", "trans", "subd", "cont", "attn", "asst", "sect",
+    "ext", "incl", "excl", "resp", "temp", "spp", "var", "vars", "val", "vals", "corr", "args", "param", "params", "avg", "std", "orig", "anon", "trans", "subd", "cont", "attn", "asst", "sect",
 ];
 
 fn ends_sentence(last: &Word, next: &Word) -> bool {
@@ -360,8 +360,8 @@ struct Finder<'a> {
     out: Vec<GrammarIssue>,
     /// Whether each of the last sentences was passive.
     passive: std::collections::VecDeque<bool>,
-    /// The paragraph before left a bracket open.
-    open_before: bool,
+    /// A paragraph before left a round or a square bracket open.
+    open_before: [bool; 2],
 }
 
 fn any(word: &str, list: &[&str]) -> bool {
@@ -723,7 +723,7 @@ impl Finder<'_> {
                 self.report_chars(p, C::Capitalization, w[1].at.clone(), vec![new], "A sentence begins with a capital.", &none);
             }
         }
-        for (open, close) in [('(', ')'), ('[', ']')] {
+        for (kind, (open, close)) in [('(', ')'), ('[', ']')].into_iter().enumerate() {
             let mut stack: Vec<usize> = Vec::new();
             let mut extra = None;
             for i in 0..p.chars.len() {
@@ -740,7 +740,8 @@ impl Finder<'_> {
             };
             // A line of a typed table or address ends anywhere; the partner stands in the next one.
             let whole = p.chars.iter().rev().map(|c| c.1).find(|c| !c.is_whitespace()).is_some_and(|c| matches!(c, '.' | '!' | '?'));
-            let carried = std::mem::replace(&mut self.open_before, !stack.is_empty());
+            let carried = self.open_before[kind];
+            self.open_before[kind] = !stack.is_empty() || (carried && extra.is_none());
             let message = format!("This \"{open}\" or \"{close}\" has no partner in the paragraph.");
             if let Some(i) = extra.filter(|&i| i > 0 && whole && !carried && !numbered(i) && p.words.len() > 5) {
                 self.report_chars(p, C::Unbalanced, i..i + 1, Vec::new(), &message, &none);
@@ -851,7 +852,7 @@ const PHRASES: &[Phrases] = &[
 
 /// Check the tokens `range` of `doc`, in order of their place.
 pub fn check_grammar(doc: &Document, range: Range<usize>, options: &GrammarOptions) -> Vec<GrammarIssue> {
-    let mut finder = Finder { options, out: Vec::new(), passive: Default::default(), open_before: false };
+    let mut finder = Finder { options, out: Vec::new(), passive: Default::default(), open_before: [false; 2] };
     let range = range.start.max(doc.min_cursor())..range.end;
     for p in paragraphs(doc, range) {
         let mut english = false;
@@ -859,8 +860,11 @@ pub fn check_grammar(doc: &Document, range: Range<usize>, options: &GrammarOptio
             english = true;
             finder.sentence(&p, s);
         }
-        if english {
-            finder.marks(&p);
+        // A line of a table or of an address can hold the partner of a bracket.
+        let found = finder.out.len();
+        finder.marks(&p);
+        if !english {
+            finder.out.truncate(found);
         }
     }
     let mut out = finder.out;

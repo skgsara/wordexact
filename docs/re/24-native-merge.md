@@ -82,7 +82,8 @@ secondary page, chapter and volume numbers follow them (see
   those of the data file. A form that runs either for every record never ends in WP; wordexact stops it.
 - `MRGCMND` puts its parameters into the result as they are, codes included, without running them.
 - `LOOK` leaves its variable empty when no key is pressed.
-- `PRINT` prints the text made so far and takes it out of the result. wordexact leaves it there and warns.
+- `PRINT` prints the text made so far and takes it out of the result. So does the window of wordexact, after
+  asking; without a printer the text stays and the report says so ([note 40](40-tools-menu.md)).
 - `ONERROR` and `ONCANCEL` have no effect in a merge without errors. With the name of a label that does not
   exist WP stops the merge with an error.
 - A label form or subdivision at the start of a form is written once, not for every record.
@@ -92,8 +93,8 @@ DEFAULT, DOCUMENT, FIELD, FIRSTCAP, FOREACH, FORNEXT, GETSTRING, GO, the four IF
 LABEL, LOOK, MRGCMND, NESTDATA, NESTFORM, NEXT, NEXTRECORD, NTOC, PAGEOFF, PAGEON, POSTNET, QUIT, the three RETURNs,
 STOP, STRLEN, STRPOS, SUBSTDATA, SUBSTFORM, SUBSTR, SWITCH, TOLOWER, TOUPPER, VARIABLE, WHILE.
 
-PRINT, SYSTEM, CHAINMACRO, EMBEDMACRO and NESTMACRO do nothing and add a warning to the report: a form
-must not start programs or macros. Files named by a form are only looked for in the folder of the form.
+PRINT, CHAINMACRO, EMBEDMACRO and NESTMACRO depend on who merges: the window asks the person first, `wp-cli`
+plays macros only when told where they are, and otherwise the report has a warning. SYSTEM is in note 40. Files named by a form are only looked for in the folder of the form.
 Work, output and depth are limited, so a form that never ends stops with a warning.
 
 **The commands about the screen, the keys and the speed of a merge (live WP 8.1, 2027-01-01).** For
