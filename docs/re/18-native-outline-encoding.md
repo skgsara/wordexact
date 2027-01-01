@@ -231,22 +231,70 @@ nineteenth (`X` typed at the end, saved at once) is explained below
 | Center three times, Flush Right three times | `E0 40`, `E0 80` again |
 
 So the mark is written by the key that ends the aligned text (a line end, or the next tab or
-alignment code). A letter typed anywhere in the aligned text takes it away, and WP writes it
-again with the next cursor key or attribute, not when it saves (second review, eleven more
-macros). A file lacks it only where a letter of that text was the last key before the save, which
-fits the 133 places in the corpus where aligned text has none. wordexact therefore keeps the
-mark: text typed at the end of aligned text goes in front of it. The one difference left is a
-file saved straight after such a letter, where WP has no mark and wordexact has one.
-Counted over the 148 files as WP saved them (one file with runs of `88` left out): 6,781 of
-6,914 pieces of text behind `E0 40`, `42`, `48`, `80`, `82`, `90`-`93` and `C0` end with `0x88`;
-behind `E0 80/82` none of 26 has one in front of another `E0` code. Behind a decimal tab
-(`E0 D0`-`D3`) the mark stands in the middle of the text 43 times (not examined).
+alignment code), and it always stands where that text ends.
 
-wordexact does this in `Document::insert_token` (`end_aligned_text_for`), in Delete and
-Backspace (`settle_aligned_text_end`) and in `insert_tab_action` (dot leader); tests
-`crates/wp-core/tests/aligned_text_end.rs`. Not covered: text that is pasted or replaced, a
-Heading whose style centres it (WP ends such a line with `0x88` too), decimal tabs, and tabs
-that wordexact writes in the short form.
+**More cases (2027-01-01, third round).** 68 macros played in live WP 8.1 and with
+`wp-cli play-macro` (`scripts/wp_code_probe.py --ours`); 67 give the same codes, the other
+differs in something else (see the end of this section). `D` is a decimal tab (`E0 D0`):
+
+| Keys | WP's codes |
+|---|---|
+| `D`, `12.50`, Enter | `D12~.50|`: in front of the first decimal character, none at the line end |
+| `D`, `12`, Enter; `D`, `12`, `D`, `13`, Enter | `D12~|`; `D12~D13~|` |
+| a decimal point typed between `1` and `2` of `D12~.50|` | `D1~.2.50|` |
+| the decimal point deleted, a letter typed at the end | `D1250z~|` |
+| `DecimalAlignmentCharacter (",")`, `D`, `1.5,6` | `D1.5~,6|` |
+| a centre tab (`E0 50`), `mid`, Enter | `E0 50` `mid~|`: as the right tab |
+| Flush Right, `right`, then a decimal tab and `1.5`, or a right tab and `15` twice | one mark, at the line end: text behind flush-right text stays flush right whatever codes come |
+| a part of a line, or a line with its end, pasted into or behind centred text | the mark stands at the new end: `Cmid~|` and `oo` give `Cmidoo~|` |
+| `ReplaceAll` in centred text or a number, also of the last letters, also taking or bringing the decimal point | as if it had been typed |
+| Flush Right inserted at the end of `Cmid~|` | `Cmid~R~|`: the new code has its mark at once |
+
+**A letter typed last.** A letter takes away the next mark behind it in the line, wherever in the
+line it is typed: `X` in front of `aCmid~|` gives `XaCmid|`, `s` in the centred part of
+`aCmid~Rrs~|` gives `aCmsidRrs~|`. The next cursor key, attribute or line end brings it back, a
+save does not. Two kinds of mark stay: the one in front of a decimal character, and the marks of
+a line whose alignment code was inserted after its end was there (`Cmid~Rr~|` in the table above;
+also after the cursor was moved). wordexact keeps every mark in the text and leaves the one that
+WP would not write out of the file (`mark_taken_by_typing`).
+
+The code is `crates/wp-core/src/document/aligned_text.rs`; one function, `settle_aligned_text`,
+puts the marks of a paragraph where they belong after every edit that can move them (also after
+a style that centres a heading was applied or taken away). Tests
+`crates/wp-core/tests/aligned_text_end.rs`. A mark in a paragraph without an alignment code, as
+in table cells of WP's own files, is left alone.
+
+One difference was seen that has nothing to do with the mark: pasting whole words into the middle
+of a word, WP adds a space on both sides (`mi` + `foo` + `d` gives `mi foo`); wordexact does not.
+
+### The Tab key (live WP 8.1, 2027-01-01)
+
+`TabKey ()`, `Tab ()` and `TabInsert ()` write the same codes outside a table. In a table
+`TabKey ()` goes to the next cell, and the other two write a tab or indent into the cell.
+
+| Where | WP writes |
+|---|---|
+| at the start of a paragraph, also behind codes, tabs, indents and a decimal tab | `E0 11` |
+| behind text in the first line of the paragraph (a space, a hard space and a centre code count as text) | `E0 30`, an indent |
+| behind text in a later line | `E0 11` |
+| the next stop is a centre, right or decimal stop | `E0 51`, `E0 91`, `E0 D1`, in both places |
+| the next stop has a dot leader: left, centre, right, decimal | `E0 13`, `E0 53`, `E0 93`, `E0 D3` |
+| behind the last tab stop; behind flush-right text | nothing |
+| at the left end of a later line, nothing in front of the first line | `E0 30` `E0 00` in front of the paragraph: a hanging indent |
+| the same, tabs in front of the first line | every `E0 11` there becomes `E0 30` |
+| the same, `E0 30` in front | `E0 30` `E0 00` is added behind it |
+| the same, `E0 30` `E0 00` in front | another `E0 30` in front of the `E0 00` |
+| the same, `a` and an indent in front of the text | another `E0 30` behind that indent |
+
+The first two rows are WP's QuickIndent. `Document::press_tab_key` does all of them; it is told
+the line and the tab stop by `TabKeyPlace::of`, from the layout. The Tab key and Ctrl+Tab of the
+window, `press_key tab` and `insert_tab` of `wp-cli json` and the three macro commands use it.
+Macros now know the lines of the page (`MacroLayout`): `PosLineBeg`, `PosLineEnd`, `PosLineUp`
+and `PosLineDown` go by lines as in WP, where they went by paragraphs before, and `EditPaste`
+keeps the codes of the copied text.
+
+Not done: QuickNumbers and QuickBullets (`1.` or `*` and a tab at the start of a paragraph make
+an item in WP).
 
 ### Attribute pairs (live WP 8.1, 2026-12-31)
 

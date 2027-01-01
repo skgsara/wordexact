@@ -561,7 +561,8 @@ impl Document {
     /// A bullet has nothing to switch off, so its paragraph end is enough.
     fn finish_paragraph_style(&mut self, start: usize, inserted: Range<usize>) -> Range<usize> {
         let Some(at) = inserted.clone().find(|&i| self.tokens[i].is_paragraph_end()) else { return inserted };
-        if self.next_style_end(start + 1, true).is_some() {
+        // Behind what was inserted the text is as it was: an end comes before the next start.
+        if self.next_style_end(inserted.end, true).is_some() {
             return inserted;
         }
         let pid = match &self.tokens[start] {

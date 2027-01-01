@@ -10,7 +10,8 @@ given, and the two lists of codes are compared.
   python3 scripts/wp_code_probe.py --display 100 --name NAME --out DIR cases.txt [--ours] [--full]
 
 A case name that ends in `!` is not closed by WP (for macros that leave another window).
-Text that WP keeps for its own undo (between F1 00 and F1 01) is left out; `--undo` shows it.
+Text that WP keeps for its own undo (between F1 00 and F1 01) and its marks for proofreading
+(D4 5F) are left out; `--undo` shows them.
 Needs the reference set-up of reference/NOTES.md, Docker, Xvfb and a built wp-cli.
 """
 
@@ -58,6 +59,8 @@ def show(s: bytes, full: bool = False, undo: bool = False) -> str:
             continue
         if depth or (b == 0xF1 and not undo):
             continue
+        if p[:2] == b"\xd4\x5f" and not undo:  # a mark of WP's proofreading
+            continue
         if 0x21 <= b < 0x7F:
             out.append(chr(b))
         elif b == 0x80:
@@ -71,6 +74,17 @@ def show(s: bytes, full: bool = False, undo: bool = False) -> str:
         else:
             out.append(f"<{b:02X} {p[1]:02X}>")
     return "".join(out)
+
+
+def alike(a: str, b: str) -> bool:
+    """Equal but for what WP does by itself: a capital at the start of a sentence, line ends of its own (CF, D0 01)
+    and the long form of a line end (D0 04 for CC, both a Hard Return)."""
+    def plain(t: str) -> str:
+        t = t.replace("<8C>", "")
+        t = re.sub(r"<D0 04[^>]*>", "|", t)
+        t = re.sub(r"<CF>|<D0 01[^>]*>", "_", t)
+        return re.sub(r"<[^>]*>|[^<]", lambda m: m[0] if m[0][0] == "<" else m[0].lower(), t)
+    return plain(a) == plain(b)
 
 
 def packets(data: bytes) -> list[tuple[int, int, bytes]]:
@@ -147,7 +161,7 @@ def ours(cases, out: Path, cli: Path) -> dict[str, bytes | None]:
         src.write_text(HEAD + body + "\n")
         dest.unlink(missing_ok=True)
         cmd = [str(cli), "play-macro", "--macro", str(src), "--out", str(dest)]
-        got = subprocess.run(cmd + (["--wpd", source] if source else []), capture_output=True, text=True)
+        got = subprocess.run(cmd + (["--in", source] if source else []), capture_output=True, text=True)
         found[label] = dest.read_bytes() if dest.is_file() else None
         if got.returncode:
             print(f"-- {label}: {got.stderr.strip()[-200:]}", file=sys.stderr)
@@ -187,7 +201,7 @@ def main() -> int:
         if a.ours:
             our = mine.get(label)
             text = show(area(our), a.full, a.undo) if our else "(not saved)"
-            same = text == line
+            same = alike(text, line)
             equal += same
             print(f"{'':24} ours {'(same)' if same else text}")
     if a.ours:

@@ -1,7 +1,7 @@
 //! `0x88`, the end of centred or flush-right text: every case below was typed into live
 //! WP 8.1 with a macro and the saved codes were compared (docs/re/18).
 
-use wp_core::{Document, TabAction, Token};
+use wp_core::{Document, FindOptions, TabAction, TabAlign, TabKeyPlace, Token};
 
 const CENTER: TabAction = TabAction::CenterOnMargins { dot_leader: false };
 const RIGHT: TabAction = TabAction::FlushRight { dot_leader: false };
@@ -81,8 +81,9 @@ fn text_typed_at_the_end_of_aligned_text_stands_in_front_of_the_mark() {
     assert_eq!(after(&format!("{BASE}^v$XD")), "plain|CmidX~Rright~|leftCmid~Rright~|last|");
     // One cursor key leads from the end of the typed text to the next line.
     assert_eq!(after("Cmid|next^$X>Y"), "CmidX~|Ynext");
-    // A second alignment code behind the typed text.
-    assert_eq!(after("Cmid|^$XRr"), "CmidX~Rr|");
+    // A second alignment code behind the typed text brings a mark of its own.
+    assert_eq!(after("Cmid|^$XRr"), "CmidX~Rr~|");
+    assert_eq!(after("Cmid|^$R"), "Cmid~R~|");
     // Backspace at the end of the line leaves it.
     assert_eq!(after(&format!("{BASE}^v$B")), "plain|Cmi~|Rright~|leftCmid~Rright~|last|");
 }
@@ -158,4 +159,197 @@ fn a_mark_without_an_alignment_code_stays_when_text_is_typed_behind_it() {
     assert_eq!(doc.tokens()[mark], Token::RawSingleByte(0x88));
     doc.delete_backward();
     assert_eq!(doc.to_wpd_bytes(), before);
+}
+
+// ---- Decimal and other tabs, pasted text, the Tab key (2027-01-01) ----
+
+/// A text like `shown`, with `.` for a decimal tab, `t` for the Tab key's tab, `i` for an indent,
+/// `b` for a back tab and `x`/`y` for centre and right tabs.
+fn tabs(doc: &Document) -> String {
+    let sub = |t: &Token| match &*t.typed() {
+        Token::RawVariable(v) if v.group == 0xE0 => Some(v.subgroup),
+        Token::Tab => Some(0x11),
+        _ => None,
+    };
+    let one = |t: &Token| match (sub(t), t) {
+        (Some(0x11), _) => "<tab>".into(),
+        (Some(0x30), _) => "<ind>".into(),
+        (Some(0x00), _) => "<back>".into(),
+        (Some(s), _) => format!("<{s:02X}>"),
+        (None, Token::Char(c)) => c.to_string(),
+        (None, Token::RawSingleByte(0x88)) => "~".into(),
+        (None, t) if t.is_paragraph_end() => "|".into(),
+        _ => "?".into(),
+    };
+    doc.tokens().iter().skip(doc.min_cursor()).map(one).collect()
+}
+
+fn insert(doc: &mut Document, action: TabAction) {
+    doc.insert_tab_action(action);
+}
+
+#[test]
+fn a_decimal_tab_has_the_mark_in_front_of_the_decimal_character() {
+    const DEC: TabAction = TabAction::DecimalTab { dot_leader: false };
+    let typed = |text: &str| {
+        let mut doc = Document::new();
+        insert(&mut doc, DEC);
+        doc.insert_str(text);
+        doc
+    };
+    assert_eq!(tabs(&typed("12.50\nx")), "<D0>12~.50|x");
+    assert_eq!(tabs(&typed("12\nx")), "<D0>12~|x");
+    assert_eq!(tabs(&typed("12.50.7 a.b\nx")), "<D0>12~.50.7 a.b|x");
+    // Typed letter by letter, and a second one behind it.
+    let mut doc = Document::new();
+    insert(&mut doc, DEC);
+    "12.5".chars().for_each(|c| doc.insert_char(c));
+    insert(&mut doc, DEC);
+    doc.insert_str("13");
+    doc.insert_char('\n');
+    assert_eq!(tabs(&doc), "<D0>12~.5<D0>13~|");
+    // The character goes: the mark moves to the end; a new one brings it back.
+    let mut doc = typed("12.50\nx");
+    doc.move_cursor_doc_start();
+    (0..4).for_each(|_| drop(doc.move_cursor_right()));
+    doc.delete_backward();
+    doc.move_cursor_line_end();
+    assert_eq!(tabs(&doc), "<D0>1250~|x", "cursor {}", doc.cursor());
+    doc.insert_char('.');
+    assert_eq!(tabs(&doc), "<D0>1250~.|x");
+    // Another decimal character.
+    let mut doc = Document::new();
+    doc.insert_decimal_align_char(',');
+    insert(&mut doc, DEC);
+    doc.insert_str("1.5,6\n");
+    assert_eq!(tabs(&doc), "?<D0>1.5~,6|");
+}
+
+#[test]
+fn centre_and_right_tabs_have_the_mark_and_flush_right_text_only_at_the_line_end() {
+    let line = |actions: &[(TabAction, &str)]| {
+        let mut doc = Document::new();
+        for (action, text) in actions {
+            insert(&mut doc, *action);
+            doc.insert_str(text);
+        }
+        doc.insert_char('\n');
+        tabs(&doc)
+    };
+    let (ctab, rtab, dec) = (
+        TabAction::CenterTab { dot_leader: false },
+        TabAction::RightTab { dot_leader: false },
+        TabAction::DecimalTab { dot_leader: false },
+    );
+    assert_eq!(line(&[(ctab, "mid")]), "<50>mid~|");
+    assert_eq!(line(&[(RIGHT, "right"), (dec, "1.5")]), "<80>right<D0>1.5~|");
+    assert_eq!(line(&[(RIGHT, "right"), (rtab, "15"), (rtab, "15")]), "<80>right<90>15<90>15~|");
+    assert_eq!(line(&[(rtab, "15"), (dec, "1.5"), (RIGHT, "a")]), "<90>15~<D0>1~.5<80>a~|");
+}
+
+#[test]
+fn pasted_replaced_and_deleted_text_leaves_the_mark_at_the_end() {
+    let mut doc = Document::new();
+    keys(&mut doc, "foo|Cmid|z");
+    let copy = doc.copied_range(doc.min_cursor() + 1, doc.min_cursor() + 3);
+    doc.move_cursor_up();
+    doc.move_cursor_line_end();
+    doc.insert_copied_from(None, &copy);
+    assert_eq!(shown(&doc), "foo|Cmidoo~|z");
+    // Two lines: the first is centred, the rest is not any more.
+    let copy = doc.copied_range(doc.min_cursor(), doc.min_cursor() + 4);
+    doc.move_cursor_left();
+    doc.insert_copied_from(None, &copy);
+    assert_eq!(shown(&doc), "foo|Cmidofoo~|o|z");
+    // A centred line with its end, pasted into plain text.
+    let mut doc = Document::new();
+    keys(&mut doc, "Cmid|aabb");
+    let start = doc.min_cursor();
+    let copy = doc.copied_range(start, start + 6);
+    doc.move_cursor_left();
+    doc.move_cursor_left();
+    doc.insert_copied_from(None, &copy);
+    assert_eq!(shown(&doc), "Cmid~|aaCmid~|bb");
+    let opts = FindOptions::default();
+    assert_eq!(doc.replace_all("mid", "new", opts), 2);
+    assert_eq!(shown(&doc), "Cnew~|aaCnew~|bb");
+    // A heading centres its line.
+    let mut doc = Document::new();
+    keys(&mut doc, "Title|body");
+    let pid = doc.ensure_builtin_heading_style(1);
+    let start = doc.min_cursor();
+    doc.apply_style_to_range(pid, start, start + 1);
+    let end = doc.tokens().iter().position(|t| *t == Token::RawSingleByte(0x88)).expect("a mark");
+    assert!(doc.tokens()[end + 1].is_paragraph_end());
+}
+
+/// A file saved straight after a letter was typed into the line lacks the mark, as WP's does.
+#[test]
+fn a_letter_typed_last_takes_the_mark_out_of_the_file() {
+    let saved = |doc: &Document| shown(&Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap());
+    let mut doc = Document::new();
+    keys(&mut doc, "Cmid|^>>X");
+    assert_eq!(shown(&doc), "CmXid~|");
+    assert_eq!(saved(&doc), "CmXid|");
+    doc.move_cursor_right();
+    assert_eq!(saved(&doc), "CmXid~|");
+    // In front of the code too, and only the next mark of the line.
+    let mut doc = Document::new();
+    keys(&mut doc, "aCmidRrs|^X");
+    assert_eq!(saved(&doc), "XaCmidRrs~|");
+    // Not where the alignment code came into a line that had its end.
+    let mut doc = Document::new();
+    keys(&mut doc, "Cmid|^$XRr");
+    assert_eq!(saved(&doc), "CmidX~Rr~|");
+}
+
+/// Every line was typed in live WP 8.1 with `TabKey ()` (docs/re/18, "The Tab key").
+#[test]
+fn the_tab_key_writes_a_tab_an_indent_or_the_tab_of_the_stop() {
+    let place = TabKeyPlace::default();
+    let run = |text: &str, place: TabKeyPlace| {
+        let mut doc = Document::new();
+        for c in text.chars() {
+            match c {
+                '>' => doc.press_tab_key(place),
+                'C' => doc.insert_tab_action(CENTER),
+                'R' => doc.insert_tab_action(RIGHT),
+                c => doc.insert_char(c),
+            }
+        }
+        tabs(&doc)
+    };
+    assert_eq!(run(">>abc>>def\n>x", place), "<tab><tab>abc<ind><ind>def|<tab>x");
+    assert_eq!(run("abc >def", place), "abc <ind>def");
+    assert_eq!(run("Cmid>x\n", place), "<40>mid~<ind>x|");
+    // Nothing behind flush-right text or the last tab stop.
+    assert_eq!(run("Rright>x\n", place), "<80>rightx~|");
+    assert_eq!(run("a>x", TabKeyPlace { stop: None, ..place }), "ax");
+    // A tab in the later lines of a paragraph, and the kinds of stops.
+    assert_eq!(run("a>x", TabKeyPlace { first_line: false, ..place }), "a<tab>x");
+    let stop = |align, dots| TabKeyPlace { stop: Some((align, dots)), ..place };
+    assert_eq!(run("a>x", stop(TabAlign::Center, false)), "a<51>x");
+    assert_eq!(run("a>x", stop(TabAlign::Right, true)), "a<93>x");
+    assert_eq!(run("a>x", stop(TabAlign::Decimal, false)), "a<D1>x");
+    assert_eq!(run("a>x", stop(TabAlign::Left, true)), "a<13>x");
+}
+
+#[test]
+fn the_tab_key_at_the_left_of_a_later_line_indents_the_paragraph() {
+    let later = TabKeyPlace { first_line: false, line_start: true, ..TabKeyPlace::default() };
+    let run = |before: &[TabAction], text: &str| {
+        let mut doc = Document::new();
+        before.iter().for_each(|a| doc.insert_tab_action(*a));
+        doc.insert_str(text);
+        doc.press_tab_key(later);
+        doc.insert_char('X');
+        tabs(&doc)
+    };
+    let tab = TabAction::LeftTab { dot_leader: false };
+    use TabAction::{BackTab, LeftIndent};
+    assert_eq!(run(&[], "abc"), "<ind><back>abcX");
+    assert_eq!(run(&[tab, tab], "abc"), "<ind><ind>abcX");
+    assert_eq!(run(&[LeftIndent, tab], "abc"), "<ind><ind>abcX");
+    assert_eq!(run(&[LeftIndent], "abc"), "<ind><ind><back>abcX");
+    assert_eq!(run(&[LeftIndent, BackTab], "abc"), "<ind><ind><back>abcX");
 }

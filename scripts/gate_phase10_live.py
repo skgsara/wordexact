@@ -212,11 +212,9 @@ def prepare_batch(batch: Path) -> None:
 
 
 def default_cli() -> Path:
-    for kind in ("release", "debug"):
-        cli = C.REPO_ROOT / "target" / kind / "wp-cli"
-        if cli.is_file():
-            return cli
-    return C.REPO_ROOT / "target" / "debug" / "wp-cli"
+    """The build made last."""
+    made = [C.REPO_ROOT / "target" / kind / "wp-cli" for kind in ("release", "debug")]
+    return max(made, key=lambda cli: cli.stat().st_mtime if cli.is_file() else 0)
 
 
 def collect(cli: Path, out: Path, only: str | None) -> list[tuple[str, Path]]:

@@ -1439,10 +1439,18 @@ impl AppState {
         };
         let qc_on =
             self.preferences.proofing.quick_correct_enabled && self.quick_correct.options.enabled;
+        // The Tab key writes a tab or an indent, depending on the line.
+        let tab = (token == Token::Tab).then(|| match self.selection_pair() {
+            None => wp_core::TabKeyPlace::of(self.document(), &self.rendered().document_layout),
+            Some(_) => wp_core::TabKeyPlace::default(),
+        });
         let qc = std::mem::take(&mut self.quick_correct);
         self.edit_with_undo(|doc, sel| {
             Self::delete_active_selection_in(doc, sel);
-            doc.insert_token(token);
+            match tab {
+                Some(place) => doc.press_tab_key(place),
+                None => doc.insert_token(token),
+            }
             if let (true, Some(ch)) = (qc_on, boundary_ch) {
                 let _ = qc.apply_on_boundary(doc, ch);
             }
@@ -2201,20 +2209,9 @@ impl AppState {
         });
     }
 
-    /// Ctrl+Tab as in WP 8.1: `[Left Tab]` where the line has no text in front of the cursor
-    /// (tabs do not count), `[Hd Left Ind]` behind text.
+    /// Ctrl+Tab does in WP 8.1 what the Tab key does outside a table.
     pub fn insert_tab_or_indent(&mut self) {
-        let doc = self.document();
-        let behind_text = (0..doc.cursor().min(doc.tokens().len()))
-            .rev()
-            .map(|i| doc.tokens()[i].clone())
-            .take_while(|t| !t.is_paragraph_end() && *t != Token::HardPage)
-            .any(|t| matches!(&*t.typed(), Token::Char(_) | Token::HardSpace));
-        if behind_text {
-            self.insert_tab_action(TabAction::LeftIndent);
-        } else {
-            self.insert_token(Token::Tab);
-        }
+        self.insert_token(Token::Tab);
     }
 
     pub fn insert_hanging_indent(&mut self) {
@@ -4766,7 +4763,10 @@ impl AppState {
         let prefs = &self.preferences;
         let thesaurus = &self.thesaurus;
         let quick_correct = &mut self.quick_correct;
-        let spell_dict = self.renderer.spell_dictionary_mut();
+        // The dictionary leaves the renderer, which lays out lines meanwhile.
+        let mut spell_dict = std::mem::take(self.renderer.spell_dictionary_mut());
+        let (renderer, kerning) = (&self.renderer, self.config.enable_kerning);
+        let lay_out = |doc: &Document| renderer.layout_document(doc, kerning);
         let mut spell_ayg = self.config.show_spell_as_you_go;
         let s = &mut self.sessions[self.active_session];
         let sel_before = s.selection_anchor;
@@ -4778,7 +4778,7 @@ impl AppState {
                 selection_anchor: &mut s.selection_anchor,
                 show_reveal_codes: &mut reveal_flag,
                 show_spell_as_you_go: &mut spell_ayg,
-                spell_dict,
+                spell_dict: &mut spell_dict,
                 quick_correct,
                 thesaurus,
                 prefs,
@@ -4793,10 +4793,12 @@ impl AppState {
                 clipboard: &mut clip_text,
                 messages: &mut messages,
                 save_warning: &mut save_warning,
+                layout: wp_core::MacroLayout::new(&lay_out),
             };
             let res = execute_macro(source, &mut host, DEFAULT_MAX_MACRO_STEPS);
             (res, host.file, host.displaced)
         };
+        *self.renderer.spell_dictionary_mut() = spell_dict;
         self.config.show_spell_as_you_go = spell_ayg;
         s.show_reveal_codes = reveal_flag;
         self.save_warning = save_warning;
@@ -5544,9 +5546,13 @@ struct GuiMacroHost<'a> {
     clipboard: &'a mut String,
     messages: &'a mut Vec<String>,
     save_warning: &'a mut Option<String>,
+    layout: wp_core::MacroLayout<'a>,
 }
 
 impl MacroHost for GuiMacroHost<'_> {
+    fn laid_out(&self) -> Option<std::sync::Arc<wp_core::DocumentLayout>> {
+        Some(self.layout.of(self.doc))
+    }
     fn document(&self) -> &Document {
         self.doc
     }
@@ -6640,7 +6646,7 @@ mod tests {
         state.insert_text("ll\n");
         state.insert_tab_or_indent();
         assert!(
-            state.document().reveal_codes_string().ends_with("[Tab][Tab]kk[Hd Left Ind]ll[HRt][Tab]"),
+            state.document().reveal_codes_string().ends_with("[Tab][Tab]Kk[Hd Left Ind]ll[HRt][Tab]"),
             "{}",
             state.document().reveal_codes_string()
         );

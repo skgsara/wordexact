@@ -5,6 +5,7 @@
 //! in the document area. Writing uncompiled `.wcm` files (no `0x0A`/`0x13`/`0x15` packets) allows
 //! live `xwp -macro` to auto-compile and execute them in place with zero proprietary bytecode.
 
+use crate::macro_layout::{LineMove, MacroLayout};
 use crate::atomic_file::{atomic_write, backup_original};
 use crate::chart::{ChartSeries, ChartSpec, ChartType};
 use crate::codes::{
@@ -1429,6 +1430,11 @@ pub trait MacroHost {
         String::new()
     }
     fn clipboard_set(&mut self, _text: &str) {}
+    /// The current document as it is laid out, for commands that depend on its lines. `None` if
+    /// this host has no fonts; a paragraph then counts as one line.
+    fn laid_out(&self) -> Option<std::sync::Arc<crate::layout::DocumentLayout>> {
+        None
+    }
     fn log_message(&mut self, _msg: &str) {}
     fn on_beep(&mut self) {}
     fn spell_dictionary_mut(&mut self) -> Option<&mut SpellDictionary> {
@@ -1507,6 +1513,7 @@ pub struct HeadlessMacroHost<'a> {
     pub thesaurus: Thesaurus,
     pub spell_as_you_go: bool,
     pub fixed_date: Option<String>,
+    pub layout: Option<MacroLayout<'a>>,
     /// Documents that are open behind the current one, the last one used at the end.
     other_documents: Vec<OtherDocument>,
     /// Number of the current document's window, as `SwitchDoc` counts.
@@ -1530,6 +1537,7 @@ impl<'a> HeadlessMacroHost<'a> {
             thesaurus: Thesaurus::new(),
             spell_as_you_go: false,
             fixed_date: None,
+            layout: None,
             other_documents: Vec::new(),
             document_number: 1,
         }
@@ -1574,6 +1582,9 @@ impl MacroHost for HeadlessMacroHost<'_> {
     }
     fn clipboard_set(&mut self, text: &str) {
         self.clipboard = text.to_string();
+    }
+    fn laid_out(&self) -> Option<std::sync::Arc<crate::layout::DocumentLayout>> {
+        Some(self.layout.as_ref()?.of(self.doc))
     }
     fn log_message(&mut self, msg: &str) {
         self.messages.push(msg.to_string());
@@ -1687,6 +1698,11 @@ struct Interpreter {
     replace_string: String,
     search_matches: usize,
     replacements: usize,
+    /// What `EditCopy` or `EditCut` took, with the packets its codes name. It is pasted while the
+    /// clipboard still holds its text.
+    copied: Option<(String, crate::CopiedText, Option<crate::wpd::WpdPrefix>)>,
+    /// For `PosLineUp` and `PosLineDown`, see `macro_layout::move_by_line`.
+    line_goal: Option<(usize, i32)>,
     graphics: Option<crate::macro_graphics::Draft>,
     messages: Vec<String>,
     unknown_commands: Vec<String>,
@@ -1714,6 +1730,8 @@ impl Interpreter {
             replace_string: String::new(),
             search_matches: 0,
             replacements: 0,
+            copied: None,
+            line_goal: None,
             graphics: None,
             messages: Vec::new(),
             unknown_commands: Vec::new(),
@@ -2470,6 +2488,29 @@ impl Interpreter {
     /// the line and in front of its first letter, tab or alignment code; `PosDocVeryTop ()` and
     /// `PosLineVeryBegin ()` stand in front of the codes (seen in live WP 8.1: `[Bold On]` and
     /// the begin codes of a heading are passed, `[Hd Center on Marg]` is not).
+    fn move_by_line(&mut self, host: &mut dyn MacroHost, by: LineMove) {
+        self.before_cursor_command(host);
+        let layout = host.laid_out();
+        crate::macro_layout::move_by_line(host.document_mut(), layout.as_deref(), by, &mut self.line_goal);
+    }
+
+    /// `EditCopy` and `EditCut`: the codes stay with the text.
+    fn copy(&mut self, host: &mut dyn MacroHost, lo: usize, hi: usize) {
+        let doc = host.document();
+        let (text, copied) = (doc.plain_text_range(lo, hi), doc.copied_range(lo, hi));
+        let prefix = if copied.is_plain() { None } else { doc.wpd_prefix().cloned() };
+        host.clipboard_set(&text);
+        self.copied = Some((text, copied, prefix));
+    }
+
+    fn typed_tokens(text: &str) -> impl Iterator<Item = Token> + '_ {
+        text.chars().map(|c| match c {
+            '\n' => Token::HardReturn,
+            '\t' => Token::Tab,
+            other => Token::Char(other),
+        })
+    }
+
     fn step_over_leading_codes(host: &mut dyn MacroHost) {
         let doc = host.document();
         let tokens = doc.tokens();
@@ -2657,9 +2698,17 @@ impl Interpreter {
                 self.delete_active_selection(host);
                 host.document_mut().insert_token(Token::HardReturn);
             }
-            "tab" => {
+            "tabkey" if host.document().table_context_at_cursor().is_some() => {
+                host.document_mut().table_move_next_cell(true);
+            }
+            "tab" | "tabinsert" | "tabkey" => {
                 self.delete_active_selection(host);
-                host.document_mut().insert_token(Token::Tab);
+                let layout = host.laid_out();
+                let place = crate::macro_layout::tab_key_place(host.document(), layout.as_deref());
+                host.document_mut().press_tab_key(place);
+            }
+            "shifttabkey" => {
+                host.document_mut().insert_tab_action(crate::codes::TabAction::BackTab);
             }
             "hardspace" => {
                 self.delete_active_selection(host);
@@ -2674,7 +2723,7 @@ impl Interpreter {
                 self.delete_active_selection(host);
                 host.document_mut().insert_token(Token::HardPage);
             }
-            "indent" => {
+            "indent" | "paragraphindent" => {
                 self.delete_active_selection(host);
                 host.document_mut()
                     .insert_token(Token::RawVariable(RawVariableFunction::hard_left_indent()));
@@ -2863,7 +2912,7 @@ impl Interpreter {
                     host.document_mut().insert_line_spacing(v.as_f64());
                 }
             }
-            "hangingindent" => {
+            "hangingindent" | "paragraphhangingindent" => {
                 host.document_mut().insert_hanging_indent();
             }
             "indentleftright" | "doubleindent" => {
@@ -3240,16 +3289,14 @@ impl Interpreter {
                 self.before_cursor_command(host);
                 host.document_mut().move_cursor_doc_end();
             }
-            "poslinebeg" | "poslinebegin" | "poslineverybegin" => {
-                self.before_cursor_command(host);
-                host.document_mut().move_cursor_line_start();
-                if lower != "poslineverybegin" {
+            "poslinebeg" | "poslinebegin" | "poslineverybegin" | "poslineverybeg" => {
+                self.move_by_line(host, LineMove::Start);
+                if !lower.starts_with("poslinevery") {
                     Self::step_over_leading_codes(host);
                 }
             }
             "poslineend" | "poslineveryend" => {
-                self.before_cursor_command(host);
-                host.document_mut().move_cursor_line_end();
+                self.move_by_line(host, LineMove::End);
             }
             "poscharprevious" => {
                 self.before_cursor_command(host);
@@ -3268,12 +3315,10 @@ impl Interpreter {
                 host.document_mut().move_cursor_word_right();
             }
             "poslineup" => {
-                self.before_cursor_command(host);
-                host.document_mut().move_cursor_up();
+                self.move_by_line(host, LineMove::Up);
             }
             "poslinedown" => {
-                self.before_cursor_command(host);
-                host.document_mut().move_cursor_down();
+                self.move_by_line(host, LineMove::Down);
             }
             "selecton" => {
                 if host.selection_anchor().is_none() {
@@ -3356,23 +3401,29 @@ impl Interpreter {
                     let c = host.document().cursor();
                     let lo = a.min(c);
                     let hi = a.max(c);
-                    let text = host.document().plain_text_range(lo, hi);
-                    host.clipboard_set(&text);
+                    self.copy(host, lo, hi);
                     host.document_mut().delete_range(lo, hi);
                 }
             }
             "editcopy" => {
                 if let Some(a) = host.selection_anchor() {
                     let c = host.document().cursor();
-                    let text = host.document().plain_text_range(a, c);
-                    host.clipboard_set(&text);
+                    self.copy(host, a.min(c), a.max(c));
                 }
             }
             "editpaste" => {
                 let text = host.clipboard_get();
                 if !text.is_empty() {
                     self.delete_active_selection(host);
-                    host.document_mut().insert_str(&text);
+                    match &self.copied {
+                        Some((of, copied, prefix)) if *of == text => {
+                            host.document_mut().insert_copied_from(prefix.as_ref(), copied);
+                        }
+                        _ => {
+                            let text: crate::CopiedText = Self::typed_tokens(&text).collect();
+                            host.document_mut().insert_copied_from(None, &text);
+                        }
+                    }
                 }
             }
             "searchstring" => {
@@ -5030,8 +5081,9 @@ Type ({Text: \"Page 2\"})
         assert_eq!(res.commands_executed, 11);
         assert_eq!(
             target.plain_text(),
-            "Hello MacroBold\nCentered\t\nPage 2"
+            "Hello MacroBold\nCentered\nPage 2"
         );
+        assert!(target.reveal_codes_string().contains("Centered[Hd Left Ind]"));
         assert!(target.reveal_codes_string().contains("[Bold On]Bold[Bold Off]"));
         assert!(target.reveal_codes_string().contains("[Just:Center]"));
     }

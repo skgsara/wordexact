@@ -140,8 +140,10 @@ fn hard_return_inside_style_end_codes() {
         };
         let mut body = doc.tokens().to_vec();
         let (on, off) = (end(&doc, 8), end(&doc, 9));
-        body.remove(off + 1);
-        body.insert(on + 1, Token::HardReturn);
+        // The end mark of the centred heading goes with the Hard Return.
+        let ret: Vec<Token> = body.drain(off + 1..off + 3).collect();
+        assert_eq!(ret, [Token::RawSingleByte(0x88), Token::HardReturn]);
+        body.splice(on + 1..on + 1, ret);
         doc.replace_body_tokens_preserving_prefix(body.split_off(doc.min_cursor()));
         assert_eq!(show_doc(&doc), "intro\n{Halpha one\n}Hbravo {cthree}c\n{Hcharlie}H\n");
         doc

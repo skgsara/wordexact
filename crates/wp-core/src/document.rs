@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod block_edit;
 pub(crate) use block_edit::nested_tables_as_text;
 pub use block_edit::DEFAULT_HIGHLIGHT;
+mod aligned_text;
+pub use aligned_text::TabKeyPlace;
 mod copied_text;
 pub use copied_text::CopiedText;
 
@@ -136,6 +138,12 @@ pub struct Document {
     /// in the text were last brought up to date.
     #[serde(skip, default)]
     notes_changed: bool,
+    /// Revision and cursor straight after a letter was typed, see `mark_taken_by_typing`.
+    #[serde(skip, default)]
+    typed_last: Option<(u64, usize)>,
+    /// The last alignment code was inserted into a line that had its end already.
+    #[serde(skip, default)]
+    fresh_alignment: bool,
 }
 
 /// Page settings of a text that starts with `tokens`, and the number of tokens that decide them.
@@ -244,6 +252,8 @@ pub(crate) struct PatchedTokens<'a, I> {
     next_added: usize,
     /// Codes that follow the token given last.
     pending: std::slice::Iter<'a, Token>,
+    /// A token that is left out.
+    omitted: usize,
 }
 
 impl<'a, I: Iterator<Item = &'a Token>> PatchedTokens<'a, I> {
@@ -260,7 +270,14 @@ impl<'a, I: Iterator<Item = &'a Token>> PatchedTokens<'a, I> {
             next_added: added.first().map_or(usize::MAX, |(at, _)| *at),
             added: added.iter(),
             pending: [].iter(),
+            omitted: usize::MAX,
         }
+    }
+
+    /// The same without the token at place `at`.
+    pub(crate) fn without(mut self, at: Option<usize>) -> Self {
+        self.omitted = at.unwrap_or(usize::MAX);
+        self
     }
 }
 
@@ -275,7 +292,11 @@ impl<'a, I: Iterator<Item = &'a Token>> Iterator for PatchedTokens<'a, I> {
         let mut tok = self.tokens.next()?;
         let at = self.at;
         self.at += 1;
-        // Runs of plain text pass these two tests and nothing else.
+        if at == self.omitted {
+            self.omitted = usize::MAX;
+            return self.next();
+        }
+        // Runs of plain text pass these tests and nothing else.
         if at == self.next_replaced {
             if let Some((_, completed)) = self.replaced.next() {
                 tok = completed;
@@ -295,7 +316,7 @@ impl<'a, I: Iterator<Item = &'a Token>> Iterator for PatchedTokens<'a, I> {
     fn fold<B, F: FnMut(B, Self::Item) -> B>(mut self, init: B, mut f: F) -> B {
         let mut acc = init;
         loop {
-            let plain = self.next_replaced == usize::MAX && self.next_added == usize::MAX;
+            let plain = self.next_replaced == usize::MAX && self.next_added == usize::MAX && self.omitted == usize::MAX;
             if plain && self.pending.as_slice().is_empty() {
                 return self.tokens.fold(acc, f);
             }
@@ -310,7 +331,7 @@ impl<'a, I: Iterator<Item = &'a Token>> Iterator for PatchedTokens<'a, I> {
         let (least, most) = self.tokens.size_hint();
         let codes = |(_, c): &(usize, Vec<Token>)| c.len();
         let added = self.pending.len() + self.added.as_slice().iter().map(codes).sum::<usize>();
-        (least, most.map(|n| n + added))
+        (least.saturating_sub(usize::from(self.omitted != usize::MAX)), most.map(|n| n + added))
     }
 }
 
@@ -332,6 +353,8 @@ impl Clone for Document {
             undo_capture: None,
             has_undo_marks: None,
             notes_changed: false,
+            typed_last: self.typed_last,
+            fresh_alignment: self.fresh_alignment,
             kept_numbers: self.kept_numbers.clone(),
             subdoc_digests: self.subdoc_digests.clone(),
         }
@@ -404,6 +427,8 @@ impl Document {
             undo_capture: None,
             has_undo_marks: None,
             notes_changed: false,
+            typed_last: None,
+            fresh_alignment: false,
             kept_numbers: Default::default(),
             subdoc_digests: Default::default(),
         }
@@ -438,6 +463,8 @@ impl Document {
             undo_capture: None,
             has_undo_marks: None,
             notes_changed: false,
+            typed_last: None,
+            fresh_alignment: false,
             kept_numbers: Default::default(),
             subdoc_digests: Default::default(),
         };
@@ -559,7 +586,9 @@ impl Document {
             Vec::new()
         };
         let characters = ByteCharacters::of(prefix);
-        let mut doc_area = if completed.is_empty() && second_codes.is_empty() && characters.is_none() && !every_pass {
+        let omitted = self.mark_taken_by_typing();
+        let as_it_stands = completed.is_empty() && second_codes.is_empty() && omitted.is_none();
+        let mut doc_area = if as_it_stands && characters.is_none() && !every_pass {
             // Nothing to replace or to add: the tokens as they stand, in two plain loops.
             let body = open_style.iter().chain(self.tokens.iter());
             // Without a link the search for codes that lack their partner reads no character.
@@ -577,7 +606,7 @@ impl Document {
                 crate::wpd::stream::encode_without_unpaired(body, unpaired, all.paragraph_styles)
             }
         } else {
-            let body = PatchedTokens::new(self.tokens.iter(), &completed, &second_codes);
+            let body = PatchedTokens::new(self.tokens.iter(), &completed, &second_codes).without(omitted);
             let body = open_style.iter().chain(body);
             match characters {
                 Some(characters) => {
@@ -1123,7 +1152,11 @@ impl Document {
 
     /// Clamp and set the cursor position within `min_cursor()..=tokens.len()`.
     pub fn set_cursor(&mut self, pos: usize) -> usize {
+        let old = self.cursor;
         self.cursor = pos.clamp(self.min_cursor(), self.tokens.len());
+        if self.cursor != old {
+            self.typed_last = None;
+        }
         self.cursor
     }
 
@@ -1134,89 +1167,17 @@ impl Document {
         if self.cursor < min {
             self.cursor = min;
         }
-        let pos = self.end_aligned_text_for(self.cursor, &token);
-        let ends_line = token.is_paragraph_end();
+        let pos = self.place_in_aligned_text(&token);
+        let settles = self.disturbs_aligned_text(pos, &token);
+        let strays = settles && self.mark_belongs_to_code(pos);
+        self.note_alignment(pos, &token);
         self.insert_token_raw(pos, token);
         self.cursor = pos + 1;
-        if ends_line {
-            // What stood behind the cursor is a line of its own now and no longer aligned.
-            self.settle_aligned_text_end(pos + 1);
-        }
         self.settle_paragraph_style(pos..pos + 1);
+        if settles {
+            self.settle_aligned_text(pos, self.cursor.max(pos + 1), strays);
+        }
         self.settle_note_numbers();
-    }
-
-    /// Whether `tok` is a code after which WP 8.1 ends the text with `0x88`: centre on margin
-    /// or position, flush right, a right tab, `E0 C0` (docs/re/18, "The end of centred text").
-    fn aligns_text(tok: &Token) -> bool {
-        matches!(tok, Token::RawVariable(v)
-            if v.group == 0xE0 && matches!(v.subgroup, 0x40 | 0x42 | 0x48 | 0x80 | 0x82 | 0x90..=0x93 | 0xC0))
-    }
-
-    /// Whether `tok` ends the text that an alignment code governs: the next tab, indent or
-    /// alignment code, or the end of the line.
-    fn ends_aligned_text(tok: &Token) -> bool {
-        tok.is_paragraph_end() || matches!(&*tok.typed(), Token::Tab) || matches!(tok, Token::RawVariable(v) if v.group == 0xE0)
-    }
-
-    /// The alignment code of its line that the text at `pos` follows, as its subgroup.
-    fn alignment_at(&self, pos: usize) -> Option<u8> {
-        let at = self.alignment_code_before(pos)?;
-        match &self.tokens[at] {
-            Token::RawVariable(v) => Some(v.subgroup),
-            _ => None,
-        }
-    }
-
-    /// Where that code stands.
-    fn alignment_code_before(&self, pos: usize) -> Option<usize> {
-        let min = self.min_cursor();
-        let ended = |t: &Token| *t == Token::RawSingleByte(crate::codes::END_CENTER_ALIGN);
-        let at = (min..pos.min(self.tokens.len()))
-            .rev()
-            .find(|&i| self.tokens[i].is_line_break() || Self::ends_aligned_text(&self.tokens[i]) || ended(&self.tokens[i]))
-            .filter(|&i| Self::aligns_text(&self.tokens[i]))?;
-        // Behind flush-right text a centre code changes nothing: the text stays flush right.
-        let sub = |i: usize| match &self.tokens[i] {
-            Token::RawVariable(v) => v.subgroup,
-            _ => 0,
-        };
-        if matches!(sub(at), 0x40 | 0x42) {
-            if let Some(before) = self.alignment_code_before(at).filter(|&i| matches!(sub(i), 0x80 | 0x82)) {
-                return Some(before);
-            }
-        }
-        Some(at)
-    }
-
-    /// Center or Flush Right given again for text that is already centred or flush right:
-    /// WP 8.1 adds no code, it turns the dot leader of the one that is there on, and off with
-    /// the next (seen for one, two and three `LineCenter ()` and `LineFlushRight ()`; behind
-    /// flush-right text a second centre code was inserted instead).
-    fn toggle_dot_leader_of_alignment(&mut self, action: crate::codes::TabAction) -> bool {
-        use crate::codes::TabAction;
-        let Some(at) = self.alignment_code_before(self.cursor) else {
-            return false;
-        };
-        let Token::RawVariable(v) = &self.tokens[at] else {
-            return false;
-        };
-        let other = match (action, v.subgroup) {
-            (TabAction::CenterOnMargins { .. }, 0x40) => 0x42,
-            (TabAction::CenterOnMargins { .. }, 0x42) => 0x40,
-            (TabAction::FlushRight { .. }, 0x80) => 0x82,
-            (TabAction::FlushRight { .. }, 0x82) => 0x80,
-            _ => return false,
-        };
-        let mut code = v.clone();
-        code.subgroup = other;
-        self.remove_token_raw(at);
-        self.insert_token_raw(at, Token::RawVariable(code));
-        true
-    }
-
-    fn in_aligned_text(&self, pos: usize) -> bool {
-        self.alignment_at(pos).is_some()
     }
 
     /// The justification in force at `pos`, as the value of the last `[Just]` code in front of
@@ -1229,72 +1190,6 @@ impl Document {
         })
     }
 
-    /// WP writes `0x88` behind aligned text when the line ends or the next alignment code
-    /// comes, and takes it away when text is typed behind it. Does that for `token`, about to
-    /// be inserted at `pos`, and returns where to insert it.
-    fn end_aligned_text_for(&mut self, pos: usize, token: &Token) -> usize {
-        let end_mark = Token::RawSingleByte(crate::refs::END_OF_ALIGNED_TEXT);
-        let marked = pos > self.min_cursor() && self.tokens.get(pos - 1) == Some(&end_mark);
-        if Self::ends_aligned_text(token) {
-            // In front of a tab or alignment code WP writes it behind centred text and behind
-            // the text of a right tab, not behind flush-right text.
-            // Under centre justification flush-right text got none at the line end either.
-            let wanted = match self.alignment_at(pos) {
-                Some(0x80 | 0x82) => token.is_paragraph_end() && self.justification_code_at(pos) != Some(2),
-                Some(_) => true,
-                None => false,
-            };
-            if !marked && wanted {
-                // The cursor may stand in front of the mark, behind text typed at the end.
-                if self.tokens.get(pos) != Some(&end_mark) {
-                    self.insert_token_raw(pos, end_mark);
-                }
-                return pos + 1;
-            }
-        } else if marked && !token.is_line_break() && self.in_aligned_text(pos - 1) {
-            // What is typed at the end of aligned text stands in front of the mark. WP takes
-            // the mark away while a letter is typed and writes it again with the next cursor
-            // key, attribute or line end; only a file saved straight after the letter lacks it.
-            // Only behind text that an alignment code of this line governs: the mark also
-            // stands alone in table cells, and what WP does with text typed there is not known.
-            return pos - 1;
-        }
-        pos
-    }
-
-    /// After the line end or the tab or alignment code at `pos` is gone: the aligned text in
-    /// front of it goes on to the next such code, and `0x88` with it (seen in live WP 8.1).
-    fn settle_aligned_text_end(&mut self, pos: usize) {
-        let end_mark = Token::RawSingleByte(crate::refs::END_OF_ALIGNED_TEXT);
-        let min = self.min_cursor();
-        let mut pos = pos;
-        while pos > min && self.tokens.get(pos - 1) == Some(&end_mark) {
-            pos -= 1;
-            self.remove_token_raw(pos);
-            if self.cursor > pos {
-                self.cursor -= 1;
-            }
-        }
-        let end = (pos..self.tokens.len()).find(|&i| self.tokens[i].is_line_break() || Self::ends_aligned_text(&self.tokens[i]));
-        let Some(end) = end.filter(|&i| Self::ends_aligned_text(&self.tokens[i])) else {
-            return;
-        };
-        let marked = end > pos && self.tokens[end - 1] == end_mark;
-        if self.in_aligned_text(pos) {
-            if !marked {
-                self.insert_token_raw(end, end_mark);
-                if self.cursor >= end {
-                    self.cursor += 1;
-                }
-            }
-        } else if marked {
-            self.remove_token_raw(end - 1);
-            if self.cursor >= end {
-                self.cursor -= 1;
-            }
-        }
-    }
-
     /// Insert a character (mapping `'\n'` to `HardReturn` and `'\t'` to `Tab`).
     pub fn insert_char(&mut self, ch: char) {
         let token = match ch {
@@ -1303,6 +1198,7 @@ impl Document {
             other => Token::Char(other),
         };
         self.insert_token(token);
+        self.note_typing();
     }
 
     /// Insert all characters of a string at the current cursor position in one batched edit.
@@ -1330,10 +1226,15 @@ impl Document {
                 batch.push(map_ch(ch));
             }
             let count = batch.len();
-            let pos = self.cursor;
+            let pos = self.place_in_aligned_text(&batch[0]);
+            let strays = self.settles_after(pos, &batch);
             self.splice_tokens_raw(pos, pos, batch);
-            self.cursor += count;
+            self.cursor = pos + count;
             self.settle_paragraph_style(pos..pos + count);
+            if let Some(strays) = strays {
+                self.settle_aligned_text(pos, self.cursor.max(pos + count), strays);
+            }
+            self.note_typing();
         } else {
             self.insert_char(first);
         }
@@ -1349,9 +1250,13 @@ impl Document {
     /// Deleting one half of a paired `AttrOn`/`AttrOff` token also deletes its matching partner,
     /// and so does deleting one of the two codes of a merge command.
     pub fn delete_backward(&mut self) -> Option<Token> {
+        let strays = self.settles_after_key(self.cursor.saturating_sub(1));
         let removed = self.delete_backward_unsettled();
         if removed.as_ref().is_some_and(Token::is_paragraph_end) {
             self.unstyle_joined_paragraph();
+        }
+        if let Some(strays) = strays {
+            self.settle_aligned_text(self.cursor, self.cursor, strays);
         }
         self.settle_note_numbers();
         removed
@@ -1491,10 +1396,6 @@ impl Document {
         self.cursor -= 1;
         let removed = self.remove_token_raw(self.cursor);
         self.remove_matching_attr_partner(self.cursor, &removed);
-        if Self::ends_aligned_text(&removed) {
-            // The aligned text goes on with what follows now.
-            self.settle_aligned_text_end(self.cursor);
-        }
         Some(removed)
     }
 
@@ -1504,9 +1405,13 @@ impl Document {
     /// Deleting one half of a paired `AttrOn`/`AttrOff` token also deletes its matching partner,
     /// and so does deleting one of the two codes of a merge command.
     pub fn delete_forward(&mut self) -> Option<Token> {
+        let strays = self.settles_after_key(self.cursor);
         let removed = self.delete_forward_unsettled();
         if removed.as_ref().is_some_and(Token::is_paragraph_end) {
             self.unstyle_joined_paragraph();
+        }
+        if let Some(strays) = strays {
+            self.settle_aligned_text(self.cursor, self.cursor, strays);
         }
         self.settle_note_numbers();
         removed
@@ -1580,9 +1485,6 @@ impl Document {
         }
         let removed = self.remove_token_raw(self.cursor);
         self.remove_matching_attr_partner(self.cursor, &removed);
-        if Self::ends_aligned_text(&removed) {
-            self.settle_aligned_text_end(self.cursor);
-        }
         Some(removed)
     }
 
@@ -2013,6 +1915,7 @@ impl Document {
     /// Move the cursor one place left (never crossing before `min_cursor()`). The marks WP keeps
     /// for itself are no places, and a run of due delayed codes is one.
     pub fn move_cursor_left(&mut self) -> bool {
+        self.typed_last = None;
         let min = self.min_cursor();
         if self.cursor <= min {
             self.cursor = min;
@@ -2032,6 +1935,7 @@ impl Document {
 
     /// Move the cursor one place right, returning whether it moved.
     pub fn move_cursor_right(&mut self) -> bool {
+        self.typed_last = None;
         let len = self.tokens.len();
         if self.cursor >= len {
             return false;
@@ -2081,11 +1985,13 @@ impl Document {
 
     /// Move the cursor to the beginning of the editable document (`min_cursor()`).
     pub fn move_cursor_doc_start(&mut self) {
+        self.typed_last = None;
         self.cursor = self.min_cursor();
     }
 
     /// Move the cursor to the end of the document (`tokens.len()`).
     pub fn move_cursor_doc_end(&mut self) {
+        self.typed_last = None;
         self.cursor = self.tokens.len();
     }
 
@@ -2105,12 +2011,14 @@ impl Document {
 
     /// Move the cursor to the start of the current line (clamped at `min_cursor()`).
     pub fn move_cursor_line_start(&mut self) {
+        self.typed_last = None;
         let (start, _) = self.line_bounds(self.cursor);
         self.cursor = start;
     }
 
     /// Move the cursor to the end of the current line (just before any line break token).
     pub fn move_cursor_line_end(&mut self) {
+        self.typed_last = None;
         let (_, end) = self.line_bounds(self.cursor);
         self.cursor = end;
     }
@@ -2122,6 +2030,7 @@ impl Document {
 
     /// Move the cursor left to the start of the previous word.
     pub fn move_cursor_word_left(&mut self) -> bool {
+        self.typed_last = None;
         let min = self.min_cursor();
         let old = self.cursor;
         if self.cursor <= min {
@@ -2139,6 +2048,7 @@ impl Document {
 
     /// Move the cursor right to the start of the next word.
     pub fn move_cursor_word_right(&mut self) -> bool {
+        self.typed_last = None;
         let len = self.tokens.len();
         let old = self.cursor;
         if self.cursor >= len {
@@ -2155,6 +2065,7 @@ impl Document {
 
     /// Move the cursor up one line, preserving token column offset within the line.
     pub fn move_cursor_up(&mut self) -> bool {
+        self.typed_last = None;
         let min = self.min_cursor();
         let (line_start, _) = self.line_bounds(self.cursor);
         if line_start <= min {
@@ -2169,6 +2080,7 @@ impl Document {
 
     /// Move the cursor down one line, preserving token column offset within the line.
     pub fn move_cursor_down(&mut self) -> bool {
+        self.typed_last = None;
         let (line_start, line_end) = self.line_bounds(self.cursor);
         if line_end >= self.tokens.len() {
             return false;
@@ -2495,7 +2407,9 @@ impl Document {
             prefix.separate_own_packets(self.tokens.iter(), &mut tokens);
         }
         let count = tokens.len();
-        let pos = self.cursor;
+        let pos = self.place_in_aligned_text(&tokens[0]);
+        self.cursor = pos;
+        let strays = self.settles_after(pos, &tokens);
         let has_attr = tokens.iter().any(|t| matches!(t, Token::AttrOn(_) | Token::AttrOff(_)));
         self.splice_tokens_raw(pos, pos, tokens);
         self.cursor += count;
@@ -2506,6 +2420,9 @@ impl Document {
         }
         self.unstyle_joined_paragraph_at(pos, false);
         self.unstyle_joined_paragraph_at(self.cursor, false);
+        if let Some(strays) = strays {
+            self.settle_aligned_text(pos.min(self.cursor), self.cursor.max(pos), strays);
+        }
         self.settle_note_numbers();
     }
 
@@ -2589,7 +2506,12 @@ impl Document {
         // What `insert_owned_tokens` does when no token has to be changed on its way in.
         self.leave_expansion();
         self.cursor = self.cursor.max(self.min_cursor());
+        if let Some(first) = text.iter().next() {
+            self.cursor = self.place_in_aligned_text(&first);
+        }
         let (pos, count) = (self.cursor, text.len());
+        // Simple codes do not align text, so only a line that is aligned already has an end to move.
+        let aligned = self.mark_belongs_to_code(pos);
         let at = pos.min(self.tokens.len());
         if let Some(cap) = self.undo_capture.as_mut() {
             let joins = |last: &TokenPatch| last.removed.is_empty() && last.pos + last.inserted.len() == at;
@@ -2612,6 +2534,9 @@ impl Document {
         }
         self.unstyle_joined_paragraph_at(pos, false);
         self.unstyle_joined_paragraph_at(self.cursor, false);
+        if aligned {
+            self.settle_aligned_text(pos.min(self.cursor), self.cursor.max(pos), true);
+        }
     }
 
     /// Whether `token` takes part in the numbering of notes.
@@ -2776,8 +2701,10 @@ impl Document {
     /// - Styles, tables and merge commands that are partly inside keep their codes (see
     ///   `block_edit`).
     pub fn delete_range(&mut self, start: usize, end: usize) -> Vec<Token> {
+        let strays = self.mark_belongs_to_code(start.max(end));
         let removed = self.delete_range_and(start, end, true);
         self.unstyle_joined_paragraph_at(self.cursor, false);
+        self.settle_aligned_text(self.cursor, self.cursor, strays);
         self.settle_note_numbers();
         removed
     }
@@ -2785,8 +2712,10 @@ impl Document {
     /// [`Self::delete_range`] for a caller that does not want the tokens: a long text is not
     /// copied on its way out.
     pub fn delete_range_quietly(&mut self, start: usize, end: usize) {
+        let strays = self.mark_belongs_to_code(start.max(end));
         self.delete_range_and(start, end, false);
         self.unstyle_joined_paragraph_at(self.cursor, false);
+        self.settle_aligned_text(self.cursor, self.cursor, strays);
         self.settle_note_numbers();
     }
 
@@ -3985,8 +3914,10 @@ impl Document {
             self.cursor = para.start + cursor;
         }
         let new_len = new.len();
+        let strays = self.mark_belongs_to_code(para.start);
         self.splice_tokens_raw(para.start, para.end, new);
         self.drop_orphan_attribute_codes(para.start, para.start + new_len);
+        self.settle_aligned_text(para.start, para.start, strays);
     }
 
     /// Take from `[lo, hi)` every Off code of the text that has no On code before it, together
@@ -4509,6 +4440,7 @@ impl Document {
         self.delete_range(start, end);
         let ins_start = self.cursor;
         self.insert_str(replacement);
+        self.typed_last = None;
         (ins_start, self.cursor)
     }
 
@@ -6706,6 +6638,8 @@ impl Document {
             undo_capture: None,
             has_undo_marks: None,
             notes_changed: false,
+            typed_last: None,
+            fresh_alignment: false,
             kept_numbers: Default::default(),
             subdoc_digests: Default::default(),
         };
