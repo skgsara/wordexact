@@ -105,6 +105,14 @@ impl Default for UndoLog {
 
 impl UndoLog {
     /// Create a new bounded undo log.
+    /// Keep this many entries at most from now on.
+    pub fn set_max_entries(&mut self, most: usize) {
+        self.max_entries = most.max(1);
+        while self.undo.len() > self.max_entries {
+            self.undo.pop_front();
+        }
+    }
+
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             undo: VecDeque::new(),

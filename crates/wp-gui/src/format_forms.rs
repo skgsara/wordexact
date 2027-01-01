@@ -269,6 +269,11 @@ impl Form {
     }
 
     /// The window of the dialog, for a control that closes it.
+    /// The button that answers yes, once the dialog is shown.
+    pub(crate) fn ok_button(&self) -> Rc<RefCell<Option<ReturnButton>>> {
+        self.ok.clone()
+    }
+
     pub(crate) fn window(&self) -> Window {
         self.win.clone()
     }

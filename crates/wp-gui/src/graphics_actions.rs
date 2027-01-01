@@ -530,18 +530,11 @@ fn graphics_styles(st: &Rc<RefCell<AppState>>, first: StyleSort) -> bool {
                 changed |= edit_style(st, sort, &name);
                 chosen = Some(name);
             }
-            StylesAnswer::Delete(which, name) => {
+            StylesAnswer::Option(what, which, name) => {
                 sort = which;
-                let mut done = false;
-                st.borrow_mut().apply_m1_edit("Deleted Graphics Style", |doc, _| {
-                    done = doc.delete_graphics_style(sort, &name);
-                });
-                changed |= done;
-                if !done {
-                    crate::dialogs::show_error_dialog(
-                        "This style cannot be deleted: it is in use, or is one of WordPerfect's own without changes.",
-                    );
-                }
+                let next = crate::style_forms::graphics_option(st, what, sort, &name);
+                chosen = Some(next.unwrap_or(name));
+                changed = true;
             }
         }
     }

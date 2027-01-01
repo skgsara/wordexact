@@ -335,6 +335,75 @@ impl Document {
         true
     }
 
+    /// Copy a graphics style under another name.
+    pub fn copy_graphics_style(&mut self, sort: StyleSort, name: &str, new: &str) -> bool {
+        let from = self.clone();
+        self.copy_graphics_style_of(&from, sort, name, new)
+    }
+
+    fn copy_graphics_style_of(&mut self, from: &Document, sort: StyleSort, name: &str, new: &str) -> bool {
+        match sort {
+            StyleSort::Box => {
+                let Some(mut look) = from.box_style_look(name) else { return false };
+                let looks = from.looks_of(&look);
+                (look.border_pid, look.fill_pid) = (0, 0);
+                // Borders and fills by the names of their styles; those without one keep their lines.
+                let known = |sort, n: &Option<String>| n.as_ref().is_some_and(|n| self.graphics_style_names(sort).contains(n));
+                let (border, fill) = (known(StyleSort::Border, &looks.border), known(StyleSort::Fill, &looks.fill));
+                if border {
+                    self.border_into(&mut look, looks.border.as_deref());
+                }
+                if fill {
+                    self.fill_into(&mut look, looks.fill.as_deref());
+                } else {
+                    look.fill = None;
+                }
+                self.save_box_style(new, &look);
+            }
+            StyleSort::Line => {
+                let Some(look) = from.line_style_look(name) else { return false };
+                self.save_line_style(new, &look);
+            }
+            StyleSort::Border => {
+                let Some(look) = from.border_style_look(name) else { return false };
+                self.save_border_style(new, &look);
+            }
+            StyleSort::Fill => {
+                let Some(look) = from.fill_style_look(name) else { return false };
+                self.save_fill_style(new, &look);
+            }
+        }
+        self.note_prefix_mutated();
+        true
+    }
+
+    /// Give a graphics style of the document another name. What uses it stays as it is.
+    pub fn rename_graphics_style(&mut self, sort: StyleSort, name: &str, new: &str) -> bool {
+        let Some(pid) = self.style_packet_of(sort, name).filter(|_| self.is_own_graphics_style(sort, name)) else { return false };
+        let field = name_field(None, new);
+        let prefix = self.wpd_prefix_for_edit();
+        let Some(packet) = prefix.packets.iter_mut().find(|p| p.id == pid) else { return false };
+        let Some((kids, sections)) = style_sections(packet) else { return false };
+        let mut fields: Vec<Vec<u8>> = sections.map(<[u8]>::to_vec).collect();
+        let Some(first) = fields.first_mut() else { return false };
+        *first = field;
+        packet.data = style_packet(&kids, &fields);
+        self.note_prefix_mutated();
+        true
+    }
+
+    /// Bring in the graphics styles that `other` has made itself: lines and fills first, which the others use.
+    /// Returns how many came.
+    pub fn take_graphics_styles(&mut self, other: &Document) -> usize {
+        let mut count = 0;
+        for sort in [StyleSort::Line, StyleSort::Fill, StyleSort::Border, StyleSort::Box] {
+            for name in other.graphics_style_names(sort).into_iter().filter(|n| other.is_own_graphics_style(sort, n)) {
+                count += usize::from(self.copy_graphics_style_of(other, sort, &name, &name));
+            }
+        }
+        count
+    }
+
     /// Insert an empty box of the style `name`. Returns the place of its code.
     pub fn insert_box_named(&mut self, name: &str) -> Option<usize> {
         let pid = self.packet_for_edit(StyleSort::Box, name)?;

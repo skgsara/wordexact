@@ -25,7 +25,9 @@ mod equation_editor;
 mod expert;
 mod file_lock;
 mod fit_text;
+mod list_forms;
 mod pictures;
+mod style_forms;
 mod file_actions;
 mod file_dialog;
 mod file_forms;
@@ -2118,21 +2120,15 @@ fn main() {
                     return;
                 }
                 UiAction::ShowUndoHistoryDialog => {
-                    loop {
-                        // The dialog runs the event loop: nothing may stay borrowed meanwhile.
-                        let (undo, redo) = st_rc.borrow().undo_history();
-                        let request = dialogs::show_undo_history_dialog(&undo, &redo);
-                        let Some(request) = request else { break };
-                        st_rc.borrow_mut().undo_many(request.count, request.redo);
-                        if let Some(mut handles) = chrome_rc.borrow().clone() {
-                            handles.sync(&st_rc);
-                        }
-                        let maybe_canvas = chrome_rc.borrow().as_ref().map(|c| c.canvas.clone());
-                        if let Some(mut canvas_w) = maybe_canvas {
-                            canvas_w.redraw();
+                    let chrome = Rc::clone(&chrome_rc);
+                    let st = Rc::clone(&st_rc);
+                    list_forms::undo_history(&st_rc, &move || {
+                        if let Some(mut handles) = chrome.borrow().clone() {
+                            handles.sync(&st);
+                            handles.canvas.redraw();
                         }
                         app::flush();
-                    }
+                    });
                     need_full_redraw = true;
                 }
                 UiAction::SelectAll => {
@@ -2272,7 +2268,7 @@ fn main() {
                 UiAction::ShowWpCharsDialog => {
                     let st_ins = Rc::clone(&st_rc);
                     let ch_ins = Rc::clone(&chrome_rc);
-                    dialogs::show_wp_chars_dialog(Rc::new(move |set, char_num| {
+                    list_forms::symbols(Rc::new(move |set, char_num| {
                         st_ins.borrow_mut().insert_wp_char(set, char_num);
                         if let Some(mut handles) = ch_ins.borrow().clone() {
                             handles.sync(&st_ins);
@@ -2454,21 +2450,7 @@ fn main() {
                         need_redraw = true;
                     }
                 }
-                UiAction::ShowCounterDialog => match dialogs::show_counter_dialog() {
-                    Some(dialogs::CounterDialogResult::Define(def)) => {
-                        st_rc.borrow_mut().define_counter(&def);
-                        need_redraw = true;
-                    }
-                    Some(dialogs::CounterDialogResult::Op {
-                        name,
-                        level,
-                        action,
-                    }) => {
-                        st_rc.borrow_mut().insert_counter_op(&name, level, action);
-                        need_redraw = true;
-                    }
-                    None => {}
-                },
+                UiAction::ShowCounterDialog => need_full_redraw |= style_forms::counters(&st_rc),
                 UiAction::Tools(tools_actions::ToolsAction::ChooseCounter) => {
                     if let Some(name) = tools_actions::choose_counter(&st_rc) {
                         if let Some(handles) = chrome_rc.borrow_mut().as_mut() {
@@ -2687,7 +2669,7 @@ fn main() {
                         "Heading 3" => st_rc.borrow_mut().apply_builtin_heading(3),
                         "Heading 4" => st_rc.borrow_mut().apply_builtin_heading(4),
                         "Heading 5" => st_rc.borrow_mut().apply_builtin_heading(5),
-                        "<None>" => st_rc.borrow_mut().set_status_message("Style: <None>"),
+                        "<None>" => st_rc.borrow_mut().take_paragraph_style(),
                         other => {
                             let pid = st_rc
                                 .borrow()
@@ -2984,53 +2966,7 @@ fn main() {
                 }
                 UiAction::ShowSuppressDialog => need_full_redraw |= page_actions::suppress(&st_rc),
                 UiAction::ShowColumnsDialog => need_full_redraw |= page_actions::columns(&st_rc),
-                UiAction::ShowStylesDialog => {
-                    let existing = st_rc.borrow().document().styles();
-                    if let Some(res) = dialogs::show_styles_dialog(&existing) {
-                        match res {
-                            dialogs::StylesDialogResult::ApplyHeading(lvl) => {
-                                st_rc.borrow_mut().apply_builtin_heading(lvl);
-                            }
-                            dialogs::StylesDialogResult::ApplyExisting(pid) => {
-                                st_rc.borrow_mut().apply_style(pid);
-                            }
-                            dialogs::StylesDialogResult::Edit(which) => {
-                                let pid = match *which {
-                                    dialogs::StylesDialogResult::ApplyExisting(pid) => Some(pid),
-                                    dialogs::StylesDialogResult::ApplyHeading(level) => {
-                                        let mut pid = None;
-                                        st_rc.borrow_mut().apply_m1_edit("Style", |doc, _| pid = Some(doc.ensure_builtin_heading_style(level)));
-                                        pid
-                                    }
-                                    _ => None,
-                                };
-                                if let Some(pid) = pid {
-                                    let style = wp_core::style_contents::EditedStyle::Style(pid);
-                                    tools_actions::run(tools_actions::ToolsAction::EditStyle(style), &st_rc);
-                                    need_full_redraw = true;
-                                }
-                            }
-                            dialogs::StylesDialogResult::CreateAndApply {
-                                name,
-                                kind,
-                                bold,
-                                italic,
-                                underline,
-                                justification,
-                            } => {
-                                st_rc.borrow_mut().create_and_apply_style(
-                                    &name,
-                                    kind,
-                                    bold,
-                                    italic,
-                                    underline,
-                                    justification,
-                                );
-                            }
-                        }
-                        need_redraw = true;
-                    }
-                }
+                UiAction::ShowStylesDialog => need_full_redraw |= style_forms::styles(&st_rc),
                 UiAction::ShowAboutDialog => dialogs::show_about_dialog(),
                 UiAction::SaveDocEncrypted => {
                     if let Some(pw) = dialogs::show_password_dialog(

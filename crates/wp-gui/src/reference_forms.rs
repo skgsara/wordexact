@@ -617,20 +617,25 @@ pub fn define_outline(all: &[OutlineStylePacket], chosen: usize, restart: bool) 
     let list = rows(8, 24, 196, 140, &names, chosen);
     form.note(8, 168, 120, 18, "Search/Selection");
     let mut search = form.text(8, 188, 196, "", names.get(chosen).map_or("", |n| n));
-    let mut about = Frame::new(8, 216, 284, 44, None);
-    about.set_label_size(PX);
-    about.set_align(Align::Left | Align::Inside | Align::Wrap | Align::Top);
-    let show = {
+    let line = |y: i32| {
+        let mut f = Frame::new(8, y, 284, 18, None);
+        f.set_label_size(PX);
+        f.set_align(Align::Left | Align::Inside | Align::Clip);
+        f
+    };
+    let (mut about, mut place) = (line(216), line(236));
+    let mut show = {
         let all = all.to_vec();
         move |at: usize, f: &mut Frame| {
             let Some(d) = all.get(at) else { return };
             let text = if d.description.is_empty() { d.templates[..4].join("  ") } else { d.description.clone() };
-            f.set_label(&format!("Description:  {text}\nLocation:  {}", if d.is_system() { "wordexact" } else { "Current Document" }).replace('@', "@@"));
+            f.set_label(&format!("Description:  {text}").replace('@', "@@"));
+            place.set_label(if d.is_system() { "Location:  wordexact" } else { "Location:  Current Document" });
         }
     };
     show(chosen, &mut about);
     {
-        let (mut search, mut about, show, names) = (search.clone(), about.clone(), show.clone(), names.clone());
+        let (mut search, mut about, mut show, names) = (search.clone(), about.clone(), show.clone(), names.clone());
         list.clone().set_callback(move |l| {
             let at = (l.value() - 1).max(0) as usize;
             search.set_value(names.get(at).map_or("", |n| n));

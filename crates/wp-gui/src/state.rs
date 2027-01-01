@@ -528,6 +528,7 @@ impl AppState {
         &mut self,
         f: impl FnOnce(&mut Document, &mut Option<usize>) -> R,
     ) -> (R, bool) {
+        let most = self.preferences.file_menu.undo_items as usize;
         let s = &mut self.sessions[self.active_session];
         if self.undo_group {
             return (f(&mut s.document, &mut s.selection_anchor), true);
@@ -537,6 +538,7 @@ impl AppState {
         let ret = f(&mut s.document, &mut s.selection_anchor);
         let sel_after = s.selection_anchor;
         if let Some(entry) = s.document.finish_undo_capture(sel_before, sel_after) {
+            s.undo_log.set_max_entries(most);
             s.undo_log.push(entry);
             (ret, true)
         } else {
@@ -2667,6 +2669,7 @@ impl AppState {
         ok
     }
 
+    #[cfg(test)]
     pub fn define_counter(&mut self, def: &CounterPacketDef) {
         let def = def.clone();
         self.apply_m1_edit(format!("Defined Counter: {}", def.name), move |doc, sel| {
@@ -2804,6 +2807,15 @@ impl AppState {
         self.re_render_at_caret();
     }
 
+    /// `<None>` of the Style List: the paragraphs of the selection or cursor lose their style.
+    pub fn take_paragraph_style(&mut self) {
+        let (lo, hi) = self.style_target_range();
+        self.apply_m1_edit("Style: <None>", |doc, sel| {
+            doc.remove_paragraph_styles(lo, hi);
+            *sel = None;
+        });
+    }
+
     pub fn apply_style(&mut self, pid: u16) -> bool {
         let Some(def) = self
             .active()
@@ -2844,6 +2856,7 @@ impl AppState {
         ok
     }
 
+    #[cfg(test)]
     pub fn create_and_apply_style(
         &mut self,
         name: &str,
@@ -3020,6 +3033,12 @@ impl AppState {
         self.note_activity();
         self.re_render_at_caret();
         true
+    }
+
+    /// Use the number of items of the preferences for the documents that are open.
+    pub fn limit_undo(&mut self) {
+        let most = self.preferences.file_menu.undo_items as usize;
+        self.sessions.iter_mut().for_each(|s| s.undo_log.set_max_entries(most));
     }
 
     /// The edits that can be undone and redone, each named after what it did; the next one to

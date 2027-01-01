@@ -464,6 +464,10 @@ pub struct FileMenuPrefs {
     pub font_map: String,
     /// Fields of the Document Summary dialog in their order, one in a line; empty for WP's ten.
     pub summary_fields: String,
+    /// The Style List shows the styles of the personal library.
+    pub style_library: bool,
+    /// How many actions Undo can take back.
+    pub undo_items: u32,
     /// Personal Info of ExpressDocs: name, title, company, address, city, phone, fax.
     pub personal: [String; 7],
 }
@@ -486,6 +490,8 @@ impl Default for FileMenuPrefs {
             font_dirs: String::new(),
             font_map: String::new(),
             summary_fields: String::new(),
+            style_library: true,
+            undo_items: 256,
             personal: Default::default(),
         }
     }
@@ -511,6 +517,8 @@ impl FileMenuPrefs {
             ("font_dirs".into(), self.font_dirs.clone()),
             ("font_map".into(), self.font_map.clone()),
             ("summary_fields".into(), self.summary_fields.clone()),
+            ("style_library".into(), self.style_library.to_string()),
+            ("undo_items".into(), self.undo_items.to_string()),
         ];
         out.extend(Self::PERSONAL.iter().zip(&self.personal).map(|(k, v)| (format!("personal_{k}"), v.clone())));
         out
@@ -533,6 +541,8 @@ impl FileMenuPrefs {
             "font_dirs" => self.font_dirs = val.into(),
             "font_map" => self.font_map = val.into(),
             "summary_fields" => self.summary_fields = val.into(),
+            "style_library" => self.style_library = parse_bool_val(val)?,
+            "undo_items" => self.undo_items = val.parse::<u32>().ok()?.clamp(1, 9999),
             "link_icons" => self.link_icons = parse_bool_val(val)?,
             _ => {
                 let at = key.strip_prefix("personal_").and_then(|k| Self::PERSONAL.iter().position(|p| *p == k));

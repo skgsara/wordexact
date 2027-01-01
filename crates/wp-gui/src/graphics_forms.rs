@@ -483,7 +483,8 @@ pub fn box_style(styles: &[(String, BoxSpec)], now: Option<&str>) -> Option<Stri
 pub enum StylesAnswer {
     Create(StyleSort),
     Edit(StyleSort, String),
-    Delete(StyleSort, String),
+    /// An entry of the Options button.
+    Option(usize, StyleSort, String),
 }
 
 /// WP's Graphics Styles dialog: a list of each kind of style. `names` lists the styles of a kind. The
@@ -509,7 +510,7 @@ pub fn graphics_styles(sort: StyleSort, names: &dyn Fn(StyleSort) -> Vec<String>
     }
     let create = form.end_button(170, 22, 62, "Create...");
     let edit = form.end_button(170, 51, 62, "Edit...");
-    let delete = form.end_button(170, 80, 62, "Delete");
+    let more = crate::style_forms::graphics_options(&form, 170, 80, 64);
     form.note(6, 268, 226, 18, "Viewing: Graphics Styles in Current Document");
     form.run_close(300);
     let i = sorts.chosen();
@@ -517,7 +518,7 @@ pub fn graphics_styles(sort: StyleSort, names: &dyn Fn(StyleSort) -> Vec<String>
     match name {
         _ if create.get() => Some(StylesAnswer::Create(sort)),
         Some(name) if edit.get() => Some(StylesAnswer::Edit(sort, name)),
-        Some(name) if delete.get() => Some(StylesAnswer::Delete(sort, name)),
+        name if more.get().is_some() => Some(StylesAnswer::Option(more.get().unwrap_or(0), sort, name.unwrap_or_default())),
         _ => None,
     }
 }

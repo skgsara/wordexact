@@ -35,6 +35,7 @@ mod aligned_text;
 mod automatic_style;
 use automatic_style::STYLE_HISTORY;
 pub use aligned_text::TabKeyPlace;
+mod named_styles;
 mod places;
 pub use places::{TablePlace, TextCounts};
 mod settings_at;
