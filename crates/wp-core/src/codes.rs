@@ -3820,7 +3820,7 @@ impl NoteNumbering {
         (list[0] != '\0').then_some(Self::Characters(list))
     }
 
-    fn chars(&self) -> impl Iterator<Item = char> + '_ {
+    pub fn chars(&self) -> impl Iterator<Item = char> + '_ {
         let list: &[char] = match self {
             Self::Characters(list) => list,
             Self::Method(_) => &[],

@@ -14,7 +14,6 @@ use fltk::menu::Choice;
 use fltk::prelude::*;
 use fltk::text::{TextBuffer, TextEditor};
 use fltk::window::Window;
-use crate::box_edit::EditPart;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -23,8 +22,8 @@ use wp_core::{
     parse_macro, wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode, AdvanceKind,
     Attribute, CenterPageMode, ColorScheme, ColumnType, CompareGranularity, CompareOptions,
     CounterAction, CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, DefaultViewPref,
-    DefaultZoomPref, DocumentSummary, FindOptions, FootnoteOptions,
-    HyperlinkDef, InlineNumberKind, Justification, KeyboardProfile, MeasureUnit, NoteKind, PartNumber, PartNumberOp,
+    DefaultZoomPref, DocumentSummary, FindOptions,
+    HyperlinkDef, InlineNumberKind, Justification, KeyboardProfile, MeasureUnit, PartNumber, PartNumberOp,
     OutlinePreset, PageNumberMethod, PageNumberPosition, Preferences, RawVariableFunction,
     RedlineMethod, SaveWorkspacePref, StyleDefinition, StyleKind, TabAlign, TabSetDef, TabStop,
     TocPageFormat, Token, Wpu, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B,
@@ -86,13 +85,6 @@ pub fn confirm_unsaved_dialog(doc_name: &str) -> UnsavedChoice {
 
 /// Modal question with up to three equally spaced buttons. The first one is the default, which
 /// is what Return activates; Escape and closing the window answer `None`.
-/// Answer of a dialog that can also edit what is there.
-#[derive(Debug, Clone)]
-pub enum Created<T> {
-    New(T),
-    Edit(EditPart),
-}
-
 /// Show a dialog until one of its two buttons is pressed. Returns `true` for `ok`.
 pub(crate) fn run_modal(mut win: Window, mut ok: ReturnButton, mut cancel: Button) -> bool {
     let accepted = Rc::new(Cell::new(false));
@@ -986,6 +978,7 @@ pub struct FontDialogResult {
     pub size_pt: f64,
     pub color_rgb: Option<[u8; 3]>,
     pub attrs: Vec<Attribute>,
+    pub hidden: bool,
 }
 
 pub fn show_document_info_dialog(path: Option<&str>, stats: DocumentStats, wpu_info: &str) {
@@ -1207,51 +1200,6 @@ pub fn show_force_page_dialog() -> Option<Option<wp_core::codes::ForcedPage>> {
     } else {
         None
     })
-}
-
-/// Format > Typesetting > Word/Letter Spacing: the two groups of WP's dialog. Returns
-/// (letter, word): `0` Normal, `100` WordPerfect Optimal, else percent of optimal.
-pub fn show_word_letter_spacing_dialog(current: (u16, u16)) -> Option<(u16, u16)> {
-    let mut win = Window::default()
-        .with_size(420, 180)
-        .with_label("Word Spacing and Letterspacing");
-    win.make_modal(true);
-    let side = |x: i32, title: &str, value: u16| {
-        let mut group = Group::new(x, 18, 198, 108, None);
-        group.set_label(title);
-        group.set_frame(FrameType::EngravedFrame);
-        group.set_align(Align::TopLeft);
-        let mut normal = RadioRoundButton::new(x + 10, 26, 170, 22, "Normal");
-        let mut optimal = RadioRoundButton::new(x + 10, 50, 170, 22, "WordPerfect Optimal");
-        let mut percent = RadioRoundButton::new(x + 10, 74, 128, 22, "Percent of Optimal:");
-        normal.set_value(value == 0);
-        optimal.set_value(value == 100);
-        percent.set_value(value != 0 && value != 100);
-        group.end();
-        // Outside the group, so that Return in the field presses OK.
-        let mut field = IntInput::new(x + 140, 74, 48, 24, "");
-        field.set_value(&if value == 0 { 100 } else { value }.to_string());
-        (normal, optimal, field)
-    };
-    let word = side(8, "Word Spacing", current.1);
-    let letter = side(214, "Letterspacing", current.0);
-    let ok = ReturnButton::new(8, 142, 70, 26, "OK");
-    let cancel = Button::new(342, 142, 70, 26, "Cancel");
-    win.end();
-    if !run_modal(win, ok, cancel) {
-        return None;
-    }
-    let value = |(normal, optimal, field): &(RadioRoundButton, RadioRoundButton, IntInput)| {
-        if normal.value() {
-            0
-        } else if optimal.value() {
-            100
-        } else {
-            // 0 and 100 mean Normal and Optimal; WP's field takes 50 to 250.
-            field.value().trim().parse::<u16>().unwrap_or(100).clamp(50, 250)
-        }
-    };
-    Some((value(&letter), value(&word)))
 }
 
 /// Format > Paragraph > Format, with the four fields of WP's dialog.
@@ -3511,121 +3459,6 @@ pub fn show_delay_codes_dialog() -> Option<DelayCodesDialogResult> {
                 pages,
                 deferred_tokens: vec![tok],
             });
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
-
-/// Result returned from `show_footnote_endnote_dialog`.
-#[derive(Debug, Clone)]
-pub struct NoteDialogResult {
-    pub set_number: Option<u16>,
-    pub method: Option<wp_core::NoteNumbering>,
-    pub footnote_options: Option<FootnoteOptions>,
-}
-
-/// Insert -> Footnote / Endnote modal dialog.
-pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<Created<NoteDialogResult>> {
-    let title = match kind {
-        NoteKind::Footnote => "Footnote Options",
-        NoteKind::Endnote => "Endnote Options",
-    };
-    let result: Rc<RefCell<Option<Created<NoteDialogResult>>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default().with_size(400, 315).with_label(title);
-    win.make_modal(true);
-
-    // The text of a note is typed in its editing window (Create and Edit of the menu).
-    let mut lbl = Frame::new(14, 10, 370, 20, "Numbering and placing of the notes from the cursor on:");
-    lbl.set_align(Align::Left | Align::Inside);
-
-    let num_in = IntInput::new(165, 134, 80, 24, "Set number (opt):");
-    let mut method_ch = Choice::new(165, 166, 200, 24, "Numbering method:");
-    method_ch.add_choice("(Unchanged)|Numbers (1, 2, 3)|Lowercase Letters (a, b, c)|Uppercase Letters (A, B, C)|Lowercase Roman (i, ii)|Uppercase Roman (I, II)|Characters");
-    method_ch.set_value(0);
-    let mut chars_in = Input::new(315, 134, 70, 24, "Chars:");
-    chars_in.set_value("*");
-
-    let mut opt_restart = CheckButton::new(14, 200, 200, 22, "Restart footnotes each page");
-    let mut opt_sep = FloatInput::new(165, 226, 80, 24, "Separator width (in):");
-    opt_sep.set_value("2.00");
-    let mut opt_gap = IntInput::new(315, 226, 70, 24, "Gap (WPU):");
-    opt_gap.set_value("200");
-    if kind == NoteKind::Endnote {
-        opt_restart.deactivate();
-        opt_sep.deactivate();
-        opt_gap.deactivate();
-    }
-
-    let mut edit = Button::new(14, 270, 110, 26, "Edit Existing...");
-    edit.set_tooltip("Edit the note after the cursor");
-    edit.hide();
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        edit.set_callback(move |_| {
-            *res.borrow_mut() = Some(Created::Edit(EditPart::Note(kind)));
-            w.hide();
-        });
-    }
-    let mut ok = ReturnButton::new(222, 270, 76, 26, "OK");
-    let mut cancel = Button::new(308, 270, 76, 26, "Cancel");
-
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        ok.set_callback(move |_| {
-            let set_number = num_in.value().trim().parse::<u16>().ok().filter(|&v| v > 0);
-            let method = match method_ch.value() {
-                1 => Some(PageNumberMethod::Arabic.into()),
-                2 => Some(PageNumberMethod::LowerAlpha.into()),
-                3 => Some(PageNumberMethod::UpperAlpha.into()),
-                4 => Some(PageNumberMethod::LowerRoman.into()),
-                5 => Some(PageNumberMethod::UpperRoman.into()),
-                6 => wp_core::NoteNumbering::characters(chars_in.value().trim().chars()),
-                _ => None,
-            };
-            let footnote_options = if kind == NoteKind::Footnote && opt_restart.is_checked() {
-                let sep_in = opt_sep.value().trim().parse::<f64>().unwrap_or(2.0).max(0.0);
-                let gap = opt_gap.value().trim().parse::<i32>().unwrap_or(200).max(0);
-                Some(FootnoteOptions {
-                    restart_each_page: true,
-                    separator_width_wpu: Wpu::from_inches(sep_in).0,
-                    space_between_notes_wpu: gap,
-                    ..FootnoteOptions::default()
-                })
-            } else if kind == NoteKind::Footnote {
-                let sep_in = opt_sep.value().trim().parse::<f64>().unwrap_or(2.0).max(0.0);
-                let gap = opt_gap.value().trim().parse::<i32>().unwrap_or(200).max(0);
-                if (sep_in - 2.0).abs() > 0.01 || gap != 200 {
-                    Some(FootnoteOptions {
-                        restart_each_page: false,
-                        separator_width_wpu: Wpu::from_inches(sep_in).0,
-                        space_between_notes_wpu: gap,
-                        ..FootnoteOptions::default()
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            *res.borrow_mut() = Some(Created::New(NoteDialogResult {
-                set_number,
-                method,
-                footnote_options,
-            }));
             w.hide();
         });
     }

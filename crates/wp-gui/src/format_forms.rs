@@ -12,29 +12,32 @@ use fltk::input::{Input, IntInput};
 use fltk::menu::Choice;
 use fltk::prelude::*;
 use fltk::window::Window;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use wp_core::line_number::{LineNumberFont, LineNumbering};
-use wp_core::PageNumberMethod;
+use wp_core::print::DuplexMode;
+use wp_core::two_sided::TwoSided;
+use wp_core::typesetting::PrinterCommand;
+use wp_core::{AdvanceKind, OutlinePreset, PageNumberMethod, RedlineMethod};
 
 /// Letters of the size WP's dialogs have.
 const PX: i32 = 12;
 
 /// A modal dialog being built, and the parts WP's dialogs are made of.
-struct Form {
+pub(crate) struct Form {
     win: Window,
     width: i32,
 }
 
 impl Form {
-    fn new(title: &str, width: i32, height: i32) -> Self {
+    pub(crate) fn new(title: &str, width: i32, height: i32) -> Self {
         let mut win = Window::default().with_size(width, height).with_label(title);
         win.make_modal(true);
         Self { win, width }
     }
 
     /// An engraved frame with its title on the top line.
-    fn frame(&self, x: i32, y: i32, w: i32, h: i32, title: &str) {
+    pub(crate) fn frame(&self, x: i32, y: i32, w: i32, h: i32, title: &str) {
         let mut f = Frame::new(x, y, w, h, None).with_label(title);
         f.set_frame(FrameType::EngravedFrame);
         f.set_align(Align::TopLeft);
@@ -42,7 +45,7 @@ impl Form {
         f.set_label_size(PX);
     }
 
-    fn check(&self, x: i32, y: i32, label: &str, on: bool) -> CheckButton {
+    pub(crate) fn check(&self, x: i32, y: i32, label: &str, on: bool) -> CheckButton {
         let mut b = CheckButton::new(x, y, 9 * label.len() as i32 / 2 + 60, 22, None).with_label(label);
         b.set_value(on);
         b.set_label_size(PX);
@@ -50,7 +53,7 @@ impl Form {
     }
 
     /// Buttons of which one is chosen. They get a group of their own.
-    fn radios(&self, rows: &[(i32, i32, &str)], chosen: usize) -> Radios {
+    pub(crate) fn radios(&self, rows: &[(i32, i32, &str)], chosen: usize) -> Radios {
         let x0 = rows.iter().map(|r| r.0).min().unwrap_or(0);
         let y0 = rows.iter().map(|r| r.1).min().unwrap_or(0);
         let width = |label: &str| 9 * label.len() as i32 / 2 + 44;
@@ -72,7 +75,7 @@ impl Form {
     }
 
     /// A field for a whole number, its label to the left.
-    fn number(&self, x: i32, y: i32, w: i32, label: &str, value: i64) -> IntInput {
+    pub(crate) fn number(&self, x: i32, y: i32, w: i32, label: &str, value: i64) -> IntInput {
         let mut f = IntInput::new(x, y, w, 22, None).with_label(label);
         f.set_label_size(PX);
         f.set_text_size(PX);
@@ -81,7 +84,7 @@ impl Form {
     }
 
     /// A field for a length, shown in inches.
-    fn length(&self, x: i32, y: i32, w: i32, label: &str, wpu: i32) -> Input {
+    pub(crate) fn length(&self, x: i32, y: i32, w: i32, label: &str, wpu: i32) -> Input {
         let mut f = Input::new(x, y, w, 22, None).with_label(label);
         f.set_label_size(PX);
         f.set_text_size(PX);
@@ -89,7 +92,7 @@ impl Form {
         f
     }
 
-    fn text(&self, x: i32, y: i32, w: i32, label: &str, value: &str) -> Input {
+    pub(crate) fn text(&self, x: i32, y: i32, w: i32, label: &str, value: &str) -> Input {
         let mut f = Input::new(x, y, w, 22, None).with_label(label);
         f.set_label_size(PX);
         f.set_text_size(PX);
@@ -97,7 +100,7 @@ impl Form {
         f
     }
 
-    fn choice<S: AsRef<str>>(&self, x: i32, y: i32, w: i32, label: &str, items: &[S], chosen: usize) -> Choice {
+    pub(crate) fn choice<S: AsRef<str>>(&self, x: i32, y: i32, w: i32, label: &str, items: &[S], chosen: usize) -> Choice {
         let mut c = Choice::new(x, y, w, 22, None).with_label(label);
         for item in items {
             c.add_choice(&item.as_ref().replace('/', "\\/"));
@@ -108,14 +111,37 @@ impl Form {
         c
     }
 
-    fn note(&self, x: i32, y: i32, w: i32, h: i32, text: &str) {
+    pub(crate) fn note(&self, x: i32, y: i32, w: i32, h: i32, text: &str) {
         let mut f = Frame::new(x, y, w, h, None).with_label(text);
         f.set_align(Align::Left | Align::Inside | Align::Wrap);
         f.set_label_size(PX);
     }
 
+    /// A small button that shows a colour, its label to the left.
+    pub(crate) fn color_button(&self, x: i32, y: i32, label: &str) -> Button {
+        let mut b = Button::new(x, y, 18, 18, None);
+        b.set_frame(FrameType::DownBox);
+        b.set_label_size(PX);
+        b.set_label(label);
+        b.set_align(Align::Left);
+        b
+    }
+
+    /// A button that ends the dialog by itself. The cell says whether it did.
+    pub(crate) fn end_button(&self, x: i32, y: i32, w: i32, label: &str) -> Rc<Cell<bool>> {
+        let mut b = Button::new(x, y, w, 22, None).with_label(label);
+        b.set_label_size(PX);
+        let pressed = Rc::new(Cell::new(false));
+        let (out, mut win) = (pressed.clone(), self.win.clone());
+        b.set_callback(move |_| {
+            pressed.set(true);
+            win.hide();
+        });
+        out
+    }
+
     /// The line above the buttons, then OK, Cancel and Help. Shows the dialog; `true` for OK.
-    fn run(mut self, y: i32) -> bool {
+    pub(crate) fn run(mut self, y: i32) -> bool {
         let w = self.width;
         self.win.set_size(w, y + 43);
         let mut sep = Frame::new(0, y, w, 2, "");
@@ -127,19 +153,26 @@ impl Form {
     }
 }
 
-struct Radios(Vec<RadioRoundButton>);
+#[derive(Clone)]
+pub(crate) struct Radios(Vec<RadioRoundButton>);
 
 impl Radios {
-    fn chosen(&self) -> usize {
+    pub(crate) fn choose(&self, which: usize) {
+        for (i, b) in self.0.iter().enumerate() {
+            b.clone().set_value(i == which);
+        }
+    }
+
+    pub(crate) fn chosen(&self) -> usize {
         self.0.iter().position(|b| b.value()).unwrap_or(0)
     }
 }
 
-fn whole(field: &IntInput, low: i64, high: i64, old: i64) -> i64 {
+pub(crate) fn whole(field: &IntInput, low: i64, high: i64, old: i64) -> i64 {
     field.value().trim().parse::<i64>().map_or(old, |n| n.clamp(low, high))
 }
 
-fn wpu(field: &Input, low: i32, high: i32, old: i32) -> i32 {
+pub(crate) fn wpu(field: &Input, low: i32, high: i32, old: i32) -> i32 {
     inches_to_wpu(&field.value()).map_or(old, |n| n.clamp(low, high))
 }
 
@@ -252,5 +285,247 @@ pub fn line_numbering(now: &LineNumberingChoice, faces: &[String], body: (&str, 
         method: PageNumberMethod::from_wpd_code(method.value().max(0) as u8).unwrap_or_default(),
         start: whole(&start, 1, 0xFFFF, 1) as u16,
         font: font.borrow().clone(),
+    })
+}
+
+/// What the Overstrike dialog asks for.
+pub enum OverstrikeAnswer {
+    Characters(String),
+    /// Show the code before or behind the one shown.
+    Go { forward: bool },
+}
+
+/// WP's Overstrike dialog. Previous and Next are there when a code is shown.
+pub fn overstrike(shown: Option<&str>) -> Option<OverstrikeAnswer> {
+    let form = Form::new("Overstrike", 290, 120);
+    let mut field = form.text(90, 10, 110, "Characters:", shown.unwrap_or_default());
+    let _ = field.take_focus();
+    let moves = shown.map(|_| [form.end_button(14, 40, 70, "Previous"), form.end_button(90, 40, 70, "Next")]);
+    if !form.run(72) {
+        let [previous, next] = moves?;
+        return (previous.get() || next.get()).then(|| OverstrikeAnswer::Go { forward: next.get() });
+    }
+    Some(field.value()).filter(|t| !t.trim().is_empty()).map(OverstrikeAnswer::Characters)
+}
+
+/// WP's Printer Command dialog, without Pause Printer, whose code has not been read.
+pub fn printer_command() -> Option<PrinterCommand> {
+    let form = Form::new("Printer Command", 330, 130);
+    form.frame(8, 18, 314, 62, "Sent to Printer");
+    let kind = form.radios(&[(14, 24, "Command"), (110, 24, "Filename")], 0);
+    let mut field = form.text(14, 50, 300, "", "");
+    let _ = field.take_focus();
+    if !form.run(92) || field.value().is_empty() {
+        return None;
+    }
+    let text = field.value();
+    Some(if kind.chosen() == 0 { PrinterCommand::Text(text) } else { PrinterCommand::File(text) })
+}
+
+/// Units of WP's Manual Kerning dialog, in WP units.
+const UNITS: [(&str, f64); 4] = [("Inches", 1200.0), ("Centimeters", 1200.0 / 2.54), ("Points", 1200.0 / 72.0), ("1200ths", 1.0)];
+
+/// WP's Manual Kerning dialog: how far the next letter is moved, right or left (negative).
+pub fn manual_kerning() -> Option<(AdvanceKind, i32)> {
+    let form = Form::new("Manual Kerning", 220, 120);
+    form.frame(8, 18, 84, 40, "Amount");
+    let mut amount = form.text(16, 26, 66, "", "0");
+    form.frame(100, 18, 112, 40, "Units");
+    let units = form.choice(106, 26, 100, "", &UNITS.map(|u| u.0), 0);
+    let _ = amount.take_focus();
+    if !form.run(70) {
+        return None;
+    }
+    let number = amount.value().trim().trim_end_matches('"').replace(',', ".").parse::<f64>().ok()?;
+    let wpu = (number * UNITS.get(units.value().max(0) as usize)?.1).round().clamp(-32_767.0, 32_767.0) as i32;
+    let kind = if wpu < 0 { AdvanceKind::Left } else { AdvanceKind::Right };
+    (wpu != 0).then_some((kind, wpu.abs()))
+}
+
+/// What WP's Word Spacing and Letterspacing dialog is set to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Typesetting {
+    /// Letter and word spacing: 0 Normal, 100 Optimal, else percent of optimal.
+    pub spacing: (u16, u16),
+    pub limits: (u16, u16),
+    pub leading_wpu: i16,
+    pub kerning: bool,
+    pub baseline: bool,
+}
+
+/// WP's Word Spacing and Letterspacing dialog, without the Set Pitch choices.
+pub fn word_letter_spacing(now: &Typesetting) -> Option<Typesetting> {
+    let form = Form::new("Word Spacing and Letterspacing", 430, 330);
+    let side = |x: i32, title: &str, value: u16| {
+        form.frame(x, 18, 200, 80, title);
+        let chosen = match value {
+            0 => 0,
+            100 => 1,
+            _ => 2,
+        };
+        let rows = [(x + 6, 22, "Normal"), (x + 6, 46, "WordPerfect Optimal"), (x + 6, 70, "Percent of Optimal:")];
+        (form.radios(&rows, chosen), form.number(x + 146, 70, 46, "", if value == 0 { 100 } else { value.into() }))
+    };
+    let word = side(8, "Word Spacing", now.spacing.1);
+    let letter = side(222, "Letterspacing", now.spacing.0);
+    form.frame(8, 118, 414, 54, "Word Spacing Justification Limits");
+    let least = form.number(200, 122, 50, "Compressed to (0% - 100%):", now.limits.0.into());
+    let most = form.number(200, 146, 50, "Expanded to (100% - 9999%):", now.limits.1.into());
+    form.frame(8, 192, 414, 32, "Line Height [Leading] Adjustment");
+    let adjust = form.check(14, 197, "Adjust Leading", now.leading_wpu != 0);
+    let leading = form.length(300, 197, 60, "Between Lines:", now.leading_wpu.into());
+    let kerning = form.check(8, 232, "Automatic Kerning", now.kerning);
+    let baseline = form.check(8, 256, "Baseline Placement for Typesetting", now.baseline);
+    if !form.run(284) {
+        return None;
+    }
+    let value = |(kind, field): &(Radios, IntInput)| match kind.chosen() {
+        0 => 0,
+        1 => 100,
+        // 0 and 100 mean Normal and Optimal; WP's field takes 50 to 250.
+        _ => whole(field, 50, 250, 100) as u16,
+    };
+    Some(Typesetting {
+        spacing: (value(&letter), value(&word)),
+        limits: (whole(&least, 0, 100, 60) as u16, whole(&most, 100, 9999, 400) as u16),
+        leading_wpu: if adjust.value() { wpu(&leading, -1200, 9999, now.leading_wpu.into()) as i16 } else { 0 },
+        kerning: kerning.value(),
+        baseline: baseline.value(),
+    })
+}
+
+/// WP's Redline Method dialog.
+pub fn redline_method(now: (RedlineMethod, char)) -> Option<(RedlineMethod, char)> {
+    const ALL: [RedlineMethod; 4] = [
+        RedlineMethod::PrinterDependent,
+        RedlineMethod::MarkLeftMargin,
+        RedlineMethod::MarkAlternatingMargins,
+        RedlineMethod::MarkRightMargin,
+    ];
+    let form = Form::new("Redline Method", 250, 190);
+    form.frame(8, 18, 234, 102, "Redline Method");
+    let names = ["Printer Dependent", "Mark Left Margin", "Mark Alternating Margins", "Mark Right Margin"];
+    let rows: [(i32, i32, &str); 4] = std::array::from_fn(|i| (14, 22 + 24 * i as i32, names[i]));
+    let method = form.radios(&rows, ALL.iter().position(|m| *m == now.0).unwrap_or(0));
+    let mark = form.text(140, 128, 40, "Redline Character:", &now.1.to_string());
+    form.run(158).then(|| (ALL[method.chosen().min(3)], mark.value().chars().next().unwrap_or(now.1)))
+}
+
+/// WP's Two-Sided Printing dialog.
+pub fn two_sided(now: TwoSided) -> Option<TwoSided> {
+    let form = Form::new("Two-Sided Printing", 193, 234);
+    form.frame(6, 12, 181, 108, "Binding Width");
+    let edges = [(12, 24, "Left"), (12, 50, "Right"), (80, 24, "Top"), (80, 50, "Bottom")];
+    let edge = form.radios(&edges, now.edge.into());
+    let amount = form.length(66, 90, 60, "Amount:", now.offset_wpu.into());
+    form.frame(6, 136, 181, 42, "Print Options");
+    let modes = [DuplexMode::Simplex, DuplexMode::ShortEdge, DuplexMode::LongEdge];
+    let chosen = modes.iter().position(|m| *m == now.duplex).unwrap_or(0);
+    let duplex = form.choice(70, 146, 112, "Duplexing:", &["Off", "From Short Edge", "From Long Edge"], chosen);
+    form.run(188).then(|| TwoSided {
+        edge: edge.chosen() as u8,
+        offset_wpu: wpu(&amount, 0, 0xFFFF, now.offset_wpu.into()) as u16,
+        duplex: modes[duplex.value().clamp(0, 2) as usize],
+    })
+}
+
+/// What QuickFormat copies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickFormatWhat {
+    Attributes,
+    Styles,
+    Both,
+}
+
+/// WP's QuickFormat dialog.
+pub fn quick_format() -> Option<QuickFormatWhat> {
+    let form = Form::new("QuickFormat", 300, 180);
+    form.note(8, 6, 284, 50, "Give text you select next the look of the text at the cursor:");
+    let rows = [(14, 60, "Fonts and Attributes"), (14, 84, "Paragraph Styles"), (14, 108, "Both")];
+    let what = form.radios(&rows, 2);
+    form.run(140).then(|| match what.chosen() {
+        0 => QuickFormatWhat::Attributes,
+        1 => QuickFormatWhat::Styles,
+        _ => QuickFormatWhat::Both,
+    })
+}
+
+/// WP's Define Outline dialog, for the definitions WP has by itself.
+pub fn define_outline() -> Option<(OutlinePreset, bool)> {
+    const NAMES: [(&str, u8); 7] =
+        [("Bullets", 5), ("Headings", 6), ("Legal", 2), ("Legal 2", 3), ("Numbers", 4), ("Outline", 1), ("Paragraph", 0)];
+    let form = Form::new("Define Outline", 300, 150);
+    let name = form.choice(70, 12, 220, "Name:", &NAMES.map(|n| n.0), 6);
+    let mut levels = Frame::new(70, 40, 220, 40, None);
+    levels.set_align(Align::Left | Align::Inside | Align::Wrap);
+    levels.set_label_size(PX);
+    let preset = |i: i32| OutlinePreset::from_u8(NAMES[i.clamp(0, 6) as usize].1).unwrap_or(OutlinePreset::Legal);
+    let mut list = name.clone();
+    let describe = move |f: &mut Frame, i: i32| f.set_label(&format!("Levels: {}", sample_levels(preset(i))));
+    describe(&mut levels, name.value());
+    list.set_callback(move |c| describe(&mut levels, c.value()));
+    let start = form.check(8, 84, "Start New Outline", true);
+    form.run(112).then(|| (preset(name.value()), start.value()))
+}
+
+/// The first numbers of each level, for the dialog.
+fn sample_levels(preset: OutlinePreset) -> String {
+    (1..=5u8).map(|level| wp_core::outline::format_outline_marker(preset, level, &[1; 8]) + "  ").collect()
+}
+
+/// WP's Guidelines dialog, with the guidelines wordexact draws: margins with headers and footers.
+pub fn guidelines(margins: bool) -> Option<bool> {
+    let form = Form::new("Guidelines", 220, 100);
+    form.frame(8, 18, 204, 32, "Turn Guidelines On");
+    let on = form.check(14, 23, "Margins, Headers/Footers", margins);
+    form.run(60).then(|| on.value())
+}
+
+/// What WP's Count Pages says.
+pub fn count_pages(pages: usize) {
+    let mut win = Window::default().with_size(256, 76).with_label("Count Pages");
+    win.make_modal(true);
+    let mut text = Frame::new(8, 6, 240, 20, None).with_label(&format!("Count updated to:  {pages}"));
+    text.set_align(Align::Left | Align::Inside);
+    text.set_label_size(PX);
+    let mut line = Frame::new(0, 32, 256, 2, "");
+    line.set_frame(FrameType::EngravedFrame);
+    let close = ReturnButton::new(8, 41, 60, 26, "Close");
+    let _help = help_button(198, 41, 50, 26);
+    // There is nothing to cancel: this one only takes the Escape key.
+    let hidden = Button::new(256, 76, 1, 1, None);
+    run_modal(win, close, hidden);
+}
+
+/// What the Current Document Style dialog is set to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DocumentStyle {
+    /// Left, right, top, bottom.
+    pub margins: [i32; 4],
+    pub justification: u8,
+    pub spacing_fp16: u32,
+}
+
+/// File > Document > Current Document Style: the settings the whole document starts with. WP shows
+/// its style editor here; wordexact offers the settings a document style is mostly used for and
+/// keeps any other code. `other` names those.
+pub fn document_style(now: &DocumentStyle, other: &str) -> Option<DocumentStyle> {
+    let form = Form::new("Current Document Style", 330, 250);
+    form.frame(8, 18, 314, 60, "Margins");
+    let names = ["Left:", "Right:", "Top:", "Bottom:"];
+    let margins: [Input; 4] = std::array::from_fn(|i| {
+        let (x, y) = (70 + 150 * (i as i32 % 2), 24 + 26 * (i as i32 / 2));
+        form.length(x, y, 70, names[i], now.margins[i])
+    });
+    let kinds = ["Left", "Full", "Center", "Right", "All"];
+    let justification = form.choice(100, 90, 120, "Justification:", &kinds, now.justification.min(4).into());
+    let spacing = form.text(100, 118, 60, "Line Spacing:", &format!("{}", f64::from(now.spacing_fp16) / 65_536.0));
+    form.note(8, 146, 314, 40, &if other.is_empty() { String::new() } else { format!("Other codes, kept: {other}") });
+    form.run(196).then(|| DocumentStyle {
+        margins: std::array::from_fn(|i| wpu(&margins[i], 0, 60_000, now.margins[i])),
+        justification: justification.value().clamp(0, 4) as u8,
+        spacing_fp16: spacing.value().trim().replace(',', ".").parse::<f64>().map_or(now.spacing_fp16, |v| {
+            (v.clamp(0.5, 8.0) * 65_536.0).round() as u32
+        }),
     })
 }

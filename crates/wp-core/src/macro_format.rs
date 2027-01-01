@@ -3,9 +3,13 @@
 //! `docs/re/35-format-commands.md`).
 
 use crate::border_styles::{BorderFill, BorderStyle, FillStyle};
-use crate::codes::{AdvanceKind, Attribute, PageNumberMethod};
+use crate::codes::{AdvanceKind, Attribute, NoteKind, NoteNumbering, PageNumberMethod};
 use crate::document::Document;
 use crate::drop_cap::DropCap;
+use crate::line_styles;
+use crate::note_options::{NoteOptions, SeparatorPlace};
+use crate::prefs::RedlineMethod;
+use crate::print::DuplexMode;
 use crate::typesetting::PrinterCommand;
 use crate::line_number::{LineNumberFont, LineNumbering};
 use crate::macro_engine::{MacroHost, MacroValue};
@@ -185,6 +189,66 @@ fn run_draft(
     Some(())
 }
 
+/// Take over what a command for notes says, without the `Footnote` or `Endnote` of its name.
+fn read_note_options(command: &str, args: &Args, o: &mut NoteOptions) {
+    let numbering = |o: &mut NoteOptions, characters: &str| {
+        let Some(n) = args.choice("numberingmethod", 0, &METHOD_NAMES) else { return };
+        let chosen = match PageNumberMethod::from_wpd_code(n as u8).filter(|_| n < 5) {
+            Some(method) => Some(method.into()),
+            None => NoteNumbering::characters(args.text(characters, 1).unwrap_or_default().chars()),
+        };
+        o.numbering = chosen.unwrap_or(o.numbering);
+    };
+    match command {
+        "options" => {
+            numbering(o, "characters");
+            o.space_wpu = args.wpu("betweenspacing", 2).unwrap_or(o.space_wpu);
+            o.keep_together_wpu = args.wpu("minimumheight", 3).unwrap_or(o.keep_together_wpu);
+            o.restart_each_page = args.flag("restart", 4, ["off", "on"]).unwrap_or(o.restart_each_page);
+            o.continued_message = args.flag("printcontinued", 5, ["no", "yes"]).unwrap_or(o.continued_message);
+            // WP's recorder writes BottomOfPage! for notes below the text, and WP plays it so.
+            let below = args.flag("footnoteposition", 6, ["aftertext", "bottomofpage"]);
+            o.below_text = below.unwrap_or(o.below_text);
+        }
+        "numbermethod" => numbering(o, "character"),
+        "minimum" => {
+            let wpu = args.wpu("width", 0).or_else(|| args.wpu("size", 0));
+            o.keep_together_wpu = wpu.unwrap_or(o.keep_together_wpu);
+        }
+        "position" => {
+            o.below_text = args.flag("position", 0, ["bottomofpage", "aftertext"]).unwrap_or(o.below_text);
+        }
+        "restarteachpage" => o.restart_each_page = args.flag("state", 0, ["no", "yes"]).unwrap_or(false),
+        "continuedmessage" => o.continued_message = args.flag("state", 0, ["no", "yes"]).unwrap_or(false),
+        "spacebetween" => o.space_wpu = args.wpu("space", 0).unwrap_or(o.space_wpu),
+        "sspacebetween" => o.space_wpu = args.wpu("width", 0).unwrap_or(o.space_wpu),
+        "separatorline" => {
+            let s = &mut o.separator;
+            s.style = match args.get("style", 0) {
+                Some(MacroValue::Int(n)) => line_styles::by_number(*n),
+                Some(v) => {
+                    let word = v.as_string();
+                    (0..12).filter_map(line_styles::by_number).find(|n| line_styles::macro_name(n).eq_ignore_ascii_case(&word))
+                        .or_else(|| line_styles::by_name(&word))
+                }
+                None => s.style,
+            };
+            s.above_wpu = args.wpu("spaceaboveline", 1).unwrap_or(s.above_wpu);
+            s.below_wpu = args.wpu("spacebelowline", 2).unwrap_or(s.below_wpu);
+            s.width_wpu = args.wpu("width", 4).unwrap_or(s.width_wpu);
+            let at = args.wpu("position", 5).unwrap_or(0).clamp(0, 0xFFFF) as u16;
+            let places = ["left", "full", "center", "right", "setposition"];
+            if let Some(n) = args.choice("alignment", 3, &places) {
+                s.place = SeparatorPlace::from_code(n.min(4) as u8, at);
+            }
+        }
+        _ => {}
+    }
+}
+
+const METHOD_NAMES: [&str; 6] =
+    ["numbers", "lowerletters", "upperletters", "lowerroman", "upperroman", "characters"];
+
 const METHODS: [&str; 5] = ["numbers", "lowerletters", "upperletters", "lowerroman", "upperroman"];
 
 fn method(args: &Args, name: &str) -> Option<PageNumberMethod> {
@@ -336,6 +400,67 @@ pub(crate) fn run(
         }
         "leading" => doc.set_leading(args.wpu("adjustment", 0).unwrap_or(0).clamp(-9999, 9999) as i16),
         "baselineplacement" => doc.set_baseline_placement(args.is_on()),
+        "docinitialfont" => {
+            let (family, size) = doc.wpd_prefix().and_then(|p| p.initial_font()).unwrap_or_else(|| {
+                (crate::layout::DEFAULT_FONT_FAMILY.into(), crate::layout::DEFAULT_FONT_SIZE_50PT)
+            });
+            // Sizes are in WP units, 200 for 12 points.
+            let size = args.wpu("pointsize", 1).map_or(size, |w| (w.clamp(17, 20_000) * 3) as u32);
+            doc.set_initial_font(&args.text("name", 0).unwrap_or(family), size.min(60_000) as u16);
+        }
+        "redlinemethod" => {
+            let names = ["printerdependent", "leftmargin", "alternating", "rightmargin"];
+            let method = match args.choice("redlinemethod", 0, &names) {
+                Some(1) => RedlineMethod::MarkLeftMargin,
+                Some(2) => RedlineMethod::MarkAlternatingMargins,
+                Some(3) => RedlineMethod::MarkRightMargin,
+                _ => RedlineMethod::PrinterDependent,
+            };
+            doc.set_redline_method(method, doc.redline_method().1);
+        }
+        "redlinecharacter" => {
+            if let Some(c) = args.text("character", 0).and_then(|t| t.chars().next()) {
+                doc.set_redline_method(doc.redline_method().0, c);
+            }
+        }
+        "binding" | "doublesidedprint" => {
+            let start = doc.hard_page_start();
+            let mut new = doc.two_sided_at(start);
+            if command == "binding" {
+                let edges = ["leftedge", "rightedge", "topedge", "bottomedge"];
+                new.edge = args.choice("edge", 0, &edges).unwrap_or(0).min(3) as u8;
+                new.offset_wpu = args.wpu("offset", 1).unwrap_or(0).clamp(0, 0xFFFF) as u16;
+            } else {
+                new.duplex = match args.choice("flags", 0, &["none", "longedge", "shortedge"]) {
+                    Some(1) => DuplexMode::LongEdge,
+                    Some(2) => DuplexMode::ShortEdge,
+                    _ => DuplexMode::Simplex,
+                };
+            }
+            doc.set_two_sided(new, start);
+        }
+        "footnotenumberincrement" => doc.step_note_number(NoteKind::Footnote, true),
+        "footnotenumberdecrement" => doc.step_note_number(NoteKind::Footnote, false),
+        "endnotenumberincrement" => doc.step_note_number(NoteKind::Endnote, true),
+        "endnotenumberdecrement" => doc.step_note_number(NoteKind::Endnote, false),
+        "footnotenewnumber" | "endnotenewnumber" => {
+            let (kind, name) = match command {
+                "footnotenewnumber" => (NoteKind::Footnote, "footnotenumber"),
+                _ => (NoteKind::Endnote, "endnotenumber"),
+            };
+            let number = args.text(name, 0).and_then(|t| t.trim().parse::<u16>().ok());
+            if let Some(n) = number.filter(|n| *n > 0) {
+                doc.set_note_number(kind, n);
+            }
+        }
+        "footnoteoptions" | "footnoteminimum" | "footnotenumbermethod" | "footnoteposition"
+        | "footnoterestarteachpage" | "footnoteseparatorline" | "footnotespacebetween" | "footnotecontinuedmessage"
+        | "endnoteoptions" | "endnoteminimum" | "endnotenumbermethod" | "endnotesspacebetween" => {
+            let kind = if command.starts_with("foot") { NoteKind::Footnote } else { NoteKind::Endnote };
+            let mut options = doc.note_options_at_cursor(kind);
+            read_note_options(&command[if kind == NoteKind::Footnote { 8 } else { 7 }..], &args, &mut options);
+            doc.set_note_options(kind, &options);
+        }
         "linenumbering" => line_numbering(&args, doc, attribute),
         "linenumberingmethod" => {
             if let Some(m) = method(&args, "numberingmethod") {
@@ -441,5 +566,27 @@ mod tests {
         let want = "[Leading Adj]two[Kern][Wrd/Ltr Spacing][Just Lim][Ptr Cmnd][Adv Left:60][Hidden On]x[Hidden Off][Ovrstk]";
         assert!(codes.ends_with(want), "{codes}");
         assert_eq!(doc.letter_word_spacing_at_cursor(), (120, 0));
+    }
+    /// The commands WP recorded for its Footnote Options, Two-Sided Printing and other dialogs.
+    #[test]
+    fn note_options_and_document_settings_are_played() {
+        let doc = played(
+            "FootnoteOptions (NumberingMethod: LowerLetters!; Characters: \"\"; BetweenSpacing: 0.3\"; \
+             MinimumHeight: 0.7\"; Restart: On!; PrintContinued: Yes!; FootnotePosition: BottomOfPage!)\n\
+             FootnoteSeparatorLine (Style: \"Triple\"; SpaceAboveLine: 0.1\"; SpaceBelowLine: 0.3\"; \
+             Alignment: SetPosition!; Width: 2.0\"; Position: 3.0\")\nFootnoteNumberIncrement ()\n\
+             EndnoteOptions (UpperRoman!; \"\"; 0.25\"; 1.0\")\nBinding (TopEdge!; 0.25\")\n\
+             DoubleSidedPrint (Flags: ShortEdge!)\nRedlineMethod (Alternating!)\nRedlineCharacter (\"*\")\n\
+             DocInitialFont (\"Helve-WP\"; 280)",
+        );
+        let notes = doc.note_options_at_cursor(NoteKind::Footnote);
+        assert!(notes.below_text && notes.restart_each_page && notes.continued_message);
+        assert_eq!((notes.space_wpu, notes.keep_together_wpu), (360, 840));
+        assert_eq!((notes.separator.style, notes.separator.place), (Some("Triple"), SeparatorPlace::At(3600)));
+        assert_eq!(doc.note_options_at_cursor(NoteKind::Endnote).keep_together_wpu, 1200);
+        let sides = doc.two_sided_at(doc.hard_page_start());
+        assert_eq!((sides.edge, sides.offset_wpu, sides.duplex), (2, 300, DuplexMode::ShortEdge));
+        assert_eq!(doc.redline_method(), (RedlineMethod::MarkAlternatingMargins, '*'));
+        assert_eq!(doc.wpd_prefix().and_then(|p| p.initial_font()), Some(("Helve-WP".into(), 840)));
     }
 }

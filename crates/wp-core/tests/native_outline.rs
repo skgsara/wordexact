@@ -233,7 +233,9 @@ fn footnote_options_are_native_codes() {
             }
         }
     }
-    assert_eq!(got, opts);
+    // The code names the packet of its line style.
+    assert!(got.separator_style.is_some_and(|pid| pid != 0));
+    assert_eq!(got, FootnoteOptions { separator_style: got.separator_style, ..opts });
 }
 
 fn sample() -> Document {

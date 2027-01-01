@@ -143,32 +143,3 @@ pub fn show_edit_note_dialog(kind: NoteKind, suggested: u16) -> Option<u16> {
     let _ = number.set_mark(number.value().len() as i32);
     crate::dialogs::run_modal(win, ok, cancel).then(|| number.value().trim().parse::<u16>().ok()).flatten()
 }
-
-/// WP's Footnote Number / Endnote Number dialog. Only New Number is offered: the codes WP
-/// writes for Increase and Decrease have not been read from the live program.
-pub fn show_note_number_dialog(kind: NoteKind) -> Option<u16> {
-    let name = note_name(kind);
-    let mut win = Window::default().with_size(193, 166).with_label(&format!("{name} Number"));
-    win.make_modal(true);
-    let mut group = Group::new(8, 18, 177, 72, "Existing Number");
-    group.set_frame(FrameType::EngravedFrame);
-    group.set_align(Align::TopLeft);
-    let mut inc = RadioRoundButton::new(14, 26, 120, 22, "Increase");
-    let mut dec = RadioRoundButton::new(14, 52, 120, 22, "Decrease");
-    for b in [&mut inc, &mut dec] {
-        b.set_tooltip("Not available: wordexact does not know the code WP writes for this yet");
-        b.deactivate();
-    }
-    group.end();
-    let number = IntInput::new(88, 96, 96, 22, "New Number:");
-    let mut sep = Frame::new(0, 124, 193, 2, "");
-    sep.set_frame(FrameType::EngravedFrame);
-    let ok = ReturnButton::new(8, 132, 52, 26, "OK");
-    let cancel = Button::new(74, 132, 52, 26, "Cancel");
-    let _help = help_button(136, 132, 48, 26);
-    let mut n = number.clone();
-    let _ = n.take_focus();
-    crate::dialogs::run_modal(win, ok, cancel)
-        .then(|| number.value().trim().parse::<u16>().ok().filter(|v| *v > 0))
-        .flatten()
-}

@@ -15,9 +15,9 @@ use wp_core::{
     execute_macro, expand_master_document, generate_document, remove_compare_markings, AdvanceKind,
     Attribute, CaseMode, CenterPageMode, ColumnType, CompareOptions, CompareSummary, CounterAction,
     CopiedText, CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, Document, DocumentSummary, ExportOptions,
-    FindOptions, FontEmbedMode, FootnoteOptions, GenerateReport, HeaderFooterKind,
+    FindOptions, FontEmbedMode, GenerateReport, HeaderFooterKind,
     HeaderFooterOccurrence, HyperlinkDef, PagedLayout, InlineNumberKind, Justification,
-    LayoutOptions, MacroHost, MacroRecorder, MacroRunResult, MasterDocReport, NoteKind,
+    LayoutOptions, MacroHost, MacroRecorder, MacroRunResult, MasterDocReport,
     OutlinePreset, PageNumberMethod, PageNumberPosition, Preferences,
     RawVariableFunction, RecordedAction, RemoveMarkingsMode, StyleKind, TabAction, TabSetDef,
     TocPageFormat, Token, UndoLog, WatermarkKind, WpdPrefix, Wpu, DEFAULT_MAX_MACRO_STEPS,
@@ -318,6 +318,7 @@ pub struct AppState {
     /// The graphics box with handles: document, its revision, and the token of the box.
     pub(crate) selected_box: Option<(u64, u64, usize)>,
     macro_recorder: MacroRecorder,
+    pub(crate) quick_format: Option<crate::format_actions::QuickFormat>,
     last_find: String,
     last_replace: String,
     last_macro_path: Option<PathBuf>,
@@ -385,6 +386,7 @@ impl AppState {
             prefs_path: None,
             selected_box: None,
             macro_recorder: MacroRecorder::new(),
+            quick_format: None,
             last_find: String::new(),
             last_replace: String::new(),
             last_macro_path: None,
@@ -1192,13 +1194,6 @@ impl AppState {
         self.apply_m1_edit("Force Page", |doc, _| doc.insert_force_page(force));
     }
 
-    /// Format > Typesetting > Word/Letter Spacing (WP's `0xD4 0x23`).
-    pub fn set_letter_word_spacing(&mut self, letter: u16, word: u16) {
-        self.apply_m1_edit("Word/Letter Spacing", |doc, _| {
-            doc.set_letter_word_spacing(letter, word)
-        });
-    }
-
     /// Format > Paragraph > Format (WP's `0xD3 0x0A` to `0x0D`).
     pub fn set_paragraph_format(&mut self, spec: &wp_core::format_codes::ParagraphFormatSpec) {
         self.apply_m1_edit("Paragraph Format", |doc, _| doc.set_paragraph_format(spec));
@@ -1238,11 +1233,6 @@ impl AppState {
         faces.sort_by_key(|f| f.to_lowercase());
         faces.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         faces
-    }
-
-    /// Format > Paragraph > Border/Fill.
-    pub fn set_paragraph_border(&mut self, border: Option<i16>, fill: Option<[u8; 3]>, this_paragraph_only: bool) {
-        self.apply_m1_edit("Paragraph Border", |doc, _| doc.set_paragraph_border(border, fill, this_paragraph_only));
     }
 
     /// Ctrl+D: today's date as text, in the date format at the cursor.
@@ -2373,35 +2363,6 @@ impl AppState {
             self.re_render();
         }
         ok
-    }
-
-    pub fn set_note_number(&mut self, kind: NoteKind, value: u16) {
-        let lbl = match kind {
-            NoteKind::Footnote => "Footnote",
-            NoteKind::Endnote => "Endnote",
-        };
-        self.apply_m1_edit(format!("Set {lbl} number to {value}"), move |doc, sel| {
-            *sel = None;
-            doc.set_note_number(kind, value);
-        });
-    }
-
-    pub fn set_note_method(&mut self, kind: NoteKind, method: wp_core::NoteNumbering) {
-        let lbl = match kind {
-            NoteKind::Footnote => "Footnote",
-            NoteKind::Endnote => "Endnote",
-        };
-        self.apply_m1_edit(format!("Set {lbl} numbering method"), move |doc, sel| {
-            *sel = None;
-            doc.set_note_method(kind, method);
-        });
-    }
-
-    pub fn set_footnote_options(&mut self, opts: FootnoteOptions) {
-        self.apply_m1_edit("Updated Footnote Options", move |doc, sel| {
-            *sel = None;
-            doc.set_footnote_options(opts);
-        });
     }
 
     pub fn insert_endnote_placement(&mut self, restart_numbering: bool) {
@@ -3592,6 +3553,16 @@ impl AppState {
         }
     }
 
+    /// Change what the window shows, for all documents.
+    pub fn change_view(&mut self, change: impl FnOnce(&mut RenderConfig)) {
+        change(&mut self.config);
+        self.re_render();
+    }
+
+    pub(crate) fn active_document_mut(&mut self) -> &mut Document {
+        &mut self.active_mut().document
+    }
+
     pub fn toggle_margin_guides(&mut self) {
         let next = !self.active().show_margin_guides;
         self.active_mut().show_margin_guides = next;
@@ -3899,6 +3870,7 @@ impl AppState {
             &LayoutOptions {
                 enable_kerning: self.config.enable_kerning,
                 size_ratios: self.config.size_ratios,
+                hide_highlight: !self.config.show_highlight,
                 ..LayoutOptions::default()
             },
         );
@@ -3927,6 +3899,7 @@ impl AppState {
             &LayoutOptions {
                 enable_kerning: self.config.enable_kerning,
                 size_ratios: self.config.size_ratios,
+                hide_highlight: !self.config.show_highlight,
                 ..LayoutOptions::default()
             },
         );
@@ -5953,7 +5926,7 @@ mod tests {
             left_adjust_wpu: 900,
             ..Default::default()
         });
-        state.set_letter_word_spacing(120, 100);
+        state.apply_m1_edit("Word/Letter Spacing", |doc, _| doc.set_letter_word_spacing(120, 100));
         let codes = state.document().reveal_codes_string();
         assert!(
             codes.ends_with("first[HRt][Ln Height][Force][Lft Mar Adj]second[Wrd/Ltr Spacing]"),

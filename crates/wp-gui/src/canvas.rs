@@ -75,9 +75,7 @@ pub enum UiAction {
     Format(crate::format_actions::FormatAction),
     ShowLineHeightDialog,
     ShowForcePageDialog,
-    ShowWordLetterSpacingDialog,
     ShowParagraphFormatDialog,
-    ShowParagraphBorderDialog,
     ShowMakeItFitDialog,
     /// Insert > Other > Filename (`false`) or Path and Filename (`true`).
     InsertFilename(bool),
@@ -91,7 +89,6 @@ pub enum UiAction {
     ConvertCase(CaseMode),
 
     ToggleRevealCodes,
-    ToggleMarginGuides,
     ToggleRulerBar,
     ToggleDocTabs,
     SetPageDirectView,
@@ -171,10 +168,8 @@ pub enum UiAction {
     InsertEndnotePlacement,
     ShowWatermarkDialog,
     ShowCommentDialog,
-    /// Insert > Footnote (Endnote) > Edit..., New Number... and Options...
+    /// Insert > Footnote (Endnote) > Edit...
     EditNoteDialog(wp_core::NoteKind),
-    NoteNumberDialog(wp_core::NoteKind),
-    NoteOptionsDialog(wp_core::NoteKind),
     /// Insert > Comment > Edit and Convert to Text, for the comment at or before the cursor.
     EditCommentNear,
     ConvertCommentNear,
@@ -960,6 +955,10 @@ impl DocumentCanvas {
                         }
                         dragging_divider.set(false);
                         dragging_selection.set(None);
+                        if ev_state.try_borrow_mut().is_ok_and(|mut st| st.apply_quick_format()) {
+                            dispatch(UiAction::SyncChrome);
+                            wid.redraw();
+                        }
                         true
                     }
                     Event::MouseWheel => {

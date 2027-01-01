@@ -542,6 +542,8 @@ mod tests {
             let pid = style.packet(prefix);
             assert_eq!(FillStyle::of_packet(prefix, pid), Some(style));
         }
+        let average = |name| FillStyle::by_name(name).unwrap().average();
+        assert_eq!([average("10% Fill"), average("50% Fill"), average("100% Fill")], [[230; 3], [128; 3], [0; 3]]);
         assert_eq!(BorderStyle::by_macro_number(13).unwrap().name, "Heavy");
         assert_eq!(BorderStyle::by_macro_number(127), None);
     }

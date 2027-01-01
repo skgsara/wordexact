@@ -226,7 +226,7 @@ impl RedlineMethod {
         }
     }
 
-    fn from_ini(s: &str) -> Option<Self> {
+    pub fn from_ini(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "printer_dependent" | "printer" => Some(RedlineMethod::PrinterDependent),
             "left" | "mark_left_margin" => Some(RedlineMethod::MarkLeftMargin),

@@ -465,6 +465,9 @@ pub struct LayoutOptions {
     /// Relative size attribute ratios (`Preferences -> Font`, defaults match live WP 8.1).
     #[serde(default)]
     pub size_ratios: crate::prefs::SizeAttributeRatios,
+    /// Leave out the color behind highlighted text (Tools > Highlight > Print/Show).
+    #[serde(default)]
+    pub hide_highlight: bool,
 }
 
 impl Default for LayoutOptions {
@@ -475,6 +478,7 @@ impl Default for LayoutOptions {
             tab_interval_wpu: DEFAULT_TAB_INTERVAL_WPU,
             enable_kerning: false,
             size_ratios: crate::prefs::SizeAttributeRatios::default(),
+            hide_highlight: false,
         }
     }
 }
@@ -1430,6 +1434,7 @@ struct LayoutState {
     parallel_resume: Vec<i32>,
     text_color_rgb: [u8; 3],
     highlight_rgb: Option<[u8; 3]>,
+    hides_highlight: bool,
     size_ratios: crate::prefs::SizeAttributeRatios,
     // Phase 9 M1 state:
     tab_set: Option<crate::codes::TabSetDef>,
@@ -1633,6 +1638,7 @@ impl LayoutState {
             parallel_resume: Vec::new(),
             text_color_rgb: [0, 0, 0],
             highlight_rgb: None,
+            hides_highlight: options.hide_highlight,
             size_ratios: options.size_ratios,
             tab_set: None,
             decimal_align_char: '.',
@@ -2062,7 +2068,8 @@ impl LayoutState {
             }
             Token::RawFixed { code: 0xFB, payload } => {
                 // Highlight: color and its strength in percent.
-                if let [r, g, b, shade] = payload[..] {
+                if let ([r, g, b, shade], false) = (&payload[..], self.hides_highlight) {
+                    let (r, g, b, shade) = (*r, *g, *b, *shade);
                     let pct = u32::from(shade.min(100));
                     let mix = |c: u8| ((u32::from(c) * pct + 255 * (100 - pct) + 50) / 100) as u8;
                     self.highlight_rgb = Some([mix(r), mix(g), mix(b)]);
@@ -3541,6 +3548,7 @@ fn layout_subdocument(
         parallel_resume: Vec::new(),
         text_color_rgb: [0, 0, 0],
         highlight_rgb: None,
+        hides_highlight: options.hide_highlight,
         size_ratios: options.size_ratios,
         tab_set: None,
         decimal_align_char: '.',
@@ -4180,6 +4188,7 @@ fn build_page_number_line(
         parallel_resume: Vec::new(),
         text_color_rgb: [0, 0, 0],
         highlight_rgb: None,
+        hides_highlight: options.hide_highlight,
         size_ratios: options.size_ratios,
         tab_set: None,
         decimal_align_char: '.',

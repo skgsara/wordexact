@@ -107,6 +107,49 @@ impl Document {
         }
     }
 
+    /// The style WP calls InitialStyle and shows as File > Document > Current Document Style.
+    fn initial_style(&self) -> Option<u16> {
+        let Some(Token::RawVariable(first)) = self.tokens().get(0) else { return None };
+        first.is_open_style_on().then(|| first.prefix_ids().first().copied()).flatten()
+    }
+
+    /// The codes the whole document starts with.
+    pub fn initial_codes(&self) -> Vec<Token> {
+        let pid = self.initial_style();
+        let style = pid.and_then(|pid| self.styles().into_iter().find(|s| s.pid == pid));
+        style.map(|s| s.on_part1.into_iter().chain(s.on_part2).collect()).unwrap_or_default()
+    }
+
+    pub fn set_initial_codes(&mut self, codes: &[Token]) -> bool {
+        self.wpd_prefix_for_edit();
+        let Some(pid) = self.initial_style() else { return false };
+        let (cursor, before) = (self.cursor(), self.min_cursor());
+        let done = self.update_style(pid, codes, &[]);
+        let after = self.min_cursor();
+        self.set_cursor(cursor.saturating_sub(before) + after);
+        done
+    }
+
+    /// File > Document > Default Font: the font of all text that no code gives another.
+    pub fn set_initial_font(&mut self, family: &str, size_50pt: u16) {
+        use crate::wpd::prefix::{PrefixPacket, PACKET_INITIAL_FONT};
+        let now = self.wpd_prefix().and_then(WpdPrefix::initial_font);
+        if now.is_some_and(|(f, s)| f == family && s == u32::from(size_50pt)) {
+            return;
+        }
+        let face = self.font_packet_for(family).to_le_bytes();
+        let size = size_50pt.max(50).to_le_bytes();
+        let prefix = self.wpd_prefix_for_edit();
+        let is_font = |p: &&mut PrefixPacket| p.packet_type == PACKET_INITIAL_FONT && p.data.len() >= 6;
+        if let Some(packet) = prefix.packets.iter_mut().find(is_font) {
+            packet.data[2..6].copy_from_slice(&[face[0], face[1], size[0], size[1]]);
+        } else {
+            let data = vec![1, 0, face[0], face[1], size[0], size[1]];
+            prefix.append_packet(0, PACKET_INITIAL_FONT, 1, data);
+        }
+        self.note_prefix_mutated();
+    }
+
     /// File > Document > Redline Method.
     pub fn redline_method(&self) -> (RedlineMethod, char) {
         redline(self.wpd_prefix())
@@ -212,5 +255,30 @@ mod tests {
         assert_eq!(packet.data[..4], [0x0B, 0x33, 0x23, 0x00]);
         assert_eq!(doc.redline_method(), (RedlineMethod::MarkRightMargin, '#'));
         assert!(doc.baseline_placement() && !doc.shows_hidden_text());
+    }
+    #[test]
+    fn the_default_font_is_that_of_all_plain_text() {
+        use crate::layout::{layout_document_pages, FallbackMetrics, LayoutOptions};
+        let mut doc = Document::new();
+        doc.insert_str("text");
+        doc.set_initial_font("Courier-WP", 700);
+        assert_eq!(doc.wpd_prefix().and_then(WpdPrefix::initial_font), Some(("Courier-WP".into(), 700)));
+        let back = Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap();
+        let layout = layout_document_pages(&back, &FallbackMetrics, &LayoutOptions::default());
+        let style = &layout.pages[0].lines[0].glyphs[0].style;
+        assert_eq!((style.family.as_ref(), style.size_50pt), ("Courier-WP", 700));
+    }
+    #[test]
+    fn the_codes_of_the_document_style_hold_from_the_first_page() {
+        let mut doc = Document::new();
+        doc.insert_str("text");
+        assert!(doc.set_initial_codes(&[Token::MarginLeft(crate::units::Wpu(2400))]));
+        let back = Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap();
+        for doc in [&doc, &back] {
+            assert_eq!(doc.page().margin_left.0, 2400);
+            assert_eq!(doc.initial_codes().len(), 1);
+            assert_eq!(doc.plain_text(), "text");
+        }
+        assert_eq!(doc.cursor(), doc.tokens().len());
     }
 }
