@@ -270,6 +270,11 @@ window or that of WP's print (`printed_pages` in the cache; for the legacy files
 is there). Counted the same way, the state before these three lines was 238, 121,328 legacy; 46, 19,583
 native; 93, 266 shipped; and with Corel's faces 238, 121,443; 46, 19,883; 99, 296.
 
+With the widths and baselines of 42 faces and the characters of sets 1 to 10 measured from WP's own print
+(`scripts/measure_print_faces.py`, table `print-faces.txt`), a build as users get it gives on 2027-01-01: line ends
+127,723 of 133,383 old files, 20,061 of 20,306 native, 296 of 404 shipped; page counts 257 of 283, 47 of 49, 99 of 99.
+The native figures are the same with Corel's fonts.
+
 ### Known differences
 
 - `packing`, `qcashflw` and `sign4`: WP's print has 1 page as here; only the page count in WP's window is 2.
