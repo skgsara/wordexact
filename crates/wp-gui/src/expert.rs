@@ -200,6 +200,7 @@ fn pages() -> Vec<Page> {
                     List(vec![
                         ("Find & Replace", A::ShowFindReplaceDialog),
                         ("Check Spelling", A::ShowSpellCheckerDialog),
+                        ("Check Grammar", A::Tools(ToolsAction::Grammatik)),
                     ]),
                 ),
                 ("Collaborate", Go(COLLABORATE)),

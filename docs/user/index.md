@@ -19,7 +19,7 @@ Green underlined words lead to another page. **Back** returns to the page before
 - [View](view.md): what is shown, and how large
 - [Insert](insert.md): symbols, tables, headers, notes, graphics
 - [Format](format.md): fonts, lines, paragraphs, pages, columns, styles
-- [Tools](tools.md): spelling, macros, merge, sort, references
+- [Tools](tools.md): spelling, grammar, language, macros, address book, merge, sort, references
 - [Window](window.md): several documents at once
 
 ## More

@@ -503,11 +503,34 @@ def cyrillic_map(s):
     s.text("Привет, мир! Hello 42. Їжак")
 
 
+def macro_parts(s):
+    """What macros write: a border with its own spacing, a note and a header typed from a macro, a style."""
+    s.text("one")
+    s.send(cmd="play_macro", source="""TextBorderCreate (SingleBorder!; Fill10!; ParagraphBorder!)
+BorderSetSpacing (No!)
+BorderInsideSpacing (0.1"; 0.1"; 0.1"; 0.1")
+BorderOutsideSpacing (0.2"; 0.2"; 0.1"; 0.1")
+TextBorderEnd (Save!)
+FootnoteCreate ()
+Type ("a note")
+SubstructureExit ()
+HeaderA (Create!)
+Type ("a header")
+SubstructureExit ()
+HardReturn ()
+StyleCreate ("Mine"; ParagraphStyle!; CreateFromCurrent!; CurrentDoc!)
+StyleEditBegin ("Mine"; CurrentDoc!)
+AttributeAppearanceOn (Italics!)
+StyleEditEnd (Save!)
+StyleOn ("Mine")
+Type ("two")""")
+
+
 FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
     subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps,
-    format_menu, note_options, definitions, own_outlines, note_styles, language, greek_map, cyrillic_map)}
+    format_menu, note_options, definitions, own_outlines, note_styles, language, greek_map, cyrillic_map, macro_parts)}
 
 
 def build(cli: Path, name: str, dest: Path) -> str | None:
