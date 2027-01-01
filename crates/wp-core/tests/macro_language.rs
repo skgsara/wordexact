@@ -137,3 +137,113 @@ fn the_format_of_file_save_is_not_a_password() {
     std::fs::remove_dir_all(&dir).ok();
     assert_eq!(Document::from_wpd_bytes(&bytes).unwrap().plain_text(), "text");
 }
+
+/// The document's codes with `[B+]` `[B-]` `[I+]` `[I-]` for Bold and Italic.
+fn attribute_codes(doc: &Document) -> String {
+    use wp_core::Attribute;
+    let mut out = String::new();
+    for t in doc.tokens().iter() {
+        match t {
+            Token::AttrOn(Attribute::Bold) => out.push_str("[B+]"),
+            Token::AttrOff(Attribute::Bold) => out.push_str("[B-]"),
+            Token::AttrOn(Attribute::Italic) => out.push_str("[I+]"),
+            Token::AttrOff(Attribute::Italic) => out.push_str("[I-]"),
+            Token::RawVariable(v) if v.group == 0xE0 => out.push_str(&format!("[E0.{:02X}]", v.subgroup)),
+            t => out.extend(t.to_plain_text()),
+        }
+    }
+    out
+}
+
+/// Live WP 8.1, each macro played in both programs (docs/re/10, "Blocks and the cursor").
+#[test]
+fn cursor_commands_extend_the_block_while_select_mode_is_on() {
+    // The block stays after a toggle and grows with the next cursor command.
+    let (doc, run) = play(
+        "Type (\"aaa bbb ccc ddd\")\nPosLineBegin ()\nSelectMode (On!)\nPosWordNext ()\n\
+         AttributeAppearanceToggle (Bold!)\nPosWordNext ()\nAttributeAppearanceToggle (Italics!)\n\
+         SelectMode (Off!)\nPosLineEnd ()\nType (\"X\")\n",
+    );
+    assert!(run.unknown_commands.is_empty(), "{run:?}");
+    assert_eq!(attribute_codes(&doc), "[I+][B+]aaa [B-]bbb [I-]ccc dddX");
+    // Three cursor keys make a block of three letters.
+    let (doc, _) = play(
+        "Type (\"aaa bbb ccc ddd\")\nPosLineBegin ()\nPosWordNext ()\nSelectMode (On!)\nPosCharNext ()\n\
+         PosCharNext ()\nPosCharNext ()\nSelectDelete ()\nType (\"Z\")\n",
+    );
+    assert_eq!(doc.plain_text(), "aaa Z ccc ddd");
+    // Text typed while the block is on takes its place.
+    let (doc, _) = play(
+        "Type (\"aaa bbb ccc ddd\")\nPosLineBegin ()\nSelectMode (On!)\nPosLineEnd ()\nPosWordPrevious ()\n\
+         AttributeAppearanceToggle (Bold!)\nType (\"Q\")\n",
+    );
+    assert_eq!(attribute_codes(&doc), "Qddd");
+    // Without SelectMode a cursor command ends the block.
+    let (doc, _) = play("Type (\"aaa bbb\")\nSelectAll ()\nPosLineEnd ()\nType (\"Q\")\n");
+    assert_eq!(doc.plain_text(), "aaa bbbQ");
+}
+
+#[test]
+fn doc_top_and_line_begin_stand_behind_the_codes_and_in_front_of_an_alignment_code() {
+    let (doc, _) = play(
+        "AttributeAppearanceToggle (Bold!)\nType (\"alpha beta\")\nAttributeAppearanceToggle (Bold!)\nHardReturn ()\n\
+         LineCenter ()\nType (\"gamma\")\nPosDocTop ()\nType (\"1\")\nPosLineDown ()\nPosLineBegin ()\nType (\"2\")\n\
+         PosDocVeryTop ()\nType (\"3\")\nPosLineDown ()\nPosLineVeryBegin ()\nType (\"4\")\nPosLineEnd ()\nType (\"5\")\n",
+    );
+    assert_eq!(attribute_codes(&doc), "3[B+]1alpha beta[B-]\n42[E0.40]gamma5");
+}
+
+#[test]
+fn center_and_flush_right_write_no_code_under_the_same_justification() {
+    let (doc, _) = play(
+        "JustifyRight ()\nType (\"one\")\nLineFlushRight ()\nType (\"two\")\nHardReturn ()\n\
+         JustifyLeft ()\nType (\"three\")\nLineFlushRight ()\nType (\"four\")\nHardReturn ()\n\
+         JustifyCenter ()\nType (\"five\")\nLineCenter ()\nType (\"six\")\nLineFlushRight ()\nType (\"seven\")\nHardReturn ()\n",
+    );
+    assert_eq!(justification_codes(&doc), "[J3]onetwo\n[J0]three[E0.80]four\n[J2]fivesix[E0.80]seven\n");
+    // The end of aligned text is marked behind `four` only.
+    let marks: Vec<usize> =
+        doc.tokens().iter().enumerate().filter(|(_, t)| **t == Token::RawSingleByte(0x88)).map(|(i, _)| i).collect();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(doc.tokens()[marks[0] - 1], Token::Char('r'));
+}
+
+/// Commands of WP's shipped macros that are plain document operations; each was played in
+/// live WP 8.1 and here (docs/re/10, "Blocks and the cursor").
+#[test]
+fn plain_commands_of_the_shipped_macros() {
+    let base = "Type (\"aaa bbb ccc\")\nHardReturn ()\nType (\"ddd eee fff\")\nHardReturn ()\nType (\"ggg hhh\")\n";
+    let after = |rest: &str| {
+        let (doc, run) = play(&format!("{base}{rest}"));
+        assert!(run.unknown_commands.is_empty(), "{rest}: {:?}", run.unknown_commands);
+        doc.plain_text()
+    };
+    assert_eq!(after("PosDocTop ()\nPosLineDown ()\nPosWordNext ()\nSelectLineBegin ()\nSelectDelete ()\nType (\"Z\")\n"),
+        "aaa bbb ccc\nZeee fff\nggg hhh");
+    assert_eq!(after("PosDocBottom ()\nPosWordPrevious ()\nSelectParagraphPrevious ()\nSelectParagraphPrevious ()\nSelectDelete ()\nType (\"Z\")\n"),
+        "aaa bbb ccc\nZhhh");
+    assert_eq!(after("PosDocTop ()\nSelectMode (On!)\nPosWordNext ()\nPosWordNext ()\nPosSelectTop ()\nPosSelectBottom ()\nSelectMode (Off!)\nType (\"Z\")\n"),
+        "aaa bbb Zccc\nddd eee fff\nggg hhh");
+    assert_eq!(after("PosDocTop ()\nPosWordNext ()\nTypeover (On!)\nType (\"XY\")\nTypeover (Off!)\nType (\"Q\")\nPosLineEnd ()\nPosCharPrevious ()\nTypeover (On!)\nType (\"123\")\n"),
+        "aaa XYQb cc123\nddd eee fff\nggg hhh");
+    assert_eq!(after("PosDocTop ()\nSelectWordNext ()\nSelectWordNext ()\nSelectDelete ()\n"), "ccc\nddd eee fff\nggg hhh");
+    // WP also takes the space in front of a block that ends the line or the document; that is
+    // not done here, so only the text behind the cursor is compared.
+    assert!(after("PosDocTop ()\nPosLineDown ()\nPosWordNext ()\nSelectDocBottom ()\nSelectDelete ()\nType (\"Z\")\n").ends_with("Z"));
+    // `LineCenterEnd ()` writes WP's byte 0x89, shown as `[End Cntr/Align]`; the text behind it
+    // gets no end mark.
+    let (doc, run) = play("LineCenter ()\nType (\"mid\")\nLineCenterEnd ()\nType (\"after\")\nHardReturn ()\nType (\"next\")\n");
+    assert!(run.unknown_commands.is_empty());
+    assert!(doc.reveal_codes_string().ends_with("[Hd Center on Marg]mid[End Cntr/Align]after[HRt]next"), "{}", doc.reveal_codes_string());
+    assert!(!doc.tokens().iter().any(|t| *t == Token::RawSingleByte(0x88)));
+    // A heading of WP's own, and the two file name codes.
+    let (doc, run) = play("Type (\"Title\")\nStyleSystemOn (Heading1Style!)\nHardReturn ()\nType (\"body\")\n");
+    assert!(run.unknown_commands.is_empty());
+    assert!(doc.reveal_codes_string().contains("[Para Style"), "{}", doc.reveal_codes_string());
+    assert_eq!(doc.plain_text(), "Title\nbody");
+    let (doc, run) = play("Type (\"a\")\nInsertFilename ()\nType (\"b\")\nInsertFilenameWithPath ()\n");
+    assert!(run.unknown_commands.is_empty());
+    assert_eq!(doc.reveal_codes_string().matches("[Filename]").count(), 2, "{}", doc.reveal_codes_string());
+    let (_, run) = play("StyleSystemOn (BoxTextStyle!)\n");
+    assert_eq!(run.unknown_commands.len(), 1, "a system style that is not built is reported");
+}

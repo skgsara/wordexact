@@ -932,6 +932,9 @@ impl RawVariableFunction {
                 ts.stops.len()
             ));
         }
+        if self.group == 0xE0 && self.subgroup == 0x18 {
+            return self.wp_code_name().map(str::to_string);
+        }
         if let Some(ta) = self.tab_action() {
             return Some(ta.reveal_label().to_string());
         }
@@ -1093,6 +1096,18 @@ impl RawVariableFunction {
                 NAMES[usize::from(sub) - 1][usize::from(self.group == 0xDC)]
             }
             (0xD0, 0x1C) => "THPg",
+            (0xD1, 0x0C) => "Footnote Cont Msg",
+            (0xD1, 0x13) => "Dbl-Sided Print",
+            // The codes of a Delay code that have come due; WP shows the whole run as one code.
+            (0xD1, 0x16) => "Delay Codes",
+            (0xD3, 0x07) => "Leading Adj",
+            (0xD4, 0x01) => "Thousands Sep",
+            (0xD4, 0x02) => "Undrln Space",
+            (0xD4, 0x03) => "Undrln Tab",
+            (0xD4, 0x16) => "Kern",
+            (0xE0, 0x18) => "Hd Tbl Tab",
+            (0xE0, 0x48) => "Hd Center on Pos",
+            (0xE0, 0xC0) => "Hd Tab",
             (0xD1, 0x12) => "Labels Form",
             (0xD1, 0x14) => "Subdivided Pg",
             (0xD2, 0x03) => "Col Border",
@@ -4041,6 +4056,11 @@ pub const HYPH_SOFT: u8 = 0x82;
 pub const HYPH_HARD: u8 = 0x84;
 pub const HYPH_SOFT_RETURN: u8 = 0x86;
 pub const HYPH_CANCEL: u8 = 0x90;
+/// What `LineCenterEnd ()` writes in WP 8.1: the text behind it is no longer centred or flush
+/// right. Reveal Codes shows `[End Cntr/Align]`.
+pub const END_CENTER_ALIGN: u8 = 0x89;
+/// A Hard Return that fell to the top of a page; WP shows `[Dorm HRt]` and gives it no line.
+pub const DORMANT_HARD_RETURN: u8 = 0x87;
 
 /// Tab stop alignment type (`0xD3 0x04`, live-verified in `p_tabtypes.wpd`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -4138,7 +4158,8 @@ impl TabAction {
     pub fn from_subgroup(sg: u8) -> Option<Self> {
         match sg {
             0x00 => Some(Self::BackTab),
-            0x10 | 0x11 => Some(Self::LeftTab { dot_leader: false }),
+            // 0x18 is the tab inside a table cell (`[Hd Tbl Tab]`); it goes to the next stop.
+            0x10 | 0x11 | 0x18 => Some(Self::LeftTab { dot_leader: false }),
             0x12 | 0x13 => Some(Self::LeftTab { dot_leader: true }),
             0x30 => Some(Self::LeftIndent),
             0x38 => Some(Self::DoubleIndent),
@@ -4304,6 +4325,40 @@ impl Token {
         }
     }
 
+    /// Returns `true` for the marks WP 8.1 keeps in the text for itself: it shows nothing for
+    /// them in Reveal Codes, the cursor has no place at them, and Delete and Backspace act on
+    /// what stands beside them (docs/re/22, section 4; all seen in the live program).
+    pub fn is_unseen_mark(&self) -> bool {
+        match self {
+            // 85 and BC: a hyphen and a line end that WP's own hyphenation made. 88: end of
+            // centred text. 8C: beside the Hard Return in the end codes of a paragraph style.
+            // 8D, 8E: around text WP does not show. 9B, 9C: a word its checks while typing
+            // have seen. A2, A3: around a word they skip. B0, B3: line ends of lines left empty.
+            Token::RawSingleByte(b) => {
+                matches!(b, 0x85 | 0x88 | 0x8C | 0x8D | 0x8E | 0x9B | 0x9C | 0xA2 | 0xA3 | 0xB0 | 0xB3 | 0xBC)
+            }
+            Token::RawVariable(v) => match (v.group, v.subgroup) {
+                // What the formatter notes beside line and page ends.
+                (0xE2, _) => true,
+                // Binding offset; the ends of a table row's visible part; the mark of a
+                // style WP changed by itself; the state of its checks while typing.
+                (0xD1, 0x0F) | (0xD4, 0x10 | 0x11 | 0x54 | 0x5F) => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// `true` for the code that begins (`false`: ends) a run of delayed codes that have come
+    /// due (`D1 16` .. `D1 17`). WP shows the run as one `[Delay Codes]` code, steps over it
+    /// as one and deletes it as one.
+    pub fn due_delay_codes(&self) -> Option<bool> {
+        match self {
+            Token::RawVariable(v) if v.group == 0xD1 && matches!(v.subgroup, 0x16 | 0x17) => Some(v.subgroup == 0x16),
+            _ => None,
+        }
+    }
+
     /// Returns `true` for a left tab, with or without a stored position.
     pub fn is_tab(&self) -> bool {
         matches!(*self.typed(), Token::Tab)
@@ -4383,9 +4438,18 @@ impl fmt::Display for Token {
             Token::RawSingleByte(HYPH_HARD) => write!(f, "[- Hyphen]"),
             Token::RawSingleByte(HYPH_SOFT_RETURN) => write!(f, "[Hyph SRt]"),
             Token::RawSingleByte(HYPH_CANCEL) => write!(f, "[Cancel Hyph]"),
+            Token::RawSingleByte(DORMANT_HARD_RETURN) => write!(f, "[Dorm HRt]"),
+            Token::RawSingleByte(END_CENTER_ALIGN) => write!(f, "[End Cntr/Align]"),
             Token::RawSingleByte(b) => write!(f, "[0x{b:02X}]"),
             Token::RawFixed { code: 0xFB, .. } => write!(f, "[Highlight On]"),
             Token::RawFixed { code: 0xFC, .. } => write!(f, "[Highlight Off]"),
+            // An attribute switched on again inside itself: WP sets bit 7 and shows `Ignore:`.
+            Token::RawFixed { code: code @ (0xF2 | 0xF3), payload }
+                if payload.first().is_some_and(|a| a & 0x80 != 0 && Attribute::from_wpd_code(a & 0x7F).is_some()) =>
+            {
+                let name = Attribute::from_wpd_code(payload[0] & 0x7F).map_or("", Attribute::reveal_name);
+                write!(f, "[Ignore: {name} {}]", if *code == 0xF2 { "On" } else { "Off" })
+            }
             Token::RawFixed { code, .. } => write!(f, "[Fixed:0x{code:02X}]"),
             Token::RawVariable(v) => {
                 if v.is_open_style_on() {

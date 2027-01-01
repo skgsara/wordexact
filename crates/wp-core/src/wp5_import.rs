@@ -1181,8 +1181,31 @@ fn page_number(out: &mut Vec<u8>) {
     put_var(out, 0xDA, 0x05, &[3, 0, 0]);
 }
 
+/// The day that Date codes of imported WP 4.2/5.x files show, as a day number counted from
+/// 1970-01-01; `i64::MIN` for today.
+static IMPORT_DAY: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+
+/// Let Date codes of files imported from now on show this date in place of today's, so that
+/// a conversion gives the same file on every day (`wp-cli convert --fixed-date`). `None`
+/// brings today back.
+pub fn set_import_date(date: Option<(i64, u8, u8)>) {
+    let day = date.map_or(i64::MIN, |(year, month, day)| {
+        // Day number of a Gregorian date, the inverse of `civil_date`.
+        let (m, y) = if month > 2 { (i64::from(month) - 3, year) } else { (i64::from(month) + 9, year - 1) };
+        let era = y.div_euclid(400);
+        let yoe = y.rem_euclid(400);
+        let doy = (153 * m + 2) / 5 + i64::from(day) - 1;
+        era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+    });
+    IMPORT_DAY.store(day, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// `(year, month, day, weekday)` in UTC; Sunday is 0.
 fn today() -> (i64, usize, i64, usize) {
+    let fixed = IMPORT_DAY.load(std::sync::atomic::Ordering::Relaxed);
+    if fixed != i64::MIN {
+        return civil_date(fixed);
+    }
     let days = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| (d.as_secs() / 86_400) as i64);
@@ -1563,6 +1586,20 @@ mod tests {
         let file = wp51(area);
         let empty = translate(&wp51(&[]), 26).1.len();
         translate(&file, 26).1[empty..].to_vec()
+    }
+
+    /// `wp-cli convert --fixed-date` and the comparison with WP's converter rely on this: the
+    /// same file on every day.
+    #[test]
+    fn a_date_code_shows_the_fixed_date_of_the_import() {
+        let code = b"Dated \xD8\x00\x0A\x003 1, 4\x0A\x00\x00\xD8.";
+        set_import_date(Some((2026, 12, 31)));
+        let fixed = import(code).plain_text();
+        set_import_date(Some((2000, 2, 29)));
+        let leap = import(code).plain_text();
+        set_import_date(None);
+        assert_eq!(fixed.trim_end(), "Dated December 31, 2026.");
+        assert_eq!(leap.trim_end(), "Dated February 29, 2000.");
     }
 
     #[test]

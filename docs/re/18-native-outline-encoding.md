@@ -201,8 +201,52 @@ end of such a line of a wordexact file, WP saved
 that is: the text kept for undo stands behind the end codes of the style, then `0x88`, then the
 Hard Return. wordexact now hides `0x88` in Reveal Codes, Backspace passes over it, and Delete
 from the end of `Name` removes it together with the Hard Return, so one key joins the paragraphs
-(test `one_key_joins_paragraphs_over_wp_undo_text_and_the_end_of_centred_text`). wordexact does
-not write `0x88` itself yet.
+(test `one_key_joins_paragraphs_over_wp_undo_text_and_the_end_of_centred_text`).
+
+**When WP writes it (2027-01-01).** Nineteen macros were played in live WP 8.1 and in
+`wp-cli play-macro`, and the codes of the two saved files compared; eighteen are equal now, the
+nineteenth (`X` typed at the end, saved at once) is explained below
+(`C` = `E0 40`, `R` = `E0 80`, `~` = `0x88`, `|` = Hard Return):
+
+| Keys | WP's codes |
+|---|---|
+| plain line, centred line, flush-right line, a line with both | `plain|` `Cmid~|` `Rright~|` `leftCmid~Rright~|` |
+| Center at the start of a line with text, Enter | `C~|abc` |
+| Flush Right, text, Hard Page | `Rmid~[HPg]` |
+| Enter in the middle of centred `abcdef` | `Cabc~|def` |
+| Enter before the last letter of `Cmid~|` | `Cmi~|d|`: the rest loses its mark |
+| `X` typed at the end of `Cmid~|`, saved at once | `CmidX|`: the mark is gone |
+| the same, then one cursor key, a Bold toggle, or text typed on another line | `CmidX~|`: the mark is back |
+| `Y` typed behind the first letter of `Cab~|`, saved at once; the same, then a cursor key | `CYab|`; `CYab~|` |
+| the same, then Enter | `CmidX~||` |
+| Backspace at the end of `Cmid~|` | `Cmi~|` |
+| Delete at the end of `plain|` in front of `Cmid~|` | `plainCmid~|` |
+| Delete at the end of `Cmid~|` in front of `Rright~|` | `Cmid~Rright~|` |
+| Delete at the end of `Cmid~|` in front of `plain|`; Backspace at the start of `last|` behind `Rright~|` | `Cmidplain~|`, `Rrightlast~|` |
+| Delete on the centre code (Reveal Codes open) | `mid|`: its mark goes too |
+| Backspace on the `R` of `leftCmid~Rright~|` | `leftCmidright~|` |
+| Bold switched on inside centred text | `Ca[Bold On]b~|` |
+| Flush Right, `a`, Center, `b`, Center, `c`, Enter | `RaCbCc~|`: no mark in front of a centre code behind flush-right text |
+| Center, `a`, Center, `b`, Flush Right twice, `c`, Enter | `E0 42` `ab~` `E0 82` `c~|`: the second Center or Flush Right adds no code, it switches the dot leader of the first on |
+| Center three times, Flush Right three times | `E0 40`, `E0 80` again |
+
+So the mark is written by the key that ends the aligned text (a line end, or the next tab or
+alignment code). A letter typed anywhere in the aligned text takes it away, and WP writes it
+again with the next cursor key or attribute, not when it saves (second review, eleven more
+macros). A file lacks it only where a letter of that text was the last key before the save, which
+fits the 133 places in the corpus where aligned text has none. wordexact therefore keeps the
+mark: text typed at the end of aligned text goes in front of it. The one difference left is a
+file saved straight after such a letter, where WP has no mark and wordexact has one.
+Counted over the 148 files as WP saved them (one file with runs of `88` left out): 6,781 of
+6,914 pieces of text behind `E0 40`, `42`, `48`, `80`, `82`, `90`-`93` and `C0` end with `0x88`;
+behind `E0 80/82` none of 26 has one in front of another `E0` code. Behind a decimal tab
+(`E0 D0`-`D3`) the mark stands in the middle of the text 43 times (not examined).
+
+wordexact does this in `Document::insert_token` (`end_aligned_text_for`), in Delete and
+Backspace (`settle_aligned_text_end`) and in `insert_tab_action` (dot leader); tests
+`crates/wp-core/tests/aligned_text_end.rs`. Not covered: text that is pasted or replaced, a
+Heading whose style centres it (WP ends such a line with `0x88` too), decimal tabs, and tabs
+that wordexact writes in the short form.
 
 ### Attribute pairs (live WP 8.1, 2026-12-31)
 
@@ -234,20 +278,66 @@ code), so no pair without text stays behind. Pairs nest: an attribute stays on u
 has had its Off code.
 `Document::toggle_attribute_over` and `toggle_attribute` follow this.
 
-**Inside a heading WP changes the style, not the text.** Heading 1 is an automatic style ("Para
-Style: Auto Heading 1"). Toggling Bold inside it wrote no Bold code into the text. WP rewrote the
-style itself (new hash in `DD 04/06/08`; the begin codes now hold `F2 0C` and, behind `D4 0A`,
-`F3 0C`), so every Heading 1 paragraph changed, and it left an invisible `D4 54` code at the cursor
-that names two packets: the style (`0x30`) and a new packet of type `0x7B` with a copy of the
-style. A second toggle gave a second `D4 54` and a second `0x7B` packet. Reveal Codes shows
-nothing for `D4 54`.
+**Inside a word the whole word is toggled (2027-01-01).** With the cursor between two letters
+and no block, `AttributeAppearanceToggle (Bold!)` and a typed `X` gave
+`[Bold On]alXpha[Bold Off] beta gamma`; two toggles and `X` gave no code; in bold text the word
+became `[Bold Off]beXta[Bold On]`. At the start or the end of a word the pair stands at the
+cursor (`alpha [Bold On]X[Bold Off]beta`, `alpha[Bold On]X[Bold Off] beta`).
+`Document::toggle_attribute` does the same.
 
-wordexact does not do that. It writes `[Bold Off]..[Bold On]` around the words inside the heading
-(an Off/On pair, the reverse of the usual order) and draws those words without bold. WP 8.1 opens
-such a file and saves the pair unchanged, but **draws the words bold**: an Off code in the text does
-not end an attribute that the style switched on (case e8, `Ti[Bold Off]X[Bold On]tle words` in
-Heading 2). So the two programs show such a heading differently. Open: update the automatic style
-as WP does, and draw an Off/On pair inside a style as WP does.
+The word runs from space to space and ends with its first and last letter (second review, ten
+macros): the toggle made all of `ab,cd` bold in `ab,cd.` (the full stop stayed outside), all of
+`ab/cd=ef`, `don't` and `well-known`, only `cd` of `(cd)`, and all of `abcdef` where `cd` was bold
+before. With a comma or a full stop on one side of the cursor the pair stands at the cursor.
+
+**Inside a heading (measured again on 2027-01-01).** Two cases, which differ in the style:
+
+1. *A heading whose style is not WP's automatic one* (a Heading 1 written by wordexact; its style
+   packet has the flag byte `0C` at offset 27). Bold toggled inside `Title` and `X` typed: WP wrote
+   `[Bold Off]TiXtle[Bold On] words` into the text and left the style alone. It draws `TiXtle`
+   without bold and `words` bold, also after the file was saved and opened again (pictures of
+   the window, both). That is the form wordexact writes and how it draws it. The earlier entry
+   in the list of defects, that WP draws such a pair bold, was not seen again in this form.
+2. *WP's own Heading 1* (`StyleOn (Heading1Style!)`; Reveal Codes shows `Para Style: Auto
+   Heading 1`; flag byte `57`). The same keys wrote no Bold code. WP changed the style:
+
+   | Where | Before | After the toggle |
+   |---|---|---|
+   | packet `0x30` of the style | lengths `06 1F 11 06`, hash `66 7C` | lengths `06 22 11 03`, hash `FE AA`: `F3 0C` added behind `D4 0A` in the second begin part, taken out of the end part |
+   | new packet `0x7B` | | a copy of the packet as it was (hash `66 7C`) |
+   | at the cursor | | `D4 54` with flags `80` and two packet numbers: the style and the `0x7B` packet |
+   | codes of the heading | `DD 04` `F2 0C` `F2 01` `DD 05` `DD 06` `E0 40` `D4 0A` `DD 07` .. `DD 08` `D4 0B` `8C` `88` `D0 04` `8C` `F3 0C` `F3 01` `DD 09` | the same with hash `FE AA`, `F3 0C` in front of `DD 07` and only `F3 01` in the end codes |
+
+   In the window every Heading 1 loses bold at once. The other headings get the new codes in
+   the file when WP formats them (after the cursor was moved through the document all had
+   them; saved at once, the second heading still had the old codes and the old hash).
+   Reveal Codes shows nothing for `D4 54`.
+
+   **The change does not survive.** The saved file was opened again in WP (in a new session,
+   and also in the same one): both headings are bold, and WP's next save has the style packet
+   equal to the `0x7B` packet again (hash `66 7C`) and the old codes in every heading; `D4 54`
+   and the `0x7B` packet stay. So WP 8.1 for Linux undoes its own automatic update on opening.
+
+   `D4 54` is not special to headings: two corpus files (`fb5f..`, `f3e4..`) hold it for the
+   document's initial style (kind `01`), with `0x7B` packets of earlier forms of that style.
+   There WP's save keeps the style packet as it is and drops the `D4 54` codes.
+
+What wordexact does:
+
+- `D4 54` shows nothing and is no place for the cursor.
+- `Document::refresh_styles` does what WP does on opening: for a `D4 54` that names one of
+  WP's own paragraph styles and a `0x7B` packet of the same style with other contents, the
+  style packet gets the contents of the `0x7B` packet (the one with the lowest number if there
+  are several; two toggles in a row were not tried) and every paragraph of the style gets its
+  codes anew. On the file above it gives WP's own second save, code for code. The desktop
+  program calls it when it opens a file, `wp-cli layout` before it lays out, and `wp-cli json`
+  has `refresh_styles`; plain loading does not, so an unedited save is still the file as it was.
+- Style codes whose hash differs from the packet's *without* a `D4 54` are left alone: three
+  corpus files have such codes (63 in all), and writing them anew from the packet moved their
+  lines away from WP's (`8256..` from 2 pages, as in WP, to 3).
+- wordexact does not write the automatic update itself. The hash of the changed style could
+  not be derived (`66 7C` to `FE AA`), and a file in that form comes back unchanged in WP
+  anyway. A toggle inside any heading writes the Off/On pair of case 1, which WP keeps.
 
 Rules that keep such pairs whole in wordexact (tests `style_edits.rs`, `attr_fuzz.rs`):
 
@@ -260,10 +350,33 @@ Rules that keep such pairs whole in wordexact (tests `style_edits.rs`, `attr_fuz
 
 Random-edit check (`cargo test -p wp-core --test attr_fuzz`, see its header for the settings):
 20,000 sessions of 60 edits with headings and without paste gave no unpaired code and no changed
-style code. With copy and paste of random ranges, 2 of 8,000 sessions still end with an Off code
+style code. With copy and paste of random ranges, 2 of 8,000 sessions ended with an Off code
 without On. In both, Backspace or Delete first joined two paragraphs that each had a style and
 left both styles in one paragraph (`[end of Heading 2][start of Heading 1]` with no line end
-between); the paste into that paragraph then went wrong. That joining is the open defect.
+between); the paste into that paragraph then went wrong.
+
+### Joining two paragraphs with styles (live WP 8.1, 2027-01-01)
+
+A file with `One` as Heading 1, `Two` as Heading 2 and a plain line was opened in WP and one
+key pressed by a macro; the codes below are WP's save, without its undo text.
+
+| Key | WP's result |
+|---|---|
+| `DeleteCharNext` at the end of `One` (Reveal Codes closed or open) | `[Heading 1 begin]One[Heading 1 end]` `88` `Two[HRt]`: every code of Heading 2 is gone, begin and end |
+| `DeleteCharPrevious` at the start of `Two`, Reveal Codes closed | the same |
+| the same with Reveal Codes open | the Hard Return stays; the style of `Two` is gone (`..[HRt]Two[HRt]`) |
+| `DeleteCharNext` at the end of Heading 1 `One`, plain text behind | `[Heading 1 begin]One[Heading 1 end]` `88` `plain[HRt]` |
+| `DeleteCharNext` at the end of `plain`, Heading 2 `Two` behind; `DeleteCharPrevious` at the start of `Two` | `plainTwo`: no style code left |
+
+So the paragraph that is joined to another loses its style, and the one in front keeps its own.
+WP leaves the joined text behind the end codes of the first style (and the `88` where it was);
+wordexact does the same with the text and writes `88` at the new end of the line.
+
+`Document::unstyle_joined_paragraph_at` does this after Delete, Backspace, the deletion of a
+block and a paste: a second paragraph style in one paragraph is taken out, begin and end codes,
+and with it the Off/On pairs that only made sense inside it. The random-edit check now also
+fails when a paragraph has two styles. Three runs of 20,000 sessions of 60 edits with copy and
+paste (`WE_ATTR_SESSIONS=20000`, seeds 1, 7 and 23) ended without a failure.
 
 ## 8. Live verification
 
@@ -292,3 +405,19 @@ of the chip is taken from the run itself (a file with the undefined code `DB 7F`
 kept in the repository. Run of 2026-12-31: 27 of 27 passed; the two old fixtures
 `phase9_m3_old_boxes.wpd` and `legacy_reference_codes.wpd`, given by name, fail with 7 and 8
 chips on one screen, as they must.
+
+Since 2027-01-01 the script also looks inside the texts that WP keeps outside the document
+text. For each of them WP is started once more, and after the save the macro goes on with
+WP's own command for editing it: `FootnoteEdit (n)`, `EndnoteEdit (n)`, `HeaderA (Edit!)` (and
+`HeaderB`, `FooterA`, `FooterB`, `WatermarkA`, `WatermarkB`), `BoxEdit (n)` with
+`BoxContentEdit ()` for a box with text, `PosDocBottom ()` with `CommentEdit ()` for a comment.
+The Reveal Codes window of that editing window is then read like that of the document. The run
+is only counted when WP's window differs from the one that shows the document, so a command
+that does nothing cannot pass. The detector is tried there too: a file with the undefined
+code at the end of its footnote must show no chip in the text and one in the footnote window
+(the first attempt showed none, because the length of the text inside the packet had not been
+raised; that is how the check proved itself). Table cells are part of the document text.
+Run of 2027-01-01: 27 of 27 documents passed, 6 subdocuments opened (a footnote, an endnote,
+Header A, Watermark A, a text box, a comment), none with a chip. Not opened: captions of
+boxes, equations, the codes held by a Delay code, and more than five notes or boxes of one
+document.

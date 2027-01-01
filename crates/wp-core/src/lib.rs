@@ -49,6 +49,7 @@ pub mod units;
 pub mod fill;
 mod wmf;
 mod wp5_import;
+pub use wp5_import::set_import_date;
 mod wpg2;
 pub mod wp_charsets;
 pub mod wpd;
@@ -408,19 +409,21 @@ mod tests {
         // Toggle italic, split span, and delete forward on [Italic On].
         loaded.move_cursor_doc_end();
         loaded.toggle_attribute(Attribute::Italic);
-        loaded.insert_str("ab");
+        // At the start of a word; inside one WP 8.1 toggles the whole word (docs/re/18).
+        loaded.insert_str("a b");
         loaded.move_cursor_left();
         loaded.toggle_attribute(Attribute::Italic);
         loaded.insert_char('X');
         assert_eq!(
             loaded
                 .tokens()
-                .iter_range(loaded.tokens().len() - 7..loaded.tokens().len())
+                .iter_range(loaded.tokens().len() - 8..loaded.tokens().len())
                 .cloned()
                 .collect::<Vec<_>>(),
             vec![
                 Token::AttrOn(Attribute::Italic),
                 Token::Char('a'),
+                Token::Char(' '),
                 Token::AttrOff(Attribute::Italic),
                 Token::Char('X'),
                 Token::AttrOn(Attribute::Italic),

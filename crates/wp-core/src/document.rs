@@ -1122,11 +1122,165 @@ impl Document {
         if self.cursor < min {
             self.cursor = min;
         }
-        let pos = self.cursor;
+        let pos = self.end_aligned_text_for(self.cursor, &token);
+        let ends_line = token.is_paragraph_end();
         self.insert_token_raw(pos, token);
-        self.cursor += 1;
+        self.cursor = pos + 1;
+        if ends_line {
+            // What stood behind the cursor is a line of its own now and no longer aligned.
+            self.settle_aligned_text_end(pos + 1);
+        }
         self.settle_paragraph_style(pos..pos + 1);
         self.settle_note_numbers();
+    }
+
+    /// Whether `tok` is a code after which WP 8.1 ends the text with `0x88`: centre on margin
+    /// or position, flush right, a right tab, `E0 C0` (docs/re/18, "The end of centred text").
+    fn aligns_text(tok: &Token) -> bool {
+        matches!(tok, Token::RawVariable(v)
+            if v.group == 0xE0 && matches!(v.subgroup, 0x40 | 0x42 | 0x48 | 0x80 | 0x82 | 0x90..=0x93 | 0xC0))
+    }
+
+    /// Whether `tok` ends the text that an alignment code governs: the next tab, indent or
+    /// alignment code, or the end of the line.
+    fn ends_aligned_text(tok: &Token) -> bool {
+        tok.is_paragraph_end() || matches!(&*tok.typed(), Token::Tab) || matches!(tok, Token::RawVariable(v) if v.group == 0xE0)
+    }
+
+    /// The alignment code of its line that the text at `pos` follows, as its subgroup.
+    fn alignment_at(&self, pos: usize) -> Option<u8> {
+        let at = self.alignment_code_before(pos)?;
+        match &self.tokens[at] {
+            Token::RawVariable(v) => Some(v.subgroup),
+            _ => None,
+        }
+    }
+
+    /// Where that code stands.
+    fn alignment_code_before(&self, pos: usize) -> Option<usize> {
+        let min = self.min_cursor();
+        let ended = |t: &Token| *t == Token::RawSingleByte(crate::codes::END_CENTER_ALIGN);
+        let at = (min..pos.min(self.tokens.len()))
+            .rev()
+            .find(|&i| self.tokens[i].is_line_break() || Self::ends_aligned_text(&self.tokens[i]) || ended(&self.tokens[i]))
+            .filter(|&i| Self::aligns_text(&self.tokens[i]))?;
+        // Behind flush-right text a centre code changes nothing: the text stays flush right.
+        let sub = |i: usize| match &self.tokens[i] {
+            Token::RawVariable(v) => v.subgroup,
+            _ => 0,
+        };
+        if matches!(sub(at), 0x40 | 0x42) {
+            if let Some(before) = self.alignment_code_before(at).filter(|&i| matches!(sub(i), 0x80 | 0x82)) {
+                return Some(before);
+            }
+        }
+        Some(at)
+    }
+
+    /// Center or Flush Right given again for text that is already centred or flush right:
+    /// WP 8.1 adds no code, it turns the dot leader of the one that is there on, and off with
+    /// the next (seen for one, two and three `LineCenter ()` and `LineFlushRight ()`; behind
+    /// flush-right text a second centre code was inserted instead).
+    fn toggle_dot_leader_of_alignment(&mut self, action: crate::codes::TabAction) -> bool {
+        use crate::codes::TabAction;
+        let Some(at) = self.alignment_code_before(self.cursor) else {
+            return false;
+        };
+        let Token::RawVariable(v) = &self.tokens[at] else {
+            return false;
+        };
+        let other = match (action, v.subgroup) {
+            (TabAction::CenterOnMargins { .. }, 0x40) => 0x42,
+            (TabAction::CenterOnMargins { .. }, 0x42) => 0x40,
+            (TabAction::FlushRight { .. }, 0x80) => 0x82,
+            (TabAction::FlushRight { .. }, 0x82) => 0x80,
+            _ => return false,
+        };
+        let mut code = v.clone();
+        code.subgroup = other;
+        self.remove_token_raw(at);
+        self.insert_token_raw(at, Token::RawVariable(code));
+        true
+    }
+
+    fn in_aligned_text(&self, pos: usize) -> bool {
+        self.alignment_at(pos).is_some()
+    }
+
+    /// The justification in force at `pos`, as the value of the last `[Just]` code in front of
+    /// it: 0 left, 1 full, 2 centre, 3 right, 4 all. `None` without such a code.
+    pub fn justification_code_at(&self, pos: usize) -> Option<u8> {
+        let min = self.min_cursor();
+        (min..pos.min(self.tokens.len())).rev().find_map(|i| match &self.tokens[i] {
+            Token::RawVariable(v) => v.justification_code(),
+            _ => None,
+        })
+    }
+
+    /// WP writes `0x88` behind aligned text when the line ends or the next alignment code
+    /// comes, and takes it away when text is typed behind it. Does that for `token`, about to
+    /// be inserted at `pos`, and returns where to insert it.
+    fn end_aligned_text_for(&mut self, pos: usize, token: &Token) -> usize {
+        let end_mark = Token::RawSingleByte(crate::refs::END_OF_ALIGNED_TEXT);
+        let marked = pos > self.min_cursor() && self.tokens.get(pos - 1) == Some(&end_mark);
+        if Self::ends_aligned_text(token) {
+            // In front of a tab or alignment code WP writes it behind centred text and behind
+            // the text of a right tab, not behind flush-right text.
+            // Under centre justification flush-right text got none at the line end either.
+            let wanted = match self.alignment_at(pos) {
+                Some(0x80 | 0x82) => token.is_paragraph_end() && self.justification_code_at(pos) != Some(2),
+                Some(_) => true,
+                None => false,
+            };
+            if !marked && wanted {
+                // The cursor may stand in front of the mark, behind text typed at the end.
+                if self.tokens.get(pos) != Some(&end_mark) {
+                    self.insert_token_raw(pos, end_mark);
+                }
+                return pos + 1;
+            }
+        } else if marked && !token.is_line_break() && self.in_aligned_text(pos - 1) {
+            // What is typed at the end of aligned text stands in front of the mark. WP takes
+            // the mark away while a letter is typed and writes it again with the next cursor
+            // key, attribute or line end; only a file saved straight after the letter lacks it.
+            // Only behind text that an alignment code of this line governs: the mark also
+            // stands alone in table cells, and what WP does with text typed there is not known.
+            return pos - 1;
+        }
+        pos
+    }
+
+    /// After the line end or the tab or alignment code at `pos` is gone: the aligned text in
+    /// front of it goes on to the next such code, and `0x88` with it (seen in live WP 8.1).
+    fn settle_aligned_text_end(&mut self, pos: usize) {
+        let end_mark = Token::RawSingleByte(crate::refs::END_OF_ALIGNED_TEXT);
+        let min = self.min_cursor();
+        let mut pos = pos;
+        while pos > min && self.tokens.get(pos - 1) == Some(&end_mark) {
+            pos -= 1;
+            self.remove_token_raw(pos);
+            if self.cursor > pos {
+                self.cursor -= 1;
+            }
+        }
+        let end = (pos..self.tokens.len()).find(|&i| self.tokens[i].is_line_break() || Self::ends_aligned_text(&self.tokens[i]));
+        let Some(end) = end.filter(|&i| Self::ends_aligned_text(&self.tokens[i])) else {
+            return;
+        };
+        let marked = end > pos && self.tokens[end - 1] == end_mark;
+        if self.in_aligned_text(pos) {
+            if !marked {
+                self.insert_token_raw(end, end_mark);
+                if self.cursor >= end {
+                    self.cursor += 1;
+                }
+            }
+        } else if marked {
+            self.remove_token_raw(end - 1);
+            if self.cursor >= end {
+                self.cursor -= 1;
+            }
+        }
     }
 
     /// Insert a character (mapping `'\n'` to `HardReturn` and `'\t'` to `Tab`).
@@ -1184,22 +1338,113 @@ impl Document {
     /// and so does deleting one of the two codes of a merge command.
     pub fn delete_backward(&mut self) -> Option<Token> {
         let removed = self.delete_backward_unsettled();
+        if removed.as_ref().is_some_and(Token::is_paragraph_end) {
+            self.unstyle_joined_paragraph();
+        }
         self.settle_note_numbers();
         removed
+    }
+
+    /// After two paragraphs were joined at the cursor: the second one loses its paragraph
+    /// style, begin and end codes, and the first keeps its own. Seen in live WP 8.1 for
+    /// Delete at the end of a Heading 1 in front of a Heading 2, for Backspace at the start of
+    /// the second, and for plain text in front of a heading (docs/re/18).
+    fn unstyle_joined_paragraph(&mut self) {
+        self.unstyle_joined_paragraph_at(self.cursor, true);
+    }
+
+    /// The same for the paragraph that holds token position `at`, after any edit that can
+    /// bring two paragraphs together. The cursor stays at its text. After a block was deleted
+    /// WP leaves the begin codes of a style behind plain text where the block began
+    /// (docs/re/21), so there only a second style goes (`after_text` false).
+    fn unstyle_joined_paragraph_at(&mut self, at: usize, after_text: bool) {
+        let is_begin = |t: &Token| {
+            matches!(t, Token::RawVariable(v) if matches!(v.style_marker(), Some((StyleMarkerKind::ParaBeginOn1, _))))
+        };
+        loop {
+            let min = self.min_cursor();
+            let len = self.tokens.len();
+            let at = at.clamp(min, len);
+            // The paragraph around the place. A Hard Return inside the end codes of a style
+            // belongs to the paragraph in front of it.
+            let start = (min..at).rev().find(|&i| self.tokens[i].is_paragraph_end()).map_or(min, |i| i + 1);
+            let end = (at..len).find(|&i| self.tokens[i].is_paragraph_end()).unwrap_or(len);
+            let mut content = false;
+            let mut second = None;
+            let mut hidden = self.undo_depth_at(start);
+            for i in start..end {
+                let tok = &self.tokens[i];
+                match Self::undo_mark(tok) {
+                    Some(0) => hidden += 1,
+                    Some(1) => hidden = hidden.saturating_sub(1),
+                    _ => {}
+                }
+                if hidden > 0 {
+                    continue;
+                }
+                if is_begin(tok) {
+                    if content {
+                        second = Some(i);
+                        break;
+                    }
+                    content = true;
+                } else if after_text && matches!(tok, Token::Char(_) | Token::ExtendedChar { .. } | Token::HardSpace) {
+                    content = true;
+                }
+            }
+            let Some(second) = second else {
+                return;
+            };
+            let Some(begin_end) = self.expansion_end(second) else {
+                return;
+            };
+            let pid = match &self.tokens[second] {
+                Token::RawVariable(v) => v.style_marker().and_then(|m| m.1),
+                _ => None,
+            };
+            let is_end = |t: &Token| {
+                matches!(t, Token::RawVariable(v)
+                    if matches!(v.style_marker(), Some((StyleMarkerKind::ParaEndOn, p)) if p == pid))
+            };
+            let end_codes = (begin_end..len)
+                .take_while(|&i| !is_begin(&self.tokens[i]))
+                .find(|&i| is_end(&self.tokens[i]))
+                .and_then(|i| Some(i..self.expansion_end(i)?));
+            // The end codes first: they stand behind the begin codes.
+            for gone in end_codes.into_iter().chain([second..begin_end]) {
+                // A Hard Return held by the end codes stays; so do halves of WP's undo marks.
+                let mut kept = self.unpaired_undo_marks(gone.start, gone.end);
+                kept.extend(self.tokens.iter_range(gone.clone()).filter(|t| t.is_paragraph_end()).cloned());
+                let shrink = gone.len() - kept.len().min(gone.len());
+                self.splice_tokens_raw(gone.start, gone.end, kept);
+                if self.cursor >= gone.end {
+                    self.cursor -= shrink;
+                } else if self.cursor > gone.start {
+                    self.cursor = gone.start;
+                }
+            }
+            // Without the style, pairs that switched its attributes off have nothing to do.
+            let len = self.tokens.len();
+            let end = (second..len).find(|&i| self.tokens[i].is_paragraph_end()).unwrap_or(len);
+            self.drop_orphan_attribute_codes(second, end);
+        }
     }
 
     fn delete_backward_unsettled(&mut self) -> Option<Token> {
         let min = self.min_cursor();
         let mut pos = self.skip_undo_text_backward(self.cursor);
-        // Backspace passes over the invisible end of centred text.
-        let end_mark = Token::RawSingleByte(crate::refs::END_OF_ALIGNED_TEXT);
-        while pos > min && self.tokens.get(pos - 1) == Some(&end_mark) {
+        // Backspace passes over the marks WP keeps for itself, such as the end of centred text.
+        while pos > min && self.tokens.get(pos - 1).is_some_and(Token::is_unseen_mark) {
             pos = self.skip_undo_text_backward(pos - 1);
         }
         if pos <= min {
             return None;
         }
         self.cursor = pos;
+        if let Some(run) = self.due_delay_run_ending_at(pos - 1).filter(|run| run.start >= min) {
+            self.cursor = run.start;
+            return self.splice_tokens_raw(run.start, run.end, Vec::new()).into_iter().next();
+        }
         if let Some(before) = self.step_over_table_code_backward(pos) {
             self.cursor = before;
             return None;
@@ -1234,12 +1479,9 @@ impl Document {
         self.cursor -= 1;
         let removed = self.remove_token_raw(self.cursor);
         self.remove_matching_attr_partner(self.cursor, &removed);
-        if removed.is_paragraph_end() {
-            // The centred text goes on with the next line now.
-            while self.cursor > min && self.tokens.get(self.cursor - 1) == Some(&end_mark) {
-                self.cursor -= 1;
-                self.remove_token_raw(self.cursor);
-            }
+        if Self::ends_aligned_text(&removed) {
+            // The aligned text goes on with what follows now.
+            self.settle_aligned_text_end(self.cursor);
         }
         Some(removed)
     }
@@ -1251,6 +1493,9 @@ impl Document {
     /// and so does deleting one of the two codes of a merge command.
     pub fn delete_forward(&mut self) -> Option<Token> {
         let removed = self.delete_forward_unsettled();
+        if removed.as_ref().is_some_and(Token::is_paragraph_end) {
+            self.unstyle_joined_paragraph();
+        }
         self.settle_note_numbers();
         removed
     }
@@ -1261,19 +1506,29 @@ impl Document {
         // line end gone the text does not end there any more.
         let is_end_mark = |t: Option<&Token>| t == Some(&Token::RawSingleByte(crate::refs::END_OF_ALIGNED_TEXT));
         let mut after = pos;
-        while is_end_mark(self.tokens.get(after)) {
+        while self.tokens.get(after).is_some_and(Token::is_unseen_mark) {
             after = self.skip_undo_text_forward(after + 1);
         }
         if after >= self.tokens.len() {
             return None;
         }
-        while is_end_mark(self.tokens.get(pos)) {
-            self.remove_token_raw(pos);
-            pos = self.skip_undo_text_forward(pos);
+        // The other marks stay where they are: WP drops them itself when it formats the text.
+        loop {
+            if is_end_mark(self.tokens.get(pos)) {
+                self.remove_token_raw(pos);
+                pos = self.skip_undo_text_forward(pos);
+            } else if self.tokens.get(pos).is_some_and(Token::is_unseen_mark) {
+                pos = self.skip_undo_text_forward(pos + 1);
+            } else {
+                break;
+            }
         }
         self.cursor = self.skip_table_codes_forward(pos)?;
         if self.cursor >= self.tokens.len() {
             return None;
+        }
+        if let Some(run) = self.due_delay_run_at(self.cursor) {
+            return self.splice_tokens_raw(run.start, run.end, Vec::new()).into_iter().next();
         }
         if let Some(removed) = self.delete_return_in_style_codes(false) {
             return removed;
@@ -1313,12 +1568,8 @@ impl Document {
         }
         let removed = self.remove_token_raw(self.cursor);
         self.remove_matching_attr_partner(self.cursor, &removed);
-        if removed.is_paragraph_end() {
-            let min = self.min_cursor();
-            while self.cursor > min && is_end_mark(self.tokens.get(self.cursor - 1)) {
-                self.cursor -= 1;
-                self.remove_token_raw(self.cursor);
-            }
+        if Self::ends_aligned_text(&removed) {
+            self.settle_aligned_text_end(self.cursor);
         }
         Some(removed)
     }
@@ -1747,24 +1998,73 @@ impl Document {
         self.cursor = self.cursor.clamp(self.min_cursor(), self.tokens.len());
     }
 
-    /// Move the cursor one token left (never crossing before `min_cursor()`).
+    /// Move the cursor one place left (never crossing before `min_cursor()`). The marks WP keeps
+    /// for itself are no places, and a run of due delayed codes is one.
     pub fn move_cursor_left(&mut self) -> bool {
         let min = self.min_cursor();
         if self.cursor <= min {
             self.cursor = min;
             return false;
         }
-        self.cursor -= 1;
+        let mut pos = self.cursor;
+        while pos > min && self.tokens[pos - 1].is_unseen_mark() {
+            pos -= 1;
+        }
+        if pos > min {
+            pos = self.due_delay_run_ending_at(pos - 1).map_or(pos - 1, |run| run.start.max(min));
+        }
+        let moved = pos != self.cursor;
+        self.cursor = pos;
+        moved
+    }
+
+    /// Move the cursor one place right, returning whether it moved.
+    pub fn move_cursor_right(&mut self) -> bool {
+        let len = self.tokens.len();
+        if self.cursor >= len {
+            return false;
+        }
+        // The cursor can stand in front of a mark, behind text typed at the end of centred
+        // text; that is the same place as behind the mark.
+        let mut from = self.cursor;
+        while from < len && self.tokens[from].is_unseen_mark() {
+            from += 1;
+        }
+        if from >= len {
+            self.cursor = len;
+            return false;
+        }
+        let mut pos = self.due_delay_run_at(from).map_or(from + 1, |run| run.end);
+        while pos < len && self.tokens[pos].is_unseen_mark() {
+            pos += 1;
+        }
+        self.cursor = pos;
         true
     }
 
-    /// Move the cursor one token right, returning whether it moved.
-    pub fn move_cursor_right(&mut self) -> bool {
-        if self.cursor >= self.tokens.len() {
-            return false;
+    /// The run of delayed codes that have come due (`D1 16` .. `D1 17`) which begins at `pos`.
+    fn due_delay_run_at(&self, pos: usize) -> Option<std::ops::Range<usize>> {
+        if self.tokens.get(pos)?.due_delay_codes() != Some(true) {
+            return None;
         }
-        self.cursor += 1;
-        true
+        // The run holds page codes only; a line end means its end code is lost.
+        let end = (pos + 1..self.tokens.len())
+            .take_while(|&i| !self.tokens[i].is_line_break() && self.tokens[i].due_delay_codes() != Some(true))
+            .find(|&i| self.tokens[i].due_delay_codes() == Some(false))?;
+        Some(pos..end + 1)
+    }
+
+    /// The same run, found from its end code at `pos`.
+    fn due_delay_run_ending_at(&self, pos: usize) -> Option<std::ops::Range<usize>> {
+        if self.tokens.get(pos)?.due_delay_codes() != Some(false) {
+            return None;
+        }
+        let min = self.min_cursor();
+        let start = (min..pos)
+            .rev()
+            .take_while(|&i| !self.tokens[i].is_line_break() && self.tokens[i].due_delay_codes() != Some(false))
+            .find(|&i| self.tokens[i].due_delay_codes() == Some(true))?;
+        Some(start..pos + 1)
     }
 
     /// Move the cursor to the beginning of the editable document (`min_cursor()`).
@@ -1934,11 +2234,41 @@ impl Document {
 
     /// Toggle a paired character attribute at the cursor using WordPerfect semantics.
     ///
+    /// - With the cursor inside a word (a letter or digit on both sides) the whole word is
+    ///   toggled, as if it were a block: live WP 8.1 gave `[Bold On]AlXpha[Bold Off]` after a
+    ///   toggle and an `X` typed between `Al` and `pha`, and no code after two toggles.
     /// - If inactive and immediately before `AttrOn`, steps past it into the existing run.
     /// - If inactive otherwise, inserts `[AttrOn, AttrOff]` and leaves the cursor between them.
     /// - If active and immediately before `AttrOff`, steps past `AttrOff`.
     /// - If active inside a span, splits it by inserting `[AttrOff, AttrOn]` with cursor between.
     pub fn toggle_attribute(&mut self, attr: Attribute) {
+        let in_word = |t: Option<&Token>| matches!(t, Some(Token::Char(c)) if c.is_alphanumeric());
+        let min = self.min_cursor();
+        if self.cursor > min && in_word(self.tokens.get(self.cursor - 1)) && in_word(self.tokens.get(self.cursor)) {
+            // The word runs from space to space, over punctuation, hyphens and attribute codes
+            // inside it, and ends with its first and last letter: live WP 8.1 made all of
+            // `ab,cd` bold in `ab,cd.`, all of `ab/cd=ef`, `don't` and `well-known`, and
+            // all of `abcdef` where `cd` was bold already.
+            let letter = |t: Option<&Token>| match t {
+                Some(Token::Char(c)) => c.is_alphanumeric(),
+                Some(Token::ExtendedChar { set, char_num }) => {
+                    crate::wp_extended_char_to_unicode(*set, *char_num).is_some_and(char::is_alphanumeric)
+                }
+                _ => false,
+            };
+            let inside = |t: Option<&Token>| match t {
+                Some(Token::Char(c)) => !c.is_whitespace(),
+                Some(Token::ExtendedChar { .. } | Token::AttrOn(_) | Token::AttrOff(_)) => true,
+                Some(Token::RawSingleByte(b)) => matches!(*b, crate::codes::HYPH_SOFT | crate::codes::HYPH_HARD),
+                _ => false,
+            };
+            let lo = (min..self.cursor).rev().find(|&i| !inside(self.tokens.get(i))).map_or(min, |i| i + 1);
+            let hi = (self.cursor..self.tokens.len()).find(|&i| !inside(self.tokens.get(i))).unwrap_or(self.tokens.len());
+            let lo = (lo..self.cursor).find(|&i| letter(self.tokens.get(i))).unwrap_or(self.cursor - 1);
+            let hi = (self.cursor..hi).rev().find(|&i| letter(self.tokens.get(i))).map_or(self.cursor + 1, |i| i + 1);
+            self.toggle_attribute_over(attr, lo, hi);
+            return;
+        }
         // Not inside the codes of a style, a note reference or a number: WP writes those anew.
         self.leave_expansion();
         let next = self.tokens.get(self.cursor);
@@ -2162,6 +2492,8 @@ impl Document {
             // Copied text may switch off an attribute of the style it came from.
             self.drop_orphan_attribute_codes(pos.min(self.cursor), self.cursor);
         }
+        self.unstyle_joined_paragraph_at(pos, false);
+        self.unstyle_joined_paragraph_at(self.cursor, false);
         self.settle_note_numbers();
     }
 
@@ -2266,6 +2598,8 @@ impl Document {
             // Copied text may switch off an attribute of the style it came from.
             self.drop_orphan_attribute_codes(pos.min(self.cursor), self.cursor);
         }
+        self.unstyle_joined_paragraph_at(pos, false);
+        self.unstyle_joined_paragraph_at(self.cursor, false);
     }
 
     /// Whether `token` takes part in the numbering of notes.
@@ -2431,6 +2765,7 @@ impl Document {
     ///   `block_edit`).
     pub fn delete_range(&mut self, start: usize, end: usize) -> Vec<Token> {
         let removed = self.delete_range_and(start, end, true);
+        self.unstyle_joined_paragraph_at(self.cursor, false);
         self.settle_note_numbers();
         removed
     }
@@ -2439,6 +2774,7 @@ impl Document {
     /// copied on its way out.
     pub fn delete_range_quietly(&mut self, start: usize, end: usize) {
         self.delete_range_and(start, end, false);
+        self.unstyle_joined_paragraph_at(self.cursor, false);
         self.settle_note_numbers();
     }
 
@@ -3931,6 +4267,9 @@ impl Document {
 
     /// Insert a `0xE0` Tab, Indent, Back Tab, Center on Margins, or Flush Right action code.
     pub fn insert_tab_action(&mut self, action: crate::codes::TabAction) {
+        if self.toggle_dot_leader_of_alignment(action) {
+            return;
+        }
         self.insert_token(Token::RawVariable(RawVariableFunction::tab_action_code(
             action,
         )));
@@ -6076,6 +6415,136 @@ impl Document {
     pub fn insert_date_format(&mut self, items: &[u16]) {
         let old = self.date_format_at_cursor();
         self.insert_token(Token::RawVariable(crate::dates::date_format_code(items, Some(&old))));
+    }
+
+    /// Undo the changes WP 8.1 made by itself to its automatic paragraph styles, as WP does
+    /// when it opens a document, and return how many paragraphs changed.
+    ///
+    /// When an attribute is switched inside a heading of WP's own (`Auto Heading 1`), WP
+    /// changes the style: new codes and a new hash in the style packet, a copy of the old
+    /// style in a packet of type `0x7B`, and a `D4 54` code at the cursor that names both
+    /// (docs/re/18). Opened again, WP shows such a file with the old style: it writes the
+    /// packet and the codes of every paragraph back as they were. This does the same. Like
+    /// [`Self::refresh_dates`] it is no edit of the user's; plain loading never calls it, so a
+    /// file is still saved as it came.
+    pub fn refresh_styles(&mut self) -> usize {
+        const STYLE_HISTORY: u8 = 0x7B;
+        let Some(prefix) = self.wpd_prefix.as_ref() else {
+            return 0;
+        };
+        let system_paragraph_style = |data: &[u8]| {
+            let as_style = crate::wpd::PrefixPacket {
+                id: 0,
+                flags: 0,
+                packet_type: crate::wpd::PACKET_STYLE_DATA,
+                use_count: 0,
+                hidden_count: 0,
+                data: data.to_vec(),
+            };
+            as_style.parse_style_data().filter(|d| d.kind == StyleKind::Paragraph).and_then(|d| d.system_id)
+        };
+        // For each changed style the oldest copy: it has the lowest number.
+        let mut restore: std::collections::BTreeMap<u16, u16> = Default::default();
+        for tok in self.tokens.iter() {
+            let Token::RawVariable(v) = tok else { continue };
+            if (v.group, v.subgroup) != (0xD4, 0x54) {
+                continue;
+            }
+            let [style, copy] = v.prefix_ids()[..] else { continue };
+            let (Some(now), Some(before)) = (prefix.packet_by_id(style), prefix.packet_by_id(copy)) else { continue };
+            if now.packet_type != crate::wpd::PACKET_STYLE_DATA || before.packet_type != STYLE_HISTORY || now.data == before.data {
+                continue;
+            }
+            let system = system_paragraph_style(&now.data);
+            if system.is_some() && system == system_paragraph_style(&before.data) {
+                let oldest = restore.entry(style).or_insert(copy);
+                *oldest = (*oldest).min(copy);
+            }
+        }
+        if restore.is_empty() {
+            return 0;
+        }
+        self.snapshot_prefix_replace_if_capturing();
+        let mut defs: std::collections::BTreeMap<u16, Option<crate::wpd::StyleDefinition>> = Default::default();
+        if let Some(prefix) = self.wpd_prefix.as_mut() {
+            for (&style, &copy) in &restore {
+                let Some(data) = prefix.packet_by_id(copy).map(|p| p.data.clone()) else { continue };
+                if let Some(packet) = prefix.packets.iter_mut().find(|p| p.id == style) {
+                    packet.data = data;
+                    defs.insert(style, packet.parse_style_data());
+                }
+            }
+        }
+        self.note_prefix_mutated();
+        let mut stale: Vec<(usize, u16)> = Vec::new();
+        for (i, tok) in self.tokens.iter().enumerate() {
+            let Token::RawVariable(v) = tok else { continue };
+            let Some((StyleMarkerKind::ParaBeginOn1 | StyleMarkerKind::ParaBeginOn2 | StyleMarkerKind::ParaEndOn, Some(pid))) =
+                v.style_marker()
+            else {
+                continue;
+            };
+            let Some(Some(def)) = defs.get(&pid) else { continue };
+            let hash = v.non_deletable_and_deletable().and_then(|(nd, _)| Some(u16::from_le_bytes([*nd.first()?, *nd.get(1)?])));
+            if hash.is_some_and(|hash| hash != def.hash) {
+                stale.push((i, pid));
+            }
+        }
+        let mut paragraphs = 0;
+        for &(at, pid) in stale.iter().rev() {
+            let Some(def) = defs.get(&pid).cloned().flatten() else { continue };
+            let Token::RawVariable(marker) = &self.tokens[at] else { continue };
+            let Some((kind, _)) = marker.style_marker() else { continue };
+            let (end_kind, sub) = match kind {
+                StyleMarkerKind::ParaBeginOn1 => (StyleMarkerKind::ParaBeginOff1, 0x04),
+                StyleMarkerKind::ParaBeginOn2 => (StyleMarkerKind::ParaBeginOff2, 0x06),
+                _ => (StyleMarkerKind::ParaEndOff, 0x08),
+            };
+            // The codes are a few tokens; a style that never ends is left alone.
+            let Some(end) = (at + 1..self.tokens.len().min(at + 256)).find(|&i| {
+                matches!(&self.tokens[i], Token::RawVariable(v) if v.style_marker().is_some())
+            }) else {
+                continue;
+            };
+            if !matches!(&self.tokens[end], Token::RawVariable(v) if v.style_marker().is_some_and(|m| m.0 == end_kind)) {
+                continue;
+            }
+            // What is not the style's own stays: the paragraph's Hard Return, WP's marks
+            // beside it and its undo text.
+            let kept: Vec<Token> = self
+                .tokens
+                .iter_range(at + 1..end)
+                .filter(|t| t.is_paragraph_end() || t.is_unseen_mark() || Self::undo_mark(t).is_some())
+                .cloned()
+                .collect();
+            let mut inner = match kind {
+                StyleMarkerKind::ParaBeginOn1 => def.on_part1.clone(),
+                StyleMarkerKind::ParaBeginOn2 => def.on_part2.clone(),
+                _ => def.off_part1.clone(),
+            };
+            inner.extend(kept);
+            if kind == StyleMarkerKind::ParaEndOn {
+                inner.extend(def.off_part2.iter().cloned());
+            }
+            let mut fresh = marker.clone();
+            let flags_and_pids = fresh.body.len()
+                - fresh.non_deletable_and_deletable().map_or(0, |(nd, d)| nd.len() + d.len());
+            if fresh.body.len() < flags_and_pids + 2 || fresh.subgroup != sub {
+                continue;
+            }
+            fresh.body[flags_and_pids..flags_and_pids + 2].copy_from_slice(&def.hash.to_le_bytes());
+            let (old_len, new_len) = (end - at, 1 + inner.len());
+            let mut replacement = vec![Token::RawVariable(fresh)];
+            replacement.extend(inner);
+            self.splice_tokens_raw(at, end, replacement);
+            if self.cursor >= end {
+                self.cursor = self.cursor + new_len - old_len;
+            } else if self.cursor > at {
+                self.cursor = at + new_len;
+            }
+            paragraphs += usize::from(kind == StyleMarkerKind::ParaBeginOn1);
+        }
+        paragraphs
     }
 
     /// Bring the date codes of the text, headers, footers and notes up to date. Returns the

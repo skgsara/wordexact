@@ -771,13 +771,6 @@ impl HiddenCodes {
         let code = match tok {
             // Around page numbers in generated text.
             Token::RawSingleByte(0x8A | 0x8B) => return true,
-            // The end of centred or flush-right text; WP writes it and shows nothing for it.
-            Token::RawSingleByte(END_OF_ALIGNED_TEXT) => return true,
-            // What WP's formatter writes behind a box that leaves no room beside it: the line
-            // ends of the lines it leaves empty and, in front of each, the room for text
-            // (docs/re/23). WP shows nothing for them and writes them anew when it formats.
-            Token::RawSingleByte(0xB0) => return true,
-            Token::RawVariable(v) if (v.group, v.subgroup) == (0xE2, 0x00) => return true,
             // Text that WP keeps for its Undo, and the marks of inserted text.
             Token::RawFixed { code: 0xF1, payload } => {
                 match payload.first() {
@@ -788,8 +781,9 @@ impl HiddenCodes {
                 return true;
             }
             _ if self.deleted => return true,
-            // Stands around words that WP's checks while typing looked at. WP does not show it.
-            Token::RawVariable(v) if (v.group, v.subgroup) == (0xD4, 0x5F) => return true,
+            // The marks WP keeps for itself: the end of centred text, what its formatter
+            // and its checks while typing leave behind (docs/re/22, section 4).
+            tok if tok.is_unseen_mark() => return true,
             Token::RawVariable(v) => (v.group, v.subgroup),
             _ => (0, 0),
         };
@@ -799,10 +793,11 @@ impl HiddenCodes {
             }
             return !tok.is_line_break();
         }
-        if matches!(code, (0xD4, 0x34 | 0x36) | (0xD5, 0x00..=0x11)) && code.1 & 1 == 0 {
+        if matches!(code, (0xD4, 0x34 | 0x36) | (0xD5, 0x00..=0x11)) && code.1 & 1 == 0 || code == (0xD1, 0x16) {
             self.until = Some((code.0, code.1 + 1));
         }
-        false
+        // The end of a run of due delayed codes whose begin is gone.
+        code == (0xD1, 0x17)
     }
 }
 

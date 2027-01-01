@@ -917,6 +917,8 @@ pub enum Command {
     },
     /// Bring automatic dates up to date, as WP does when it opens a document.
     RefreshDates,
+    /// Give every paragraph the codes of its style as the style is now, as WP does on opening.
+    RefreshStyles,
     /// Put labels on the pages from the current one; no preset ends them. With `file`, `preset` is
     /// the name of a label in that label file (`.lab`) of WP 8.1.
     InsertLabels {
@@ -4053,6 +4055,10 @@ impl JsonSession {
             }
             Command::RefreshDates => {
                 let changed = self.doc.refresh_dates(&self.now());
+                Ok(serde_json::json!({ "ok": true, "changed": changed }))
+            }
+            Command::RefreshStyles => {
+                let changed = self.doc.refresh_styles();
                 Ok(serde_json::json!({ "ok": true, "changed": changed }))
             }
             Command::ListLabelFile { path } => {

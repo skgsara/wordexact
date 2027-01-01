@@ -385,6 +385,10 @@ enum Subcommands {
         password: Option<String>,
         #[arg(long)]
         encrypt_password: Option<String>,
+        /// The date that Date codes of an imported WP 4.2/5.x file show (`YYYY-MM-DD`), in
+        /// place of today's.
+        #[arg(long)]
+        fixed_date: Option<String>,
     },
     /// Print a .wpd document via native OS spooler (CUPS / Win32) with dry-run and spool-to-file support.
     Print {
@@ -661,7 +665,9 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             no_kerning: _,
         } => {
             let bytes = fs::read(&wpd)?;
-            let doc = Document::from_wpd_bytes(&bytes)?;
+            let mut doc = Document::from_wpd_bytes(&bytes)?;
+            // As WP shows the file: with the codes of each style as the style is now.
+            doc.refresh_styles();
             let renderer = build_renderer(&font_dirs);
             let doc_layout = renderer.layout_document(&doc, kerning);
             let page = doc_layout.first_page();
@@ -1449,7 +1455,13 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             to,
             password,
             encrypt_password,
+            fixed_date,
         } => {
+            if let Some(text) = fixed_date.as_deref() {
+                let date = wp_core::dates::DateTime::parse(text)
+                    .ok_or_else(|| format!("--fixed-date: {text} is no date (YYYY-MM-DD)"))?;
+                wp_core::set_import_date(Some((date.year, date.month, date.day)));
+            }
             let in_fmt = named_format("--from", from.as_deref())?;
             let to_fmt = named_format("--to", to.as_deref())?;
             let bytes = fs::read(&input)?;

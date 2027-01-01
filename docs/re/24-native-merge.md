@@ -93,12 +93,35 @@ LABEL, LOOK, MRGCMND, NESTDATA, NESTFORM, NEXT, NEXTRECORD, NTOC, PAGEOFF, PAGEO
 STOP, STRLEN, STRPOS, SUBSTDATA, SUBSTFORM, SUBSTR, SWITCH, TOLOWER, TOUPPER, VARIABLE, WHILE.
 
 PRINT, SYSTEM, CHAINMACRO, EMBEDMACRO and NESTMACRO do nothing and add a warning to the report: a form
-must not start programs or macros. The commands about the screen, the keys and the speed of a merge that
-someone watches do nothing, and since 2026-12-31 each of them adds a warning ("REWRITE is skipped"):
-BEEP, CANCELOFF, CANCELON, DISPLAYSTOP, PROCESSON, PROCESSOFF, REWRITE, STEPOFF, STEPON, FEPOFF,
-FEPON, REPEATROW, ONCANCEL, ONERROR, PROMPT, STATUSPROMPT and WAIT. None of the 17 was compared
-with a live WP merge one by one; REPEATROW at least is expected to change WP's result. Files named by a form are only looked for in the folder of the form. Work, output and
-depth are limited, so a form that never ends stops with a warning.
+must not start programs or macros. Files named by a form are only looked for in the folder of the form.
+Work, output and depth are limited, so a form that never ends stops with a warning.
+
+**The commands about the screen, the keys and the speed of a merge (live WP 8.1, 2027-01-01).** For
+each, the form `A FIELD(Name) ` command ` B FIELD(Tier) end` was merged with a data file of two
+records by `MergeRun (FormFile!; ..; DataFile!; ..; ToNewDoc!)` in WP and by wordexact, and the two
+results were compared code for code:
+
+| Command | WP 8.1 | wordexact |
+|---|---|---|
+| BEEP, CANCELOFF, CANCELON, DISPLAYSTOP, PROCESSON, PROCESSOFF, REWRITE, STEPOFF, FEPOFF, FEPON | the text as without the command | equal; warning "is skipped" |
+| ONCANCEL(x), ONERROR(x), PROMPT(Say), STATUSPROMPT(Say), WAIT(5) | the text as without the command | equal; warning |
+| STEPON | WP waits for a key after every step; the merge did not end in 14 s | skipped, warning |
+| REPEATROW | see below | built |
+
+**REPEATROW.** A form `Top`, then a table with a header row, a row `FIELD(Name)` | `FIELD(Tier)REPEATROW`
+and, in a second run, a last row `last` | `row`. WP's result is one document without a page break:
+`Top`, one table with the header row, one row for each record (`Alice` | `Gold`, `Bob` | `Std`) and
+the last row. The same form without REPEATROW gives the whole form once for each record with a
+hard page between, as before. wordexact now writes the form once and the row that holds REPEATROW
+once for each record (`repeated_row` in `merge_engine.rs`); both results equal WP's code for code,
+and WP opens and saves wordexact's result with all rows. REPEATROW outside a table row is skipped
+with a warning; that case was not tried in WP.
+
+The second review merged three more forms with three records. REPEATROW in the first cell of a
+table of one row, and a form with a header row, the repeated row and a last row that holds
+`FIELD(Who)` (WP fills it from the last record), equal WP's result code for code. A form with
+REPEATROW in two rows does not: WP repeats the first of them and writes the second once with its
+field empty, wordexact repeats the first and fills the second from the last record.
 
 **Checked:** Corel's `form.ltr` merged with its address data file gives 8 records whose 187 lines of
 text equal WP's own merge. Before this change wordexact found 3 records and filled no field. WP in turn
