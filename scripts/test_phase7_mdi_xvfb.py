@@ -272,11 +272,14 @@ def main() -> int:
             typed_diff = count_diff_pixels(tab3_empty_rgb, tab3_typed_rgb)
             assert typed_diff > 100, f"Expected canvas change after typing in Tab 3, got {typed_diff} px"
 
-            subprocess.run(["xdotool", "key", "--window", wid, "ctrl+F6"], env=env, check=True)
+            # Window > Next Document. Ctrl+F6 opens Other Codes, as in WP 8.1.
+            for k in ("alt+w", "n"):
+                subprocess.run(["xdotool", "key", "--window", wid, k], env=env, check=True)
+                time.sleep(0.4)
             time.sleep(0.5)
             title_cycled = get_window_title(wid, env)
-            assert "[1/3]" in title_cycled, f"Expected Ctrl+F6 wrap to [1/3], got {title_cycled!r}"
-            print(f"[3/5] Ctrl+n/type/Ctrl+F6: typed_diff={typed_diff} px, cycled={title_cycled!r} -> OK")
+            assert "[1/3]" in title_cycled, f"Expected Window > Next Document to wrap to [1/3], got {title_cycled!r}"
+            print(f"[3/5] Ctrl+n/type/Next Document: typed_diff={typed_diff} px, cycled={title_cycled!r} -> OK")
 
             # Check 5a: Close Tab 1 (clean) and Tab 3 (dirty) via Ctrl+F4, then Shift+Ctrl+F4.
             subprocess.run(["xdotool", "key", "--window", wid, "ctrl+F4"], env=env, check=True)

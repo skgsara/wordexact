@@ -75,6 +75,8 @@ pub enum UiAction {
     ShowForcePageDialog,
     ShowWordLetterSpacingDialog,
     ShowParagraphFormatDialog,
+    ShowParagraphBorderDialog,
+    ShowMakeItFitDialog,
     /// Insert > Other > Filename (`false`) or Path and Filename (`true`).
     InsertFilename(bool),
     /// Insert > File.
@@ -101,12 +103,16 @@ pub enum UiAction {
     InsertText(String),
     InsertHardReturn,
     InsertTab,
+    /// Ctrl+Tab: a tab where the line has no text yet, an indent code behind text, as in WP.
+    InsertTabOrIndent,
     InsertTabAction(TabAction),
     InsertHangingIndent,
     InsertSoftHyphen,
-    InsertHardHyphen,
-    InsertHyphSoftReturn,
-    InsertCancelHyph,
+    ShowOtherCodesDialog,
+    /// Shift+Ctrl+Z: WP's Undelete bar.
+    Undelete,
+    /// Shift+Ctrl+B (a bullet) and Ctrl+H (a numbered item): the paragraph becomes an outline item.
+    InsertOutlineItem { bullet: bool },
     ApplyTabSet(TabSetDef),
     InsertHardSpace,
     InsertHardPage,
@@ -163,6 +169,13 @@ pub enum UiAction {
     InsertEndnotePlacement,
     ShowWatermarkDialog,
     ShowCommentDialog,
+    /// Insert > Footnote (Endnote) > Edit..., New Number... and Options...
+    EditNoteDialog(wp_core::NoteKind),
+    NoteNumberDialog(wp_core::NoteKind),
+    NoteOptionsDialog(wp_core::NoteKind),
+    /// Insert > Comment > Edit and Convert to Text, for the comment at or before the cursor.
+    EditCommentNear,
+    ConvertCommentNear,
     EditCommentAt(usize),
     ShowBookmarkDialog,
     SetQuickMark,
@@ -179,6 +192,7 @@ pub enum UiAction {
     ShowCompareDialog,
     RemoveCompareMarkings(wp_core::RemoveMarkingsMode),
     ToggleShowComments,
+    ToggleShowSymbols,
     ShowInsertImageBoxDialog,
     ShowTextBoxDialog,
     /// Horizontal, or vertical if `true`.
@@ -1124,8 +1138,7 @@ fn xwp8_keydown(key: Key, mods: Shortcut, text: &str, in_table: bool) -> Option<
             (5, 3) => Some(UiAction::SetPageDirectView),
             (6, 0) => Some(UiAction::ToggleAttr(Attribute::Bold)),
             (6, 1) => Some(center),
-            // WP opens Other Codes here; until that dialog exists the key keeps its old use.
-            (6, 2) => Some(UiAction::NextDocument),
+            (6, 2) => Some(UiAction::ShowOtherCodesDialog),
             (6, 3) => Some(flush_right),
             (7, 0) => Some(UiAction::InsertTabAction(TabAction::LeftIndent)),
             (7, 1) => Some(center),
@@ -1155,11 +1168,9 @@ fn xwp8_keydown(key: Key, mods: Shortcut, text: &str, in_table: bool) -> Option<
 
     if ctrl && !alt {
         if key == Key::Tab {
-            return Some(if shift {
-                UiAction::PrevDocument
-            } else {
-                UiAction::NextDocument
-            });
+            // As in WP, where the key does what Tab does there: a tab in a line without text,
+            // an indent code behind text. Documents are changed from the Window menu.
+            return (!shift).then_some(UiAction::InsertTabOrIndent);
         }
         if key == Key::from_char(' ') {
             return Some(UiAction::InsertHardSpace);
@@ -1185,6 +1196,8 @@ fn xwp8_keydown(key: Key, mods: Shortcut, text: &str, in_table: bool) -> Option<
         let ch = key_ascii_lower(key)?;
         if shift {
             return match ch {
+                'b' => Some(UiAction::InsertOutlineItem { bullet: true }),
+                'z' => Some(UiAction::Undelete),
                 'q' => Some(UiAction::SetQuickMark),
                 'r' => Some(UiAction::Redo),
                 's' => Some(UiAction::SaveAll),
@@ -1199,6 +1212,7 @@ fn xwp8_keydown(key: Key, mods: Shortcut, text: &str, in_table: bool) -> Option<
             'e' => Some(UiAction::InsertJustification(Justification::Center)),
             'f' => Some(UiAction::ShowFindReplaceDialog),
             'g' => Some(UiAction::ShowGoToDialog),
+            'h' => Some(UiAction::InsertOutlineItem { bullet: false }),
             'i' => Some(UiAction::ToggleAttr(Attribute::Italic)),
             'j' => Some(UiAction::InsertJustification(Justification::Full)),
             'l' => Some(UiAction::InsertJustification(Justification::Left)),
@@ -1447,6 +1461,12 @@ mod tests {
         let sc = Shortcut::Shift | Shortcut::Ctrl;
         let ch = Key::from_char;
         let rows: &[(Key, Shortcut, &str)] = &[
+            (Key::F6, ctrl, "ShowOtherCodesDialog"),
+            (Key::Tab, ctrl, "InsertTabOrIndent"),
+            (ch('z'), sc, "Undelete"),
+            (ch('b'), sc, "InsertOutlineItem { bullet: true }"),
+            (ch('h'), ctrl, "InsertOutlineItem { bullet: false }"),
+            (ch('k'), ctrl, "-"),
             (Key::F1, none, "ShowHelpContents"),
             (Key::F2, none, "ShowFindReplaceDialog"),
             (Key::F3, none, "SaveDocAs"),

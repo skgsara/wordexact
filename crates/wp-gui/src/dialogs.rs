@@ -23,22 +23,14 @@ use wp_core::{
     parse_macro, wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode, AdvanceKind,
     Attribute, CenterPageMode, ColorScheme, ColumnType, CompareGranularity, CompareOptions,
     CounterAction, CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, DefaultViewPref,
-    DefaultZoomPref, DocumentSummary, FindOptions, FootnoteOptions, HeaderFooterKind,
-    HeaderFooterOccurrence, HyperlinkDef, InlineNumberKind, Justification, KeyboardProfile, MeasureUnit, NoteKind, PartNumber, PartNumberOp,
+    DefaultZoomPref, DocumentSummary, FindOptions, FootnoteOptions,
+    HyperlinkDef, InlineNumberKind, Justification, KeyboardProfile, MeasureUnit, NoteKind, PartNumber, PartNumberOp,
     OutlinePreset, PageNumberMethod, PageNumberPosition, Preferences, RawVariableFunction,
     RedlineMethod, SaveWorkspacePref, StyleDefinition, StyleKind, TabAlign, TabSetDef, TabStop,
-    TocPageFormat, Token, WatermarkKind, Wpu, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B,
+    TocPageFormat, Token, Wpu, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B,
     SUPPRESS_HEADER_A, SUPPRESS_HEADER_B, SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER,
     SUPPRESS_WATERMARK_A, SUPPRESS_WATERMARK_B, WP_CHARSET_COUNT,
 };
-
-/// Result returned from the Header/Footer modal dialog.
-#[derive(Debug, Clone)]
-pub struct HeaderFooterDialogResult {
-    pub kind: HeaderFooterKind,
-    pub occurrence: HeaderFooterOccurrence,
-    pub text: String,
-}
 
 /// Result returned from the Page Numbering modal dialog.
 #[derive(Debug, Clone)]
@@ -65,33 +57,6 @@ pub fn open_file_dialog() -> Option<PathBuf> {
          Plain Text\t*.{txt,TXT,csv,tsv}\n\
          All Files\t*",
     );
-    dlg.show();
-    let path = dlg.filename();
-    if path.as_os_str().is_empty() {
-        None
-    } else {
-        Some(path)
-    }
-}
-
-/// Prompt to choose a destination path for Save / Save As (`.wpd`, `.rtf`, `.html`, `.txt`).
-pub fn save_file_dialog(suggested: Option<&Path>) -> Option<PathBuf> {
-    let mut dlg = FileDialog::new(FileDialogType::BrowseSaveFile);
-    dlg.set_title("Save Document");
-    dlg.set_option(FileDialogOptions::SaveAsConfirm);
-    dlg.set_filter(
-        "WordPerfect Documents\t*.wpd\n\
-         Rich Text Format\t*.rtf\n\
-         HTML Documents\t*.html\n\
-         Plain Text\t*.txt\n\
-         All Files\t*",
-    );
-    if let Some(name) = suggested.and_then(Path::file_name).and_then(|n| n.to_str()) {
-        dlg.set_preset_file(name);
-    }
-    if let Some(dir) = suggested.and_then(Path::parent).filter(|d| d.is_dir()) {
-        let _ = dlg.set_directory(&dir);
-    }
     dlg.show();
     let path = dlg.filename();
     if path.as_os_str().is_empty() {
@@ -479,83 +444,6 @@ pub fn show_margins_dialog(
         app::wait();
     }
     let out = *result.borrow();
-    out
-}
-
-/// Show Motif Header/Footer dialog supporting creation and discontinuation.
-pub fn show_header_footer_dialog() -> Option<Created<HeaderFooterDialogResult>> {
-    let result: Rc<RefCell<Option<Created<HeaderFooterDialogResult>>>> = Rc::new(RefCell::new(None));
-
-    let mut win = Window::default()
-        .with_size(400, 220)
-        .with_label("Headers/Footers");
-    win.make_modal(true);
-
-    let mut kind_choice = Choice::new(115, 18, 260, 24, "Header/Footer:");
-    kind_choice.add_choice("Header A|Header B|Footer A|Footer B");
-    kind_choice.set_value(0);
-
-    let mut occ_choice = Choice::new(115, 52, 260, 24, "Placement:");
-    occ_choice.add_choice("Every Page|Odd Pages|Even Pages|Discontinue");
-    occ_choice.set_value(0);
-
-    let mut hint = Frame::new(14, 84, 372, 20, "Text (supports [Pg #] and [Total Pgs]):");
-    hint.set_align(Align::Left | Align::Inside);
-
-    let mut text_input = Input::new(14, 108, 372, 26, "");
-    text_input.set_value("Page [Pg #] of [Total Pgs]");
-
-    let mut edit = Button::new(14, 174, 110, 26, "Edit Existing...");
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        let kc = kind_choice.clone();
-        edit.set_callback(move |_| {
-            *res.borrow_mut() = Some(Created::Edit(EditPart::Header(kc.value().clamp(0, 3) as u8)));
-            w.hide();
-        });
-    }
-    let mut ok = ReturnButton::new(220, 174, 78, 26, "OK");
-    let mut cancel = Button::new(308, 174, 78, 26, "Cancel");
-
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        let kc = kind_choice.clone();
-        let oc = occ_choice.clone();
-        let ti = text_input.clone();
-        ok.set_callback(move |_| {
-            let kind = match kc.value() {
-                1 => HeaderFooterKind::HeaderB,
-                2 => HeaderFooterKind::FooterA,
-                3 => HeaderFooterKind::FooterB,
-                _ => HeaderFooterKind::HeaderA,
-            };
-            let occurrence = match oc.value() {
-                1 => HeaderFooterOccurrence::Odd,
-                2 => HeaderFooterOccurrence::Even,
-                3 => HeaderFooterOccurrence::Discontinue,
-                _ => HeaderFooterOccurrence::Every,
-            };
-            *res.borrow_mut() = Some(Created::New(HeaderFooterDialogResult {
-                kind,
-                occurrence,
-                text: ti.value(),
-            }));
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
     out
 }
 
@@ -1100,144 +988,6 @@ pub struct FontDialogResult {
     pub attrs: Vec<Attribute>,
 }
 
-/// Interactive Motif Font chooser modeled on WordPerfect 8.1 (`F9`).
-pub fn show_font_dialog(
-    family: &str,
-    size_50pt: u32,
-    resolved: Option<&str>,
-    active_attrs: &[Attribute],
-) -> Option<FontDialogResult> {
-    let result: Rc<RefCell<Option<FontDialogResult>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default().with_size(450, 345).with_label("Font");
-    win.make_modal(true);
-
-    let mut fam_choice = Choice::new(105, 16, 225, 24, "Font Face:");
-    let families = ["Roman-WP", "Helve-WP", "Courier-WP", "Times New Roman", "Helvetica", "Courier"];
-    let mut fam_idx = 0i32;
-    for (idx, f) in families.iter().enumerate() {
-        fam_choice.add_choice(f);
-        if family.to_ascii_lowercase().contains(&f.to_ascii_lowercase())
-            || f.eq_ignore_ascii_case(family)
-        {
-            fam_idx = idx as i32;
-        }
-    }
-    fam_choice.set_value(fam_idx);
-
-    let mut size_in = FloatInput::new(375, 16, 58, 24, "Size:");
-    size_in.set_value(&format!("{:.1}", (size_50pt as f64) / 50.0));
-
-    let res_text = format!(
-        "Resolved Type 1: {}",
-        resolved.unwrap_or("(fallback metrics)")
-    );
-    let mut res_lbl = Frame::new(16, 46, 418, 20, "");
-    res_lbl.set_label(&res_text);
-    res_lbl.set_align(Align::Left | Align::Inside);
-    res_lbl.set_label_size(11);
-
-    let mut hdr = Frame::new(16, 72, 200, 18, "Appearance / Position / Size:");
-    hdr.set_align(Align::Left | Align::Inside);
-
-    let make_chk = |x: i32, y: i32, label: &str, attr: Attribute| {
-        let c = CheckButton::new(x, y, 138, 22, label);
-        c.set_checked(active_attrs.contains(&attr));
-        c
-    };
-    let chk_bold = make_chk(20, 96, "Bold", Attribute::Bold);
-    let chk_italic = make_chk(20, 120, "Italic", Attribute::Italic);
-    let chk_und = make_chk(20, 144, "Underline", Attribute::Underline);
-    let chk_dbl = make_chk(20, 168, "Double Und.", Attribute::DoubleUnderline);
-    let chk_strike = make_chk(20, 192, "Strikeout", Attribute::Strikeout);
-
-    let chk_redline = make_chk(165, 96, "Redline", Attribute::Redline);
-    let chk_smcaps = make_chk(165, 120, "Small Caps", Attribute::SmallCaps);
-    let chk_outline = make_chk(165, 144, "Outline", Attribute::Outline);
-    let chk_shadow = make_chk(165, 168, "Shadow", Attribute::Shadow);
-    let chk_rev = make_chk(165, 192, "Reverse Video", Attribute::ReverseVideo);
-
-    let chk_sup = make_chk(305, 96, "Superscript", Attribute::Superscript);
-    let chk_sub = make_chk(305, 120, "Subscript", Attribute::Subscript);
-    let chk_fine = make_chk(305, 144, "Fine", Attribute::FinePrint);
-    let chk_small = make_chk(305, 168, "Small", Attribute::SmallPrint);
-    let chk_large = make_chk(305, 192, "Large", Attribute::Large);
-    let chk_vlarge = make_chk(305, 216, "Very Large", Attribute::VeryLarge);
-    let chk_xlarge = make_chk(305, 240, "Extra Large", Attribute::ExtraLarge);
-
-    let chk_set_color = CheckButton::new(20, 232, 130, 24, "Set Text Color:");
-    let mut color_r = IntInput::new(150, 232, 42, 24, "R");
-    color_r.set_value("0");
-    let mut color_g = IntInput::new(208, 232, 42, 24, "G");
-    color_g.set_value("0");
-    let mut color_b = IntInput::new(266, 232, 42, 24, "B");
-    color_b.set_value("0");
-
-    let mut ok = ReturnButton::new(266, 296, 80, 26, "OK");
-    let mut cancel = Button::new(354, 296, 80, 26, "Cancel");
-
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        ok.set_callback(move |_| {
-            let fam = fam_choice
-                .choice()
-                .unwrap_or_else(|| "Roman-WP".to_string());
-            let size_pt = size_in.value().trim().parse::<f64>().unwrap_or(12.0).clamp(4.0, 144.0);
-            let mut attrs = Vec::new();
-            for (chk, attr) in [
-                (&chk_bold, Attribute::Bold),
-                (&chk_italic, Attribute::Italic),
-                (&chk_und, Attribute::Underline),
-                (&chk_dbl, Attribute::DoubleUnderline),
-                (&chk_strike, Attribute::Strikeout),
-                (&chk_redline, Attribute::Redline),
-                (&chk_smcaps, Attribute::SmallCaps),
-                (&chk_outline, Attribute::Outline),
-                (&chk_shadow, Attribute::Shadow),
-                (&chk_rev, Attribute::ReverseVideo),
-                (&chk_sup, Attribute::Superscript),
-                (&chk_sub, Attribute::Subscript),
-                (&chk_fine, Attribute::FinePrint),
-                (&chk_small, Attribute::SmallPrint),
-                (&chk_large, Attribute::Large),
-                (&chk_vlarge, Attribute::VeryLarge),
-                (&chk_xlarge, Attribute::ExtraLarge),
-            ] {
-                if chk.is_checked() {
-                    attrs.push(attr);
-                }
-            }
-            let color_rgb = if chk_set_color.is_checked() {
-                let r = color_r.value().trim().parse::<i32>().unwrap_or(0).clamp(0, 255) as u8;
-                let g = color_g.value().trim().parse::<i32>().unwrap_or(0).clamp(0, 255) as u8;
-                let b = color_b.value().trim().parse::<i32>().unwrap_or(0).clamp(0, 255) as u8;
-                Some([r, g, b])
-            } else {
-                None
-            };
-            *res.borrow_mut() = Some(FontDialogResult {
-                family: fam,
-                size_pt,
-                color_rgb,
-                attrs,
-            });
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
-
 pub fn show_document_info_dialog(path: Option<&str>, stats: DocumentStats, wpu_info: &str) {
     let p = path.unwrap_or("(unsaved buffer)");
     let msg = format!(
@@ -1659,18 +1409,9 @@ fn show_info_window(title: &str, body: &str, w: i32, h: i32) {
     }
 }
 
-/// Format chosen in the Print / Export modal dialog.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExportFormatChoice {
-    Pdf,
-    PostScript,
-    NativePrinter,
-}
-
 /// Result returned from the Motif Print / Export dialog.
 #[derive(Debug, Clone)]
 pub struct PrintExportDialogResult {
-    pub format: ExportFormatChoice,
     pub options: wp_core::ExportOptions,
     pub printer_name: Option<String>,
     pub copies: u16,
@@ -1713,156 +1454,6 @@ pub fn save_ps_file_dialog(default_name: Option<&str>) -> Option<PathBuf> {
     } else {
         Some(path)
     }
-}
-
-/// Show classic Motif Print / Export dialog (PDF 1.4, PostScript DSC 3.0, and Native OS Printer).
-pub fn show_print_export_dialog(current_page: usize, total_pages: usize) -> Option<PrintExportDialogResult> {
-    let result: Rc<RefCell<Option<PrintExportDialogResult>>> = Rc::new(RefCell::new(None));
-    let printers = wp_core::list_printers();
-
-    let mut win = Window::default()
-        .with_size(420, 440)
-        .with_label("Print / Export Document");
-    win.make_modal(true);
-
-    let mut fmt_choice = Choice::new(120, 16, 280, 24, "Destination:");
-    fmt_choice.add_choice("PDF 1.4 (.pdf)");
-    fmt_choice.add_choice("PostScript DSC 3.0 (.ps)");
-    fmt_choice.add_choice("Native OS Printer");
-    fmt_choice.set_value(0);
-
-    let mut printer_choice = Choice::new(120, 48, 280, 24, "Printer:");
-    printer_choice.add_choice("(System Default)");
-    for p in &printers {
-        printer_choice.add_choice(&p.name);
-    }
-    printer_choice.set_value(0);
-
-    let mut copies_in = IntInput::new(120, 80, 72, 24, "Copies:");
-    copies_in.set_value("1");
-    let chk_collate = CheckButton::new(208, 80, 82, 24, "Collate");
-    chk_collate.set_checked(true);
-    let mut duplex_choice = Choice::new(300, 80, 100, 24, "");
-    duplex_choice.add_choice("Simplex|Long Edge|Short Edge");
-    duplex_choice.set_value(0);
-
-    let spool_in = Input::new(120, 112, 280, 24, "Spool File:");
-
-    let mut range_choice = Choice::new(120, 148, 280, 24, "Pages:");
-    range_choice.add_choice(&format!("All Pages (1-{})", total_pages.max(1)));
-    range_choice.add_choice(&format!("Current Page ({current_page})"));
-    range_choice.add_choice("Custom Range");
-    range_choice.add_choice("Odd Pages Only");
-    range_choice.add_choice("Even Pages Only");
-    range_choice.set_value(0);
-
-    let mut range_input = Input::new(120, 180, 280, 24, "Custom:");
-    range_input.set_value(&format!("1-{}", total_pages.max(1)));
-
-    let chk_embed = CheckButton::new(120, 214, 260, 22, "Embed Type 1 Fonts");
-    chk_embed.set_checked(true);
-    let chk_reverse = CheckButton::new(120, 238, 260, 22, "Reverse Page Order");
-    let chk_labels = CheckButton::new(120, 262, 260, 22, "Emit PDF Page Labels");
-    chk_labels.set_checked(true);
-
-    let title_input = Input::new(120, 294, 280, 24, "Title:");
-    let author_input = Input::new(120, 326, 280, 24, "Author:");
-
-    let mut ok = ReturnButton::new(236, 386, 78, 28, "Print / Go");
-    let mut cancel = Button::new(322, 386, 78, 28, "Cancel");
-
-    {
-        let res = Rc::clone(&result);
-        let mut w_close = win.clone();
-        let printer_names: Vec<String> = printers.iter().map(|p| p.name.clone()).collect();
-        ok.set_callback(move |_| {
-            let format = match fmt_choice.value() {
-                1 => ExportFormatChoice::PostScript,
-                2 => ExportFormatChoice::NativePrinter,
-                _ => ExportFormatChoice::Pdf,
-            };
-            let page_subset = match range_choice.value() {
-                1 => wp_core::PageSubset::Pages(vec![current_page.max(1)]),
-                2 => match wp_core::PageSubset::parse(&range_input.value()) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        show_error_dialog(&e.to_string());
-                        return;
-                    }
-                },
-                3 => wp_core::PageSubset::OddOnly,
-                4 => wp_core::PageSubset::EvenOnly,
-                _ => wp_core::PageSubset::All,
-            };
-            let title = {
-                let s = title_input.value();
-                let t = s.trim();
-                if t.is_empty() { None } else { Some(t.to_string()) }
-            };
-            let author = {
-                let s = author_input.value();
-                let t = s.trim();
-                if t.is_empty() { None } else { Some(t.to_string()) }
-            };
-            let p_idx = printer_choice.value();
-            let printer_name = if p_idx > 0 {
-                printer_names.get((p_idx - 1) as usize).cloned()
-            } else {
-                None
-            };
-            let copies = copies_in.value().trim().parse::<u16>().unwrap_or(1).clamp(1, 999);
-            let duplex = match duplex_choice.value() {
-                1 => wp_core::DuplexMode::LongEdge,
-                2 => wp_core::DuplexMode::ShortEdge,
-                _ => wp_core::DuplexMode::Simplex,
-            };
-            let spool_to_file = {
-                let raw = spool_in.value();
-                let tr = raw.trim();
-                if tr.is_empty() {
-                    None
-                } else {
-                    Some(PathBuf::from(tr))
-                }
-            };
-            *res.borrow_mut() = Some(PrintExportDialogResult {
-                format,
-                options: wp_core::ExportOptions {
-                    font_embed_mode: if chk_embed.is_checked() {
-                        wp_core::FontEmbedMode::EmbedType1
-                    } else {
-                        wp_core::FontEmbedMode::Base14
-                    },
-                    page_subset,
-                    reverse_order: chk_reverse.is_checked(),
-                    emit_page_labels: chk_labels.is_checked(),
-                    metadata: wp_core::ExportMetadata {
-                        title,
-                        author,
-                        ..wp_core::ExportMetadata::default()
-                    },
-                },
-                printer_name,
-                copies,
-                collate: chk_collate.is_checked(),
-                duplex,
-                spool_to_file,
-            });
-            w_close.hide();
-        });
-    }
-    {
-        let mut w_close = win.clone();
-        cancel.set_callback(move |_| w_close.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
 }
 
 /// Show classic Motif Page Size / Orientation dialog. Returns `Some((width_wpu, height_wpu))`.
@@ -3940,7 +3531,6 @@ pub fn show_delay_codes_dialog() -> Option<DelayCodesDialogResult> {
 /// Result returned from `show_footnote_endnote_dialog`.
 #[derive(Debug, Clone)]
 pub struct NoteDialogResult {
-    pub body_text: Option<String>,
     pub set_number: Option<u16>,
     pub method: Option<wp_core::NoteNumbering>,
     pub footnote_options: Option<FootnoteOptions>,
@@ -3949,16 +3539,16 @@ pub struct NoteDialogResult {
 /// Insert -> Footnote / Endnote modal dialog.
 pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<Created<NoteDialogResult>> {
     let title = match kind {
-        NoteKind::Footnote => "Footnote",
-        NoteKind::Endnote => "Endnote",
+        NoteKind::Footnote => "Footnote Options",
+        NoteKind::Endnote => "Endnote Options",
     };
     let result: Rc<RefCell<Option<Created<NoteDialogResult>>>> = Rc::new(RefCell::new(None));
     let mut win = Window::default().with_size(400, 315).with_label(title);
     win.make_modal(true);
 
-    let mut lbl = Frame::new(14, 10, 370, 20, "Note text (supports [Pg #] and [Total Pgs]):");
+    // The text of a note is typed in its editing window (Create and Edit of the menu).
+    let mut lbl = Frame::new(14, 10, 370, 20, "Numbering and placing of the notes from the cursor on:");
     lbl.set_align(Align::Left | Align::Inside);
-    let text_in = MultilineInput::new(14, 32, 372, 92, "");
 
     let num_in = IntInput::new(165, 134, 80, 24, "Set number (opt):");
     let mut method_ch = Choice::new(165, 166, 200, 24, "Numbering method:");
@@ -3980,6 +3570,7 @@ pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<Created<NoteDialog
 
     let mut edit = Button::new(14, 270, 110, 26, "Edit Existing...");
     edit.set_tooltip("Edit the note after the cursor");
+    edit.hide();
     {
         let res = Rc::clone(&result);
         let mut w = win.clone();
@@ -3995,8 +3586,6 @@ pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<Created<NoteDialog
         let res = Rc::clone(&result);
         let mut w = win.clone();
         ok.set_callback(move |_| {
-            let txt = text_in.value();
-            let body_text = if txt.is_empty() { None } else { Some(txt) };
             let set_number = num_in.value().trim().parse::<u16>().ok().filter(|&v| v > 0);
             let method = match method_ch.value() {
                 1 => Some(PageNumberMethod::Arabic.into()),
@@ -4033,152 +3622,10 @@ pub fn show_footnote_endnote_dialog(kind: NoteKind) -> Option<Created<NoteDialog
                 None
             };
             *res.borrow_mut() = Some(Created::New(NoteDialogResult {
-                body_text,
                 set_number,
                 method,
                 footnote_options,
             }));
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
-
-/// Result returned from `show_watermark_dialog`.
-#[derive(Debug, Clone)]
-pub struct WatermarkDialogResult {
-    pub kind: WatermarkKind,
-    pub occurrence: HeaderFooterOccurrence,
-    pub text: String,
-    pub shading_pct: u8,
-}
-
-/// Insert -> Watermark dialog (Watermark A/B, occurrence, shading %).
-pub fn show_watermark_dialog() -> Option<Created<WatermarkDialogResult>> {
-    let result: Rc<RefCell<Option<Created<WatermarkDialogResult>>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default().with_size(360, 235).with_label("Watermark");
-    win.make_modal(true);
-
-    let mut slot_ch = Choice::new(135, 16, 200, 24, "Watermark:");
-    slot_ch.add_choice("Watermark A|Watermark B");
-    slot_ch.set_value(0);
-
-    let mut occ_ch = Choice::new(135, 48, 200, 24, "Placement:");
-    occ_ch.add_choice("Every Page|Odd Pages|Even Pages|Discontinue");
-    occ_ch.set_value(0);
-
-    let mut shade_in = IntInput::new(135, 80, 70, 24, "Text shading (%):");
-    shade_in.set_value("25");
-
-    let mut text_in = Input::new(135, 114, 200, 24, "Watermark text:");
-    text_in.set_value("DRAFT");
-
-    let mut edit = Button::new(16, 182, 110, 26, "Edit Existing...");
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        let slot = slot_ch.clone();
-        edit.set_callback(move |_| {
-            *res.borrow_mut() = Some(Created::Edit(EditPart::Header(4 + slot.value().clamp(0, 1) as u8)));
-            w.hide();
-        });
-    }
-    let mut ok = ReturnButton::new(182, 182, 76, 26, "OK");
-    let mut cancel = Button::new(268, 182, 76, 26, "Cancel");
-
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        ok.set_callback(move |_| {
-            let kind = if slot_ch.value() == 1 {
-                WatermarkKind::WatermarkB
-            } else {
-                WatermarkKind::WatermarkA
-            };
-            let occurrence = match occ_ch.value() {
-                1 => HeaderFooterOccurrence::Odd,
-                2 => HeaderFooterOccurrence::Even,
-                3 => HeaderFooterOccurrence::Discontinue,
-                _ => HeaderFooterOccurrence::Every,
-            };
-            let shading_pct = shade_in.value().trim().parse::<u8>().unwrap_or(25).clamp(1, 100);
-            *res.borrow_mut() = Some(Created::New(WatermarkDialogResult {
-                kind,
-                occurrence,
-                text: text_in.value(),
-                shading_pct,
-            }));
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
-
-/// Result returned from `show_comment_dialog`.
-#[derive(Debug, Clone)]
-pub enum CommentDialogResult {
-    Save(String),
-    ConvertToText,
-}
-
-/// Insert/Edit non-printing Comment dialog.
-pub fn show_comment_dialog(existing_text: Option<&str>) -> Option<CommentDialogResult> {
-    let is_edit = existing_text.is_some();
-    let result: Rc<RefCell<Option<CommentDialogResult>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default()
-        .with_size(380, 210)
-        .with_label(if is_edit { "Edit Comment" } else { "Insert Comment" });
-    win.make_modal(true);
-
-    let mut lbl = Frame::new(14, 10, 350, 20, "Comment text (non-printing):");
-    lbl.set_align(Align::Left | Align::Inside);
-    let mut text_in = MultilineInput::new(14, 32, 352, 118, "");
-    if let Some(txt) = existing_text {
-        text_in.set_value(txt);
-    }
-
-    let mut conv_btn = Button::new(14, 166, 130, 26, "Convert to Text");
-    if !is_edit {
-        conv_btn.deactivate();
-    }
-    let mut ok = ReturnButton::new(204, 166, 76, 26, "OK");
-    let mut cancel = Button::new(290, 166, 76, 26, "Cancel");
-
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        conv_btn.set_callback(move |_| {
-            *res.borrow_mut() = Some(CommentDialogResult::ConvertToText);
-            w.hide();
-        });
-    }
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        ok.set_callback(move |_| {
-            *res.borrow_mut() = Some(CommentDialogResult::Save(text_in.value()));
             w.hide();
         });
     }

@@ -9,6 +9,7 @@ mod ft_ffi;
 pub mod local_time;
 pub mod renderer;
 mod sheet;
+pub mod show_symbols;
 pub mod t1;
 
 pub use buffer::PixelBuffer;
@@ -1036,6 +1037,7 @@ mod tests {
             dpi: 100,
             show_reveal_codes: true,
             show_spell_as_you_go: false,
+            show_symbols: false,
             ..RenderConfig::default()
         };
         let count_spell_red = |view: &RenderedView| -> usize {

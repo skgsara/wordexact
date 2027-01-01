@@ -31,10 +31,10 @@ the subject of the other notes.
 |---|---|---|---|
 | New |  | working | File > New |
 | ExpressDocs... |  | missing |  |
-| Open... | F4 | working | native file chooser, not WP's file manager dialog |
+| Open... | F4 | working | WP's file dialog rebuilt, see [note 34](34-wp-dialogs.md) |
 | Close | Ctrl+F4 | working |  |
 | Save | Ctrl+S | working |  |
-| Save As... | F3 | working |  |
+| Save As... | F3 | working | WP's file dialog rebuilt, see note 34 |
 | Remote Open... |  | missing |  |
 | Remote Save... |  | missing |  |
 | Properties > Document Summary... |  | working |  |
@@ -55,7 +55,7 @@ the subject of the other notes.
 | Page Setup > Subdivide Page... |  | working |  |
 | Page Setup > Margins... | Ctrl+F8 | working |  |
 | Page Setup > Two-Sided Printing... |  | shallow | a duplex choice in the print dialog |
-| Print... | F5 | working | export-oriented dialog, not WP's control set |
+| Print... | F5 | working | WP's dialog rebuilt, see note 34 |
 | Print Document |  | missing |  |
 | Internet Publisher... |  | missing |  |
 | Send to > Novell GroupWise... |  | missing |  |
@@ -72,7 +72,7 @@ the subject of the other notes.
 | Cut | Ctrl+X | working |  |
 | Copy | Ctrl+C | working |  |
 | Paste | Ctrl+V | working |  |
-| Paste Special... |  | shallow | WordPerfect text or unformatted text; WP lists more formats |
+| Paste Special... |  | shallow | WordPerfect text or unformatted text; WP lists more formats. The choice holds for the paste it starts only |
 | Append |  | working |  |
 | Repeat Next Action... |  | shallow | repeats the next typing, deleting or cursor key; not a command chosen from a menu |
 | Convert Case > lowercase |  | working |  |
@@ -84,7 +84,7 @@ the subject of the other notes.
 | Select > All |  | working | Ctrl+A in WP too (pressed live) |
 | Select > Tabular Column |  | missing |  |
 | Select > Rectangle |  | missing |  |
-| Select > Table |  | missing |  |
+| Select > Table |  | missing | WP selects whole cells; see "Commands looked at in live WP" |
 | Edit Graphic Box... | Shift+F11 | working |  |
 | Edit Graphic Line... |  | missing |  |
 | Find and Replace... | Ctrl+F2 | working | F2 opens it too in WP |
@@ -104,7 +104,7 @@ the subject of the other notes.
 | Graphics |  | missing |  |
 | Table Gridlines |  | shallow | only in Preferences |
 | Hidden Text |  | missing | wp-core has no hidden attribute yet |
-| Show ¶ |  | missing | needs drawing in wp-render; WP's symbols are described below |
+| Show ¶ |  | working | WP's marks, drawn by wp-render; see "Show ¶" below |
 | Reveal Codes | Shift+Ctrl+F3 | working | Alt+F3 too |
 | Zoom... |  | working |  |
 
@@ -116,17 +116,17 @@ the subject of the other notes.
 | Date/Time... |  | working | Ctrl+D inserts the date text in WP |
 | Bullets & Numbering... |  | working |  |
 | Table... | F12 | working |  |
-| Header/Footer... |  | shallow | create only; existing ones cannot be edited |
-| Footnote > Create |  | working |  |
-| Footnote > Edit... |  | missing |  |
-| Footnote > New Number... |  | missing |  |
-| Footnote > Options... |  | missing |  |
-| Endnote > Create |  | working |  |
-| Endnote > Edit... |  | missing |  |
-| Endnote > New Number... |  | missing |  |
-| Endnote > Options... |  | missing |  |
+| Header/Footer... |  | working | WP's dialog; the text is typed in a window of its own, not on the page ([note 33](33-editing-parts.md)) |
+| Footnote > Create |  | working | an empty note in an editing window, see note 33 |
+| Footnote > Edit... |  | working | WP's dialog, then the editing window |
+| Footnote > New Number... |  | shallow | New Number only; Increase and Decrease are grey (WP's code for them not read) |
+| Footnote > Options... |  | shallow | method, characters, restart, separator, spacing; not WP's dialog |
+| Endnote > Create |  | working | as Footnote |
+| Endnote > Edit... |  | working | as Footnote |
+| Endnote > New Number... |  | shallow | as Footnote |
+| Endnote > Options... |  | shallow | numbering method only |
 | Endnote > Placement... |  | working |  |
-| Watermark... |  | shallow | create only |
+| Watermark... |  | working | WP's dialog and an editing window of its own, as in WP; an image as watermark is not offered |
 | Graphics > From File... | F11 | working |  |
 | Graphics > Draw Picture |  | shallow | own vector format |
 | Graphics > Chart... |  | shallow | own chart format |
@@ -143,9 +143,9 @@ the subject of the other notes.
 | Shape > Ellipse |  | missing |  |
 | Shape > Arrow |  | missing |  |
 | Text Box |  | working | Alt+F11 and Shift+Ctrl+F11 in WP |
-| Comment > Create |  | working |  |
-| Comment > Edit |  | working | double click on the comment mark |
-| Comment > Convert to Text |  | shallow |  |
+| Comment > Create |  | working | a window of its own, as in WP |
+| Comment > Edit |  | working | the comment before the cursor; also a double click on the comment mark |
+| Comment > Convert to Text |  | working | the comment before the cursor |
 | Equation... |  | shallow | own equation format |
 | Spreadsheet/Database > Import... |  | missing |  |
 | Spreadsheet/Database > Create Link... |  | missing |  |
@@ -163,7 +163,7 @@ the subject of the other notes.
 
 | Command | Key shown in the menu | wordexact | Note |
 |---|---|---|---|
-| Font... | F9 | working | simplified dialog |
+| Font... | F9 | working | WP's dialog rebuilt, see note 34 |
 | Line > Tab Set... |  | working |  |
 | Line > Height... |  | working | WP's code, see note 32 |
 | Line > Spacing... |  | working |  |
@@ -171,10 +171,10 @@ the subject of the other notes.
 | Line > Center | Shift+F7 | working |  |
 | Line > Flush Right | Shift+Ctrl+F7 | working | Alt+F7 too |
 | Line > Flush Right with Dot Leaders |  | working |  |
-| Line > Other Codes... |  | shallow | a submenu with five of its codes; no dialog |
+| Line > Other Codes... |  | working | WP's dialog (Ctrl+F6); 14 of its 16 codes, see note 32 |
 | Paragraph > Format... |  | working | WP's codes, see note 32 |
-| Paragraph > Drop Cap |  | missing |  |
-| Paragraph > Border/Fill... |  | missing |  |
+| Paragraph > Drop Cap |  | missing | wp-core neither reads nor lays out a drop cap |
+| Paragraph > Border/Fill... |  | working | WP's codes, see note 32; 11 of WP's 30 border styles, fills as shades of black, no Customize Style |
 | Paragraph > Indent | F7 | working |  |
 | Paragraph > Hanging Indent | Ctrl+F7 | working |  |
 | Paragraph > Double Indent |  | working |  |
@@ -187,7 +187,7 @@ the subject of the other notes.
 | Page > Center... |  | working |  |
 | Page > Suppress... |  | working |  |
 | Page > Delay Codes... |  | working |  |
-| Page > Force Page... |  | working | WP's code, see note 32 |
+| Page > Force Page... |  | working | WP's code, see note 32; None changes nothing, as in WP |
 | Page > Page Numbering > Numbering... |  | working |  |
 | Page > Page Numbering > Insert Page Number > Page Number | Ctrl+P | working |  |
 | Page > Page Numbering > Insert Page Number > Secondary Number |  | working |  |
@@ -195,14 +195,14 @@ the subject of the other notes.
 | Page > Page Numbering > Insert Page Number > Volume Number |  | working |  |
 | Page > Page Numbering > Insert Page Number > Total Pages |  | working |  |
 | Page > Page Numbering > Count Pages... |  | shallow |  |
-| Page > Border/Fill... |  | missing |  |
+| Page > Border/Fill... |  | missing | wp-core reads the paragraph border only; a page border needs new layout |
 | Justification > Left | Ctrl+L | working |  |
 | Justification > Right | Ctrl+R | working |  |
 | Justification > Center | Ctrl+E | working |  |
 | Justification > Full | Ctrl+J | working |  |
 | Justification > All |  | working |  |
 | Margins... | Ctrl+F8 | working |  |
-| Make It Fit... |  | missing |  |
+| Make It Fit... |  | working | WP's dialog and codes, see note 32; the factor is found in wordexact's own layout |
 | Keep Text Together... |  | working |  |
 | Typesetting > Advance... |  | working |  |
 | Typesetting > Overstrike... |  | missing | bytes read, see note 32; no layout |
@@ -257,8 +257,8 @@ the subject of the other notes.
 | Command | Key shown in the menu | wordexact | Note |
 |---|---|---|---|
 | Cascade |  | working |  |
-| Tile Top to Bottom |  | shallow | frames are tiled, but only the active document shows its text |
-| Tile Side by Side |  | shallow | frames are tiled, but only the active document shows its text |
+| Tile Top to Bottom |  | working | every frame shows its own document |
+| Tile Side by Side |  | working | every frame shows its own document |
 | Minimize All |  | working | titles at the bottom of the workspace; a click brings a document back |
 | Close All |  | working |  |
 
@@ -292,14 +292,14 @@ the subject of the other notes.
 |---|---:|---:|---:|---:|
 | File | 32 | 13 | 6 | 13 |
 | Edit | 23 | 17 | 2 | 4 |
-| View | 13 | 5 | 3 | 5 |
-| Insert | 46 | 18 | 7 | 21 |
-| Format | 51 | 37 | 4 | 10 |
+| View | 13 | 6 | 3 | 4 |
+| Insert | 46 | 23 | 8 | 15 |
+| Format | 51 | 40 | 3 | 8 |
 | Tools | 32 | 15 | 9 | 8 |
-| Window | 5 | 3 | 2 | 0 |
+| Window | 5 | 5 | 0 | 0 |
 | Help | 6 | 1 | 1 | 4 |
 | Program (control window) | 8 | 3 | 2 | 3 |
-| **All** | 216 | 112 | 36 | 68 |
+| **All** | 216 | 123 | 34 | 59 |
 
 Format > Page > Page Setup repeats the four commands of File > Page Setup; they are counted in both
 places, because both are in WP's menus.
@@ -311,7 +311,7 @@ its menus stay where removing them would lose a function:
 
 | Command | Why it stays |
 |---|---|
-| File > Save Password-Protected... | WP asks for the password in its own Save As dialog; wordexact uses the system's file dialog |
+| File > Save Password-Protected... | WP asks for the password from its Save As dialog (Save with Password); that check box is grey in wordexact's |
 | File > Export PDF..., Export PostScript... | WP 8.1 for Linux has no PDF export |
 | File > Preferences..., Exit, Save All | in WP's control window (Preferences button, Program menu); wordexact has one window |
 | File > Document > Remove Strikeout Only, Reject Compare Changes | choices of WP's Remove Compare Markings dialog |
@@ -348,9 +348,70 @@ listed a document twice after its name changed, for the same reason.
 - **Toolbars** lists Property Bar, Application Bar, WordPerfect 8, WordPerfect 7, WordPerfect 6,
   Font, Format, Graphics, Hyperlink Tools, Legal and more, each with a check box.
 - **Guidelines** has check boxes Table, Margins, Columns, Headers/Footers and Use as Default.
-- **Show ¶** draws a small square dot for a space and for a hard space, a small pilcrow at a hard
-  return, a double arrow at a tab, and a diamond at an indent; nothing was seen at a centre code.
+- **Show ¶**: see the section below.
+- **Select > Table** (cursor in a table of one row with "a1" and "b1") showed all three cells in
+  reverse video, whole cells and not only their text. Typing `Z` then emptied every cell and put
+  the `Z` into the cell of the cursor; the table stayed. wordexact selects a run of text between
+  two places, so this needs a selection of cells and was not built. Tabular Column and Rectangle
+  were grey in WP's menu without a selection.
 - The Format menu's letter is r (Fo_r_mat).
+
+## Show ¶
+
+Captured in live WP at 50, 75, 100, 150 and 200 percent zoom (2027-01-01). The marks are fixed
+bitmaps: they have the same size at every zoom, and stand at the place of their code.
+
+| Code | Mark | Size (w x h) | Where |
+|---|---|---|---|
+| space, hard space | a filled square | 3 x 3 | in the middle of the space's width; rows 4 to 2 above the lowest row of the letters |
+| hard return | a pilcrow with two stems | 6 x 8 | 2 columns behind the end of the line's text; its stems stand on the lowest row of the letters |
+| tab (left, centre, right, decimal, each with and without dot leaders) | an arrow to the right | 9 x 7 | from the column where the tab starts; rows 8 to 2 above the lowest row of the letters |
+| indent (`[Hd Left Ind]`) | two angles pointing at each other with a line through them | 9 x 7 | as a tab |
+| centre on margins | a diamond of two nested outlines | 10 x 7 | as a tab; the code stands at the left margin, not at the centred text |
+| flush right | an arrow to a bar | 9 x 7 | as a tab, where the code stands |
+
+Nothing is drawn for a hard page, a soft return or a back tab. The left margin guideline is drawn
+over a mark that starts at the margin (its left column is hidden there). With dot leaders, WP also
+puts a square into each gap between the dots. A soft hyphen shows as a filled square over the
+place where it stands.
+
+wordexact: `crates/wp-render/src/show_symbols.rs` holds the bitmaps and the placing;
+`RenderConfig::show_symbols` switches them on (View > Show ¶, `wp-cli render --show-symbols`).
+Compared with captures of WP on the same two documents, rendered with the same font at 100%: on
+the lines whose text wordexact draws in the same pixel rows as WP, the marks for a space, a hard
+space, a tab, an indent and a hard return are in the same pixels. On the lines where wordexact's
+text is one row lower than WP's (a known fault of the canvas, not of the marks) the marks are one
+row lower with the text. Where wordexact's letters are a column off, a mark behind them is too.
+
+Not done: the squares between leader dots and at a soft hyphen; marks in headers, footers, notes
+and table cells (only body lines are marked); whether WP marks a double indent like an indent was
+not looked at (wordexact does). Where two indents follow each other without text between them and
+the tab stops are not the default ones, the second mark can stand at the wrong stop (the layout
+tells where a left tab ends, not where an indent ends).
+
+## Faults looked at on 2027-01-01
+
+- **Force Page > None.** In live WP the dialog opens with None chosen even when the paragraph has
+  a `[Force]` code, and OK with None leaves that code in the file (tried with the cursor in the
+  paragraph and directly behind the code). wordexact's None does nothing too; it was no fault.
+- **Select mode (F8).** In live WP, with "one two three four" and the cursor at its start, F8 and
+  then `t` selected "One t", a further `r` "One two thr", Right one more character; Delete removed
+  the selection. Enter changed nothing on a line with no hard return behind it. wordexact now
+  extends the selection through the next occurrence of a typed character, and through the next
+  hard return for Enter, instead of replacing the selection.
+- **Paste Special > Unformatted** held for the next paste whenever that came. Now any command
+  other than the paste it started ends it.
+- **Tiled and cascaded frames** other than the active one were white. They now show their
+  documents, drawn by wp-render at the size of the frame and kept until the document, its
+  scroll position or the frame changes.
+- **Letters in submenus.** With Insert > Endnote open, `p` went to Shape of the Insert menu and
+  not to Placement; with Format > Paragraph open, `b` went to Labels and not to Border/Fill. The
+  cause is in FLTK (`Fl_Widget::test_shortcut`, `fl_shortcut.cxx`): a typed letter is first
+  compared exactly with the underlined letter of every item of every open menu, innermost first,
+  and only if none matches is it tried again as a capital. An item whose underlined letter is a
+  small one ("Sha_p_e", "La_b_els") in a parent menu therefore wins over an item with that letter
+  as a capital in the open submenu. WP's letters cannot be changed and the comparison is inside
+  the bundled FLTK, so this is not repaired; the arrow keys reach every item.
 
 ## Keys pressed in live WP
 

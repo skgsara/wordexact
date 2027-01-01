@@ -307,7 +307,7 @@ class Suite:
         assert len(list(user_dir.glob("*.wpd"))) == 1, "old copy goes once the new one exists"
         # Save asks for a name and proposes the original file.
         g.key("ctrl+s")
-        g.dialog("Save Document")
+        g.dialog("Save As")
         g.shot("recovered_save_as")
         g.key("Escape")
         g.no_dialog()
@@ -350,7 +350,7 @@ class Suite:
         b.key("ctrl+s")
         b.dialog("File Changed")
         b.key("Return")
-        b.dialog("Save Document")
+        b.dialog("Save As")
         b.key("Escape")
         b.no_dialog()
         assert d.read_bytes() == first

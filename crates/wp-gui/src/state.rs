@@ -133,9 +133,12 @@ pub struct DocumentSession {
     reveal_codes_ratio_bps: u16,
     show_margin_guides: bool,
     show_comments: bool,
+    show_symbols: bool,
     scroll_x_px: i32,
     scroll_y_px: i32,
     page_index: Option<usize>,
+    /// Set for an editing window of a header, a note or another part of a document.
+    part: Option<PartLink>,
 }
 
 impl DocumentSession {
@@ -162,13 +165,18 @@ impl DocumentSession {
             reveal_codes_ratio_bps: cfg.reveal_codes_ratio_bps,
             show_margin_guides: cfg.show_margin_guides,
             show_comments: cfg.show_comments,
+            show_symbols: cfg.show_symbols,
             scroll_x_px: cfg.scroll_x_px,
             scroll_y_px: cfg.scroll_y_px,
             page_index: cfg.page_index,
+            part: None,
         }
     }
 
     fn display_name(&self) -> String {
+        if let Some(part) = &self.part {
+            return part.title.clone();
+        }
         self.file_path
             .as_deref()
             .and_then(|p| p.file_name())
@@ -198,10 +206,39 @@ impl DocumentSession {
         cfg.reveal_codes_ratio_bps = self.reveal_codes_ratio_bps;
         cfg.show_margin_guides = self.show_margin_guides;
         cfg.show_comments = self.show_comments;
+        cfg.show_symbols = self.show_symbols;
         cfg.scroll_x_px = self.scroll_x_px;
         cfg.scroll_y_px = self.scroll_y_px;
         cfg.page_index = self.page_index;
     }
+}
+
+/// Text taken out with Backspace, Delete or by typing over a selection.
+#[derive(Debug, Clone)]
+struct Deletion {
+    tokens: Vec<Token>,
+    prefix: Option<WpdPrefix>,
+    /// Document, revision and cursor after the deletion: the next Backspace or Delete in this
+    /// state adds to it instead of starting a new one.
+    after: (u64, u64, usize),
+}
+
+/// How many deletions Undelete offers.
+const UNDELETE_DEPTH: usize = 3;
+
+/// What an editing window of a part belongs to.
+#[derive(Debug, Clone)]
+struct PartLink {
+    /// `Document::doc_id` of the document the part belongs to.
+    parent: u64,
+    /// Packet of the part, and where its code stood when the window opened.
+    pid: u16,
+    at: usize,
+    caption: bool,
+    /// As WP names the window: "Document1 - Header A".
+    title: String,
+    /// Revision of the window's document that the parent holds.
+    stored_rev: u64,
 }
 
 /// Shown on the canvas and status bar when a document cannot be drawn.
@@ -259,6 +296,8 @@ pub struct AppState {
     show_tabs_override: bool,
     /// Copied plain text and tokens, with the prefix of the document they came from.
     internal_clipboard: Option<(String, CopiedText, Option<WpdPrefix>)>,
+    /// The last deletions, the newest last, for Undelete (Shift+Ctrl+Z). WP keeps three.
+    deletions: Vec<Deletion>,
     config: RenderConfig,
     renderer: PageRenderer,
     rendered_opt: Option<RenderedView>,
@@ -330,6 +369,7 @@ impl AppState {
             mdi_mode: MdiMode::Maximized,
             show_tabs_override: false,
             internal_clipboard: None,
+            deletions: Vec::new(),
             config,
             renderer,
             rendered_opt,
@@ -475,7 +515,7 @@ impl AppState {
         self.sessions
             .iter()
             .enumerate()
-            .filter_map(|(i, s)| if s.dirty { Some(i) } else { None })
+            .filter_map(|(i, s)| if s.dirty && s.part.is_none() { Some(i) } else { None })
             .collect()
     }
 
@@ -572,6 +612,154 @@ impl AppState {
         Ok(self.active_session)
     }
 
+    /// Document, revision and scroll position of the document in window `index`: what its
+    /// picture in a tiled or cascaded frame depends on.
+    pub fn document_stamp(&self, index: usize) -> Option<(u64, u64, i32, i32)> {
+        let s = self.sessions.get(index)?;
+        Some((s.document.doc_id(), s.document.revision(), s.scroll_x_px, s.scroll_y_px))
+    }
+
+    /// The document in window `index` drawn by wp-render as its own frame shows it, without a
+    /// caret or selection: what a tiled or cascaded frame that is not the active one holds.
+    pub fn render_inactive_view(&self, index: usize, width_px: u32, height_px: u32) -> Option<PixelBuffer> {
+        let s = self.sessions.get(index)?;
+        if width_px < 8 || height_px < 8 {
+            return None;
+        }
+        let mut cfg = self.config;
+        s.apply_view_to_config(&mut cfg);
+        cfg.width_px = width_px;
+        cfg.height_px = height_px;
+        cfg.show_cursor = false;
+        cfg.selection = None;
+        Some(self.renderer.render(&s.document, &cfg))
+    }
+
+    // ---- Editing windows of headers, footers, watermarks, notes and comments ----
+
+    /// Whether the active window edits a part of another document.
+    pub fn in_part_view(&self) -> bool {
+        self.active().part.is_some()
+    }
+
+    /// Index of the document that the part edited in window `index` belongs to.
+    pub fn part_parent_index(&self, index: usize) -> Option<usize> {
+        let parent = self.sessions.get(index)?.part.as_ref()?.parent;
+        self.sessions.iter().position(|s| s.document.doc_id() == parent)
+    }
+
+    /// Open the part whose code is at `at` of the active document in an editing window of its
+    /// own, as WP does for a comment and a watermark ("Document1 - Comment"). The window of a
+    /// part that is open already comes to the front.
+    pub fn open_part_view(&mut self, at: usize, caption: bool) -> bool {
+        use wp_core::part_text::PartKind as K;
+        let parent_index = self.active_session;
+        let parent = self.document().doc_id();
+        let Some((kind, pid, mut doc)) = self.document().part_document(at, caption) else { return false };
+        if let Some(open) = self.sessions.iter().position(|s| s.part.as_ref().is_some_and(|p| p.parent == parent && p.pid == pid)) {
+            self.switch_document(open);
+            return true;
+        }
+        let subgroup = match self.document().tokens().get(at) {
+            Some(Token::RawVariable(v)) => v.subgroup,
+            _ => 0,
+        };
+        let letter = if subgroup % 2 == 0 { "A" } else { "B" };
+        let what = match kind {
+            K::Header => format!("Header {letter}"),
+            K::Footer => format!("Footer {letter}"),
+            K::Watermark => format!("Watermark {letter}"),
+            K::Footnote => "Footnote".to_string(),
+            K::Endnote => "Endnote".to_string(),
+            K::Comment => "Comment".to_string(),
+            K::BoxText => "Text Box Editor".to_string(),
+            K::Caption => "Caption".to_string(),
+        };
+        let title = format!("{} - {what}", self.sessions[parent_index].display_name());
+        doc.refresh_dates(&DateTime::now());
+        let mut base_cfg = self.config;
+        base_cfg.scroll_x_px = 0;
+        base_cfg.scroll_y_px = 0;
+        base_cfg.page_index = None;
+        let mut session = DocumentSession::new(1, doc, &base_cfg);
+        session.part = Some(PartLink { parent, pid, at, caption, title, stored_rev: session.document.revision() });
+        self.sessions.push(session);
+        self.active_session = self.sessions.len() - 1;
+        if let Some(ref mut rv) = self.rendered_opt {
+            rv.invalidate_pixel_cache();
+        }
+        self.note_activity();
+        self.set_status_message(format!("Editing {what}: File > Close puts it back"));
+        self.re_render();
+        true
+    }
+
+    /// Open the editing window of the part whose code was just inserted in front of the cursor.
+    pub fn open_part_before_cursor(&mut self) -> bool {
+        let cursor = self.document().cursor();
+        let found = (cursor.saturating_sub(64)..cursor).rev().find(|&i| self.document().part_at(i, false).is_some());
+        found.is_some_and(|at| self.open_part_view(at, false))
+    }
+
+    /// Put the text of every editing window into the document it belongs to. Called before a
+    /// document is saved, closed, printed or left. Returns what could not be stored.
+    pub fn store_part_views(&mut self) -> Option<String> {
+        let mut problem = None;
+        let mut stored = false;
+        let back = self.active_session;
+        for i in 0..self.sessions.len() {
+            let Some(link) = self.sessions[i].part.clone() else { continue };
+            if self.sessions[i].document.revision() == link.stored_rev {
+                continue;
+            }
+            let parent = self.sessions.iter().position(|s| s.document.doc_id() == link.parent);
+            let place = parent.and_then(|p| Some((p, self.sessions[p].document.part_code_of(link.pid, link.at)?)));
+            let Some((parent, at)) = place else {
+                problem = Some(format!("{}: the document no longer holds this part.", link.title));
+                continue;
+            };
+            let edited = self.sessions[i].document.clone();
+            self.active_session = parent;
+            self.apply_m1_edit("Changed text", |doc, sel| {
+                *sel = None;
+                doc.set_part_document(at, link.caption, &edited);
+            });
+            let now = self.sessions[parent].document.part_at(at, link.caption).map_or(link.pid, |p| p.1);
+            self.active_session = back;
+            let s = &mut self.sessions[i];
+            s.dirty = false;
+            let rev = s.document.revision();
+            if let Some(part) = s.part.as_mut() {
+                part.pid = now;
+                part.at = at;
+                part.stored_rev = rev;
+            }
+            stored = true;
+        }
+        if stored {
+            if let Some(ref mut rv) = self.rendered_opt {
+                rv.invalidate_pixel_cache();
+            }
+            self.re_render();
+        }
+        problem
+    }
+
+    /// Close the editing windows that belong to the document in window `index`.
+    fn close_part_views_of(&mut self, index: usize) {
+        let Some(id) = self.sessions.get(index).map(|s| s.document.doc_id()) else { return };
+        let mut i = self.sessions.len();
+        while i > 0 {
+            i -= 1;
+            if i != index && self.sessions[i].part.as_ref().is_some_and(|p| p.parent == id) {
+                self.sessions.remove(i);
+                if self.active_session > i {
+                    self.active_session -= 1;
+                }
+            }
+        }
+    }
+
     /// Switch the active MDI tab, reusing the single shared `PixelBuffer`.
     pub fn switch_document(&mut self, index: usize) -> bool {
         if index >= self.sessions.len() || index == self.active_session {
@@ -607,6 +795,28 @@ impl AppState {
         if index >= self.sessions.len() {
             return false;
         }
+        if let Some(problem) = self.store_part_views() {
+            self.set_status_message(problem);
+        }
+        if self.sessions[index].part.is_some() && self.sessions.len() > 1 {
+            // An editing window: its text is in the document now, which comes to the front.
+            let parent = self.part_parent_index(index);
+            self.sessions.remove(index);
+            self.active_session = match parent {
+                Some(p) if p > index => p - 1,
+                Some(p) => p,
+                None => self.active_session.min(self.sessions.len() - 1),
+            };
+            if let Some(ref mut rv) = self.rendered_opt {
+                rv.invalidate_pixel_cache();
+            }
+            self.note_activity();
+            self.re_render();
+            return true;
+        }
+        let id = self.sessions[index].document.doc_id();
+        self.close_part_views_of(index);
+        let Some(index) = self.sessions.iter().position(|s| s.document.doc_id() == id) else { return false };
         self.drop_backup(index);
         if self.sessions.len() == 1 {
             let mut base_cfg = self.config;
@@ -994,6 +1204,47 @@ impl AppState {
         self.apply_m1_edit("Paragraph Format", |doc, _| doc.set_paragraph_format(spec));
     }
 
+    /// Format > Make It Fit: font size, line spacing and margins at the start of the document
+    /// are scaled until it has `desired` pages. Returns the factor in thousandths.
+    pub fn make_it_fit(&mut self, desired: usize, items: &wp_core::fit::FitItems) -> Result<u32, String> {
+        let size = self.rendered().document_layout.pages.first().map_or(600, |p| p.initial_size_50pt);
+        let fitted = {
+            let renderer = &self.renderer;
+            let pages = |doc: &Document| renderer.layout_document(doc, false).page_count();
+            wp_core::fit::make_it_fit(self.document(), desired, items, size, 0x1_0000, &pages)
+        };
+        match fitted {
+            Ok((_, 1000)) => Ok(1000),
+            Ok((_, permille)) => {
+                let items = *items;
+                self.apply_m1_edit("Make It Fit", |doc, sel| {
+                    *sel = None;
+                    doc.apply_fit(permille, &items, size, 0x1_0000);
+                });
+                Ok(permille)
+            }
+            Err(wp_core::fit::FitError::NothingToAdjust) => Err("Choose at least one item to adjust.".to_string()),
+            Err(wp_core::fit::FitError::OutOfRange) => {
+                Err(format!("The document cannot be made to fill {desired} page(s) with the chosen items."))
+            }
+        }
+    }
+
+    /// The font faces the Font dialog lists: WP's three printer faces and every family the
+    /// renderer has found, sorted.
+    pub fn font_faces(&self) -> Vec<String> {
+        let mut faces: Vec<String> = ["Roman-WP", "Helve-WP", "Courier-WP"].map(String::from).to_vec();
+        faces.extend(self.renderer.catalog().families());
+        faces.sort_by_key(|f| f.to_lowercase());
+        faces.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        faces
+    }
+
+    /// Format > Paragraph > Border/Fill.
+    pub fn set_paragraph_border(&mut self, border: Option<i16>, fill: Option<[u8; 3]>, this_paragraph_only: bool) {
+        self.apply_m1_edit("Paragraph Border", |doc, _| doc.set_paragraph_border(border, fill, this_paragraph_only));
+    }
+
     /// Ctrl+D: today's date as text, in the date format at the cursor.
     pub fn insert_date_text(&mut self) {
         let format = self.active().document.date_format_at_cursor();
@@ -1203,11 +1454,100 @@ impl AppState {
         self.render_after_edit();
     }
 
+    // ---- Undelete (Shift+Ctrl+Z) ----
+
+    fn selected_tokens(&self) -> Vec<Token> {
+        match self.normalized_selection() {
+            Some((lo, hi)) => self.document().copied_range(lo, hi).tokens(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The token Backspace (`before`) or Delete is about to take out.
+    fn tokens_at_cursor(&self, before: bool) -> (usize, Vec<Token>) {
+        let doc = self.document();
+        let (c, len) = (doc.cursor(), doc.tokens().len());
+        let range = if before { c.saturating_sub(1)..c } else { c..(c + 1).min(len) };
+        (len, doc.copied_range(range.start, range.end).tokens())
+    }
+
+    fn deletion_state(&self) -> (u64, u64, usize) {
+        let doc = self.document();
+        (doc.doc_id(), doc.revision(), doc.cursor())
+    }
+
+    fn note_selection_deleted(&mut self, tokens: Vec<Token>) {
+        if tokens.is_empty() {
+            return;
+        }
+        let (prefix, after) = (self.document().wpd_prefix().cloned(), self.deletion_state());
+        self.deletions.push(Deletion { tokens, prefix, after });
+        let extra = self.deletions.len().saturating_sub(UNDELETE_DEPTH);
+        self.deletions.drain(..extra);
+    }
+
+    /// Remember what one Backspace or Delete took out. A run of them is one deletion.
+    fn note_deletion(&mut self, (len_before, tokens): (usize, Vec<Token>), backward: bool) {
+        // Only when exactly that token went: paired codes go together and are not kept.
+        if tokens.len() != 1 || self.document().tokens().len() + 1 != len_before {
+            return;
+        }
+        let now = self.deletion_state();
+        // The state the run was in before this key: one revision and, backwards, one token ago.
+        let before = (now.0, now.1.wrapping_sub(1), now.2 + usize::from(backward));
+        match self.deletions.last_mut().filter(|d| d.after == before) {
+            Some(last) => {
+                if backward {
+                    last.tokens.splice(0..0, tokens);
+                } else {
+                    last.tokens.extend(tokens);
+                }
+                last.after = now;
+            }
+            None => self.note_selection_deleted(tokens),
+        }
+    }
+
+    /// How many deletions Undelete can show.
+    pub fn undelete_count(&self) -> usize {
+        self.deletions.len()
+    }
+
+    /// Put deletion `n` (0 is the newest) at the cursor and select it, as WP shows it while
+    /// its Undelete bar is open.
+    pub fn undelete_show(&mut self, n: usize) -> bool {
+        let Some(d) = self.deletions.iter().rev().nth(n).cloned() else { return false };
+        self.edit_with_undo(|doc, sel| {
+            let start = doc.cursor();
+            doc.insert_tokens_from(d.prefix.as_ref(), &d.tokens);
+            *sel = Some(start);
+        });
+        self.active_mut().preferred_x_wpu = None;
+        self.re_render_at_caret();
+        true
+    }
+
+    /// Take the shown deletion out again (Cancel, Next and Previous of the bar).
+    pub fn undelete_hide(&mut self) {
+        self.undo();
+    }
+
+    /// Restore: the shown deletion stays.
+    pub fn undelete_keep(&mut self) {
+        self.active_mut().selection_anchor = None;
+        self.active_mut().dirty = true;
+        self.note_activity();
+        self.set_status_message("Undelete");
+        self.re_render_at_caret();
+    }
+
     pub fn delete_backward(&mut self) {
         if self.normalized_selection().is_some() {
+            let gone = self.selected_tokens();
             self.edit_with_undo(|doc, sel| {
                 Self::delete_active_selection_in(doc, sel);
             });
+            self.note_selection_deleted(gone);
             self.macro_recorder.record(RecordedAction::DeleteBackward);
             self.active_mut().dirty = true;
             self.active_mut().preferred_x_wpu = None;
@@ -1221,10 +1561,12 @@ impl AppState {
             self.re_render();
             return;
         }
+        let gone = self.tokens_at_cursor(true);
         self.edit_with_undo(|doc, sel| {
             *sel = None;
             doc.delete_backward();
         });
+        self.note_deletion(gone, true);
         self.macro_recorder.record(RecordedAction::DeleteBackward);
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
@@ -1234,9 +1576,11 @@ impl AppState {
 
     pub fn delete_forward(&mut self) {
         if self.normalized_selection().is_some() {
+            let gone = self.selected_tokens();
             self.edit_with_undo(|doc, sel| {
                 Self::delete_active_selection_in(doc, sel);
             });
+            self.note_selection_deleted(gone);
             self.macro_recorder.record(RecordedAction::DeleteForward);
             self.active_mut().dirty = true;
             self.active_mut().preferred_x_wpu = None;
@@ -1250,10 +1594,12 @@ impl AppState {
             self.re_render();
             return;
         }
+        let gone = self.tokens_at_cursor(false);
         self.edit_with_undo(|doc, sel| {
             *sel = None;
             doc.delete_forward();
         });
+        self.note_deletion(gone, false);
         self.macro_recorder.record(RecordedAction::DeleteForward);
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
@@ -1855,6 +2201,22 @@ impl AppState {
         });
     }
 
+    /// Ctrl+Tab as in WP 8.1: `[Left Tab]` where the line has no text in front of the cursor
+    /// (tabs do not count), `[Hd Left Ind]` behind text.
+    pub fn insert_tab_or_indent(&mut self) {
+        let doc = self.document();
+        let behind_text = (0..doc.cursor().min(doc.tokens().len()))
+            .rev()
+            .map(|i| doc.tokens()[i].clone())
+            .take_while(|t| !t.is_paragraph_end() && *t != Token::HardPage)
+            .any(|t| matches!(&*t.typed(), Token::Char(_) | Token::HardSpace));
+        if behind_text {
+            self.insert_tab_action(TabAction::LeftIndent);
+        } else {
+            self.insert_token(Token::Tab);
+        }
+    }
+
     pub fn insert_hanging_indent(&mut self) {
         self.apply_m1_edit("Inserted Hanging Indent", |doc, sel| {
             Self::delete_active_selection_in(doc, sel);
@@ -1895,6 +2257,14 @@ impl AppState {
         self.apply_m1_edit("Inserted Soft Hyphen", |doc, sel| {
             Self::delete_active_selection_in(doc, sel);
             doc.insert_soft_hyphen();
+        });
+    }
+
+    /// Other Codes > Left [Hd Left Tab]: a left tab that stays one when the tab stops change.
+    pub fn insert_hard_left_tab(&mut self) {
+        self.apply_m1_edit("Hd Left Tab", |doc, sel| {
+            Self::delete_active_selection_in(doc, sel);
+            doc.insert_hard_left_tab();
         });
     }
 
@@ -2065,19 +2435,6 @@ impl AppState {
             *sel = None;
             doc.insert_comment(&toks);
         });
-    }
-
-    pub fn edit_comment(&mut self, comment_pid: u16, text: &str) -> bool {
-        let toks = wp_core::text_with_numbers(text);
-        let (ok, _) = self.edit_with_undo(|doc, _| doc.edit_comment(comment_pid, &toks));
-        if ok {
-            self.active_mut().dirty = true;
-            self.active_mut().preferred_x_wpu = None;
-            self.note_activity();
-            self.set_status_message("Updated Comment");
-            self.re_render();
-        }
-        ok
     }
 
     pub fn convert_comment_to_text(&mut self, tok_idx: usize) -> bool {
@@ -2742,6 +3099,40 @@ impl AppState {
         self.paste_plain_next = true;
     }
 
+    /// The paste that Paste Special asked for did not come (the clipboard was empty): the
+    /// setting does not wait for a later paste.
+    pub fn forget_unformatted_paste(&mut self) {
+        self.paste_plain_next = false;
+    }
+
+    /// Whether F8's select mode is on.
+    pub fn select_mode(&self) -> bool {
+        self.select_mode
+    }
+
+    /// Select mode: a typed character extends the selection through the next place that
+    /// character stands at, Enter through the next hard return, as in WP 8.1. Returns `false`
+    /// when there is none after the cursor.
+    pub fn extend_selection_through(&mut self, ch: char) -> bool {
+        let doc = self.document();
+        let (from, len) = (doc.cursor(), doc.tokens().len());
+        let hit = |t: &Token| match ch {
+            '\n' => t.is_paragraph_end(),
+            ' ' => matches!(&*t.typed(), Token::Char(' ') | Token::HardSpace),
+            _ => *t == Token::Char(ch),
+        };
+        let Some(at) = (from..len).find(|&i| hit(&doc.tokens()[i])) else { return false };
+        let s = self.active_mut();
+        if s.selection_anchor.is_none() {
+            s.selection_anchor = Some(from);
+        }
+        s.document.set_cursor(at + 1);
+        s.preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render_at_caret();
+        true
+    }
+
     /// The edits that can be undone and redone, each named after what it did; the next one to
     /// undo or redo comes first.
     pub fn undo_history(&self) -> (Vec<&'static str>, Vec<&'static str>) {
@@ -3199,6 +3590,13 @@ impl AppState {
     pub fn toggle_show_comments(&mut self) {
         let next = !self.active().show_comments;
         self.active_mut().show_comments = next;
+        self.re_render();
+    }
+
+    /// View > Show ¶: WP's marks for spaces, hard returns, tabs and indents.
+    pub fn toggle_show_symbols(&mut self) {
+        let next = !self.active().show_symbols;
+        self.active_mut().show_symbols = next;
         self.re_render();
     }
 
@@ -3766,7 +4164,7 @@ impl AppState {
         let mut message = None;
         for s in &mut self.sessions {
             let rev = (s.document.doc_id(), s.document.revision());
-            if !s.dirty || s.backed_up_rev == Some(rev) {
+            if !s.dirty || s.part.is_some() || s.backed_up_rev == Some(rev) {
                 continue;
             }
             // Never put the text of a password-protected document on disk in the clear.
@@ -6167,6 +6565,205 @@ mod tests {
         assert_eq!(state.window_title(), "wordexact — Document1");
         assert!(state.is_single_empty_untitled());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A header is typed in an editing window named as WP names it. Closing the window puts
+    /// the text into the document as one step that Undo takes back; the window never asks to
+    /// be saved, and it goes when its document is closed.
+    #[test]
+    fn parts_are_edited_in_windows_of_their_own_and_put_back() {
+        let mut state = test_state("Body", false);
+        state.insert_header_footer(HeaderFooterKind::HeaderA, HeaderFooterOccurrence::Every, "");
+        assert!(state.open_part_before_cursor());
+        assert_eq!(state.document_count(), 2);
+        assert!(state.in_part_view());
+        assert_eq!(state.document_display_name(1), "Document1 - Header A");
+        assert_eq!(state.part_parent_index(1), Some(0));
+        state.insert_text("Head");
+        assert_eq!(state.dirty_document_indices(), vec![0]);
+        // The same part is not opened twice.
+        state.switch_document(0);
+        let at = state.document().header_code_near(0, 0).unwrap();
+        assert!(state.open_part_view(at, false));
+        assert_eq!((state.document_count(), state.active_document_index()), (2, 1));
+
+        assert!(state.close_document_at(1));
+        assert_eq!((state.document_count(), state.active_document_index()), (1, 0));
+        assert_eq!(state.document().part_text(at).unwrap().1, "Head");
+        assert!(state.undo());
+        assert_eq!(state.document().part_text(at).unwrap().1, "");
+
+        // Text that is still in a window goes into the document before it is saved.
+        assert!(state.open_part_view(at, false));
+        state.insert_text("Again");
+        assert_eq!(state.store_part_views(), None);
+        state.switch_document(0);
+        assert_eq!(state.document().part_text(at).unwrap().1, "Again");
+        // Closing the document closes its window.
+        assert!(state.close_document_at(0));
+        assert_eq!(state.document_count(), 1);
+        assert!(!state.in_part_view());
+    }
+
+    /// A document that was not changed itself becomes a changed one when the text of one of
+    /// its editing windows is stored in it. The window's text is stored before a document is
+    /// closed, so that closing asks whether to save it.
+    #[test]
+    fn storing_a_part_makes_an_unchanged_document_a_changed_one() {
+        let mut doc = Document::new();
+        let head: Vec<Token> = "Head".chars().map(Token::Char).collect();
+        doc.insert_header_footer(HeaderFooterKind::HeaderA, HeaderFooterOccurrence::Every, &head);
+        doc.insert_str("Body");
+        let cfg = RenderConfig { width_px: 850, height_px: 568, ..RenderConfig::default() };
+        let mut state = AppState::new(doc, cfg);
+        assert!(state.dirty_document_indices().is_empty());
+        let at = state.document().header_code_near(0, 0).unwrap();
+        assert!(state.open_part_view(at, false));
+        state.insert_text("er");
+        assert!(state.dirty_document_indices().is_empty(), "the window itself never asks to be saved");
+        assert_eq!(state.store_part_views(), None);
+        assert_eq!(state.dirty_document_indices(), vec![0]);
+        assert_eq!(state.active_document_index(), 1);
+        state.switch_document(0);
+        assert_eq!(state.document().part_text(at).unwrap().1, "Header");
+    }
+
+    /// Seen in live WP 8.1: Ctrl+Tab writes what Tab writes there, `E0 11` in a line that has
+    /// no text yet and `E0 30` behind text.
+    #[test]
+    fn ctrl_tab_is_a_tab_in_an_empty_line_and_an_indent_behind_text() {
+        let mut state = test_state("", false);
+        state.insert_tab_or_indent();
+        state.insert_tab_or_indent();
+        state.insert_text("kk");
+        state.insert_tab_or_indent();
+        state.insert_text("ll\n");
+        state.insert_tab_or_indent();
+        assert!(
+            state.document().reveal_codes_string().ends_with("[Tab][Tab]kk[Hd Left Ind]ll[HRt][Tab]"),
+            "{}",
+            state.document().reveal_codes_string()
+        );
+    }
+
+    #[test]
+    fn make_it_fit_brings_two_pages_to_one_and_undo_brings_them_back() {
+        let text: String = (0..70).map(|i| format!("Line {i} of the text that is to be fitted.\n")).collect();
+        let mut state = test_state(&text, false);
+        state.finish_layout();
+        assert_eq!(state.rendered().document_layout.page_count(), 2);
+        let permille = state.make_it_fit(1, &wp_core::fit::FitItems::default()).unwrap();
+        assert!(permille < 1000);
+        state.finish_layout();
+        assert_eq!(state.rendered().document_layout.page_count(), 1);
+        assert!(state.undo());
+        state.finish_layout();
+        assert_eq!(state.rendered().document_layout.page_count(), 2);
+        let none = wp_core::fit::FitItems { font_size: false, line_spacing: false, ..Default::default() };
+        assert!(state.make_it_fit(1, &none).is_err());
+    }
+
+    /// Undelete offers the last three deletions: a run of Backspaces is one of them, a
+    /// deleted selection another. The shown one is selected; Cancel takes it out again.
+    #[test]
+    fn undelete_shows_and_restores_the_last_deletions() {
+        let mut state = test_state("one two three", false);
+        for _ in 0..5 {
+            state.delete_backward();
+        }
+        assert_eq!(state.document().plain_text(), "one two ");
+        assert_eq!(state.undelete_count(), 1);
+        state.insert_text("x");
+        state.delete_backward();
+        assert_eq!(state.undelete_count(), 2);
+        // A selection: "two ".
+        state.move_word_left(true);
+        state.delete_forward();
+        assert_eq!((state.document().plain_text(), state.undelete_count()), ("one ".to_string(), 3));
+
+        assert!(state.undelete_show(0));
+        assert_eq!(state.document().plain_text(), "one two ");
+        assert_eq!(state.normalized_selection().map(|(a, b)| b - a), Some(4));
+        state.undelete_hide();
+        assert_eq!(state.document().plain_text(), "one ");
+        assert!(state.undelete_show(2));
+        assert_eq!(state.document().plain_text(), "one three");
+        state.undelete_keep();
+        assert_eq!(state.normalized_selection(), None);
+        assert_eq!(state.document().plain_text(), "one three");
+        assert!(!state.undelete_show(3));
+        // Restoring is one step for Undo.
+        assert!(state.undo());
+        assert_eq!(state.document().plain_text(), "one ");
+    }
+
+    /// A frame that is not the active one shows its own document, drawn by wp-render.
+    #[test]
+    fn an_inactive_frame_is_drawn_from_its_own_document() {
+        let mut state = test_state("first document", false);
+        state.new_document_tab();
+        assert_eq!(state.active_document_index(), 1);
+        let ink = |b: &PixelBuffer| b.as_bytes().chunks_exact(4).filter(|p| p[..3] == [0, 0, 0]).count();
+        let first = state.render_inactive_view(0, 900, 300).unwrap();
+        let second = state.render_inactive_view(1, 900, 300).unwrap();
+        assert_eq!((first.width(), first.height()), (900, 300));
+        assert!(ink(&first) > 50, "the text of the first document");
+        assert_eq!(ink(&second), 0, "the empty second document");
+        assert_ne!(state.document_stamp(0), state.document_stamp(1));
+        let before = state.document_stamp(1);
+        state.insert_text("x");
+        assert_ne!(state.document_stamp(1), before);
+        assert!(state.render_inactive_view(2, 900, 300).is_none());
+    }
+
+    /// In select mode a typed letter takes the selection through its next occurrence, as WP
+    /// does ("one two three four", F8, t: "one t"; r: "one two thr").
+    #[test]
+    fn typing_in_select_mode_extends_the_selection_to_that_character() {
+        let mut state = test_state("one two three four\nnext", false);
+        state.move_doc_start(false);
+        state.toggle_select_mode();
+        assert!(state.extend_selection_through('t'));
+        let sel = |s: &AppState| s.normalized_selection().map(|(a, b)| s.document().plain_text_range(a, b));
+        assert_eq!(sel(&state).as_deref(), Some("one t"));
+        assert!(state.extend_selection_through('r'));
+        assert_eq!(sel(&state).as_deref(), Some("one two thr"));
+        assert!(state.extend_selection_through('\n'));
+        assert_eq!(sel(&state).as_deref(), Some("one two three four\n"));
+        assert!(!state.extend_selection_through('q'));
+        assert_eq!(sel(&state).as_deref(), Some("one two three four\n"));
+        assert_eq!(state.document().plain_text(), "one two three four\nnext");
+    }
+
+    #[test]
+    fn a_paste_special_that_no_paste_follows_is_forgotten() {
+        let mut state = test_state("", false);
+        state.insert_text("bold");
+        state.select_all();
+        state.toggle_attribute(Attribute::Bold);
+        state.select_all();
+        let text = state.copy().unwrap();
+        state.move_doc_end(false);
+        state.paste_unformatted_next();
+        state.forget_unformatted_paste();
+        state.paste(&text);
+        let codes = state.document().reveal_codes_string();
+        assert!(codes.ends_with("[Bold Off][Bold On]bold[Bold Off]"), "{codes}");
+    }
+
+    #[test]
+    fn show_symbols_is_a_setting_of_the_view_that_reaches_the_renderer() {
+        let mut state = test_state("a b", false);
+        assert!(!state.config().show_symbols);
+        let plain = state.framebuffer().as_bytes().to_vec();
+        state.toggle_show_symbols();
+        assert!(state.config().show_symbols);
+        let marked = state.framebuffer().as_bytes().to_vec();
+        // The square in the space: nine pixels that were paper are ink now.
+        let changed = plain.chunks_exact(4).zip(marked.chunks_exact(4)).filter(|(a, b)| a != b).count();
+        assert_eq!(changed, 9);
+        state.toggle_show_symbols();
+        assert_eq!(state.framebuffer().as_bytes(), &plain[..]);
     }
 
     #[test]

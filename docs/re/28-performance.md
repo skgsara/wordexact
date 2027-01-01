@@ -294,12 +294,16 @@ and merge codes.
 | Test | Compares | Settings |
 |---|---|---|
 | `paged_layout_equals_full_layout_after_edits` (`crates/wp-core/tests/paged_layout.rs`) | pages, caret, moves up and down, saved bytes | `PAGED_DOCS`, `PAGED_FIRST_SEED`, `PAGED_SEEDS`, `PAGED_ROUNDS` |
-| `the_window_shows_a_complete_layout_painted_from_scratch` (`crates/wp-gui/src/paint_fuzz.rs`) | every pixel of the window | `PAINT_DOCS`, `PAINT_FIRST_SEED`, `PAINT_SEEDS`, `PAINT_ROUNDS`, `PAINT_FONTS` |
+| `the_window_shows_a_complete_layout_painted_from_scratch` (`crates/wp-gui/src/paint_fuzz.rs`) | every pixel of the window | `PAINT_DOCS`, `PAINT_FIRST_SEED`, `PAINT_SEEDS`, `PAINT_ROUNDS`, `PAINT_FONTS`, `PAINT_SYMBOLS` |
 
 `PAGED_DOCS` and `PAINT_DOCS` are folders separated by colons. `cargo test` runs a short version on
 the fixtures. `time_the_steps` (ignored) prints, without a window, the time, the processor time and
 the pages laid out for each step on the file in `PAINT_DOC`; `PAINT_ONLY` names the steps wanted and
 `PAINT_SPELL` turns spelling on. Each step is the command and then one frame, as in the window.
+`PAINT_SYMBOLS` runs the paint test with View > Show ¶ on. Its first run (2027-01-01, seeds 71 to
+74, 80 rounds, fixtures) found marks left behind or missing in 3 of 60 runs: a line was painted
+again only when its glyphs changed, and a code can come or go under the same glyphs. The lines are
+now compared by their marks too (`page_diff_vertical_band`).
 
 Other checks of the same kind:
 

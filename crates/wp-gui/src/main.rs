@@ -9,14 +9,17 @@ mod backup;
 mod box_edit;
 mod canvas;
 mod dialogs;
+mod format_dialogs;
 mod icons;
 mod mdi;
 mod menus;
 mod ruler;
 #[cfg(test)]
 mod paint_fuzz;
+mod part_dialogs;
 mod state;
 mod table_dialogs;
+mod wp_dialogs;
 
 use canvas::{DocumentCanvas, UiAction, CANVAS_BEZEL_PX};
 use fltk::app;
@@ -767,8 +770,8 @@ impl ChromeHandles {
         }
         set_active(&mut self.btn_prev_page, cur_page > 0);
         set_active(&mut self.btn_next_page, cur_page + 1 < total_pages);
-        let (spell_ayg, show_comments) = shared_state.try_borrow().map_or((false, true), |s| {
-            (s.show_spell_as_you_go(), s.config().show_comments)
+        let (spell_ayg, show_comments, show_symbols) = shared_state.try_borrow().map_or((false, true, false), |s| {
+            (s.show_spell_as_you_go(), s.config().show_comments, s.config().show_symbols)
         });
 
         // Everything else on the bars and menus. Nothing below runs unless one of these changed.
@@ -782,7 +785,8 @@ impl ChromeHandles {
                     view_mode,
                     zoom_pct,
                     spell_ayg,
-                    show_comments
+                    show_comments,
+                    show_symbols
                 ),
                 (&cur_fam, cur_sz, cur_just, cur_spacing, &custom_styles),
                 (bold, italic, underline, dbl_und, strike, redline, sm_caps, sup, sub),
@@ -981,6 +985,7 @@ impl ChromeHandles {
         set_menu_checked(&mut self.menu, "View/Reveal Codes", show_reveal);
         set_menu_checked(&mut self.menu, "View/Guidelines", show_guides);
         set_menu_checked(&mut self.menu, "View/Show Comments", show_comments);
+        set_menu_checked(&mut self.menu, "View/Show \u{b6}", show_symbols);
         set_menu_checked(
             &mut self.menu,
             "View/Page",
@@ -1238,7 +1243,7 @@ fn save_as(state: &Rc<RefCell<AppState>>) -> Option<Result<usize, String>> {
             st.document_display_name(st.active_document_index()),
         )
     };
-    let target = dialogs::save_file_dialog(suggested.as_deref())?;
+    let target = wp_dialogs::save_file_dialog(suggested.as_deref())?;
     let ext_format = target
         .extension()
         .and_then(|e| e.to_str())
@@ -1552,18 +1557,64 @@ fn main() {
                 // A click on a button, list or check mark changes it, whatever the command does.
                 CHROME_SIG.set(String::new());
             }
+            // Paste Special waits for the text of the clipboard; any other command ends the wait.
+            if !matches!(action, UiAction::PasteText(_) | UiAction::ShowPasteSpecialDialog) {
+                st_rc.borrow_mut().forget_unformatted_paste();
+            }
+            // Select mode (F8): a typed character or Enter extends the selection through the
+            // next such character, as in WP.
+            if st_rc.borrow().select_mode() {
+                let through = match &action {
+                    UiAction::InsertText(t) if t.chars().count() == 1 => t.chars().next(),
+                    UiAction::InsertHardReturn => Some('\n'),
+                    _ => None,
+                };
+                if let Some(ch) = through {
+                    st_rc.borrow_mut().extend_selection_through(ch);
+                    if let Some(mut handles) = chrome_rc.borrow().clone() {
+                        handles.sync(&st_rc);
+                        handles.canvas.redraw();
+                    }
+                    return;
+                }
+            }
             if !moving && !matches!(action, UiAction::ToggleSelectMode) {
                 st_rc.borrow_mut().end_select_mode();
             }
             let mut need_redraw = false;
             let mut need_full_redraw = false;
+            // What editing windows hold goes into their documents before those are saved,
+            // printed, left or closed.
+            if matches!(
+                action,
+                UiAction::SaveDoc
+                    | UiAction::SaveDocAs
+                    | UiAction::SaveAll
+                    | UiAction::SaveDocEncrypted
+                    | UiAction::ExitApp
+                    | UiAction::CloseAll
+                    | UiAction::CloseDoc
+                    | UiAction::CloseDocumentAt(_)
+                    | UiAction::ExportPdf
+                    | UiAction::ExportPostScript
+                    | UiAction::SwitchDocument(_)
+                    | UiAction::NextDocument
+                    | UiAction::PrevDocument
+                    | UiAction::ShowPrintExportDialog
+            ) {
+                let problem = st_rc.borrow_mut().store_part_views();
+                if let Some(problem) = problem {
+                    dialogs::show_error_dialog(&problem);
+                }
+            }
             match action {
                 UiAction::NewDoc => {
                     st_rc.borrow_mut().new_document_tab();
                     need_full_redraw = true;
                 }
                 UiAction::OpenDoc => {
-                    if let Some(path) = dialogs::open_file_dialog() {
+                    let doc_dir = st_rc.borrow().file_path().and_then(Path::parent).map(Path::to_path_buf);
+                    if let Some(path) = wp_dialogs::open_file_dialog(doc_dir.as_deref()) {
                         let replace_empty = st_rc.borrow().is_single_empty_untitled();
                         let mut password: Option<String> = None;
                         loop {
@@ -1666,6 +1717,19 @@ fn main() {
                     }
                     return;
                 }
+                UiAction::SaveDoc | UiAction::SaveDocAs if st_rc.borrow().in_part_view() => {
+                    // Save in an editing window saves the document it belongs to, as in WP.
+                    let (back, parent) = {
+                        let st = st_rc.borrow();
+                        (st.active_document_index(), st.part_parent_index(st.active_document_index()))
+                    };
+                    if let Some(parent) = parent {
+                        st_rc.borrow_mut().switch_document(parent);
+                        let _ = try_save_current(&st_rc, matches!(action, UiAction::SaveDocAs));
+                        st_rc.borrow_mut().switch_document(back);
+                    }
+                    need_full_redraw = true;
+                }
                 UiAction::SaveDoc => {
                     let _ = try_save_current(&st_rc, false);
                     need_redraw = true;
@@ -1710,58 +1774,28 @@ fn main() {
                             .to_string();
                         (cur, total, stem)
                     };
-                    if let Some(req) = dialogs::show_print_export_dialog(cur_pg, total_pg) {
-                        match req.format {
-                            dialogs::ExportFormatChoice::Pdf => {
-                                let preset = format!("{base_name}.pdf");
-                                if let Some(path) = dialogs::save_pdf_file_dialog(Some(&preset)) {
-                                    let res = st_rc.borrow().export_pdf_file(&path, &req.options);
-                                    match res {
-                                        Ok(n) => report_output_done(&st_rc, format!(
-                                            "Exported PDF ({n} bytes)"
-                                        )),
-                                        Err(e) => dialogs::show_error_dialog(&e),
-                                    }
-                                    need_redraw = true;
-                                }
-                            }
-                            dialogs::ExportFormatChoice::PostScript => {
-                                let preset = format!("{base_name}.ps");
-                                if let Some(path) = dialogs::save_ps_file_dialog(Some(&preset)) {
-                                    let res = st_rc.borrow().export_ps_file(&path, &req.options);
-                                    match res {
-                                        Ok(n) => report_output_done(&st_rc, format!(
-                                            "Exported PostScript ({n} bytes)"
-                                        )),
-                                        Err(e) => dialogs::show_error_dialog(&e),
-                                    }
-                                    need_redraw = true;
-                                }
-                            }
-                            dialogs::ExportFormatChoice::NativePrinter => {
-                                let opts = wp_core::PrintJobOptions {
-                                    printer_name: req.printer_name,
-                                    copies: req.copies,
-                                    collate: req.collate,
-                                    duplex: req.duplex,
-                                    job_title: base_name.clone(),
-                                    payload_format: wp_core::PrintPayloadFormat::PostScript,
-                                    export_options: req.options,
-                                    dry_run: false,
-                                    spool_to_file: req.spool_to_file,
-                                };
-                                let res = st_rc.borrow().print_active_document(&opts);
-                                match res {
-                                    Ok(rep) => report_output_done(&st_rc, format!(
-                                        "Printed ({} bytes, {})",
-                                        rep.payload_bytes,
-                                        &rep.payload_sha256[..rep.payload_sha256.len().min(8)]
-                                    )),
-                                    Err(e) => dialogs::show_error_dialog(&e),
-                                }
-                                need_redraw = true;
-                            }
+                    if let Some(req) = wp_dialogs::show_print_dialog(cur_pg, total_pg) {
+                        let opts = wp_core::PrintJobOptions {
+                            printer_name: req.printer_name,
+                            copies: req.copies,
+                            collate: req.collate,
+                            duplex: req.duplex,
+                            job_title: base_name.clone(),
+                            payload_format: wp_core::PrintPayloadFormat::PostScript,
+                            export_options: req.options,
+                            dry_run: false,
+                            spool_to_file: req.spool_to_file,
+                        };
+                        let res = st_rc.borrow().print_active_document(&opts);
+                        match res {
+                            Ok(rep) => report_output_done(&st_rc, format!(
+                                "Printed ({} bytes, {})",
+                                rep.payload_bytes,
+                                &rep.payload_sha256[..rep.payload_sha256.len().min(8)]
+                            )),
+                            Err(e) => dialogs::show_error_dialog(&e),
                         }
+                        need_redraw = true;
                     }
                 }
                 UiAction::ExportPdf => {
@@ -1942,6 +1976,10 @@ fn main() {
                     st_rc.borrow_mut().insert_tab_action(act);
                     need_redraw = true;
                 }
+                UiAction::InsertTabOrIndent => {
+                    st_rc.borrow_mut().insert_tab_or_indent();
+                    need_redraw = true;
+                }
                 UiAction::InsertHangingIndent => {
                     st_rc.borrow_mut().insert_hanging_indent();
                     need_redraw = true;
@@ -1950,17 +1988,60 @@ fn main() {
                     st_rc.borrow_mut().insert_soft_hyphen();
                     need_redraw = true;
                 }
-                UiAction::InsertHardHyphen => {
-                    st_rc.borrow_mut().insert_hard_hyphen();
+                UiAction::Undelete => {
+                    use format_dialogs::UndeleteButton as B;
+                    let count = st_rc.borrow().undelete_count();
+                    if count == 0 {
+                        st_rc.borrow_mut().set_status_message("Nothing to undelete");
+                    } else {
+                        // The deletion stands selected at the cursor while the bar is open.
+                        let canvas = chrome_rc.borrow().as_ref().map(|h| h.canvas.clone());
+                        let show = |n: usize| {
+                            st_rc.borrow_mut().undelete_show(n);
+                            if let Some(mut c) = canvas.clone() {
+                                c.redraw();
+                            }
+                        };
+                        let shown = Cell::new(0usize);
+                        show(0);
+                        let closed = format_dialogs::show_undelete_bar(|b| {
+                            st_rc.borrow_mut().undelete_hide();
+                            let step = if b == B::Next { 1 } else { count - 1 };
+                            shown.set((shown.get() + step) % count);
+                            show(shown.get());
+                        });
+                        match closed {
+                            B::Restore => st_rc.borrow_mut().undelete_keep(),
+                            _ => st_rc.borrow_mut().undelete_hide(),
+                        }
+                    }
+                    need_full_redraw = true;
+                }
+                UiAction::InsertOutlineItem { bullet } => {
+                    st_rc.borrow_mut().insert_outline_item(1, bullet, "");
                     need_redraw = true;
                 }
-                UiAction::InsertHyphSoftReturn => {
-                    st_rc.borrow_mut().insert_hyphenation_soft_return();
-                    need_redraw = true;
-                }
-                UiAction::InsertCancelHyph => {
-                    st_rc.borrow_mut().insert_cancel_hyphenation();
-                    need_redraw = true;
+                UiAction::ShowOtherCodesDialog => {
+                    use format_dialogs::OtherCode as C;
+                    if let Some(code) = format_dialogs::show_other_codes_dialog() {
+                        let mut st = st_rc.borrow_mut();
+                        match code {
+                            C::HardTab(0, false) => st.insert_hard_left_tab(),
+                            C::HardTab(kind, dot_leader) => st.insert_tab_action(match kind {
+                                0 => wp_core::TabAction::LeftTab { dot_leader },
+                                1 => wp_core::TabAction::CenterTab { dot_leader },
+                                2 => wp_core::TabAction::RightTab { dot_leader },
+                                _ => wp_core::TabAction::DecimalTab { dot_leader },
+                            }),
+                            C::Hyphen => st.insert_hard_hyphen(),
+                            C::HyphenCharacter => st.insert_token(Token::Char('-')),
+                            C::SoftHyphen => st.insert_soft_hyphen(),
+                            C::HyphenationSoftReturn => st.insert_hyphenation_soft_return(),
+                            C::CancelHyphenation => st.insert_cancel_hyphenation(),
+                            C::HardSpace => st.insert_token(Token::HardSpace),
+                        }
+                        need_redraw = true;
+                    }
                 }
                 UiAction::ApplyTabSet(def) => {
                     st_rc.borrow_mut().insert_tab_set(&def);
@@ -2040,37 +2121,59 @@ fn main() {
                         need_redraw = true;
                     }
                 }
-                UiAction::ShowFootnoteDialog => {
-                    let res = dialogs::show_footnote_endnote_dialog(wp_core::NoteKind::Footnote);
+                UiAction::ShowFootnoteDialog | UiAction::ShowEndnoteDialog => {
+                    // As in WP: the note is made empty and its text typed in the editing window.
+                    let mut st = st_rc.borrow_mut();
+                    if matches!(action, UiAction::ShowFootnoteDialog) {
+                        st.insert_footnote("");
+                    } else {
+                        st.insert_endnote("");
+                    }
+                    st.open_part_before_cursor();
+                    need_full_redraw = true;
+                }
+                UiAction::EditNoteDialog(kind) => {
+                    let (count, next) = {
+                        let st = st_rc.borrow();
+                        let notes = st.document().list_notes(Some(kind));
+                        let next = notes.iter().position(|n| n.0 >= st.document().cursor());
+                        (notes.len(), next.unwrap_or(notes.len().saturating_sub(1)) + 1)
+                    };
+                    if let Some(number) = part_dialogs::show_edit_note_dialog(kind, next as u16) {
+                        let at = {
+                            let st = st_rc.borrow();
+                            let notes = st.document().list_notes(Some(kind));
+                            usize::from(number).checked_sub(1).and_then(|i| notes.get(i).map(|n| n.0))
+                        };
+                        match at {
+                            Some(at) => {
+                                st_rc.borrow_mut().open_part_view(at, false);
+                                need_full_redraw = true;
+                            }
+                            None => dialogs::show_error_dialog(&format!(
+                                "Note {number} does not exist. The document has {count}."
+                            )),
+                        }
+                    }
+                }
+                UiAction::NoteNumberDialog(kind) => {
+                    if let Some(value) = part_dialogs::show_note_number_dialog(kind) {
+                        st_rc.borrow_mut().set_note_number(kind, value);
+                        need_redraw = true;
+                    }
+                }
+                UiAction::NoteOptionsDialog(kind) => {
+                    let res = dialogs::show_footnote_endnote_dialog(kind);
                     if let Some(res) = created(&st_rc, res, &mut need_redraw) {
                         let mut st = st_rc.borrow_mut();
                         if let Some(opts) = res.footnote_options {
                             st.set_footnote_options(opts);
                         }
                         if let Some(method) = res.method {
-                            st.set_note_method(wp_core::NoteKind::Footnote, method);
+                            st.set_note_method(kind, method);
                         }
                         if let Some(val) = res.set_number {
-                            st.set_note_number(wp_core::NoteKind::Footnote, val);
-                        }
-                        if let Some(body) = res.body_text {
-                            st.insert_footnote(&body);
-                        }
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowEndnoteDialog => {
-                    let res = dialogs::show_footnote_endnote_dialog(wp_core::NoteKind::Endnote);
-                    if let Some(res) = created(&st_rc, res, &mut need_redraw) {
-                        let mut st = st_rc.borrow_mut();
-                        if let Some(method) = res.method {
-                            st.set_note_method(wp_core::NoteKind::Endnote, method);
-                        }
-                        if let Some(val) = res.set_number {
-                            st.set_note_number(wp_core::NoteKind::Endnote, val);
-                        }
-                        if let Some(body) = res.body_text {
-                            st.insert_endnote(&body);
+                            st.set_note_number(kind, val);
                         }
                         need_redraw = true;
                     }
@@ -2080,49 +2183,57 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::ShowWatermarkDialog => {
-                    let res = dialogs::show_watermark_dialog();
-                    if let Some(res) = created(&st_rc, res, &mut need_redraw) {
-                        let mut st = st_rc.borrow_mut();
-                        if res.occurrence == wp_core::HeaderFooterOccurrence::Discontinue {
-                            st.discontinue_watermark(res.kind);
-                        } else {
-                            st.insert_watermark(
-                                res.kind,
-                                res.occurrence,
-                                &res.text,
-                                Some(res.shading_pct),
-                            );
+                    let names = ["Watermark A", "Watermark B"];
+                    if let Some(ans) = part_dialogs::show_select_part_dialog("Watermark", &names, true) {
+                        let kind = match ans.which {
+                            1 => wp_core::WatermarkKind::WatermarkB,
+                            _ => wp_core::WatermarkKind::WatermarkA,
+                        };
+                        match ans.choice {
+                            part_dialogs::PartChoice::Create => {
+                                let mut st = st_rc.borrow_mut();
+                                st.insert_watermark(kind, ans.occurrence, "", Some(ans.shading_pct));
+                                st.open_part_before_cursor();
+                            }
+                            part_dialogs::PartChoice::Edit => {
+                                box_edit::edit_part(&st_rc, box_edit::EditPart::Header(4 + ans.which as u8));
+                            }
+                            part_dialogs::PartChoice::Discontinue => {
+                                st_rc.borrow_mut().discontinue_watermark(kind);
+                            }
                         }
-                        need_redraw = true;
+                        need_full_redraw = true;
                     }
                 }
                 UiAction::ShowCommentDialog => {
-                    if let Some(dialogs::CommentDialogResult::Save(txt)) =
-                        dialogs::show_comment_dialog(None)
-                    {
-                        st_rc.borrow_mut().insert_comment(&txt);
-                        need_redraw = true;
-                    }
+                    // As in WP: an empty comment, typed in its own window.
+                    let mut st = st_rc.borrow_mut();
+                    st.insert_comment("");
+                    st.open_part_before_cursor();
+                    need_full_redraw = true;
                 }
                 UiAction::EditCommentAt(tok_idx) => {
-                    let info = {
+                    if st_rc.borrow_mut().open_part_view(tok_idx, false) {
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::EditCommentNear | UiAction::ConvertCommentNear => {
+                    let found = {
                         let st = st_rc.borrow();
-                        st.document()
-                            .comments()
-                            .into_iter()
-                            .find(|(idx, _, _)| *idx == tok_idx)
+                        let cursor = st.document().cursor();
+                        let all = st.document().comments();
+                        let before = all.iter().rev().find(|c| c.0 < cursor).map(|c| c.0);
+                        before.or(all.first().map(|c| c.0))
                     };
-                    if let Some((idx, pid, text)) = info {
-                        match dialogs::show_comment_dialog(Some(&text)) {
-                            Some(dialogs::CommentDialogResult::Save(new_txt)) => {
-                                st_rc.borrow_mut().edit_comment(pid, &new_txt);
-                                need_redraw = true;
-                            }
-                            Some(dialogs::CommentDialogResult::ConvertToText) => {
-                                st_rc.borrow_mut().convert_comment_to_text(idx);
-                                need_redraw = true;
-                            }
-                            None => {}
+                    match found {
+                        None => dialogs::show_error_dialog("The document has no comment."),
+                        Some(at) if matches!(action, UiAction::EditCommentNear) => {
+                            st_rc.borrow_mut().open_part_view(at, false);
+                            need_full_redraw = true;
+                        }
+                        Some(at) => {
+                            st_rc.borrow_mut().convert_comment_to_text(at);
+                            need_redraw = true;
                         }
                     }
                 }
@@ -2384,6 +2495,10 @@ fn main() {
                     st_rc.borrow_mut().toggle_show_comments();
                     need_redraw = true;
                 }
+                UiAction::ToggleShowSymbols => {
+                    st_rc.borrow_mut().toggle_show_symbols();
+                    need_redraw = true;
+                }
                 UiAction::ShowInsertImageBoxDialog => {
                     if let Some(res) = dialogs::show_insert_image_box_dialog() {
                         if let Err(err) = st_rc.borrow_mut().insert_image_box(
@@ -2543,7 +2658,8 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::InsertFile => {
-                    if let Some(path) = dialogs::open_file_dialog() {
+                    let doc_dir = st_rc.borrow().file_path().and_then(Path::parent).map(Path::to_path_buf);
+                    if let Some(path) = wp_dialogs::open_file_dialog(doc_dir.as_deref()) {
                         let res = st_rc.borrow_mut().insert_file(&path);
                         if let Err(e) = res {
                             dialogs::show_error_dialog(&e);
@@ -2570,6 +2686,29 @@ fn main() {
                         st_rc.borrow_mut().set_letter_word_spacing(letter, word);
                         need_full_redraw = true;
                     }
+                }
+                UiAction::ShowMakeItFitDialog => {
+                    st_rc.borrow_mut().finish_layout();
+                    let pages = st_rc.borrow().rendered().document_layout.page_count();
+                    if let Some((desired, items)) = format_dialogs::show_make_it_fit_dialog(pages) {
+                        let res = st_rc.borrow_mut().make_it_fit(desired, &items);
+                        if let Err(msg) = res {
+                            dialogs::show_error_dialog(&msg);
+                        }
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowParagraphBorderDialog => {
+                    use format_dialogs::ParagraphBorderChoice as C;
+                    match format_dialogs::show_paragraph_border_dialog() {
+                        Some(C::Off) => st_rc.borrow_mut().set_paragraph_border(None, None, false),
+                        // OK with <None> twice changes nothing, as in WP.
+                        Some(C::Set { border: None, fill: None, .. }) | None => {}
+                        Some(C::Set { border, fill, this_paragraph_only }) => {
+                            st_rc.borrow_mut().set_paragraph_border(border, fill, this_paragraph_only)
+                        }
+                    }
+                    need_redraw = true;
                 }
                 UiAction::ShowParagraphFormatDialog => {
                     let now = st_rc.borrow().document().paragraph_format_at_cursor();
@@ -2754,9 +2893,9 @@ fn main() {
                         let (f, s, r) = st.active_font_info();
                         (f, s, r, st.document().active_attributes())
                     };
-                    if let Some(res) =
-                        dialogs::show_font_dialog(&family, size_50pt, resolved.as_deref(), &active_attrs)
-                    {
+                    let _ = resolved;
+                    let faces = st_rc.borrow().font_faces();
+                    if let Some(res) = wp_dialogs::show_font_dialog(&faces, &family, size_50pt, &active_attrs) {
                         st_rc.borrow_mut().apply_font_selection(
                             &res.family,
                             res.size_pt,
@@ -2943,16 +3082,28 @@ fn main() {
                     }
                 }
                 UiAction::ShowHeaderFooterDialog => {
-                    let res = dialogs::show_header_footer_dialog();
-                    if let Some(res) = created(&st_rc, res, &mut need_redraw) {
-                        if res.occurrence == wp_core::HeaderFooterOccurrence::Discontinue {
-                            st_rc.borrow_mut().discontinue_header_footer(res.kind);
-                        } else {
-                            st_rc
-                                .borrow_mut()
-                                .insert_header_footer(res.kind, res.occurrence, &res.text);
+                    let names = ["Header A", "Header B", "Footer A", "Footer B"];
+                    if let Some(ans) = part_dialogs::show_select_part_dialog("Headers/Footers", &names, false) {
+                        let kind = match ans.which {
+                            1 => wp_core::HeaderFooterKind::HeaderB,
+                            2 => wp_core::HeaderFooterKind::FooterA,
+                            3 => wp_core::HeaderFooterKind::FooterB,
+                            _ => wp_core::HeaderFooterKind::HeaderA,
+                        };
+                        match ans.choice {
+                            part_dialogs::PartChoice::Create => {
+                                let mut st = st_rc.borrow_mut();
+                                st.insert_header_footer(kind, ans.occurrence, "");
+                                st.open_part_before_cursor();
+                            }
+                            part_dialogs::PartChoice::Edit => {
+                                box_edit::edit_part(&st_rc, box_edit::EditPart::Header(ans.which as u8));
+                            }
+                            part_dialogs::PartChoice::Discontinue => {
+                                st_rc.borrow_mut().discontinue_header_footer(kind);
+                            }
                         }
-                        need_redraw = true;
+                        need_full_redraw = true;
                     }
                 }
                 UiAction::ShowPageNumberingDialog => {
@@ -3064,7 +3215,7 @@ fn main() {
                         "Enter password to encrypt this .wpd file:",
                     ) {
                         let suggested = st_rc.borrow().save_as_suggestion();
-                        if let Some(path) = dialogs::save_file_dialog(suggested.as_deref()) {
+                        if let Some(path) = wp_dialogs::save_file_dialog(suggested.as_deref()) {
                             let res = st_rc.borrow_mut().save_document_file(
                                 &path,
                                 Some(wp_core::DocumentFormat::WpdEncrypted),

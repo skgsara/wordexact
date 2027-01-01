@@ -437,7 +437,294 @@ class Phase14(Suite):
         return f"OK ({len(rows)} toolbar and 2 property bar buttons in WP's places)"
 
 
-CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows", "format", "bars")
+    def make(self, name: str, *cmds: dict) -> Path:
+        """A document made by wp-cli from JSON commands."""
+        doc = self.tmp / name
+        script = self.tmp / (name + ".jsonl")
+        script.write_text("".join(json.dumps(c) + "\n" for c in [*cmds, {"cmd": "save_wpd", "path": str(doc)}]))
+        subprocess.check_output([str(self.cli), "json", "--script", str(script)], env=self.env)
+        return doc
+
+    def symbols(self) -> str:
+        """View > Show ¶ draws WP's marks and takes them away again."""
+        doc = self.make("symbols.wpd", {"cmd": "insert_text", "text": "a b c\nd e\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        x, y, w, h = self.geometry(g)
+        page = f"{w - 100}x{h - 220}+{x + 60}+{y + 150}"
+        before = self.pixels(g, page, "black")
+        self.menu(g, "v", "s")
+        time.sleep(0.5)
+        g.shot("show_symbols")
+        on = self.pixels(g, page, "black")
+        self.menu(g, "v", "s")
+        time.sleep(0.5)
+        off = self.pixels(g, page, "black")
+        # Three spaces of 9 pixels and two pilcrows of 24.
+        assert on - before == 3 * 9 + 2 * 24 and off == before, (before, on, off)
+        return f"OK ({before}->{on}->{off} black pixels: 3 squares and 2 pilcrows)"
+
+
+    def title(self, g: Gui) -> str:
+        time.sleep(0.4)
+        return g.name(g.main)
+
+    def parts(self) -> str:
+        """Headers, notes, watermarks and comments are made and changed in editing windows."""
+        doc = self.make("parts.wpd", {"cmd": "insert_text", "text": "Body text."})
+        g = self.start("--no-reveal-codes", doc)
+        g.key("ctrl+End")
+        seen = []
+
+        def window(what: str, text: str) -> None:
+            assert what in self.title(g), f"no editing window for {what}: {self.title(g)!r}"
+            seen.append(what)
+            g.type(text)
+            g.key("ctrl+F4")
+            assert what not in self.title(g) and "parts.wpd" in self.title(g), self.title(g)
+
+        # Insert > Header/Footer...: WP's dialog; Create opens the editing window.
+        self.menu(g, "i", "h")
+        g.dialog("Headers/Footers", 5.0)
+        g.shot("headers_footers")
+        g.key("Return")
+        window("Header A", "My header")
+        self.menu(g, "i", "f", sub=0)
+        window("Footnote", "Note one")
+        self.menu(g, "i", "m", sub=0)
+        window("Comment", "A remark")
+        self.menu(g, "i", "w")
+        g.dialog("Watermark", 5.0)
+        g.key("Return")
+        window("Watermark A", "DRAFT")
+        # Edit: the header again, through the dialog's Edit button; the note by its number.
+        self.menu(g, "i", "h")
+        wid = g.dialog("Headers/Footers", 5.0)
+        v = dict(line.split("=") for line in g.run("getwindowgeometry", "--shell", wid).split())
+        g.run("mousemove", int(v["X"]) + 146 + 48, int(v["Y"]) + 46 + 12)
+        g.run("click", 1)
+        window("Header A", " changed")
+        self.menu(g, "i", "f", sub=1)
+        g.dialog("Edit Footnote", 5.0)
+        g.key("Return")
+        assert "Footnote" in self.title(g), self.title(g)
+        g.type(" and more")
+        # Save in the editing window saves the document.
+        g.key("ctrl+s")
+        time.sleep(0.6)
+        out = subprocess.check_output([str(self.cli), "inspect", "--wpd", str(doc), "--parts"], env=self.env)
+        parts = json.loads(out)["parts"]
+        want = {"Header": "My header changed", "Footnote": "Note one and more", "Comment": "A remark",
+                "Watermark": "DRAFT"}
+        got = {p["kind"]: p["text"] for p in parts}
+        assert got == want, got
+        return f"OK ({len(seen)} editing windows; the file holds {', '.join(sorted(got))})"
+
+
+    def borders(self) -> str:
+        """Format > Paragraph > Border/Fill writes WP's Paragraph Border codes."""
+        doc = self.make("borders.wpd", {"cmd": "insert_text", "text": "First.\nSecond paragraph.\nThird.\n"})
+        g = self.start("--no-reveal-codes", doc)
+        g.key("ctrl+Home", "Down")
+        self.menu(g, "r", "p", sub=1)
+        wid = g.dialog("Paragraph Border", 5.0)
+        # Border Style: the entry after <None> (Single); Fill Style: the second (10% Fill).
+        self.click_in(g, wid, 170, 39)
+        g.key("Down", "Return")
+        self.click_in(g, wid, 170, 129)
+        g.key("Down", "Down", "Return")
+        g.shot("paragraph_border")
+        g.key("Return")
+        g.no_dialog()
+        g.key("ctrl+s")
+        time.sleep(0.5)
+        data = doc.read_bytes()
+        on = data.find(bytes([0xD3, 0x0F, 0x35, 0x00, 0x87, 0x02]))
+        end = data.find(bytes([0xD3, 0x0F, 0x40, 0x00, 0x86, 0x02, 0, 0, 0, 0, 0x19, 0x00]))
+        assert 0 < on < end, f"no border code for one paragraph and its end: {on}, {end}"
+        assert self.codes(doc).count("[Para Border]") == 2, self.codes(doc)
+        shutil.copy(doc, self.shots / "borders.wpd")
+        return "OK (D3 0F with flags 87 at the paragraph, flags 86 at the next, as WP writes them)"
+
+
+    def fit(self) -> str:
+        """Format > Make It Fit brings two pages to one with WP's two codes at the start."""
+        text = "".join(f"Line {i} of the text that is to be fitted.\n" for i in range(70))
+        doc = self.make("fit.wpd", {"cmd": "insert_text", "text": text})
+
+        def pages() -> int:
+            out = subprocess.check_output([str(self.cli), "layout", "--wpd", str(doc)], env=self.env)
+            return json.loads(out)["page_count"]
+
+        before = pages()
+        g = self.start("--no-reveal-codes", doc)
+        self.menu(g, "r", "i")
+        wid = g.dialog("Make It Fit", 5.0)
+        g.shot("make_it_fit")
+        self.click_in(g, wid, 186, 61)
+        g.key("ctrl+a")
+        g.run("type", "1")
+        g.key("Tab")
+        self.click_in(g, wid, 34, 207)
+        g.no_dialog()
+        g.key("ctrl+s")
+        time.sleep(0.5)
+        after = pages()
+        data = doc.read_bytes()
+        assert (before, after) == (2, 1), (before, after)
+        assert bytes([0xD4, 0x1B]) in data and bytes([0xD3, 0x01]) in data
+        return f"OK ({before} pages -> {after}; font size and line spacing codes at the start)"
+
+
+    def othercodes(self) -> str:
+        """Ctrl+F6 opens WP's Other Codes dialog; its codes are written with WP's bytes."""
+        doc = self.make("other.wpd", {"cmd": "insert_text", "text": "start\n"})
+        g = self.start("--no-reveal-codes", doc)
+        g.key("ctrl+End")
+        # Radio buttons by their place in the dialog: (x, y) of the button, then what WP writes.
+        rows = [
+            ((24, 34), bytes([0xE0, 0x10])),                     # Left [Hd Left Tab]
+            ((24, 60), bytes([0xE0, 0x50])),                     # Center [Hd Center Tab]
+            ((264, 86), bytes([0xE0, 0x92])),                    # Right [...Hd Right Tab]
+            ((264, 112), bytes([0xE0, 0xD2])),                   # Decimal [...Hd Dec Tab]
+            ((24, 159), bytes([ord("a"), 0x84, ord("b")])),      # Hyphen
+            ((24, 185), bytes([0x2D, ord("b"), 0xCC])),          # Hyphen Character
+            ((24, 211), bytes([ord("a"), 0x82, ord("b")])),      # Soft Hyphen
+            ((24, 237), bytes([ord("a"), 0x86, ord("b")])),      # Hyphenation Soft Return
+            ((24, 263), bytes([ord("a"), 0x90, ord("b")])),      # Cancel Hyphenation of Word
+        ]
+        for n, ((x, y), _) in enumerate(rows):
+            g.type("a")
+            g.key("ctrl+F6")
+            wid = g.dialog("Other Codes", 5.0)
+            if n == 0:
+                g.shot("other_codes")
+            self.click_in(g, wid, x, y)
+            self.click_in(g, wid, 36, 308)
+            g.no_dialog()
+            g.type("b")
+            g.key("Return")
+        g.key("ctrl+s")
+        time.sleep(0.5)
+        data = doc.read_bytes()
+        missing = [want.hex() for _, want in rows if want not in data]
+        assert not missing, f"not in the file: {missing}"
+        shutil.copy(doc, self.shots / "other.wpd")
+        return f"OK ({len(rows)} codes of the dialog with WP's bytes)"
+
+
+    def undelete(self) -> str:
+        """Shift+Ctrl+Z opens WP's Undelete bar; Restore puts the deleted text back."""
+        doc = self.make("undelete.wpd", {"cmd": "insert_text", "text": "one two three"})
+        g = self.start("--no-reveal-codes", doc)
+        g.key("ctrl+End", "BackSpace", "BackSpace", "BackSpace", "BackSpace", "BackSpace")
+        g.key("ctrl+shift+z")
+        wid = g.dialog("Undelete", 5.0)
+        g.shot("undelete")
+        self.click_in(g, wid, 258, 26)  # Cancel: the text goes again
+        g.no_dialog()
+        g.type("X")
+        g.key("ctrl+shift+z")
+        wid = g.dialog("Undelete", 5.0)
+        self.click_in(g, wid, 38, 26)  # Restore
+        g.no_dialog()
+        # Ctrl+Tab writes a tab in a line without text and an indent behind text, as in WP.
+        g.key("Return", "ctrl+Tab")
+        g.type("t")
+        g.key("ctrl+Tab")
+        g.type("in")
+        g.key("ctrl+s")
+        time.sleep(0.5)
+        out = subprocess.check_output([str(self.cli), "inspect", "--wpd", str(doc)], env=self.env)
+        info = json.loads(out)
+        assert info["plain_text"].startswith("one two Xthree"), info["plain_text"]
+        assert "[Tab]t[Hd Left Ind]in" in info["reveal_codes"], info["reveal_codes"]
+        return "OK (Cancel leaves the text out, Restore puts 'three' back; Ctrl+Tab is a tab, then an indent)"
+
+
+    def wpdialogs(self) -> str:
+        """WP's Font, Print, Save As and Open dialogs do their work."""
+        doc = self.make("wpd.wpd", {"cmd": "insert_text", "text": "Some text\n"})
+        g = self.start("--no-reveal-codes", doc)
+        g.key("ctrl+End")
+        # Font: the style Bold from the list and 14 in the Font Size field.
+        g.key("F9")
+        wid = g.dialog("Font", 5.0)
+        g.shot("wp_font")
+        self.click_in(g, wid, 40, 225)           # Font Style: Bold
+        self.click_in(g, wid, 218, 33)           # Font Size field
+        g.key("ctrl+a")
+        g.run("type", "14")
+        self.click_in(g, wid, 36, 414)           # OK
+        g.no_dialog()
+        g.type("big")
+        # Save As: a new name in the Filename field.
+        g.key("F3")
+        wid = g.dialog("Save As", 5.0)
+        g.shot("wp_save_as")
+        g.key("ctrl+a")
+        g.run("type", "copy.wpd")
+        g.key("Return")
+        g.no_dialog()
+        copy = self.tmp / "copy.wpd"
+        assert copy.exists(), "Save As wrote no copy.wpd beside the document"
+        codes = self.codes(copy)
+        assert "[Font Size:14pt][Bold On]big" in codes, codes
+        # Print: Output Options, print to a file, OK.
+        spool = self.tmp / "out.ps"
+        g.key("F5")
+        wid = g.dialog("Print", 5.0)
+        g.shot("wp_print")
+        self.click_in(g, wid, 230, 287)          # Output Options...
+        opt = g.dialog("Output Options", 5.0)
+        self.click_in(g, opt, 200, 107)          # Print to File
+        g.run("type", str(spool))
+        self.click_in(g, opt, 40, 164)           # OK
+        time.sleep(0.3)
+        self.click_in(g, wid, 34, 323)           # OK
+        g.no_dialog()
+        assert spool.exists() and spool.read_bytes().startswith(b"%!PS"), "no PostScript in the print file"
+        # Open: the first document by its name.
+        g.key("F4")
+        wid = g.dialog("Open", 5.0)
+        g.shot("wp_open")
+        g.run("type", "wpd.wpd")
+        g.key("Return")
+        g.no_dialog()
+        assert "wpd.wpd" in self.title(g), self.title(g)
+        return "OK (Font: Bold 14 pt; Save As copy.wpd; Print to a file; Open by name)"
+
+
+    def faults(self) -> str:
+        """Tiled frames all show their text; select mode extends to a typed character."""
+        one = self.make("f1.wpd", {"cmd": "insert_text", "text": "First document text\n" * 12})
+        two = self.make("f2.wpd", {"cmd": "insert_text", "text": "Second document text\n" * 12})
+        g = self.start("--no-reveal-codes", "--hide-cursor", one, two)
+        x, y, w, h = self.geometry(g)
+        self.menu(g, "w", "t")
+        time.sleep(0.8)
+        g.shot("tile_text")
+        half = (h - 150) // 2
+        upper = self.pixels(g, f"{w - 40}x{half - 30}+{x + 10}+{y + 130}", "black")
+        lower = self.pixels(g, f"{w - 40}x{half - 30}+{x + 10}+{y + 130 + half}", "black")
+        assert upper > 300 and lower > 300, f"text in one frame only: {upper} and {lower} black pixels"
+        g.key("ctrl+shift+F4")
+        g.exited()
+        # F8, then t and r: the selection runs through "thr"; Delete takes it.
+        sel = self.make("f3.wpd", {"cmd": "insert_text", "text": "one two three four"})
+        g = self.start("--no-reveal-codes", sel)
+        g.key("ctrl+Home", "F8")
+        g.type("tr")
+        g.key("Delete", "ctrl+s")
+        time.sleep(0.5)
+        out = subprocess.check_output([str(self.cli), "inspect", "--wpd", str(sel)], env=self.env)
+        text = json.loads(out)["plain_text"]
+        assert text == "ee four", text
+        return f"OK (tiled frames: {upper} and {lower} black pixels; F8 t r Delete leaves 'ee four')"
+
+
+CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows", "format", "bars", "symbols",
+          "parts", "borders", "fit", "othercodes", "undelete",
+          "wpdialogs", "faults")
 
 
 def main() -> int:

@@ -133,6 +133,11 @@ impl Document {
         (pid != 0).then_some((kind, pid))
     }
 
+    /// Kind and packet number of the part that the code at `at` shows, if it shows one.
+    pub fn part_at(&self, at: usize, caption: bool) -> Option<(PartKind, u16)> {
+        self.part_packet(at, caption)
+    }
+
     /// The text of the header, footer, watermark, note, comment or box whose code is at `at`.
     pub fn part_text(&self, at: usize) -> Option<(PartKind, String)> {
         self.read_part(at, false)
@@ -164,17 +169,58 @@ impl Document {
         let Some((kind, pid)) = self.part_packet(at, caption) else { return false };
         let Some(tokens) = self.subdocument_tokens(pid) else { return false };
         let Some(new) = with_text(&tokens, kind.is_numbered(), text) else { return true };
+        self.store_part(at, kind, pid, &new)
+    }
+
+    /// Make `new` the tokens of the part `pid` that the code at `at` shows.
+    fn store_part(&mut self, at: usize, kind: PartKind, pid: u16, new: &[Token]) -> bool {
         // A copied code shares its packet with the original.
         let shared = (0..self.tokens().len())
             .any(|i| i != at && [false, true].iter().any(|&c| self.part_packet(i, c).is_some_and(|p| p.1 == pid)));
         if shared && kind != PartKind::Comment {
-            let new_pid = self.wpd_prefix_for_edit().add_subdocument_packet(&new);
+            let new_pid = self.wpd_prefix_for_edit().add_subdocument_packet(new);
             let Some(Token::RawVariable(mut rv)) = self.tokens().get(at).map(|t| t.clone()) else { return false };
             rv.remap_prefix_ids(&[(pid, new_pid)].into());
             self.replace_code(at, Token::RawVariable(rv));
             return true;
         }
-        self.wpd_prefix_for_edit().update_subdocument_packet(pid, &new)
+        self.wpd_prefix_for_edit().update_subdocument_packet(pid, new)
+    }
+
+    /// The part whose code is at `at` as a document of its own, for an editing window: its
+    /// tokens with this document's packets, fonts and styles. `caption` asks for the caption of
+    /// a box instead of its text. Also returns the number of the part's packet, by which
+    /// [`Self::part_code_of`] finds the code again.
+    pub fn part_document(&self, at: usize, caption: bool) -> Option<(PartKind, u16, Document)> {
+        let (kind, pid) = self.part_packet(at, caption)?;
+        let tokens = self.subdocument_tokens(pid)?;
+        Some((kind, pid, Document::of_part(self.wpd_prefix().cloned(), tokens, *self.page())))
+    }
+
+    /// Where the code stands that shows the part kept in packet `pid`: `near` if it is still
+    /// there, or else the first such code.
+    pub fn part_code_of(&self, pid: u16, near: usize) -> Option<usize> {
+        let shows = |i: usize| [false, true].iter().any(|&c| self.part_packet(i, c).is_some_and(|p| p.1 == pid));
+        if shows(near) {
+            return Some(near);
+        }
+        (0..self.tokens().len()).find(|&i| shows(i))
+    }
+
+    /// Put back the part that [`Self::part_document`] gave out for the code at `at`, as `edited`
+    /// holds it now. Packets that `edited` has gained (fonts, styles, boxes) come along.
+    pub fn set_part_document(&mut self, at: usize, caption: bool, edited: &Document) -> bool {
+        let Some((kind, pid)) = self.part_packet(at, caption) else { return false };
+        let mut tokens: Vec<Token> = edited.tokens().iter().cloned().collect();
+        let held = |p: &crate::wpd::prefix::WpdPrefix| edited.wpd_prefix().is_none_or(|e| p.holds_packets_of(e, &tokens));
+        if self.wpd_prefix().is_some_and(held) {
+            if self.subdocument_tokens(pid).as_deref() == Some(&tokens[..]) {
+                return true;
+            }
+        } else if let Some(source) = edited.wpd_prefix() {
+            self.wpd_prefix_for_edit().adopt_packets(source, &mut tokens);
+        }
+        self.store_part(at, kind, pid, &tokens)
     }
 
     /// The code of header, footer or watermark `subgroup` (`0xD6 0x00..=0x05`) that holds at
@@ -222,5 +268,40 @@ mod tests {
         }
         let new = with_text(&tokens, false, "Page [Pg #]x end").unwrap();
         assert_eq!(new[new.len() - 6], Token::Char('x'));
+    }
+
+    /// A header opened as a document, changed there with the commands of a document, and put
+    /// back: the header shows the new text and keeps its codes, also in the saved file.
+    #[test]
+    fn a_part_is_edited_as_a_document_and_put_back() {
+        use crate::codes::{HeaderFooterKind, HeaderFooterOccurrence};
+        let mut doc = Document::new();
+        let head: Vec<Token> = "Head".chars().map(Token::Char).collect();
+        doc.insert_header_footer(HeaderFooterKind::HeaderA, HeaderFooterOccurrence::Every, &head);
+        doc.insert_str("Body");
+        let at = doc.header_code_near(0, 0).unwrap();
+        let (kind, pid, mut part) = doc.part_document(at, false).unwrap();
+        assert_eq!(kind, PartKind::Header);
+        assert_eq!(part.plain_text(), "Head");
+        // Unchanged: nothing is written.
+        let before = doc.revision();
+        assert!(doc.set_part_document(at, false, &part));
+        assert_eq!(doc.revision(), before);
+
+        part.insert_str(" ");
+        part.toggle_attribute(Bold);
+        part.insert_str("two");
+        part.toggle_attribute(Bold);
+        assert_eq!(doc.part_code_of(pid, at), Some(at));
+        assert_eq!(doc.part_code_of(pid, at + 3), Some(at));
+        assert!(doc.set_part_document(at, false, &part));
+        assert_eq!(doc.part_text(at), Some((PartKind::Header, "Head two".to_string())));
+        assert_eq!(doc.plain_text(), "Body");
+
+        let again = Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap();
+        let at = again.header_code_near(0, 0).unwrap();
+        let (_, _, part) = again.part_document(at, false).unwrap();
+        assert_eq!(part.plain_text(), "Head two");
+        assert!(part.tokens().iter().any(|t| *t == Token::AttrOn(Bold)));
     }
 }

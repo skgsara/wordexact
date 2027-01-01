@@ -60,6 +60,112 @@ line, and WP saved the file again with the codes unchanged.
 Not checked: a negative First Line Indent (the field of WP's dialog did not take the typed minus
 sign under `xdotool`); wordexact writes it as a signed number, as its reader has always read it.
 
+## Paragraph Border/Fill (`D3 0F`), written since 2027-01-01
+
+Format > Paragraph > Border/Fill opens "Paragraph Border": Border Options (Border Style with a
+sample button and a list, Customize Style...), Fill Options (Fill Style, Foreground, Background),
+the check box "Apply border to current paragraph only" (on when the dialog opens), a sample page,
+and the buttons Off, OK, Cancel, Help.
+
+The code names two packets: the border (`0x44`) and the fill (`0x43`), 0 for none.
+
+```
+D3 0F 35 00 80 02 05 00 00 00 12 00 <14 x 00> 02 00 00 00 | 00 00 90 05 E0 00 <14 x 00> | 35 00 D3
+      border 5, no fill, check box off: from this paragraph on
+D3 0F 35 00 87 02 05 00 07 00 12 00 <14 x 00> 02 00 00 00 | 00 00 90 05 E0 00 <14 x 00> | 35 00 D3
+      border 5, fill 7, check box on: this paragraph only
+D3 0F 40 00 86 02 00 00 00 00 19 00 <14 x 00> 02 00 00 00 1A 00 00 00 1A 00 00 |
+      02 00 D2 06 22 02 31 00 31 00 31 00 31 00 21 00 00 00 00 00 85 00 00 00 | 40 00 D3
+      the end of a border for one paragraph, at the start of the next paragraph
+D3 0F 35 00 80 02 00 00 00 00 12 00 ...                      the Off button
+```
+
+The flags byte tells the forms apart: `80` from here on (or off, with both packets 0), `87` for one
+paragraph, `86` its end. What follows the fixed 18 bytes is kept by WP's formatter: in an on code
+the top of the paragraph and the height of its first line (`90 05` = 1424, `E0 00` = 224 WPU for
+the second line of a page); in an end code 7 bytes that differed between two files with the same
+text (`1A 00 00 00 1A 00 00`, `1D 00 00 00 B8 8E AC`) and the place and spaces of the frame.
+wordexact writes zeros there. WP opened such a file, drew the frame and the fill as for its own
+file, and wrote its own numbers into the codes when it saved (the 7 bytes stayed zero).
+
+For the last paragraph of a document WP ends the paragraph itself: a file with the one paragraph
+"Only para." and a border for it alone holds `87 ...`, the text, a hard return (`CC`) and the `86`
+code. An `87` code that no `86` follows frames every paragraph behind it, in WP as in wordexact,
+so `set_paragraph_border` writes the hard return and the end code too.
+
+WP's own border styles are stored by a number, not by name. Read from files saved after choosing
+each style in the list:
+
+| Name in the list | Number | | Name in the list | Number |
+|---|---:|---|---|---:|
+| Single | -1 | | Thin/Thick 1 | -7 |
+| Double | -2 | | Thick/Thin 1 | -8 |
+| Dashed | -3 | | Button | -10 |
+| Dotted | -4 | | Heavy | -13 |
+| Thick | -5 | | Heavy Double | -14 |
+| Extra Thick | -6 | | | |
+
+Hairline, Shadow and Triple are stored by their names with their lines spelled out; they and the
+other 16 entries of WP's list (Heavy Shadow, Thin Right/Left, Thin Top/Bottom, Thick Right/Left,
+Thick Top/Bottom, Thin Bottom, Thick/Thin 2, Thin/Thick 2, Single Blue, Single Red, Single Green,
+Cyan Mat, Gray Mat, Column All, Spacing Only, Column Between) are not offered by wordexact.
+
+WP's "10% Fill" is a fill packet with black as foreground at 10 percent on white. wordexact writes
+its fills as it does for boxes: a fill of one colour, here the shade of grey (5 to 100 percent).
+WP shows it as a custom fill style. Foreground, Background and Customize Style are grey.
+
+`Document::set_paragraph_border` and `paragraph_border_code` in `format_codes.rs`; check `borders`
+of `scripts/test_phase14_gui_xvfb.py`.
+
+## Make It Fit, written since 2027-01-01
+
+The dialog: Pages (Current Number of Pages, Desired Number of Filled Pages) and Items to Adjust
+(Left Margin, Right Margin, Top Margin, Bottom Margin, Font Size, Line Spacing; the last two are
+on). For 70 one-line paragraphs in 12 point that filled two pages, fitted to one page, WP wrote
+two codes at the start of the document, inside the codes of its initial style:
+
+```
+D4 1B 1F 00 80 01 01 00 08 00 E5 01 59 0C 01 00 E5 01 00 00 58 02 01 00 58 02 00 00 1F 00 D4
+      font size 0x1E5 = 485/50 = 9.7 pt (was 0x258 = 12 pt)
+D3 01 12 00 00 04 00 02 CF 00 00 00 00 01 00 12 00 D3
+      line spacing 0xCF02/65536 = 0.8086 (was 1)
+```
+
+Both are the old value times the same factor, 0.8086. wordexact (`wp-core/src/fit.rs`) scales the
+chosen items by one factor too and takes the factor nearest to 1 that gives the wanted number of
+pages in its own layout; for the same text it came to 0.814 (9.76 pt). It writes the two codes in
+front of the text with its existing writers (the line spacing code in its short form, without the
+old value). WP opened the result as one page. How WP treats margins, and text with font sizes of
+its own, was not looked at; wordexact scales the margins of the first page by the same factor
+(never below 0.25") and leaves later font size codes alone.
+
+## Other Codes (Ctrl+F6), written since 2027-01-01
+
+The dialog has four framed lists of radio buttons, of which one is chosen, and the buttons
+Insert, Cancel, Help. Each code was inserted between two letters in live WP and the file read:
+
+| Entry of the dialog | WP wrote | wordexact |
+|---|---|---|
+| Left [Hd Left Tab] | `E0 10` (the Tab key writes `E0 11`) | written |
+| Center [Hd Center Tab] | `E0 50` | written |
+| Right [Hd Right Tab] | `E0 90` | written |
+| Decimal [Hd Dec Tab] | `E0 D0` | written |
+| the same four with dot leaders | `E0 12`, `E0 52`, `E0 92`, `E0 D2` | written |
+| Hyphen [- Hyphen] | `84` | written |
+| Hyphen Character - | `2D` | written |
+| Soft Hyphen [- Soft Hyphen] | `82` | written |
+| Hyphenation Soft Return [HyphSRt] | `86` | written |
+| Cancel Hyphenation of Word [Cancel Hyph] | `90`, in front of the word | written |
+| Hard Space [HSpace] | `81` | written |
+| End Centering/Alignment [End Cntr/Align] | `89`, after centred text | grey: the layout does not follow the code |
+| Thousands Separator | nothing, with `;` in its field and without | grey |
+
+WP's tab codes carry the position of the tab (`E0 10 0C 00 00 00 00 08 07 0C 00 E0`); wordexact
+writes the tab codes of this dialog without it, as it always wrote the centre, right and decimal
+tabs. Live WP opened a file with nine of the codes made through wordexact's dialog and named them
+`[Hd Left Tab]`, `[Hd Center Tab]`, `[...Hd Right Tab]`, `[...Hd Dec Tab]` and `[- Hyphen]` in
+Reveal Codes. Check `othercodes` of `scripts/test_phase14_gui_xvfb.py`.
+
 ## Overstrike and line numbering
 
 **Overstrike** (`D4 29`), made with the characters `a/`:

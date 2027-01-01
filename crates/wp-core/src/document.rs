@@ -455,6 +455,18 @@ impl Document {
         Ok(doc)
     }
 
+    /// A document of `tokens` that refer to the packets of `prefix`: the text of a header, a note
+    /// or another part of a document, opened for editing (`part_text`).
+    pub(crate) fn of_part(prefix: Option<WpdPrefix>, tokens: Vec<Token>, page: PageGeometry) -> Self {
+        let mut doc = Self::new();
+        doc.tokens = TokenBuffer::from_vec(tokens);
+        doc.page = page;
+        doc.base_page = page;
+        doc.wpd_prefix = prefix;
+        doc.cursor = doc.tokens.len();
+        doc
+    }
+
     /// Serialize this document as a valid WP 6/7/8 `.wpd` byte buffer.
     ///
     /// Preserves the loaded `WpdPrefix` when present; otherwise generates a minimal
@@ -4282,6 +4294,12 @@ impl Document {
         self.insert_token(Token::RawVariable(RawVariableFunction::tab_action_code(
             action,
         )));
+    }
+
+    /// Insert a hard left tab (`0xE0 0x10`, `[Hd Left Tab]`), as WP's Other Codes dialog does.
+    /// The Tab key writes `0xE0 0x11`.
+    pub fn insert_hard_left_tab(&mut self) {
+        self.insert_token(Token::RawVariable(RawVariableFunction::new(0xE0, 0x10, vec![0x00, 0x00, 0x00])));
     }
 
     /// Insert a Hanging Indent (`[Hd Left Ind]` followed by `[Hd Back Tab]`) at the cursor.

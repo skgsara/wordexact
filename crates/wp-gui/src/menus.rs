@@ -6,7 +6,7 @@ use crate::canvas::UiAction;
 use fltk::enums::{Key, Shortcut};
 use fltk::menu::MenuFlag;
 use wp_core::{
-    CaseMode, InlineNumberKind, Justification, PartNumber, RemoveMarkingsMode,
+    CaseMode, InlineNumberKind, Justification, NoteKind, PartNumber, RemoveMarkingsMode,
     TabAction,
 };
 
@@ -156,6 +156,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&View/&Guidelines", none, toggle | div, A::ToggleMarginGuides);
     // ours: WP shows comments always.
     add("&View/Show Comments", none, toggle, A::ToggleShowComments);
+    add("&View/&Show \u{b6}", none, toggle, A::ToggleShowSymbols);
     add("&View/Reveal &Codes", sc | f(3), toggle | div, A::ToggleRevealCodes);
     add("&View/&Zoom...", none, normal, A::ShowZoomDialog);
 
@@ -168,7 +169,13 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Insert/Floating Cell...", none, div, A::ShowFloatingCellDialog);
     add("&Insert/&Header\\/Footer...", none, normal, A::ShowHeaderFooterDialog);
     add("&Insert/&Footnote/&Create", none, normal, A::ShowFootnoteDialog);
+    add("&Insert/&Footnote/&Edit...", none, normal, A::EditNoteDialog(NoteKind::Footnote));
+    add("&Insert/&Footnote/&New Number...", none, normal, A::NoteNumberDialog(NoteKind::Footnote));
+    add("&Insert/&Footnote/&Options...", none, normal, A::NoteOptionsDialog(NoteKind::Footnote));
     add("&Insert/&Endnote/&Create", none, normal, A::ShowEndnoteDialog);
+    add("&Insert/&Endnote/&Edit...", none, normal, A::EditNoteDialog(NoteKind::Endnote));
+    add("&Insert/&Endnote/&New Number...", none, normal, A::NoteNumberDialog(NoteKind::Endnote));
+    add("&Insert/&Endnote/&Options...", none, normal, A::NoteOptionsDialog(NoteKind::Endnote));
     add("&Insert/&Endnote/&Placement...", none, normal, A::InsertEndnotePlacement);
     add("&Insert/&Watermark...", none, div, A::ShowWatermarkDialog);
     add("&Insert/&Graphics/&From File...", none, normal, A::ShowInsertImageBoxDialog);
@@ -178,6 +185,8 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Insert/Sha&pe/&Vertical Line", none, normal, A::InsertGraphicsLine(true));
     add("&Insert/Te&xt Box", none, div, A::ShowTextBoxDialog);
     add("&Insert/Co&mment/&Create", none, normal, A::ShowCommentDialog);
+    add("&Insert/Co&mment/&Edit", none, normal, A::EditCommentNear);
+    add("&Insert/Co&mment/Convert &to Text", none, normal, A::ConvertCommentNear);
     add("&Insert/E&quation...", none, div, A::ShowEquationDialog);
     add("&Insert/&Other/&Filename", none, normal, A::InsertFilename(false));
     add("&Insert/&Other/&Path and Filename", none, normal, A::InsertFilename(true));
@@ -208,18 +217,9 @@ pub fn menu_entries() -> Vec<MenuEntry> {
         normal,
         A::InsertTabAction(TabAction::FlushRight { dot_leader: true }),
     );
-    // WP opens one Other Codes dialog; these are the codes of it that wordexact can insert.
-    add("Fo&rmat/&Line/&Other Codes/Hard Space", none, normal, A::InsertHardSpace);
-    add("Fo&rmat/&Line/&Other Codes/Hyphen", none, normal, A::InsertHardHyphen);
-    add("Fo&rmat/&Line/&Other Codes/Soft Hyphen", none, normal, A::InsertSoftHyphen);
-    add(
-        "Fo&rmat/&Line/&Other Codes/Hyphenation Soft Return",
-        none,
-        normal,
-        A::InsertHyphSoftReturn,
-    );
-    add("Fo&rmat/&Line/&Other Codes/Cancel Hyphenation of Word", none, normal, A::InsertCancelHyph);
-    add("Fo&rmat/&Paragraph/&Format...", none, div, A::ShowParagraphFormatDialog);
+    add("Fo&rmat/&Line/&Other Codes...", ctrl | f(6), normal, A::ShowOtherCodesDialog);
+    add("Fo&rmat/&Paragraph/&Format...", none, normal, A::ShowParagraphFormatDialog);
+    add("Fo&rmat/&Paragraph/&Border\\/Fill...", none, div, A::ShowParagraphBorderDialog);
     add(
         "Fo&rmat/&Paragraph/&Indent",
         f(7),
@@ -311,6 +311,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
         A::InsertJustification(Justification::All),
     );
     add("Fo&rmat/&Margins...", ctrl | f(8), normal, A::ShowMarginsDialog);
+    add("Fo&rmat/Make &It Fit...", none, normal, A::ShowMakeItFitDialog);
     add("Fo&rmat/&Keep Text Together...", none, normal, A::ShowKeepTogetherDialog);
     add("Fo&rmat/&Typesetting/&Advance...", none, normal, A::ShowAdvanceDialog);
     add(
@@ -376,8 +377,8 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     // ours: one frame holds all documents, so these four have no counterpart in WP.
     add("&Window/Maximize", none, radio, A::SetMdiMaximized);
     add("&Window/Document Tabs", none, toggle, A::ToggleDocTabs);
-    add("&Window/Next Document", ctrl | f(6), normal, A::NextDocument);
-    add("&Window/Previous Document", sc | f(6), normal, A::PrevDocument);
+    add("&Window/&Next Document", none, normal, A::NextDocument);
+    add("&Window/&Previous Document", none, normal, A::PrevDocument);
     add("&Window/Reset Layout", none, div, A::ResetView);
 
     // Help
