@@ -72,7 +72,8 @@ Data, Options; or End Field, End Record, Merge Codes, Quick Entry, Merge, Go to 
 | `PRINT` | prints what was made, and goes on with an empty document | the window does, after a question |
 
 BEEP, CANCELOFF, CANCELON, DISPLAYSTOP, PROCESSON, PROCESSOFF, REWRITE, STEPOFF, FEPOFF, FEPON, ONCANCEL,
-ONERROR, PROMPT, STATUSPROMPT, WAIT and LOOK leave the text of the result as it is in both programs.
+ONERROR, PROMPT, STATUSPROMPT, WAIT and LOOK leave the text of the result as it is in both programs. STEPON
+makes WP wait for a key after every step; here it is skipped with a warning.
 
 A form is a file that may come from anybody. So the window asks once before it plays the macros of a form, and
 once before it prints. Macros, like all files a form names, come only from the folder of the form.

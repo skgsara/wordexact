@@ -56,7 +56,7 @@ fn everything() -> Document {
         doc.insert_str("\n\nSecond paragraph, which the codes below are for.");
         let border = Some(&BORDER_STYLES[usize::from(part) * 5]);
         let fill = Some(&FILL_STYLES[usize::from(part) * 5 + 3]);
-        let looks = BorderFill { border, fill, border_color: Some([255, 0, 0, 50]), fill_colors: Some([[0, 0, 255, 50]; 2]) };
+        let looks = BorderFill { border, fill, border_color: Some([255, 0, 0, 50]), fill_colors: Some([[0, 0, 255, 50]; 2]), ..Default::default() };
         doc.set_paragraph_border(&looks, part % 2 == 0);
         let start = doc.hard_page_start();
         doc.set_page_border(&looks, start, part % 2 == 1);

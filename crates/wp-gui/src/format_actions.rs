@@ -716,6 +716,7 @@ mod tests {
             border_color: Some([255, 0, 0, 100]),
             fill: FillStyle::by_name("Waves"),
             fill_colors: Some([[0, 0, 255, 100], [255, 255, 255, 100]]),
+            ..BorderFill::default()
         };
         let mut cap = DropCap { lines: 4, text_down: 1, no_wrap: true, ..DropCap::default() };
         cap.set_margin_percent(50);
