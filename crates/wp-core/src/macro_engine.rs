@@ -2173,6 +2173,36 @@ impl Interpreter {
         Ok(())
     }
 
+    /// Size of the letters at the end of the block, or at the cursor, in 1/50 point.
+    fn font_size_here(&mut self, host: &mut dyn MacroHost) -> u32 {
+        let cursor = host.document().cursor();
+        let end = host.selection_anchor().map_or(cursor, |a| a.max(cursor));
+        host.document_mut().set_cursor(end);
+        let size = (self.eval_sysvar("fontsize", host).as_i64() * 3).clamp(50, 1_000_000) as u32;
+        host.document_mut().set_cursor(cursor);
+        size
+    }
+
+    /// Put in a code at the cursor; with selected text in front of it, and behind it the code
+    /// `back`, so that what follows stays as it was.
+    fn format_block(&mut self, host: &mut dyn MacroHost, put: impl FnOnce(&mut Document), back: impl FnOnce(&mut Document)) {
+        let cursor = host.document().cursor();
+        let Some((lo, hi)) = host.selection_anchor().map(|a| (a.min(cursor), a.max(cursor))).filter(|b| b.0 < b.1) else {
+            return put(host.document_mut());
+        };
+        host.set_selection_anchor(None);
+        let doc = host.document_mut();
+        // Counted from the end: the first font of a document puts codes in front of the text.
+        let behind = doc.tokens().len() - hi;
+        doc.set_cursor(lo);
+        put(doc);
+        let end = doc.tokens().len() - behind;
+        doc.set_cursor(end);
+        back(doc);
+        doc.set_cursor(end);
+        self.last_selection = Some((end - (hi - lo), end));
+    }
+
     /// The variables among the arguments, with the indices of arrays worked out.
     fn targets(&mut self, args: &[CallArg], host: &mut dyn MacroHost) -> Result<Vec<Option<crate::macro_dialogs::Target>>, MacroError> {
         let mut out = Vec::with_capacity(args.len());
@@ -2202,7 +2232,7 @@ impl Interpreter {
     /// Commands that need the variables among their arguments. `false` if `name` is none of them.
     fn run_with_variables(&mut self, name: &str, raw: &[CallArg], args: &[(Option<String>, MacroValue)], host: &mut dyn MacroHost) -> Result<bool, MacroError> {
         use crate::macro_dialogs as d;
-        if !(name.starts_with("xdialog") || matches!(name, "getstring" | "fileexists" | "discard")) {
+        if !(name.starts_with("xdialog") || matches!(name, "getstring" | "fileexists" | "discard" | "numstr")) {
             return Ok(false);
         }
         let given = d::Given { variables: self.targets(raw, host)?, values: args };
@@ -2221,6 +2251,13 @@ impl Interpreter {
                 let there = Path::new(&given.text(&["filename"], 1)).exists();
                 if let Some(target) = given.target(&["variable"], 0) {
                     self.assign(target, MacroValue::Bool(there));
+                }
+            }
+            // The old form of the function: the variable, the decimals, the number.
+            "numstr" => {
+                if let (Some(target), [_, decimals, number, ..]) = (given.target(&[], 0), args) {
+                    let value = self.eval_builtin_fn("numstr", &[number.clone(), decimals.clone()], host)?;
+                    self.assign(target, value);
                 }
             }
             "discard" => {
@@ -3277,7 +3314,8 @@ impl Interpreter {
             "font" => {
                 if let Some(fam) = Self::arg(&args, &["name", "fontname", "family"], 0) {
                     let sz = Self::arg(&args, &["size"], 1).map(|v| (v.as_f64() * 50.0).round() as u32);
-                    host.document_mut().insert_font_face(&fam.as_string(), sz);
+                    let old = (self.eval_sysvar("font", host).as_string(), self.font_size_here(host));
+                    self.format_block(host, |doc| { doc.insert_font_face(&fam.as_string(), sz); }, |doc| { doc.insert_font_face(&old.0, sz.map(|_| old.1)); });
                 }
             }
             "fontsize" => {
@@ -3289,7 +3327,8 @@ impl Interpreter {
                     } else {
                         (val * 50.0).round() as u32
                     };
-                    host.document_mut().insert_font_size(sz_50pt.max(50));
+                    let old = self.font_size_here(host);
+                    self.format_block(host, |doc| doc.insert_font_size(sz_50pt.max(50)), |doc| doc.insert_font_size(old));
                 }
             }
             "highlightcolor" => {
