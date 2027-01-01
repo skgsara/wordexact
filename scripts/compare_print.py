@@ -1,0 +1,683 @@
+#!/usr/bin/env python3
+"""Page contents: WordPerfect 8.1's own PostScript against wordexact's export.
+
+For every file of three sets (the fixtures of this repository, the 49 WP 6-8
+files of the corpus, the 99 files Corel shipped) WP prints the file once
+(`wp_print_reference.py`, headless). Its PostScript is kept in the gitignored
+`reference/canvas_work/print/`, so only the first run is slow (`print`, about
+20 minutes). `compare` exports the same file with `wp-cli export-ps` and compares
+page by page:
+
+  pages    the number of pages
+  lines    a line is the text on one baseline, without spaces. It is equal when
+           the same page has the same text
+  base     lines with equal text whose baseline is the same (+- 2 WPU)
+  words    first letters of WP's words in these lines
+  at       those that stand in the same place from left to right (+- 2 WPU)
+  face     letters in these lines with the same size and the same bold/italic
+  rules    lines drawn: borders, table rules, underlines, strikeouts, graphics
+           lines. Touching pieces are joined first. Equal: all four edges +- 4 WPU
+  shapes   other drawings and pictures, counted only, not compared
+
+Positions are in WPU (1/1200 inch) from the upper left corner of the page.
+Letters of WP's symbol fonts are left out of the text (their codes do not name a
+character); `symbols` counts them on both sides.
+
+  python3 scripts/compare_print.py print   [--sets fixtures native shipped]
+  python3 scripts/compare_print.py compare [--sets ...] [--out report.json] [--show NAME]
+
+To see what a build as users get it does, run it with WORDEXACT_METRICS=/nonexistent
+from a directory outside the repository (`--as-users` does both).
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import difflib
+import hashlib
+import json
+import os
+import pickle
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import compare_real_files as real  # noqa: E402
+import wp_print_reference as wpr  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CACHE = REPO_ROOT / "reference" / "canvas_work" / "print"
+SETS = ("fixtures", "native", "shipped")
+PARSER_VERSION = 5
+
+# ------------------------------------------------------------ reading PostScript
+
+TOKEN = re.compile(rb"\((?:\\.|[^\\()])*\)|%[^\n]*|<[0-9A-Fa-f\s]*>|[\[\]{}]|/?[^\s\[\]{}()<>/%]+|/", re.S)
+NUMBER = re.compile(rb"-?\d+(?:\.\d*)?|-?\.\d+")
+
+
+class Page:
+    def __init__(self) -> None:
+        self.height = 13200.0
+        self.width = 10200.0
+        self.glyphs: list[tuple] = []  # x, y (baseline from the top), char, size (WPU), bold, italic, symbol; WP's also: begins a word
+        self.rects: list[tuple] = []  # x0, y0, x1, y1 from the top
+        self.shapes: list[tuple] = []
+
+    def as_dict(self) -> dict:
+        return {"w": self.width, "h": self.height, "glyphs": self.glyphs, "rects": self.rects, "shapes": self.shapes}
+
+
+def mul(a, b):
+    """Matrix a applied first, then b."""
+    return (a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3], a[2] * b[0] + a[3] * b[2],
+            a[2] * b[1] + a[3] * b[3], a[4] * b[0] + a[5] * b[2] + b[4], a[4] * b[1] + a[5] * b[3] + b[5])
+
+
+def bbox(points) -> tuple:
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def face_of(name: str) -> tuple[bool, bool, bool]:
+    low = name.lower()
+    return ("bold" in low or "black" in low or "heavy" in low, "italic" in low or "oblique" in low,
+            bool(re.search(r"symbol|wp(typographic|iconic|math|multinational|greek|phonetic|box|hebrew|cyrillic|"
+                           r"japanese|arabic)|dingbat", low)))
+
+
+# The printer's own faces, which WP only names in its PostScript (`/Times-RomanR 600 ff`). Their
+# widths are those of the Adobe core fonts; the free URW faces that come with Ghostscript have the same.
+URW = Path("/usr/share/fonts/type1/urw-base35")
+URW_FILES = {"Times-Roman": "NimbusRoman-Regular", "Times-Bold": "NimbusRoman-Bold",
+             "Times-Italic": "NimbusRoman-Italic", "Times-BoldItalic": "NimbusRoman-BoldItalic",
+             "Helvetica": "NimbusSans-Regular", "Helvetica-Bold": "NimbusSans-Bold",
+             "Helvetica-Oblique": "NimbusSans-Italic", "Helvetica-BoldOblique": "NimbusSans-BoldItalic",
+             "Courier": "NimbusMonoPS-Regular", "Courier-Bold": "NimbusMonoPS-Bold",
+             "Courier-Oblique": "NimbusMonoPS-Italic", "Courier-BoldOblique": "NimbusMonoPS-BoldItalic",
+             "Symbol": "StandardSymbolsPS"}
+NAMES = dict(zip(
+    "\u20ac\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u2039\u0152\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u203a\u0153"
+    "\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xae\xaf\xb0\xb1\xb4\xb5\xb6\xb7\xb8\xba\xbb\xbc\xbd\xbe\xbf\xc6\xd0\xd7\xd8\xde\xdf\xe6\xf0\xf7\xf8\xfe",
+    "Euro quotesinglbase florin quotedblbase ellipsis dagger daggerdbl circumflex perthousand guilsinglleft OE "
+    "quoteleft quoteright quotedblleft quotedblright bullet endash emdash tilde trademark guilsinglright oe exclamdown "
+    "cent sterling currency yen brokenbar section dieresis copyright ordfeminine guillemotleft logicalnot registered "
+    "macron degree plusminus acute mu paragraph periodcentered cedilla ordmasculine guillemotright onequarter onehalf "
+    "threequarters questiondown AE Eth multiply Oslash Thorn germandbls ae eth divide oslash thorn".split()))
+
+
+def core_widths(name: str) -> dict[int, float]:
+    """Advance by character code, in 1/1000 em, of one of the printer's own faces."""
+    if name not in CORE:
+        by_code, by_name = {}, {}
+        f = URW / (URW_FILES.get(name, "NimbusRoman-Regular") + ".afm")
+        if not f.is_file():
+            sys.exit(f"{f} is missing: install Ghostscript's fonts (fonts-urw-base35)")
+        for m in re.finditer(r"^C (-?\d+) ; WX (\d+) ; N (\S+) ;", f.read_text("latin-1"), flags=re.M):
+            by_name[m[3]] = float(m[2])
+            if int(m[1]) >= 0:
+                by_code[int(m[1])] = float(m[2])
+        out = {c: w for c, w in by_code.items() if c < 127}
+        for c in (*range(128, 256), 39, 96):
+            ch = bytes([c]).decode("cp1252", "replace")
+            glyph = NAMES.get(ch) or {39: "quoteright", 96: "quoteleft"}.get(c)
+            if not glyph:
+                words = unicodedata.name(ch, "").split()
+                if len(words) == 6 and words[0] == "LATIN":
+                    mark = {"DIAERESIS": "dieresis", "CEDILLA": "cedilla"}.get(words[5], words[5].lower())
+                    glyph = (words[3] if words[1] == "CAPITAL" else words[3].lower()) + {"ring": "ring"}.get(mark, mark)
+            if glyph in by_name:
+                out[c] = by_name[glyph]
+        CORE[name] = out
+    return CORE[name]
+
+
+CORE: dict[str, dict[int, float]] = {}
+
+
+class WpPage:
+    """Runs the page part of WP's PostScript: only the operators WP writes there."""
+
+    IDENT = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+    def __init__(self, fonts: dict) -> None:
+        self.page, self.fonts = Page(), fonts
+        self.ctm, self.saved = self.IDENT, []
+        self.stack: list = []
+        self.path: list[list[tuple]] = []
+        self.curved = False
+        self.cur = (0.0, 0.0)
+        self.font, self.size, self.width = "", 200.0, 0.0
+        self.core = False
+        self.u = self.du = self.st = None
+        self.drawn: list[tuple] = []
+        self.word = True  # the next letter begins a word
+
+    def at(self, x: float, y: float) -> tuple[float, float]:
+        m = self.ctm
+        return x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]
+
+    def pop(self, n: int) -> list:
+        got = self.stack[-n:]
+        del self.stack[-n:]
+        return [v if isinstance(v, float) else 0.0 for v in got] if len(got) == n else [0.0] * n
+
+    def rect(self, x0, y0, x1, y1) -> None:
+        self.drawn.append((x0, y0, x1, y1))
+
+    def show(self, raw: bytes, per: float = 0.0, wide: float = 0.0, code: int = -1) -> None:
+        if self.core:
+            adv = {c: w * self.size / 1000 for c, w in core_widths(self.font).items()}
+        else:
+            adv = self.fonts.get(self.font, {})
+        bold, italic, symbol = face_of(self.font)
+        x, y = self.cur
+        for c in wpr.ps_string(raw):
+            if c == 32:
+                self.word = True
+            else:
+                px, py = self.at(x, y)
+                self.page.glyphs.append((px, py, bytes([c]).decode("cp1252", "replace"), self.size, bold, italic, symbol,
+                                         self.word))
+                self.word = False
+            x += adv.get(c, 0) + per + (wide if c == code else 0)
+        self.cur = (x, y)
+
+    def paint(self, stroke: bool) -> None:
+        for sub in self.path:
+            if len(sub) < 2:
+                continue
+            pts = [self.at(*p) for p in sub]
+            if pts[-1] == pts[0]:
+                pts = pts[:-1]
+            x0, y0, x1, y1 = bbox(pts)
+            scale = abs(self.ctm[0]) or abs(self.ctm[1])
+            axis = not self.curved and all(a[0] == b[0] or a[1] == b[1] for a, b in zip(pts, pts[1:] + pts[:1]))
+            if stroke and axis and len(pts) == 2:
+                h = self.width * scale / 2
+                if y0 == y1:
+                    self.rect(x0, y0 - h, x1, y1 + h)
+                else:
+                    self.rect(x0 - h, y0, x1 + h, y1)
+            elif stroke and axis and len(pts) == 4:
+                h = self.width * scale / 2
+                self.rect(x0 - h, y0 - h, x1 + h, y0 + h)
+                self.rect(x0 - h, y1 - h, x1 + h, y1 + h)
+                self.rect(x0 - h, y0 - h, x0 + h, y1 + h)
+                self.rect(x1 - h, y0 - h, x1 + h, y1 + h)
+            elif not stroke and axis and len(pts) == 4:
+                self.rect(x0, y0, x1, y1)
+            else:
+                self.page.shapes.append((x0, y0, x1, y1))
+
+    def under(self, start, offs, width) -> None:
+        if start is None:
+            return
+        for off in offs:
+            a, b = self.at(start[0], start[1] + off), self.at(self.cur[0], self.cur[1] + off)
+            if b[0] > a[0]:
+                self.rect(a[0], a[1] - width / 2, b[0], a[1] + width / 2)
+
+    def run(self, data: bytes) -> dict:
+        st = self.stack
+        skip_hex = False
+        for m in TOKEN.finditer(data):
+            t = m.group(0)
+            c = t[0]
+            if skip_hex:
+                if re.fullmatch(rb"[0-9A-Fa-f]+", t) and t not in (b"c", b"f", b"bd", b"ed", b"b"):
+                    continue
+                skip_hex = False
+            if c == 0x25:
+                continue
+            if NUMBER.fullmatch(t):
+                st.append(float(t))
+                continue
+            if c == 0x28:
+                st.append(t)
+                continue
+            if c in b"/[{<" or c in b"]}":
+                if c == 0x2F:
+                    st.append(t[1:].decode("latin-1"))
+                continue
+            op = t.decode("latin-1")
+            if op == "m":
+                self.cur, self.word = tuple(self.pop(2)), True
+                self.path.append([self.cur])
+            elif op == "S":
+                if st:
+                    self.show(st.pop())
+            elif op in ("A", "W", "AW"):
+                raw = st.pop()
+                if op == "A":
+                    ax, _ = self.pop(2)
+                    self.show(raw, per=ax)
+                elif op == "W":
+                    cx, _, code = self.pop(3)
+                    self.show(raw, wide=cx, code=int(code))
+                else:
+                    cx, _, code, ax, _ = self.pop(5)
+                    self.show(raw, per=ax, wide=cx, code=int(code))
+            elif op == "h":
+                self.cur = (self.cur[0] + self.pop(1)[0], self.cur[1])
+            elif op in ("rm", "rmoveto"):
+                x, y = self.pop(2)
+                self.cur = (self.cur[0] + x, self.cur[1] + y)
+            elif op == "li":
+                self.cur = tuple(self.pop(2))
+                (self.path or [self.path.append([]) or []])[-1].append(self.cur)
+            elif op == "cv":
+                v = self.pop(6)
+                if self.path:
+                    self.path[-1] += [(v[0], v[1]), (v[2], v[3]), (v[4], v[5])]
+                self.curved, self.cur = True, (v[4], v[5])
+            elif op == "cp":
+                pass
+            elif op == "np":
+                self.path, self.curved = [], False
+            elif op in ("fill", "eofill", "f", "pf", "pff"):
+                self.paint(False)
+                if op in ("fill", "eofill", "f"):
+                    self.path, self.curved = [], False
+            elif op in ("s", "ps", "sp"):
+                self.paint(True)
+                if op == "s":
+                    self.path, self.curved = [], False
+            elif op == "w":
+                self.width = self.pop(1)[0]
+            elif op == "setfont/psz":
+                pass
+            elif op == "findfont":
+                self.font, self.core = (st.pop() if st else ""), False
+            elif op in ("ff", "ffs"):
+                v = self.pop(1 if op == "ff" else 3)
+                self.font, self.core, self.size = re.sub("R$", "", st.pop()), True, v[0] / 3
+            elif op == "def":
+                if len(st) >= 1 and isinstance(st[-1], float):
+                    v = st.pop()
+                    if st and st[-1] == "psz":
+                        self.size = v
+                    if st:
+                        st.pop()
+            elif op == "setfont":
+                pass
+            elif op == "mcm":
+                st.append(self.ctm)
+            elif op == "sm":
+                while st and not isinstance(st[-1], tuple):
+                    st.pop()
+                if st:
+                    self.ctm = st.pop()
+            elif op == "tr":
+                x, y = self.pop(2)
+                self.ctm = mul((1, 0, 0, 1, x, y), self.ctm)
+            elif op == "sc":
+                x, y = self.pop(2)
+                self.ctm = mul((x, 0, 0, y, 0, 0), self.ctm)
+            elif op == "re":
+                a = self.pop(1)[0] % 360
+                co, si = {0: (1, 0), 90: (0, 1), 180: (-1, 0), 270: (0, -1)}.get(a, (1, 0))
+                self.ctm = mul((co, si, -si, co, 0, 0), self.ctm)
+            elif op in ("gs", "sv"):
+                self.saved.append((self.ctm, self.cur, self.font, self.core, self.size, self.width,
+                                   [list(p) for p in self.path], self.curved))
+            elif op in ("gr", "rs", "restore"):
+                if self.saved:
+                    (self.ctm, self.cur, self.font, self.core, self.size, self.width, self.path,
+                     self.curved) = self.saved.pop()
+            elif op == "co":
+                turn, length, across = self.pop(3)
+                self.ctm = self.IDENT
+                self.page.height, self.page.width = (across, length) if int(turn) % 2 else (length, across)
+            elif op == "U":
+                self.u = self.cur
+            elif op == "u":
+                self.under(self.u, (-24,), 12)
+                self.u = None
+            elif op == "DU":
+                self.du = self.cur
+            elif op == "du":
+                self.under(self.du, (-24, -48), 12)
+                self.du = None
+            elif op == "ST":
+                self.st = self.cur
+            elif op == "st":
+                self.under(self.st, (self.size / 4,), 10)
+                self.st = None
+            elif op in ("im", "is", "ic", "ieps"):
+                skip_hex = op in ("im", "is")
+                v = [x for x in st if isinstance(x, float)]
+                if op == "im" and len(v) >= 6:
+                    self.page.shapes.append(bbox([self.at(*v[-6:-4]), self.at(*v[-4:-2]), self.at(*v[-2:])]))
+                else:
+                    self.page.shapes.append((*self.at(0, 0), *self.at(0, 0)))
+                while st and not isinstance(st[-1], tuple):
+                    st.pop()
+            elif op in ("g", "gd"):
+                self.pop(1)
+            if len(st) > 400:
+                del st[:200]
+        # Everything was kept with y upwards; turn it round now that the height is known.
+        h = self.page.height
+        self.page.glyphs = [(x, h - y, *r) for x, y, *r in self.page.glyphs]
+        self.page.rects = [(a, h - d, c, h - b) for a, b, c, d in self.drawn]
+        self.page.shapes = [(a, h - d, c, h - b) for a, b, c, d in self.page.shapes]
+        return self.page.as_dict()
+
+
+def read_wp(path: Path) -> list[dict]:
+    """The pages of a PostScript file by WP; kept beside it, as reading takes long."""
+    kept = path.with_suffix(f".v{PARSER_VERSION}.pickle")
+    if kept.is_file():
+        return pickle.loads(kept.read_bytes())
+    data = path.read_bytes()
+    if not data:
+        return []
+    fonts: dict[str, dict[int, float]] = collections.defaultdict(dict)
+    for m in re.finditer(rb"^/(\S+)\s+findfont begin\s*$(.*?)^end\s*$", data, flags=re.M | re.S):
+        for w in re.finditer(rb"Widths (\d+) \[(-?[\d.]+) ", m.group(2)):
+            fonts[m.group(1).decode("latin-1")][int(w.group(1))] = float(w.group(2))
+    pages = []
+    for chunk in re.split(rb"^%%Page: .*$", data[data.find(b"%%EndSetup"):], flags=re.M)[1:]:
+        chunk = chunk.split(b"%%PageTrailer")[0]
+        pages.append(WpPage(fonts).run(chunk))
+    kept.write_bytes(pickle.dumps(pages))
+    return pages
+
+
+OUR_TEXT = re.compile(rb"^\(((?:\\.|[^\\()])*)\) (-?[\d.]+) (-?[\d.]+) (T|TO)$")
+OUR_LINE = re.compile(rb"^newpath (-?[\d.]+) (-?[\d.]+) moveto$")
+
+
+def read_ours(path: Path) -> list[dict]:
+    """The pages of a PostScript file by wordexact (one letter a line, `TF` for bars)."""
+    k = 50 / 3
+    pages = []
+    data = path.read_bytes()
+    for chunk in re.split(rb"^%%Page: .*$", data, flags=re.M)[1:]:
+        p = Page()
+        size = re.search(rb"/PageSize \[([\d.]+) ([\d.]+)\]", chunk) or \
+            re.search(rb"%%PageBoundingBox: 0 0 (\d+) (\d+)", chunk)
+        if size:
+            p.width, p.height = float(size[1]) * k, float(size[2]) * k
+        h, face, pt = p.height, (False, False, False), 0.0
+        prev: list[bytes] = []
+        seg: list[tuple] = []
+        width = 0.0
+        for ln in chunk.split(b"\n"):
+            t = OUR_TEXT.match(ln)
+            if t:
+                raw = wpr.ps_string(b"(" + t[1] + b")")
+                p.glyphs.append((float(t[2]) * k, h - float(t[3]) * k, raw.decode("cp1252", "replace"), pt * k, *face))
+                continue
+            f = ln.split()
+            if not f:
+                continue
+            op = f[-1]
+            if op == b"SF":
+                pt, face = float(f[0]), face_of(f[1].decode("latin-1"))
+            elif op == b"TF":
+                x, y, w, e = (float(v) * k for v in f[:4])
+                p.rects.append((x, h - y - e, x + w, h - y))
+            elif op == b"moveto" and f[0] == b"newpath":
+                seg = [(float(f[1]) * k, h - float(f[2]) * k)]
+            elif op == b"lineto":
+                seg.append((float(f[0]) * k, h - float(f[1]) * k))
+            elif op == b"setlinewidth":
+                width = float(f[0]) * k
+            elif op in (b"stroke", b"fill", b"eofill") and seg:
+                x0, y0, x1, y1 = bbox(seg)
+                if op == b"stroke" and (x0 == x1 or y0 == y1):
+                    e = width / 2
+                    p.rects.append((x0, y0 - e, x1, y1 + e) if y0 == y1 else (x0 - e, y0, x1 + e, y1))
+                else:
+                    p.shapes.append((x0, y0, x1, y1))
+                seg = []
+            elif op in (b"colorimage", b"image"):
+                p.shapes.append((0, 0, 0, 0))
+            prev = f
+        pages.append(p.as_dict())
+    return pages
+
+
+# -------------------------------------------------------------------- comparing
+
+SAME = str.maketrans({"\u2019": "'", "\u2018": "`", "\u00ad": "-", "\u201a": ","})
+
+
+def lines_of(page: dict) -> list[dict]:
+    """Letters grouped by baseline, each line from left to right; symbols left out."""
+    rows: dict[int, list] = collections.defaultdict(list)
+    for g in page["glyphs"]:
+        if not g[6]:
+            rows[round(g[1])].append(g)
+    out = []
+    keys = sorted(rows)
+    while keys:
+        y = keys.pop(0)
+        row = rows[y]
+        while keys and keys[0] - y <= 1:  # halves that were rounded apart
+            row = row + rows[keys.pop(0)]
+        row.sort(key=lambda g: g[0])
+        out.append({"y": row[0][1], "text": "".join(g[2] for g in row).translate(SAME), "g": row})
+    return out
+
+
+def joined(rects: list[tuple]) -> list[tuple]:
+    """Joins bars that touch end to end, so that it does not matter in which pieces they were drawn."""
+    bars = {"h": [], "v": [], "b": []}
+    for r in sorted(set(tuple(round(v) for v in r) for r in rects)):
+        w, h = r[2] - r[0], r[3] - r[1]
+        if w <= 0 or h <= 0:
+            continue
+        bars["h" if h <= 60 and w >= h else "v" if w <= 60 else "b"].append(r)
+    out = []
+    for kind, lo, hi, a, b in (("h", 0, 2, 1, 3), ("v", 1, 3, 0, 2)):
+        groups = collections.defaultdict(list)
+        for r in bars[kind]:
+            groups[(r[a] // 2, (r[b] - r[a]) // 2)].append(r)
+        for rs in groups.values():
+            rs.sort(key=lambda r: r[lo])
+            cur = list(rs[0])
+            for r in rs[1:]:
+                if r[lo] <= cur[hi] + 4:
+                    cur[hi] = max(cur[hi], r[hi])
+                else:
+                    out.append(tuple(cur))
+                    cur = list(r)
+            out.append(tuple(cur))
+    return out + bars["b"]
+
+
+def compare_pages(wp: list[dict], us: list[dict]) -> tuple[collections.Counter, list[str]]:
+    n: collections.Counter = collections.Counter(wp_pages=len(wp), pages=len(us))
+    notes: list[str] = []
+    for no, a in enumerate(wp, 1):
+        la = lines_of(a)
+        n["lines"] += len(la)
+        n["symbols_wp"] += sum(g[6] for g in a["glyphs"])
+        ra = joined(a["rects"])
+        n["rules"] += len(ra)
+        n["shapes_wp"] += len(a["shapes"])
+        if no > len(us):
+            continue
+        b = us[no - 1]
+        n["symbols"] += sum(g[6] for g in b["glyphs"])
+        n["shapes"] += len(b["shapes"])
+        lb = lines_of(b)
+        left = collections.defaultdict(list)
+        for ln in lb:
+            left[ln["text"]].append(ln)
+        lost = []
+        for ln in la:
+            n["letters"] += len(ln["text"])
+            got = left.get(ln["text"])
+            if not got:
+                lost.append(ln)
+                continue
+            other = min(got, key=lambda o: abs(o["y"] - ln["y"]))
+            got.remove(other)
+            n["text"] += 1
+            dy = other["y"] - ln["y"]
+            n["base"] += abs(dy) <= 2
+            if abs(dy) > 2:
+                notes.append(f"p{no} y {ln['y']:.0f} baseline {dy:+.0f}: {ln['text'][:50]!r}")
+            firsts = [0] + [i for i in range(1, len(ln["g"])) if ln["g"][i][7]]
+            bad = []
+            for i in firsts:
+                dx = other["g"][i][0] - ln["g"][i][0]
+                n["words"] += 1
+                n["at"] += abs(dx) <= 2
+                if abs(dx) > 2:
+                    bad.append(dx)
+            if bad:
+                notes.append(f"p{no} y {ln['y']:.0f} {len(bad)} of {len(firsts)} words off, first {bad[0]:+.0f}, "
+                             f"most {max(bad, key=abs):+.0f}: {ln['text'][:50]!r}")
+            for p, q in zip(ln["g"], other["g"]):
+                n["face_of"] += 1
+                n["face"] += abs(p[3] - q[3]) <= 1.01 and p[4:6] == q[4:6]
+        rest = [o for v in left.values() for o in v]
+        for ln in lost:
+            near = min(rest, key=lambda o: abs(o["y"] - ln["y"]), default=None)
+            notes.append(f"p{no} y {ln['y']:.0f} no such line: {ln['text'][:60]!r}; nearest {near['y']:.0f} {near['text'][:60]!r}"
+                         if near else f"p{no} y {ln['y']:.0f} no such line: {ln['text'][:60]!r}")
+        rb = joined(b["rects"])
+        n["our_rules"] += len(rb)
+        for r in ra:
+            hit = next((q for q in rb if all(abs(u - v) <= 4 for u, v in zip(r, q))), None)
+            if hit:
+                rb.remove(hit)
+                n["rules_at"] += 1
+            else:
+                notes.append(f"p{no} rule of WP not here: {r}")
+        for q in rb:
+            notes.append(f"p{no} rule only here: {q}")
+    return n, notes
+
+
+# ------------------------------------------------------------------------ files
+
+
+def collect(sets: list[str]) -> list[dict]:
+    out = []
+    if "fixtures" in sets:
+        for p in sorted((REPO_ROOT / "tests" / "fixtures").glob("*.wpd")):
+            out.append({"set": "fixtures", "name": p.name, "path": p, "sha": hashlib.sha256(p.read_bytes()).hexdigest()})
+    return out + [f for f in real.collect([s for s in sets if s != "fixtures"]) if f["set"] in sets]
+
+
+def cached(f: dict) -> Path:
+    return CACHE / (f["sha"][:16] + ".ps")
+
+
+def print_missing(files: list[dict], name: str, batch: int = 10) -> None:
+    CACHE.mkdir(parents=True, exist_ok=True)
+    todo = list({f["sha"]: f for f in files if not cached(f).exists()}.values())
+    todo.sort(key=lambda f: f["path"].stat().st_size)
+    for k in range(0, len(todo), batch):
+        group = todo[k:k + batch]
+        with tempfile.TemporaryDirectory(dir=CACHE) as tmp:
+            got = wpr.print_files([f["path"] for f in group], Path(tmp), name=name)
+            for f in group:
+                ps = got[f["path"]]
+                if ps:
+                    os.replace(ps, cached(f))
+                else:
+                    cached(f).write_bytes(b"")
+        print(f"print: {min(k + batch, len(todo))} of {len(todo)}", flush=True)
+
+
+def one(job: tuple) -> dict:
+    f, cli, env, cwd, show = job
+    row = {"set": f["set"], "name": f["name"]}
+    if not cached(f).exists():
+        return row | {"error": "not printed yet"}
+    wp = read_wp(cached(f))
+    if not wp:
+        return row | {"error": "WP printed nothing"}
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "o.ps"
+        r = subprocess.run([str(cli), "export-ps", "--wpd", str(f["path"]), "--out", str(out)],
+                           env=env, cwd=cwd, capture_output=True, text=True, timeout=600)
+        if r.returncode:
+            return row | {"error": r.stderr.strip()[-200:]}
+        us = read_ours(out)
+    n, notes = compare_pages(wp, us)
+    return row | {"n": dict(n), "notes": notes if show else notes[:400]}
+
+
+COLUMNS = (("pages", "wp_pages"), ("text", "lines"), ("base", "text"), ("at", "words"), ("face", "face_of"),
+           ("rules_at", "rules"))
+
+
+def compare(files: list[dict], args) -> int:
+    env, cwd = dict(os.environ), None
+    if args.as_users:
+        env["WORDEXACT_METRICS"] = "/nonexistent"
+        cwd = tempfile.gettempdir()
+    cli = args.wp_cli.resolve()
+    jobs = [(f, cli, env, cwd, bool(args.show)) for f in files if not args.show or args.show in f["name"]]
+    with ProcessPoolExecutor(args.jobs) as pool:
+        rows = list(pool.map(one, jobs))
+    total: dict[str, collections.Counter] = {}
+    head = f"{'':34}" + "".join(f"{a:>15}" for a, _ in COLUMNS) + f"{'rules here':>12}"
+    if args.per_file or args.show:
+        print(head)
+    for r in rows:
+        if "error" in r:
+            print(f"{r['name'][:33]:34} {r['error']}")
+            continue
+        n = collections.Counter(r["n"])
+        t = total.setdefault(r["set"], collections.Counter())
+        t.update(n)
+        t["files"] += 1
+        t["files_pages"] += n["pages"] == n["wp_pages"]
+        t["files_all"] += all(n[a] == n[b] for a, b in COLUMNS) and n["our_rules"] == n["rules"]
+        if args.per_file or args.show:
+            print(f"{r['name'][:33]:34}" + "".join(f"{str(n[a]) + '/' + str(n[b]):>15}" for a, b in COLUMNS) + f"{n['our_rules']:>12}")
+        if args.show:
+            print("\n".join("   " + s for s in r["notes"]))
+    print("\n" + head)
+    for st, t in total.items():
+        print(f"{st + f' ({t['files']})':34}" + "".join(f"{str(t[a]) + '/' + str(t[b]):>15}" for a, b in COLUMNS) + f"{t['our_rules']:>12}")
+    for st, t in total.items():
+        print(f"{st}: {t['files_pages']} of {t['files']} files with WP's page count, {t['files_all']} equal in everything compared; "
+              f"baseline equal {100 * t['base'] / max(1, t['lines']):.1f}% of WP's lines; "
+              f"symbols {t['symbols']} (WP {t['symbols_wp']}), shapes {t['shapes']} (WP {t['shapes_wp']})")
+    if args.out:
+        args.out.write_text(json.dumps({"summary": {k: dict(v) for k, v in total.items()}, "files": rows},
+                                       indent=1, ensure_ascii=False) + "\n")
+        print(f"report: {args.out}")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("step", choices=("print", "compare"))
+    ap.add_argument("--sets", nargs="+", choices=SETS, default=list(SETS))
+    ap.add_argument("--wp-cli", type=Path, default=REPO_ROOT / "target" / "release" / "wp-cli")
+    ap.add_argument("--jobs", type=int, default=2)
+    ap.add_argument("--out", type=Path)
+    ap.add_argument("--per-file", action="store_true", help="one row for each file")
+    ap.add_argument("--show", metavar="NAME", help="only files whose name contains NAME, with every difference")
+    ap.add_argument("--as-users", action="store_true", help="without Corel's fonts and metrics, as users have it")
+    ap.add_argument("--container", default=f"wx3_canvas_print_{os.getpid()}", help="name of the print container")
+    args = ap.parse_args()
+    files = collect(args.sets)
+    if args.step == "print":
+        print_missing(files, args.container)
+        return 0
+    return compare(files, args)
+
+
+if __name__ == "__main__":
+    t0 = time.monotonic()
+    code = main()
+    print(f"{time.monotonic() - t0:.0f} s")
+    sys.exit(code)
