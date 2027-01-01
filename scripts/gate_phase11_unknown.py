@@ -4,16 +4,26 @@
 One document per feature family is built with `wp-cli json`, opened in the genuine `xwp` with
 Reveal Codes on, and saved again by WP. A document fails when
 
-  - WP shows an `[Unknown]` chip for one of its codes,
+  - WP shows an `[Unknown]` chip for one of its codes, in the text (table cells are part of
+    it) or inside a footnote, an endnote, a header, a footer, a watermark, a text box or a
+    comment,
   - WP's saved file has fewer codes of some kind than the file it opened, or lacks a kind of
     prefix packet that was there, or
   - WP does not save the file within the time limit.
+
+What is inside a note, a header, a box or a comment is looked at in WP's own editing window
+for it: after the document is saved, the macro goes on with `FootnoteEdit (1)`,
+`HeaderA (Edit!)`, `BoxEdit (1)` and `BoxContentEdit ()`, `CommentEdit ()` and so on, one
+WP run for each, and the Reveal Codes window of that editing window is read in the same way.
+At most five notes of a kind and five boxes are opened for one document.
 
 How `[Unknown]` is found: no picture of the chip is kept in the repository. Each run makes two
 small files, one plain and one with a code nobody defines (`DB 7F`) at its end, and takes the
 part of the screen in which they differ as the picture of the chip. A third file with two such
 codes in other places must then show exactly two; otherwise the run stops with exit code 2.
 The Reveal Codes window is stepped through eight lines at a time until it stops changing.
+The detector is also tried inside a footnote: a file with the undefined code at the end of
+its footnote must show one chip in the footnote window and none in the text.
 
 Needs the reference setup of reference/NOTES.md (Docker, Xvfb, xdotool, reference/sysroot),
 Pillow and a built wp-cli. Exit code 0 when every document passes, 1 otherwise, 2 when WP
@@ -341,6 +351,65 @@ def build(cli: Path, name: str, dest: Path) -> str | None:
         s.close()
 
 
+PER_KIND = 5
+AREAS = {(0xD6, 0): "HeaderA", (0xD6, 1): "HeaderB", (0xD6, 2): "FooterA", (0xD6, 3): "FooterB",
+         (0xD6, 4): "WatermarkA", (0xD6, 5): "WatermarkB"}
+
+
+def subdocuments(data: bytes) -> list[tuple[str, str]]:
+    """(label, macro lines that open it) for every text WP keeps outside the document text."""
+    w = C.Wpd(data)
+    out: list[tuple[str, str]] = []
+    seen: collections.Counter = collections.Counter()
+    boxes = 0
+    for b, sub, _flags, pids, nd in w.main:
+        if (b, sub) in AREAS:
+            # A code with an occurrence of 0 ends the header; it has no text.
+            name = AREAS[(b, sub)]
+            if not seen[name] and any(w.packets.get(p, (0, b""))[0] == 0x08 for p in pids):
+                out.append((name, f"{name} (Edit!)"))
+            seen[name] += 1
+        elif (b, sub) in ((0xD7, 0x00), (0xD7, 0x02)):
+            name = "Footnote" if sub == 0 else "Endnote"
+            seen[name] += 1
+            if seen[name] <= PER_KIND:
+                out.append((f"{name}{seen[name]}", f"{name}Edit ({seen[name]})"))
+        elif b == 0xDF and sub in (0, 1, 2):
+            boxes += 1
+            # A box with text names a subdocument packet and no picture.
+            kinds = [w.packets.get(p, (0, b""))[0] for p in pids]
+            if 0x08 in kinds and 0x40 not in kinds and 0x64 not in kinds and seen["Box"] < PER_KIND:
+                seen["Box"] += 1
+                out.append((f"Box{boxes}", f"BoxEdit ({boxes})\nBoxContentEdit ()"))
+        elif (b, sub) == (0xD4, 0x1D) and not seen["Comment"]:
+            seen["Comment"] += 1
+            out.append(("Comment", "PosDocBottom ()\nCommentEdit ()"))
+    return out
+
+
+def with_code_in_packet(data: bytes, pid: int) -> bytes:
+    """`data` with the undefined code at the end of the text of prefix packet `pid`."""
+    index = C.u16(data, 14) or 16
+    entry = index + 14 * pid
+    size, offset = C.u32(data, entry + 6), C.u32(data, entry + 10)
+    at = offset + size
+    out = bytearray(data[:at] + UNDEFINED_CODE + data[at:])
+    grow = len(UNDEFINED_CODE)
+    out[entry + 6:entry + 10] = (size + grow).to_bytes(4, "little")
+    # A packet of text blocks starts with their number, then offset and length of each.
+    if data[entry] & 0x02 and C.u16(data, offset) == 1 and C.u32(data, offset + 2) + C.u32(data, offset + 6) == size:
+        out[offset + 6:offset + 10] = (C.u32(data, offset + 6) + grow).to_bytes(4, "little")
+    count = C.u16(data, index + 2)
+    for k in range(1, count):
+        e = index + 14 * k
+        other = C.u32(data, e + 10)
+        if other >= at and k != pid:
+            out[e + 10:e + 14] = (other + grow).to_bytes(4, "little")
+    out[4:8] = (C.u32(data, 4) + grow).to_bytes(4, "little")
+    out[20:24] = len(out).to_bytes(4, "little")
+    return bytes(out)
+
+
 def with_codes(plain: bytes, at: list[int]) -> bytes:
     """`plain` with the undefined code put in at the given offsets of its text."""
     start = C.u32(plain, 4)
@@ -411,12 +480,42 @@ def count_template(frame: Image.Image, template: Image.Image) -> int:
     return hits
 
 
-def open_in_wp(wp: C.Xwp, cli: Path, batch: Path, n: int, src: Path, stall: float) -> tuple[str, float, Path]:
+def open_in_wp(wp: C.Xwp, cli: Path, batch: Path, n: int, src: Path, stall: float,
+               enter: str = "") -> tuple[str, float, Path]:
+    """Open `src` in WP and save it; with `enter`, go on into one of its subdocuments."""
     shutil.copyfile(src, batch / "in" / f"{n}.wp")
     saved = batch / "out" / f"{n}.wpd"
-    status, secs = G.run_macro(wp, cli, batch, MACRO.format(n=n), saved, stall)
-    time.sleep(2.0)  # the window is drawn after the file is saved
+    saved.unlink(missing_ok=True)
+    source = MACRO.format(n=n) + (enter + "\nPosDocVeryTop ()\n" if enter else "")
+    status, secs = G.run_macro(wp, cli, batch, source, saved, stall)
+    time.sleep(3.0 if enter else 2.0)  # the window is drawn after the file is saved
     return status, secs, saved
+
+
+def chips_inside(wp: C.Xwp, cli: Path, batch: Path, n: int, src: Path, stall: float, screen: "Screen",
+                 template: Image.Image, enter: str, shot: Path) -> tuple[int | None, Image.Image | None]:
+    """`[Unknown]` chips in the editing window that `enter` opens; None if WP did not get there.
+
+    WP got there when its window differs from the one that shows the document itself."""
+    status, _, _ = open_in_wp(wp, cli, batch, n, src, stall)
+    if status != "ok":
+        wp.stop()
+        return None, None
+    plain = screen.shot()
+    wp.stop()
+    status, _, _ = open_in_wp(wp, cli, batch, n, src, stall, enter)
+    if status != "ok":
+        wp.stop()
+        return None, None
+    first = screen.shot()
+    if hashlib.sha256(first.tobytes()).digest() == hashlib.sha256(plain.tobytes()).digest():
+        first.save(shot)
+        wp.stop()
+        return None, first
+    frames = screen.frames()
+    wp.stop()
+    best = max(frames, key=lambda f: count_template(f, template))
+    return count_template(best, template), best
 
 
 def chip_template(wp: C.Xwp, cli: Path, batch: Path, out: Path, stall: float) -> Image.Image | None:
@@ -452,6 +551,29 @@ def chip_template(wp: C.Xwp, cli: Path, batch: Path, out: Path, stall: float) ->
     found = [count_template(shots[name], template) for name in ("probe_plain", "probe_one", "probe_two")]
     if found != [0, 1, 2]:
         print(f"gate: the chip detector found {found} chips in the probe files, expected [0, 1, 2]", file=sys.stderr)
+        return None
+    # The same inside a footnote: one chip in its window, none in the text.
+    s = G.Session(cli)
+    try:
+        s.send(cmd="new_doc")
+        s.text("Note here")
+        s.send(cmd="insert_footnote", text="Inside the note.")
+        s.send(cmd="save_wpd", path=str(out / "probe_note_plain.wpd"))
+    finally:
+        s.close()
+    plain = (out / "probe_note_plain.wpd").read_bytes()
+    note = next(pids[0] for b, sub, _f, pids, _nd in C.Wpd(plain).main if (b, sub) == (0xD7, 0x00))
+    (out / "probe_note.wpd").write_bytes(with_code_in_packet(plain, note))
+    status, _, _ = open_in_wp(wp, cli, batch, 9004, out / "probe_note.wpd", stall)
+    in_text = count_template(screen.shot(), template) if status == "ok" else None
+    wp.stop()
+    in_note, picture = chips_inside(wp, cli, batch, 9004, out / "probe_note.wpd", stall, screen, template,
+                                    "FootnoteEdit (1)", out / "probe_note_not_opened.png")
+    if picture is not None:
+        picture.save(out / "probe_note.png")
+    if (in_text, in_note) != (0, 1):
+        print(f"gate: an undefined code in a footnote gave {in_text} chips in the text and {in_note} in the "
+              "footnote window, expected 0 and 1", file=sys.stderr)
         return None
     return template
 
@@ -520,16 +642,32 @@ def main() -> int:
             else:
                 wp.shot(out / f"{name}_{status}.png")
             wp.stop()
-            r["pass"] = (status == "ok" and not r["unknown_chips"] and not r["codes_lost"] and not r["packets_lost"])
+            # Notes, headers, footers, watermarks, text boxes and comments, each in its own window.
+            r["inside"] = {}
+            if status == "ok":
+                for label, enter in subdocuments(path.read_bytes()):
+                    chips, picture = chips_inside(wp, cli, batch, n, path, args.stall, screen, template, enter,
+                                                  out / f"{name}_{label}_not_opened.png")
+                    r["inside"][label] = chips
+                    if chips and picture is not None:
+                        picture.save(out / f"{name}_{label}_unknown.png")
+            inside_ok = all(chips == 0 for chips in r["inside"].values())
+            r["pass"] = (status == "ok" and not r["unknown_chips"] and not r["codes_lost"] and not r["packets_lost"]
+                         and inside_ok)
             results.append(r)
             why = "" if r["pass"] else f" {json.dumps(r)}"
-            print(f"{'PASS' if r['pass'] else 'FAIL'} {name} ({status}, {secs} s, {r.get('frames', 0)} frames){why}", flush=True)
+            opened = f", inside: {' '.join(r['inside'])}" if r["inside"] else ""
+            print(f"{'PASS' if r['pass'] else 'FAIL'} {name} ({status}, {secs} s, {r.get('frames', 0)} frames{opened}){why}",
+                  flush=True)
 
     passed = sum(r["pass"] for r in results)
     summary = {
         "documents": len(results),
         "passed": passed,
         "with_unknown_chip": sum(bool(r.get("unknown_chips")) for r in results),
+        "subdocuments_opened": sum(len(r.get("inside", {})) for r in results),
+        "subdocuments_with_unknown_chip": sum(bool(c) for r in results for c in r.get("inside", {}).values()),
+        "subdocuments_not_opened": sum(c is None for r in results for c in r.get("inside", {}).values()),
         "with_lost_code_or_packet": sum(bool(r.get("codes_lost") or r.get("packets_lost")) for r in results),
         "not_saved_by_wp": sum(r.get("status") not in (None, "ok") for r in results),
     }

@@ -393,3 +393,19 @@ of the chip is taken from the run itself (a file with the undefined code `DB 7F`
 kept in the repository. Run of 2026-12-31: 27 of 27 passed; the two old fixtures
 `phase9_m3_old_boxes.wpd` and `legacy_reference_codes.wpd`, given by name, fail with 7 and 8
 chips on one screen, as they must.
+
+Since 2027-01-01 the script also looks inside the texts that WP keeps outside the document
+text. For each of them WP is started once more, and after the save the macro goes on with
+WP's own command for editing it: `FootnoteEdit (n)`, `EndnoteEdit (n)`, `HeaderA (Edit!)` (and
+`HeaderB`, `FooterA`, `FooterB`, `WatermarkA`, `WatermarkB`), `BoxEdit (n)` with
+`BoxContentEdit ()` for a box with text, `PosDocBottom ()` with `CommentEdit ()` for a comment.
+The Reveal Codes window of that editing window is then read like that of the document. The run
+is only counted when WP's window differs from the one that shows the document, so a command
+that does nothing cannot pass. The detector is tried there too: a file with the undefined
+code at the end of its footnote must show no chip in the text and one in the footnote window
+(the first attempt showed none, because the length of the text inside the packet had not been
+raised; that is how the check proved itself). Table cells are part of the document text.
+Run of 2027-01-01: 27 of 27 documents passed, 6 subdocuments opened (a footnote, an endnote,
+Header A, Watermark A, a text box, a comment), none with a chip. Not opened: captions of
+boxes, equations, the codes held by a Delay code, and more than five notes or boxes of one
+document.
