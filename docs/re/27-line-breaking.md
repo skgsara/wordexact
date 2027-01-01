@@ -356,8 +356,9 @@ code ends: those of a table that goes on, and pages that hold only endnotes.
   and taken out again: in `24be` (boxes at the foot of a page of columns) it made a page too many,
   because the columns do not yet give way to page boxes as WP's do.
 - Leading after a hard return (`D9 05` of WP 5.1): WP's converter writes the paragraph spacing
-  `1 + extra / line` as wordexact does; in 3 of 180 codes looked at the line height it divides by
-  differs by 2 to 4 % (initial fonts whose size is not the one WP finds).
+  `1 + extra / line` as wordexact does. The comparison of codes finds four such values unequal in three
+  files (`76ed` 2.0 in WP and 1.858 here, `10f3` 1.602 and 1.5, `6470` 2.020 and 2.205 against 2.0):
+  the line height that is divided by is another one there. Not followed up.
 - `409d`: the left margin is equal now; its unequal line ends come from the widths of its font.
 
 ## 9. Measuring with the cursor walk
