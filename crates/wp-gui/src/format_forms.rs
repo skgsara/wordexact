@@ -79,6 +79,15 @@ impl Form {
         Radios(buttons)
     }
 
+    /// Presses OK, for a control that takes the Return key itself. `false` while there is no OK.
+    pub(crate) fn press_ok(&self) -> impl Fn() -> bool + 'static {
+        let ok = self.ok.clone();
+        move || {
+            let button = ok.borrow().clone();
+            button.map(|mut ok| ok.do_callback()).is_some()
+        }
+    }
+
     /// Return in a control of `group` presses OK, as it does elsewhere in the dialog. A group in a
     /// window would take the key to go to its next control.
     pub(crate) fn return_ends(&self, group: &Group) {

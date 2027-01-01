@@ -7,7 +7,7 @@ use crate::reference_forms::{ask_name, push};
 use crate::state::AppState;
 use crate::wp_dialogs;
 use fltk::browser::{BrowserScrollbar, MultiBrowser};
-use fltk::enums::{CallbackTrigger, Event};
+use fltk::enums::{CallbackTrigger, Event, Key};
 use fltk::input::MultilineInput;
 use fltk::menu::{Choice, MenuButton};
 use fltk::prelude::*;
@@ -244,7 +244,11 @@ pub fn address_book(path: PathBuf, action: &str) -> Option<Vec<Entry>> {
         let edit = edit.clone();
         move |_| edit()
     });
+    let choose = form.press_ok();
     list.handle(move |_, event| {
+        if event == Event::KeyDown && matches!(fltk::app::event_key(), Key::Enter | Key::KPEnter) {
+            return choose();
+        }
         if event == Event::Push && fltk::app::event_clicks() {
             edit();
             return true;

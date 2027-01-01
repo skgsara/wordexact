@@ -466,6 +466,18 @@ class Tools(P.Phase14):
         g.shot("address_found")
         g.key("Return")  # Insert the only one found
         g.no_dialog()
+        for letter, title in (("v", "Envelope"), ("b", "Labels")):
+            self.menu(g, "r", letter)
+            wid = g.dialog(title)
+            self.click_in(g, wid, 60, 106 if title == "Envelope" else 185)
+            sub = g.dialog("Address Book")
+            self.fill(g, sub, 390, 19, "berg")
+            self.click_in(g, sub, 60, 73)
+            g.key("Return")
+            time.sleep(0.5)
+            g.shot(title.lower())
+            g.key("Escape")
+            g.no_dialog()
         plain = self.saved(g, doc)[0]
         assert "Ann Lee[HRt]1 High Street[HRt]Bergen, 5003" in plain, plain
         book = next(Path(self.env["HOME"]).rglob("addresses.json"))
