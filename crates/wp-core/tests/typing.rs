@@ -92,3 +92,19 @@ fn tabs_in_front_of_a_bullet() {
         assert_eq!(press(keys, |_| {}).reveal_codes_string().replace("[Open Style: InitialStyle]", ""), codes, "{keys:?}");
     }
 }
+
+/// Shift+Ctrl+B: Return goes on with the bullet, Return in an empty item moves it down, Backspace ends the list.
+#[test]
+fn a_bullet_goes_on_with_return() {
+    let mut doc = Document::new();
+    doc.insert_bullet_item(1);
+    for key in "one\ntwo\n\nthree\n#end".chars() {
+        match key {
+            '#' => _ = doc.delete_backward(),
+            _ => doc.insert_char(key),
+        }
+    }
+    let codes = doc.reveal_codes_string().replace("[Open Style: InitialStyle]", "");
+    let item = |text: &str| format!("[Para Style]\u{2022}[Hd Left Ind]{text}[Para Style][HRt]");
+    assert_eq!(codes, [item("one"), item("two"), "[HRt]".into(), item("three"), "end".into()].concat());
+}

@@ -331,6 +331,8 @@ pub struct AppState {
     pub highlight_color: ([u8; 3], u8),
     /// File given with `--prefs`, used instead of the usual one.
     pub prefs_path: Option<PathBuf>,
+    /// The preferences as they were last read or written.
+    kept_preferences: Preferences,
     /// The graphics box with handles: document, its revision, and the token of the box.
     pub(crate) selected_box: Option<(u64, u64, usize)>,
     macro_recorder: MacroRecorder,
@@ -403,6 +405,7 @@ impl AppState {
             preferences,
             highlight_color: wp_core::DEFAULT_HIGHLIGHT,
             prefs_path: None,
+            kept_preferences: Preferences::default(),
             selected_box: None,
             macro_recorder: MacroRecorder::new(),
             quick_format: None,
@@ -430,6 +433,7 @@ impl AppState {
         prefs: &wp_core::ProofingPrefs,
     ) {
         qc.options = prefs.quick_correct_options();
+        prefs.apply_quick_correct_words(qc);
     }
 
     #[inline]
@@ -4548,6 +4552,11 @@ impl AppState {
         &mut self.quick_correct
     }
 
+    pub fn set_proofing(&mut self, proofing: wp_core::ProofingPrefs) {
+        self.preferences.proofing = proofing;
+        Self::sync_quick_correct_from_prefs(&mut self.quick_correct, &self.preferences.proofing);
+    }
+
     pub fn run_quick_correct_batch(&mut self) -> usize {
         let qc = self.quick_correct.clone();
         let (count, _) = self.edit_with_undo(|doc, sel| {
@@ -4785,6 +4794,7 @@ impl AppState {
             .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
         let prefs = Preferences::from_ini_str(&raw)
             .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
+        self.kept_preferences = prefs.clone();
         self.set_preferences(prefs);
         self.set_status_message(format!("Loaded preferences from {}", path.display()));
         Ok(())
@@ -4809,9 +4819,16 @@ impl AppState {
                     .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
             }
         }
+        // Another window may have changed the file since.
+        let theirs = fs::read_to_string(path).ok().and_then(|raw| Preferences::from_ini_str(&raw).ok());
+        if let Some(theirs) = theirs.filter(|t| *t != self.kept_preferences) {
+            self.preferences = theirs.with_changes(&self.kept_preferences, &self.preferences);
+            Self::sync_quick_correct_from_prefs(&mut self.quick_correct, &self.preferences.proofing);
+        }
         let ini = self.preferences.to_ini_string();
         wp_core::atomic_write(path, ini.as_bytes())
             .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+        self.kept_preferences = self.preferences.clone();
         self.set_status_message(format!("Saved preferences to {}", path.display()));
         Ok(())
     }

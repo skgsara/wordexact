@@ -3,6 +3,7 @@
 //! Serializes deterministically as `LF`-only INI (`key = value`) with zero GUI/OS dependencies.
 //! Default values match `wordexact`'s existing layout and rendering defaults bit-for-bit.
 
+use std::collections::BTreeMap;
 use crate::units::Wpu;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -581,6 +582,8 @@ pub struct ProofingPrefs {
     pub quick_correct_sentence_spaces: String,
     /// The double and the single quotation marks, each pair as opening and closing mark.
     pub quick_correct_quotes: String,
+    /// The words the user added or changed, with what replaces them, and `None` for those taken out of the list.
+    pub quick_correct_words: Vec<(String, Option<String>)>,
     pub check_duplicate_words: bool,
     pub check_irregular_caps: bool,
     pub ignore_words_with_numbers: bool,
@@ -613,6 +616,25 @@ impl ProofingPrefs {
         options
     }
 
+    /// Keep the words in which the list of `engine` differs from the one the program brings along.
+    pub fn set_quick_correct_words(&mut self, engine: &crate::QuickCorrectEngine) {
+        let builtin = crate::QuickCorrectEngine::new();
+        let (now, then) = (engine.entries(), builtin.entries());
+        let gone = then.keys().filter(|w| !now.contains_key(*w)).map(|w| (w.clone(), None));
+        let new = now.iter().filter(|(w, with)| then.get(*w) != Some(with)).map(|(w, with)| (w.clone(), Some(with.clone())));
+        self.quick_correct_words = gone.chain(new).collect();
+    }
+
+    /// Put the words of the user into the list of `engine`.
+    pub fn apply_quick_correct_words(&self, engine: &mut crate::QuickCorrectEngine) {
+        for (word, with) in &self.quick_correct_words {
+            match with {
+                Some(with) => engine.add_entry(word, with),
+                None => _ = engine.remove_entry(word),
+            }
+        }
+    }
+
     pub fn set_quick_correct_options(&mut self, mut options: crate::QuickCorrectOptions) {
         use crate::SentenceSpaces;
         self.quick_correct_enabled = options.enabled;
@@ -643,6 +665,7 @@ impl Default for ProofingPrefs {
             quick_correct_off: Vec::new(),
             quick_correct_sentence_spaces: "any".to_string(),
             quick_correct_quotes: "\u{201C}\u{201D}\u{2018}\u{2019}".to_string(),
+            quick_correct_words: Vec::new(),
             check_duplicate_words: true,
             check_irregular_caps: true,
             ignore_words_with_numbers: true,
@@ -976,6 +999,12 @@ impl Preferences {
         out.push_str(&format!("quick_correct_off = {}\n", self.proofing.quick_correct_off.join(", ")));
         out.push_str(&format!("quick_correct_sentence_spaces = {}\n", self.proofing.quick_correct_sentence_spaces));
         out.push_str(&format!("quick_correct_quotes = {}\n", self.proofing.quick_correct_quotes));
+        // One line for each word; a word that is taken out of the list has no tab behind it.
+        for (word, with) in &self.proofing.quick_correct_words {
+            let with = with.as_ref().map(|w| format!("\t{w}")).unwrap_or_default();
+            let line = format!("{word}{with}").replace(['\n', '\r'], " ");
+            out.push_str(&format!("quick_correct_word = {line}\n"));
+        }
         out.push_str(&format!(
             "check_duplicate_words = {}\n",
             self.proofing.check_duplicate_words
@@ -1001,6 +1030,38 @@ impl Preferences {
     }
 
     /// Parse preferences from an INI string, validating known keys and ignoring unknown keys.
+    /// What was changed from `before` to `now`, applied to `self`: two windows can keep their preferences in
+    /// one file without undoing each other's changes.
+    pub fn with_changes(&self, before: &Self, now: &Self) -> Self {
+        /// The lines by section and key, and by word where a key has several lines.
+        fn lines(prefs: &Preferences) -> BTreeMap<(String, String), String> {
+            let text = prefs.to_ini_string();
+            let mut section = "";
+            let mut out = BTreeMap::new();
+            for line in text.lines() {
+                if line.starts_with('[') {
+                    section = line;
+                } else if let Some((key, value)) = line.split_once(" = ") {
+                    let word = value.split('\t').next().filter(|_| key == "quick_correct_word").unwrap_or("");
+                    out.insert((section.to_string(), format!("{key} {word}")), line.to_string());
+                }
+            }
+            out
+        }
+        let (mut all, before, now) = (lines(self), lines(before), lines(now));
+        all.retain(|key, _| now.contains_key(key) || !before.contains_key(key));
+        for (key, line) in now {
+            if before.get(&key) != Some(&line) {
+                all.insert(key, line);
+            }
+        }
+        let mut text = String::new();
+        for ((section, _), line) in all {
+            text.push_str(&format!("{section}\n{line}\n"));
+        }
+        Self::from_ini_str(&text).unwrap_or_else(|_| self.clone())
+    }
+
     pub fn from_ini_str(input: &str) -> Result<Self, PrefsError> {
         let mut prefs = Self::default();
         let mut section = String::new();
@@ -1265,6 +1326,10 @@ impl Preferences {
                     prefs.proofing.quick_correct_off =
                         val.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
                 }
+                ("proofing", "quick_correct_word") if !val.is_empty() => {
+                    let (word, with) = val.split_once('\t').map_or((val, None), |(a, b)| (a, Some(b.to_string())));
+                    prefs.proofing.quick_correct_words.push((word.trim().to_string(), with));
+                }
                 ("proofing", "quick_correct_sentence_spaces") => {
                     prefs.proofing.quick_correct_sentence_spaces = val.to_string();
                 }
@@ -1335,6 +1400,23 @@ mod tests {
         // Unknown keys/sections are tolerated for forward compatibility.
         let extended = format!("{ini}\n[future_section]\nnew_key = 42\n");
         assert_eq!(Preferences::from_ini_str(&extended).unwrap(), prefs);
+    }
+
+    #[test]
+    fn two_windows_keep_their_preferences_in_one_file() {
+        let word = |w: &str, with: &str| (w.to_string(), Some(with.to_string()));
+        let mut before = Preferences::default();
+        before.proofing.quick_correct_words = vec![word("a", "1"), word("b", "2")];
+        let (mut other, mut now) = (before.clone(), before.clone());
+        other.display.shadow_cursor = false;
+        other.proofing.quick_correct_words = vec![word("b", "2"), word("c", "3")];
+        now.display.toolbars = vec!["Font".into(), "Tables".into()];
+        now.proofing.quick_correct_words.push(word("d", "4"));
+        let both = other.with_changes(&before, &now);
+        assert!(!both.display.shadow_cursor);
+        assert_eq!(both.display.toolbars, now.display.toolbars);
+        assert_eq!(both.proofing.quick_correct_words, [word("b", "2"), word("c", "3"), word("d", "4")]);
+        assert_eq!(before.with_changes(&before, &before), before);
     }
 
     #[test]

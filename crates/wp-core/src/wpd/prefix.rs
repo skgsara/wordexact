@@ -2066,10 +2066,15 @@ impl WpdPrefix {
     /// Add the style of a bullet or number that the Return key goes on with.
     pub(crate) fn add_list_style(&mut self, name: &str, on: &[Token], off: &[Token]) -> u16 {
         let (pid, _) = self.add_style_data_packet(name, StyleKind::Paragraph, &[], on, &[], off);
-        if let Some(packet) = self.packets.iter_mut().find(|p| p.id == pid) {
-            packet.data[27] = 0x1C;
-        }
+        self.go_on_after_enter(pid);
         pid
+    }
+
+    /// WP's choice New Bullet or Number on ENTER, which is on at first: the flags of the style `pid`.
+    fn go_on_after_enter(&mut self, pid: u16) {
+        if let Some(flags) = self.packets.iter_mut().find(|p| p.id == pid).and_then(|p| p.data.get_mut(27)) {
+            *flags = 0x1C;
+        }
     }
 
     /// Ensure the paragraph style used for bullets of 1-based `level` exists: the bullet
@@ -2090,6 +2095,7 @@ impl WpdPrefix {
         ];
         let (pid, hash) =
             self.add_style_data_packet(&name, StyleKind::Paragraph, &[], &on, &[], &[]);
+        self.go_on_after_enter(pid);
         StyleDefinition {
             pid,
             name,

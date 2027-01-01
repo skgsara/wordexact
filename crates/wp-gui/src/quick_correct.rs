@@ -198,11 +198,8 @@ pub fn show(entries: &BTreeMap<String, String>, now: &QuickCorrectOptions) -> Op
 }
 
 impl AppState {
-    /// Take over the answer of the QuickCorrect dialog, which showed the words `old`.
+    /// Take over the answer of the QuickCorrect dialog, which showed the words `old`. The view stays as it is.
     pub fn set_quick_correct(&mut self, old: &BTreeMap<String, String>, new: &Answer) {
-        let mut prefs = self.preferences().clone();
-        prefs.proofing.set_quick_correct_options(new.options.clone());
-        self.set_preferences(prefs);
         let engine = self.quick_correct_mut();
         for word in old.keys().filter(|w| !new.entries.contains_key(*w)) {
             engine.remove_entry(word);
@@ -210,6 +207,39 @@ impl AppState {
         for (word, with) in new.entries.iter().filter(|(w, with)| old.get(*w) != Some(with)) {
             engine.add_entry(word, with);
         }
+        let mut proofing = self.preferences().proofing.clone();
+        proofing.set_quick_correct_options(new.options.clone());
+        proofing.set_quick_correct_words(self.quick_correct());
+        self.set_proofing(proofing);
         self.keep_preferences();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wp_core::{Document, Preferences, QuickCorrectEngine};
+
+    /// Added, changed and deleted words are there again after the next start, and the zoom of the window stays.
+    #[test]
+    fn words_of_the_user_are_kept() {
+        let mut s = AppState::new(Document::new(), Default::default());
+        let prefs = std::env::temp_dir().join(format!("wx_quick_words_{}.ini", std::process::id()));
+        s.prefs_path = Some(prefs.clone());
+        s.set_zoom_percent(150);
+        let old = s.quick_correct().entries().clone();
+        let mut entries = old.clone();
+        entries.insert("wpx".into(), "WordPerfect = #1".into());
+        entries.insert("teh".into(), "THE".into());
+        entries.remove("(c)");
+        let options = s.preferences().proofing.quick_correct_options();
+        s.set_quick_correct(&old, &Answer { entries: entries.clone(), options, check_document: false });
+        assert_eq!(s.config().zoom_percent, 150);
+        let read = Preferences::from_ini_str(&std::fs::read_to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(read, *s.preferences());
+        let mut engine = QuickCorrectEngine::new();
+        read.proofing.apply_quick_correct_words(&mut engine);
+        assert_eq!(*engine.entries(), entries);
+        std::fs::remove_file(prefs).unwrap();
     }
 }
