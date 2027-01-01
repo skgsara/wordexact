@@ -194,7 +194,8 @@ wordexact shows `25.00%`.
 
 Macros: the window records `ImportSetSource (Spreadsheet!)`, `ImportSetDestination (WPTable!)`,
 `ImportSetFileName`, `ImportSetRange` and `ImportDoLink ()`. WP 8.1 played the same lines and made the
-same link.
+same link. Update records `ImportDoUpdate ()`, which WP played as well. WP's macro language has no command
+for Publish to HTML, so none is recorded; `FileSave` with a name in `.html` writes a page.
 
 A linked path is not followed silently: links are read only on Update, on Edit, or on opening if the
 user has set Update on Retrieve. Network shares, addresses with a scheme, `/dev`, `/proc`, `/sys`,

@@ -258,18 +258,18 @@ fn spreadsheets_and_formats_by_macro() {
     std::fs::write(at("s.csv"), "Item,Count\nPens,12\n").unwrap();
     let source = format!(
         "ImportSetSource (Spreadsheet!)\nImportSetDestination (TabbedText!)\nImportSetFileName (\"{0}\")\nImportSetRange (\"A1:B2\")\n\
-         ImportDoLink ()\nFileSave (\"{1}\"; ASCIIStandard!; Yes!)\nFileSave (\"{2}\"; WordPerfect_51!; Yes!)\nWebPublish (\"{3}\")\n",
+         ImportDoLink ()\nFileSave (\"{1}\"; ASCIIStandard!; Yes!)\nFileSave (\"{2}\"; WordPerfect_51!; Yes!)\nFileSave (\"{3}\")\nImportDoUpdate ()\n",
         at("s.csv"),
         at("o.txt"),
         at("o.wp"),
-        at("o.htm")
+        at("o.html")
     );
     let (doc, run) = play(&source);
     assert!(run.unknown_commands.is_empty(), "{run:?}");
     assert_eq!(wp_core::sheet_link::links(&doc).len(), 1);
     assert_eq!(std::fs::read_to_string(at("o.txt")).unwrap(), "Item Count\nPens 12\n");
     assert_eq!(std::fs::read(at("o.wp")).unwrap()[10..12], [0, 1]);
-    assert!(std::fs::read_to_string(at("o.htm")).unwrap().contains("Pens"));
+    assert!(std::fs::read_to_string(at("o.html")).unwrap().contains("Pens"));
     let mut doc = Document::new();
     let mut host = HeadlessMacroHost::new(&mut doc);
     let wrong = format!("FileSave (\"{}\"; WordStar_40!)\n", at("x.ws"));

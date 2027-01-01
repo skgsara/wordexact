@@ -507,7 +507,6 @@ fn publish(state: &State) {
     match result {
         Ok(files) => {
             let mut st = state.borrow_mut();
-            st.record_command(format!("WebPublish (\"{}\")", to.display().to_string().replace('"', "\"\"")));
             st.set_status_message(format!("Published {} ({} images)", to.display(), files.len() - 1));
         }
         Err(e) => show_error_dialog(&e),
@@ -830,7 +829,7 @@ fn update_links(state: &State) -> bool {
         *sel = None;
         (done, problems) = sheet_link::update_all(doc, document.as_deref());
     });
-    st.record_command("SpreadsheetLinkUpdateAll ()".into());
+    st.record_command("ImportDoUpdate ()".into());
     st.set_status_message(format!("Spreadsheet links updated: {done}"));
     drop(st);
     if !problems.is_empty() {

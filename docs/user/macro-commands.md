@@ -45,7 +45,7 @@ These are the commands wordexact carries out. Any other command is skipped, and 
 
 ## Files and the program
 
-`Advance`, `Application`, `Close`, `CloseNoSave`, `Display`, `FileNew`, `FileOpen`, `FileSave`, `ImportDoEdit`, `ImportDoImport`, `ImportDoLink`, `ImportDoUpdate`, `ImportSetDestination`, `ImportSetFileName`, `ImportSetRange`, `ImportSetSource`, `MacroCommandInserter`, `MacroStatusPrompt`, `MessageBox`, `Print`, `Prompt`, `RevealCodes`, `SpreadsheetLinkUpdateAll`, `SwitchDoc`, `WebPublish`
+`Advance`, `Application`, `Close`, `CloseNoSave`, `Display`, `FileNew`, `FileOpen`, `FileSave`, `ImportDoEdit`, `ImportDoImport`, `ImportDoLink`, `ImportDoUpdate`, `ImportSetDestination`, `ImportSetFileName`, `ImportSetRange`, `ImportSetSource`, `MacroCommandInserter`, `MacroStatusPrompt`, `MessageBox`, `Print`, `Prompt`, `RevealCodes`, `SwitchDoc`
 
 ## Functions and questions
 <!-- index: functions, in macros; system variables -->

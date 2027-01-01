@@ -71,18 +71,11 @@ pub(crate) fn run(state: &mut Import, name: &str, args: &Args, host: &mut dyn Ma
             let book = sheet_link::load(&state.file, document.as_deref()).map_err(failed)?;
             sheet_link::change(host.document_mut(), at, &book, &state.file, &state.range, state.target).map_err(failed)?;
         }
-        "importdoupdate" | "spreadsheetlinkupdateall" => {
+        "importdoupdate" => {
             let (_, problems) = sheet_link::update_all(host.document_mut(), document.as_deref());
             if !problems.is_empty() {
                 return Err(failed(problems.join("; ")));
             }
-        }
-        "webpublish" => {
-            let to = text(args, 0);
-            if to.is_empty() {
-                return Err(failed("no file name given".into()));
-            }
-            publish_html(host.document(), Path::new(&to), None).map_err(failed)?;
         }
         _ => return Ok(false),
     }
