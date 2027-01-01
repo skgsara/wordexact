@@ -61,6 +61,9 @@ pub(super) struct Indents {
     pub(super) first_line: bool,
     /// How far right of the margin the line begins that the last Center on Margins code stands in.
     pub(super) behind_margin: i32,
+    /// Where the first line begins that a Back Tab moved back, from the edge of the page. Codes that follow
+    /// the tab do not start the paragraph again.
+    pub(super) back_to: Option<i32>,
 }
 
 impl Default for Indents {
@@ -71,7 +74,7 @@ impl Default for Indents {
 
 impl Indents {
     pub(super) fn of_paragraph(format: ParagraphFormat) -> Self {
-        Self { format, left: 0, right: 0, first_line: true, behind_margin: 0 }
+        Self { format, left: 0, right: 0, first_line: true, behind_margin: 0, back_to: None }
     }
 
     /// How much of a line an indent code on it takes, if the line begins `further` left of those after it.
@@ -205,7 +208,7 @@ fn back_tab(
     token_index: usize,
     line: &mut PendingLine,
     left: &mut i32,
-    state: &LayoutState,
+    state: &mut LayoutState,
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
 ) {
@@ -216,6 +219,7 @@ fn back_tab(
     if only_tabs {
         line.clear();
         *left = state.tab_zero_wpu() + target as i32;
+        state.indents.back_to = Some(*left);
         return;
     }
     let back_sub = (target - pen) * SUB_WPU_PER_WPU;

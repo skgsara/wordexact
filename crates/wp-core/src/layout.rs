@@ -2286,9 +2286,15 @@ impl LayoutState {
 
     /// Take over formatting codes that stand before the text of a line.
     fn before_line(&mut self) {
-        if self.indents.first_line {
+        if self.indents.first_line && self.indents.back_to.is_none() {
             self.start_paragraph();
         }
+    }
+
+    /// Margins of a line that has no text yet.
+    fn line_start_margins(&self) -> (i32, i32) {
+        let (left, right) = self.line_margins();
+        (self.indents.back_to.filter(|_| self.indents.first_line).unwrap_or(left), right)
     }
 
     /// This state for a table that stands beside `boxes` of the page.
@@ -4572,6 +4578,9 @@ fn layout_subdocument(
                 state.before_line();
                 line_just = state.justification;
                 (line_margin_left, line_margin_right) = boxes.line_margins(&state, metrics, &lines, &mut y_top_wpu);
+                if boxes.is_empty() && state.indents.back_to.is_some() {
+                    (line_margin_left, line_margin_right) = state.line_start_margins();
+                }
                 line_spacing_fp16 = state.line_spacing_fp16;
             }
             continue;
@@ -5923,7 +5932,7 @@ fn layout_region_lines(
             state.margin_right_wpu = mr;
             if current.is_empty() {
                 state.before_line();
-                (line_margin_left, line_margin_right) = state.line_margins();
+                (line_margin_left, line_margin_right) = state.line_start_margins();
             }
             idx += 1;
             continue;
@@ -9477,7 +9486,7 @@ fn layout_single_page(
                 if current.is_empty() {
                     state.before_line();
                     line_just = state.justification;
-                    (line_margin_left, line_margin_right) = state.line_margins();
+                    (line_margin_left, line_margin_right) = state.line_start_margins();
                     line_spacing_fp16 = state.line_spacing_fp16;
                 }
                 idx += 1;

@@ -369,8 +369,13 @@ pub(super) fn tab_starts_line(item: &PendingItem, line: &mut PendingLine, avail_
         // Text set at the margins begins a line if the one before it is full.
         return line.end_sub(None, avail_sub) >= avail_sub;
     }
-    if !matches!(item.kind, PendingKind::Tab | PendingKind::Gap) || line.is_empty() || line.end_sub(None, avail_sub) > avail_sub {
+    if !matches!(item.kind, PendingKind::Tab | PendingKind::Gap) || line.is_empty() {
         return false;
+    }
+    if line.end_sub(None, avail_sub) > avail_sub {
+        // Only squeezed text or spaces reach beyond the margin. They stay on their line. A gap without width
+        // is a place for a hyphen.
+        return item.kind == PendingKind::Tab || item.tab_meta.is_some();
     }
     match item.tab_meta.as_deref() {
         // Text can end at the margin, but not begin there.
