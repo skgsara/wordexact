@@ -300,8 +300,8 @@ Macros now know the lines of the page (`MacroLayout`): `PosLineBeg`, `PosLineEnd
 and `PosLineDown` go by lines as in WP, where they went by paragraphs before, and `EditPaste`
 keeps the codes of the copied text.
 
-Not done: QuickNumbers and QuickBullets (`1.` or `*` and a tab at the start of a paragraph make
-an item in WP).
+QuickNumbers and QuickBullets (`1.` or `*` and a tab at the start of a paragraph) are in
+[note 39](39-editing-selections.md), section 10.
 
 ### Attribute pairs (live WP 8.1, 2026-12-31)
 

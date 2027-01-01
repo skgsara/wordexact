@@ -72,9 +72,9 @@ the subject of the other notes.
 | Cut | Ctrl+X | working |  |
 | Copy | Ctrl+C | working |  |
 | Paste | Ctrl+V | working |  |
-| Paste Special... |  | shallow | WordPerfect text or unformatted text; WP lists more formats. The choice holds for the paste it starts only |
+| Paste Special... |  | working | WP's two choices, see note 39 |
 | Append |  | working |  |
-| Repeat Next Action... |  | shallow | repeats the next typing, deleting or cursor key; not a command chosen from a menu |
+| Repeat Next Action... |  | working | keys and commands of menus and buttons, see note 39 |
 | Convert Case > lowercase |  | working |  |
 | Convert Case > UPPERCASE |  | working |  |
 | Convert Case > Initial Capitals |  | working |  |
@@ -82,9 +82,9 @@ the subject of the other notes.
 | Select > Paragraph |  | working | same range as WP (checked live) |
 | Select > Page |  | working |  |
 | Select > All |  | working | Ctrl+A in WP too (pressed live) |
-| Select > Tabular Column |  | missing |  |
-| Select > Rectangle |  | missing |  |
-| Select > Table |  | missing | WP selects whole cells; see "Commands looked at in live WP" |
+| Select > Tabular Column |  | working | see [note 39](39-editing-selections.md) |
+| Select > Rectangle |  | working | see note 39 |
+| Select > Table |  | working | whole cells, see note 39 |
 | Edit Graphic Box... | Shift+F11 | working |  |
 | Edit Graphic Line... |  | missing |  |
 | Find and Replace... | Ctrl+F2 | working | F2 opens it too in WP |
@@ -96,13 +96,13 @@ the subject of the other notes.
 |---|---|---|---|
 | Draft | Ctrl+F5 | working |  |
 | Page | Shift+Ctrl+F5 | working | Alt+F5 too |
-| Web Page |  | missing |  |
-| Toolbars... |  | shallow | a dialog with three bars: Property Bar, Application Bar and the toolbar (WP lists more toolbars) |
+| Web Page |  | working | the text in a view as wide as the window; WP's other menus for it are not built (note 39) |
+| Toolbars... |  | working | WP's 17 bars; buttons without a command are left out, see note 39 |
 | Ruler |  | working | Alt+Shift+F3 in WP (pressed live), not shown in the menu |
-| Guidelines... |  | shallow | Margins with Headers/Footers only; not Table, Columns and Use as Default |
-| Shadow Cursor |  | missing |  |
+| Guidelines... |  | working | see note 39 |
+| Shadow Cursor |  | working | see note 39 |
 | Graphics |  | working | empty frames as in WP |
-| Table Gridlines |  | shallow | grey lines in place of lines and fills; cells without lines show none |
+| Table Gridlines |  | working | grey sides of all cells in place of lines and fills |
 | Hidden Text |  | working | see note 37; the Hidden box of the Font dialog makes it |
 | Show ¶ |  | working | WP's marks, drawn by wp-render; see "Show ¶" below |
 | Reveal Codes | Shift+Ctrl+F3 | working | Alt+F3 too |
@@ -116,9 +116,9 @@ the subject of the other notes.
 | Date/Time... |  | working | Ctrl+D inserts the date text in WP |
 | Bullets & Numbering... |  | working |  |
 | Table... | F12 | working |  |
-| Header/Footer... |  | working | WP's dialog; the text is typed in a window of its own, not on the page ([note 33](33-editing-parts.md)) |
-| Footnote > Create |  | working | an empty note in an editing window, see note 33 |
-| Footnote > Edit... |  | working | WP's dialog, then the editing window |
+| Header/Footer... |  | working | WP's dialog; the text is typed on the page ([note 33](33-editing-parts.md)) |
+| Footnote > Create |  | working | typed on the page, see note 33 |
+| Footnote > Edit... |  | working | WP's dialog, then on the page |
 | Footnote > New Number... |  | working | Increase, Decrease and New Number, see note 37 |
 | Footnote > Options... |  | working | with the separator dialog (note 37) and the number styles ([note 40](40-tools-menu.md)) |
 | Endnote > Create |  | working | as Footnote |
@@ -142,7 +142,7 @@ the subject of the other notes.
 | Shape > Circle |  | missing |  |
 | Shape > Ellipse |  | missing |  |
 | Shape > Arrow |  | missing |  |
-| Text Box |  | working | Alt+F11 and Shift+Ctrl+F11 in WP |
+| Text Box |  | working | an empty box with the cursor in it, as in WP; Alt+F11 and Shift+Ctrl+F11 in WP |
 | Comment > Create |  | working | a window of its own, as in WP |
 | Comment > Edit |  | working | the comment before the cursor; also a double click on the comment mark |
 | Comment > Convert to Text |  | working | the comment before the cursor |
@@ -277,8 +277,8 @@ the subject of the other notes.
 
 | Command | Key shown in the menu | wordexact | Note |
 |---|---|---|---|
-| New Window | Ctrl+N | shallow | a new document in the same window |
-| Open Window... |  | shallow | File > Open |
+| New Window | Ctrl+N | working | Window > New Window; Ctrl+N makes a new document in the same window |
+| Open Window... |  | working | Window > Open Window |
 | Remote Window... |  | shallow | X11 only and not tried with a second machine, see note 41 |
 | Save All | Shift+Ctrl+S | working | File > Save All |
 | File Manager... |  | working | the Open dialog, see note 41 |

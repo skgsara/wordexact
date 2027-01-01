@@ -54,7 +54,7 @@ class FileMenu(Phase14):
         scripts = {
             "xdg-email": "",
             "cancel": "",
-            "lp": "cat > /dev/null",
+            "lp": f"cat > '{tmp}/printed.ps'",
             "lpr": "cat > /dev/null",
             "lpstat": 'case "$1" in -o) echo "office-12 ann 1024 Fri Jan 1 2027";; -p) echo "printer office is idle.";; -d) echo "system default destination: office";; esac',
             # host:/path is a file of the directory "remote"
@@ -587,6 +587,17 @@ class FileMenu(Phase14):
         g.key("Escape")
         self.quiet(g)
         assert "office-12" in self.called("cancel")
+        # With a note open on the page all of the document is printed, the new note with it.
+        g.key("ctrl+End")
+        self.item(g, "Insert/Footnote/Create")
+        assert "Footnote" in self.title(g), self.title(g)
+        g.type("Small print")
+        self.item(g, "File/Print Document")
+        time.sleep(0.8)
+        self.quiet(g)
+        assert "Footnote" not in self.title(g), self.title(g)
+        whole = subprocess.run(["sh", "-c", f"ps2pdf '{self.tmp}/printed.ps' - | pdftotext - -"], capture_output=True, text=True).stdout
+        assert "On paper" in whole and "Small print" in whole, whole
         return "OK (lp, lpstat and cancel were called)"
 
     def dialogs_seen(self) -> str:

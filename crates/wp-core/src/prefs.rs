@@ -3,6 +3,7 @@
 //! Serializes deterministically as `LF`-only INI (`key = value`) with zero GUI/OS dependencies.
 //! Default values match `wordexact`'s existing layout and rendering defaults bit-for-bit.
 
+use std::collections::BTreeMap;
 use crate::units::Wpu;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -360,6 +361,15 @@ impl ColorScheme {
 pub struct DisplayPrefs {
     pub show_margin_guides: bool,
     pub show_table_gridlines: bool,
+    pub table_guides: bool,
+    pub column_guides: bool,
+    pub header_footer_guides: bool,
+    /// The place where a click in empty space would put the cursor is shown.
+    pub shadow_cursor: bool,
+    /// View > Web Page warns that formatting can be lost.
+    pub web_page_warning: bool,
+    /// Names of the toolbars shown below the usual one.
+    pub toolbars: Vec<String>,
     pub blinking_cursor: bool,
     pub show_reveal_codes_on_new: bool,
     pub reveal_codes_ratio_pct: u8,
@@ -376,6 +386,12 @@ impl Default for DisplayPrefs {
         Self {
             show_margin_guides: true,
             show_table_gridlines: true,
+            table_guides: true,
+            column_guides: true,
+            header_footer_guides: true,
+            shadow_cursor: true,
+            web_page_warning: true,
+            toolbars: Vec::new(),
             blinking_cursor: true,
             show_reveal_codes_on_new: true,
             reveal_codes_ratio_pct: 28,
@@ -409,7 +425,7 @@ impl Default for EnvironmentPrefs {
             beep_on_error: false,
             beep_on_find_failure: false,
             confirm_code_delete: false,
-            select_whole_words: false,
+            select_whole_words: true,
             display_shortcut_keys: true,
             save_workspace: SaveWorkspacePref::Never,
         }
@@ -645,6 +661,14 @@ pub struct ProofingPrefs {
     pub quick_correct_two_caps: bool,
     pub quick_correct_smart_quotes: bool,
     pub quick_correct_double_space: bool,
+    /// Names of the other QuickCorrect choices that are switched off (`QuickCorrectOptions::named`).
+    pub quick_correct_off: Vec<String>,
+    /// `any`, `one` or `two` spaces behind a sentence.
+    pub quick_correct_sentence_spaces: String,
+    /// The double and the single quotation marks, each pair as opening and closing mark.
+    pub quick_correct_quotes: String,
+    /// The words the user added or changed, with what replaces them, and `None` for those taken out of the list.
+    pub quick_correct_words: Vec<(String, Option<String>)>,
     pub check_duplicate_words: bool,
     pub check_irregular_caps: bool,
     pub ignore_words_with_numbers: bool,
@@ -676,6 +700,30 @@ impl ProofingPrefs {
         options
     }
 
+    pub fn quick_correct_options(&self) -> crate::QuickCorrectOptions {
+        use crate::SentenceSpaces;
+        let mut options = crate::QuickCorrectOptions {
+            enabled: self.quick_correct_enabled,
+            capitalize_sentence: self.quick_correct_caps_sentence,
+            correct_two_caps: self.quick_correct_two_caps,
+            smart_quotes: self.quick_correct_smart_quotes,
+            double_space_to_single: self.quick_correct_double_space,
+            sentence_spaces: match self.quick_correct_sentence_spaces.as_str() {
+                "one" => SentenceSpaces::One,
+                "two" => SentenceSpaces::Two,
+                _ => SentenceSpaces::Any,
+            },
+            ..Default::default()
+        };
+        if let Ok([a, b, c, d]) = <[char; 4]>::try_from(self.quick_correct_quotes.chars().collect::<Vec<_>>()) {
+            (options.double_marks, options.single_marks) = ([a, b], [c, d]);
+        }
+        for (name, on) in options.named() {
+            *on = !self.quick_correct_off.iter().any(|off| off == name);
+        }
+        options
+    }
+
     /// Keep `options` as changes to the chosen style.
     pub fn set_grammar_classes(&mut self, options: &crate::grammar::GrammarOptions) {
         self.grammar_classes.clear();
@@ -683,6 +731,42 @@ impl ProofingPrefs {
         let changed = crate::grammar::RuleClass::ALL.into_iter().filter(|c| style.checks(*c) != options.checks(*c));
         let words: Vec<String> = changed.map(|c| format!("{}{}", if options.checks(c) { "+" } else { "" }, c.name())).collect();
         self.grammar_classes = words.join(",");
+    }
+
+    /// Keep the words in which the list of `engine` differs from the one the program brings along.
+    pub fn set_quick_correct_words(&mut self, engine: &crate::QuickCorrectEngine) {
+        let builtin = crate::QuickCorrectEngine::new();
+        let (now, then) = (engine.entries(), builtin.entries());
+        let gone = then.keys().filter(|w| !now.contains_key(*w)).map(|w| (w.clone(), None));
+        let new = now.iter().filter(|(w, with)| then.get(*w) != Some(with)).map(|(w, with)| (w.clone(), Some(with.clone())));
+        self.quick_correct_words = gone.chain(new).collect();
+    }
+
+    /// Put the words of the user into the list of `engine`.
+    pub fn apply_quick_correct_words(&self, engine: &mut crate::QuickCorrectEngine) {
+        for (word, with) in &self.quick_correct_words {
+            match with {
+                Some(with) => engine.add_entry(word, with),
+                None => _ = engine.remove_entry(word),
+            }
+        }
+    }
+
+    pub fn set_quick_correct_options(&mut self, mut options: crate::QuickCorrectOptions) {
+        use crate::SentenceSpaces;
+        self.quick_correct_enabled = options.enabled;
+        self.quick_correct_caps_sentence = options.capitalize_sentence;
+        self.quick_correct_two_caps = options.correct_two_caps;
+        self.quick_correct_smart_quotes = options.smart_quotes;
+        self.quick_correct_double_space = options.double_space_to_single;
+        self.quick_correct_sentence_spaces = match options.sentence_spaces {
+            SentenceSpaces::Any => "any",
+            SentenceSpaces::One => "one",
+            SentenceSpaces::Two => "two",
+        }
+        .to_string();
+        self.quick_correct_quotes = options.double_marks.iter().chain(&options.single_marks).collect();
+        self.quick_correct_off = options.named().iter().filter(|(_, on)| !**on).map(|(n, _)| n.to_string()).collect();
     }
 }
 
@@ -699,8 +783,12 @@ impl Default for ProofingPrefs {
             quick_correct_enabled: true,
             quick_correct_caps_sentence: true,
             quick_correct_two_caps: true,
-            quick_correct_smart_quotes: false,
-            quick_correct_double_space: false,
+            quick_correct_smart_quotes: true,
+            quick_correct_double_space: true,
+            quick_correct_off: Vec::new(),
+            quick_correct_sentence_spaces: "any".to_string(),
+            quick_correct_quotes: "\u{201C}\u{201D}\u{2018}\u{2019}".to_string(),
+            quick_correct_words: Vec::new(),
             check_duplicate_words: true,
             check_irregular_caps: true,
             ignore_words_with_numbers: true,
@@ -805,6 +893,12 @@ impl Preferences {
         out.push_str("[display]\n");
         out.push_str(&format!("show_margin_guides = {}\n", self.display.show_margin_guides));
         out.push_str(&format!("show_table_gridlines = {}\n", self.display.show_table_gridlines));
+        out.push_str(&format!("table_guides = {}\n", self.display.table_guides));
+        out.push_str(&format!("column_guides = {}\n", self.display.column_guides));
+        out.push_str(&format!("header_footer_guides = {}\n", self.display.header_footer_guides));
+        out.push_str(&format!("shadow_cursor = {}\n", self.display.shadow_cursor));
+        out.push_str(&format!("web_page_warning = {}\n", self.display.web_page_warning));
+        out.push_str(&format!("toolbars = {}\n", self.display.toolbars.join(", ")));
         out.push_str(&format!("blinking_cursor = {}\n", self.display.blinking_cursor));
         out.push_str(&format!(
             "show_reveal_codes_on_new = {}\n",
@@ -1040,6 +1134,15 @@ impl Preferences {
             "quick_correct_double_space = {}\n",
             self.proofing.quick_correct_double_space
         ));
+        out.push_str(&format!("quick_correct_off = {}\n", self.proofing.quick_correct_off.join(", ")));
+        out.push_str(&format!("quick_correct_sentence_spaces = {}\n", self.proofing.quick_correct_sentence_spaces));
+        out.push_str(&format!("quick_correct_quotes = {}\n", self.proofing.quick_correct_quotes));
+        // One line for each word; a word that is taken out of the list has no tab behind it.
+        for (word, with) in &self.proofing.quick_correct_words {
+            let with = with.as_ref().map(|w| format!("\t{w}")).unwrap_or_default();
+            let line = format!("{word}{with}").replace(['\n', '\r'], " ");
+            out.push_str(&format!("quick_correct_word = {line}\n"));
+        }
         out.push_str(&format!(
             "check_duplicate_words = {}\n",
             self.proofing.check_duplicate_words
@@ -1065,6 +1168,38 @@ impl Preferences {
     }
 
     /// Parse preferences from an INI string, validating known keys and ignoring unknown keys.
+    /// What was changed from `before` to `now`, applied to `self`: two windows can keep their preferences in
+    /// one file without undoing each other's changes.
+    pub fn with_changes(&self, before: &Self, now: &Self) -> Self {
+        /// The lines by section and key, and by word where a key has several lines.
+        fn lines(prefs: &Preferences) -> BTreeMap<(String, String), String> {
+            let text = prefs.to_ini_string();
+            let mut section = "";
+            let mut out = BTreeMap::new();
+            for line in text.lines() {
+                if line.starts_with('[') {
+                    section = line;
+                } else if let Some((key, value)) = line.split_once(" = ") {
+                    let word = value.split('\t').next().filter(|_| key == "quick_correct_word").unwrap_or("");
+                    out.insert((section.to_string(), format!("{key} {word}")), line.to_string());
+                }
+            }
+            out
+        }
+        let (mut all, before, now) = (lines(self), lines(before), lines(now));
+        all.retain(|key, _| now.contains_key(key) || !before.contains_key(key));
+        for (key, line) in now {
+            if before.get(&key) != Some(&line) {
+                all.insert(key, line);
+            }
+        }
+        let mut text = String::new();
+        for ((section, _), line) in all {
+            text.push_str(&format!("{section}\n{line}\n"));
+        }
+        Self::from_ini_str(&text).unwrap_or_else(|_| self.clone())
+    }
+
     pub fn from_ini_str(input: &str) -> Result<Self, PrefsError> {
         let mut prefs = Self::default();
         let mut section = String::new();
@@ -1099,6 +1234,25 @@ impl Preferences {
                 }
                 ("display", "show_table_gridlines") => {
                     prefs.display.show_table_gridlines = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("display", "table_guides") => {
+                    prefs.display.table_guides = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("display", "column_guides") => {
+                    prefs.display.column_guides = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("display", "header_footer_guides") => {
+                    prefs.display.header_footer_guides = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("display", "toolbars") => {
+                    let names = val.split(',').map(str::trim).filter(|n| !n.is_empty());
+                    prefs.display.toolbars = names.map(str::to_string).collect();
+                }
+                ("display", "web_page_warning") => {
+                    prefs.display.web_page_warning = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("display", "shadow_cursor") => {
+                    prefs.display.shadow_cursor = parse_bool_val(val).ok_or_else(invalid)?;
                 }
                 ("display", "blinking_cursor") => {
                     prefs.display.blinking_cursor = parse_bool_val(val).ok_or_else(invalid)?;
@@ -1323,6 +1477,20 @@ impl Preferences {
                     prefs.proofing.quick_correct_double_space =
                         parse_bool_val(val).ok_or_else(invalid)?;
                 }
+                ("proofing", "quick_correct_off") => {
+                    prefs.proofing.quick_correct_off =
+                        val.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
+                }
+                ("proofing", "quick_correct_word") if !val.is_empty() => {
+                    let (word, with) = val.split_once('\t').map_or((val, None), |(a, b)| (a, Some(b.to_string())));
+                    prefs.proofing.quick_correct_words.push((word.trim().to_string(), with));
+                }
+                ("proofing", "quick_correct_sentence_spaces") => {
+                    prefs.proofing.quick_correct_sentence_spaces = val.to_string();
+                }
+                ("proofing", "quick_correct_quotes") => {
+                    prefs.proofing.quick_correct_quotes = val.to_string();
+                }
                 ("proofing", "check_duplicate_words") => {
                     prefs.proofing.check_duplicate_words =
                         parse_bool_val(val).ok_or_else(invalid)?;
@@ -1387,6 +1555,23 @@ mod tests {
         // Unknown keys/sections are tolerated for forward compatibility.
         let extended = format!("{ini}\n[future_section]\nnew_key = 42\n");
         assert_eq!(Preferences::from_ini_str(&extended).unwrap(), prefs);
+    }
+
+    #[test]
+    fn two_windows_keep_their_preferences_in_one_file() {
+        let word = |w: &str, with: &str| (w.to_string(), Some(with.to_string()));
+        let mut before = Preferences::default();
+        before.proofing.quick_correct_words = vec![word("a", "1"), word("b", "2")];
+        let (mut other, mut now) = (before.clone(), before.clone());
+        other.display.shadow_cursor = false;
+        other.proofing.quick_correct_words = vec![word("b", "2"), word("c", "3")];
+        now.display.toolbars = vec!["Font".into(), "Tables".into()];
+        now.proofing.quick_correct_words.push(word("d", "4"));
+        let both = other.with_changes(&before, &now);
+        assert!(!both.display.shadow_cursor);
+        assert_eq!(both.display.toolbars, now.display.toolbars);
+        assert_eq!(both.proofing.quick_correct_words, [word("b", "2"), word("c", "3"), word("d", "4")]);
+        assert_eq!(before.with_changes(&before, &before), before);
     }
 
     #[test]

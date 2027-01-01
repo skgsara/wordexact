@@ -15,13 +15,13 @@ Shift+Ctrl+Z is Undelete: it shows the last three pieces of text you deleted and
 
 - **Cut** moves the selected text to the clipboard (Ctrl+X), **Copy** copies it (Ctrl+C).
 - **Paste** puts it at the cursor (Ctrl+V).
-- **Paste Special...** lets you leave the formatting behind.
+- **Paste Special...** lets you leave the formatting behind: choose Unformatted Text Only.
 - **Append** adds the selected text to what is already in the clipboard.
 
 ## Repeat
 <!-- index: Repeat; repeat a key -->
 
-**Repeat Next Action...** asks for a number. The next key you press, or the next letter, is done that many times.
+**Repeat Next Action...** asks for a number. The next key you press, or the next command you choose, is done that many times. A command that opens a dialog is done once.
 
 ## Convert case
 <!-- index: Convert Case; capital letters; uppercase; lowercase -->
@@ -38,6 +38,18 @@ Drag with the mouse, hold Shift with the cursor keys, or press F8 and move the c
 
 - **Select > Sentence**, **Select > Paragraph** and **Select > Page** take the one the cursor is in.
 - **Select > All** takes the whole document (Ctrl+A).
+- **Select > Rectangle**: select from one corner to the opposite one first. The command then keeps only the part of every line between the two corners. Cut it and paste it elsewhere: it goes into the lines from the cursor down.
+- **Select > Tabular Column** does the same for columns made with tabs.
+- **Select > Table** takes all cells of the table the cursor is in.
+
+## Select cells of a table
+<!-- index: cells, select; table, delete; row, copy; column, copy; Table Cut/Copy -->
+
+Drag from one cell to another, or go on with Shift and the cursor keys behind the end of a cell. Whole cells are then selected. Near the left or upper side of a cell one click takes the cell, two its row or column, three the table.
+
+- Delete empties the cells. With whole rows, whole columns or the whole table selected you are asked what to delete.
+- Cut and Copy ask for the selection, its rows or its columns. Paste puts rows above the row of the cursor and columns to the left of its column. Outside of a table the cells become a table of their own.
+- Bold and the other attributes, and justification, become a part of the cells.
 
 ## Edit a graphics box
 <!-- index: Edit Box; graphics box, change; move a picture; size of a picture; caption -->

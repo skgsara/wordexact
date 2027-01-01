@@ -1804,6 +1804,8 @@ fn equation_as_layout_line(
         end_x_wpu: ox + eq.width_wpu,
         grown_wpu: 0,
         measured: Vec::new(),
+        cell: None,
+        part: None,
         line_index: 0,
         start_token: 0,
         end_token: 0,

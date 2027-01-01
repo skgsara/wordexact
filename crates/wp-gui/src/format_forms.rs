@@ -61,6 +61,18 @@ impl Form {
         b
     }
 
+    /// A group that leaves the Return key to the OK button; FLTK's takes it for Down.
+    pub(crate) fn group(&self, x: i32, y: i32, w: i32, h: i32) -> Group {
+        let mut group = Group::new(x, y, w, h, None);
+        let ok = self.ok.clone();
+        group.handle(move |_, event| {
+            let enter = matches!(app::event_key(), Key::Enter | Key::KPEnter);
+            let button = ok.borrow().clone().filter(|_| event == Event::Shortcut && enter);
+            button.map(|mut ok| ok.do_callback()).is_some()
+        });
+        group
+    }
+
     /// Buttons of which one is chosen. They get a group of their own.
     pub(crate) fn radios(&self, rows: &[(i32, i32, &str)], chosen: usize) -> Radios {
         let x0 = rows.iter().map(|r| r.0).min().unwrap_or(0);
@@ -68,7 +80,7 @@ impl Form {
         let width = |label: &str| 9 * label.len() as i32 / 2 + 44;
         let x1 = rows.iter().map(|r| r.0 + width(r.2)).max().unwrap_or(1);
         let y1 = rows.iter().map(|r| r.1 + 22).max().unwrap_or(1);
-        let group = Group::new(x0, y0, x1 - x0, y1 - y0, None);
+        let group = self.group(x0, y0, x1 - x0, y1 - y0);
         let buttons = rows
             .iter()
             .enumerate()
@@ -235,6 +247,20 @@ impl Radios {
     pub(crate) fn on_choice(&self, which: usize, mut change: impl FnMut() + 'static) {
         if let Some(b) = self.0.get(which) {
             b.clone().set_callback(move |_| change());
+        }
+    }
+
+    /// Call `then` with the number of a button when it is chosen.
+    pub(crate) fn on_any(&self, then: impl Fn(usize) + Clone + 'static) {
+        for (i, b) in self.0.iter().enumerate() {
+            let then = then.clone();
+            b.clone().set_callback(move |_| then(i));
+        }
+    }
+
+    pub(crate) fn enable(&self, which: usize, on: bool) {
+        if let Some(b) = self.0.get(which) {
+            if on { b.clone().activate() } else { b.clone().deactivate() }
         }
     }
 
@@ -532,12 +558,25 @@ pub fn quick_format() -> Option<QuickFormatWhat> {
     })
 }
 
-/// WP's Guidelines dialog, with the guidelines wordexact draws: margins with headers and footers.
-pub fn guidelines(margins: bool) -> Option<bool> {
-    let form = Form::new("Guidelines", 220, 100);
-    form.frame(8, 18, 204, 32, "Turn Guidelines On");
-    let on = form.check(14, 23, "Margins, Headers/Footers", margins);
-    form.run(60).then(|| on.value())
+/// The warning of View > Web Page. The answer says whether it was given for the last time; `None` is No.
+pub fn web_page_warning() -> Option<bool> {
+    let form = Form::new("Web View", 386, 200);
+    form.note(46, 10, 330, 36, "This document will be shown as a page of the Web: as wide as the window and without page ends.");
+    form.note(46, 52, 330, 18, "WARNING");
+    form.note(46, 74, 330, 36, "The codes of a Web page are put into the document. Any other view takes them out again. Continue?");
+    let no_more = form.check(12, 122, "Do not show me this message next time I choose Web View", false);
+    form.run_as(154, Some("Yes"), "No").then(|| no_more.value())
+}
+
+/// WP's Guidelines dialog: Table, Margins, Columns, Headers/Footers, and whether to use them as the
+/// default.
+pub fn guidelines(now: [bool; 4]) -> Option<([bool; 4], bool)> {
+    let form = Form::new("Guidelines", 196, 224);
+    form.frame(6, 18, 184, 122, "Turn Guidelines On");
+    let names = ["Table", "Margins", "Columns", "Headers/Footers"];
+    let boxes: Vec<_> = (0..4).map(|i| form.check(14, 24 + 28 * i as i32, names[i], now[i])).collect();
+    let default = form.check(8, 148, "Use as Default", false);
+    form.run(178).then(|| (std::array::from_fn(|i| boxes[i].value()), default.value()))
 }
 
 /// What WP's Count Pages says.

@@ -512,7 +512,14 @@ impl PrefixPacket {
                 }
                 units.push(u);
             }
-            (String::from_utf16(&units).ok()?, None)
+            let mut name = String::with_capacity(units.len());
+            for c in char::decode_utf16(units) {
+                let c = c.ok()?;
+                let wp = u16::try_from(u32::from(c)).ok().map(u16::to_le_bytes).filter(|b| (1..=15).contains(&b[1]));
+                let shown = wp.and_then(|[n, set]| crate::wp_charsets::wp_extended_char_to_unicode(set, n));
+                name.push(shown.unwrap_or(c));
+            }
+            (name, None)
         } else {
             return None;
         };
@@ -566,8 +573,13 @@ impl PrefixPacket {
             (0x24u16, 40usize, nb)
         } else {
             let mut nb = Vec::new();
-            for u in name.encode_utf16() {
-                nb.extend_from_slice(&u.to_le_bytes());
+            for c in name.chars() {
+                // Other characters than those of ASCII stand there as set and number.
+                let wp = crate::wp_charsets::unicode_to_wp_extended_char(c).filter(|_| !c.is_ascii());
+                match wp {
+                    Some((set, n)) => nb.extend_from_slice(&[n, set]),
+                    None => c.encode_utf16(&mut [0; 2]).iter().for_each(|u| nb.extend_from_slice(&u.to_le_bytes())),
+                }
             }
             nb.extend_from_slice(&0u16.to_le_bytes());
             let name_end = 32 + nb.len();
@@ -1011,11 +1023,9 @@ impl WpdPrefix {
             full.append_packet(0x08, PACKET_DOCUMENT_SETTINGS, 1, DOCUMENT_SETTINGS.to_vec());
         }
         full.append_packet(0x08, PACKET_PAGE_COUNT, 1, pages.to_le_bytes().to_vec());
-        let mut view = vec![0; 23];
-        view[0] = 0x02;
-        view[13..18].copy_from_slice(&[0xFF, 0x55, 0x1A, 0x8B, 0xFF]);
-        view[20..].fill(0xC0);
-        full.append_packet(0x09, 0x6D, 1, view);
+        if !full.packets.iter().any(|p| p.packet_type == 0x6D) {
+            full.append_packet(0x09, 0x6D, 1, crate::web_page::web_settings());
+        }
         full.serialize_packets(doc_area)
     }
 
@@ -2068,6 +2078,20 @@ impl WpdPrefix {
         }
     }
 
+    /// Add the style of a bullet or number that the Return key goes on with.
+    pub(crate) fn add_list_style(&mut self, name: &str, on: &[Token], off: &[Token]) -> u16 {
+        let (pid, _) = self.add_style_data_packet(name, StyleKind::Paragraph, &[], on, &[], off);
+        self.go_on_after_enter(pid);
+        pid
+    }
+
+    /// WP's choice New Bullet or Number on ENTER, which is on at first: the flags of the style `pid`.
+    fn go_on_after_enter(&mut self, pid: u16) {
+        if let Some(flags) = self.packets.iter_mut().find(|p| p.id == pid).and_then(|p| p.data.get_mut(27)) {
+            *flags = 0x1C;
+        }
+    }
+
     /// Ensure the paragraph style used for bullets of 1-based `level` exists: the bullet
     /// character followed by a left indent, both in the style's second On part as WP 8.1 does.
     pub fn ensure_bullet_style(&mut self, level: u8) -> StyleDefinition {
@@ -2086,6 +2110,7 @@ impl WpdPrefix {
         ];
         let (pid, hash) =
             self.add_style_data_packet(&name, StyleKind::Paragraph, &[], &on, &[], &[]);
+        self.go_on_after_enter(pid);
         StyleDefinition {
             pid,
             name,

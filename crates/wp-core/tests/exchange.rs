@@ -239,6 +239,20 @@ fn page_numbers_beside_headers_of_left_pages() {
     assert!(format!("{even:?}").contains("PageNumber"), "{even:?}");
 }
 
+/// `Page 3` in the format of the page numbers keeps its words.
+#[test]
+fn formatted_page_numbers_keep_their_text() {
+    let mut doc = Document::new();
+    doc.insert_page_number_format("Page [Pg #] of [Tot Pages #]");
+    doc.insert_tokens(&wp_core::InlineNumberKind::FormattedPage.tokens());
+    doc.insert_str(" end");
+    let text = format!("{:?}", wp_core::exchange::flow::of_document(&doc).blocks);
+    for part in ["Page ", "PageNumber", " of ", "PageCount", " end"] {
+        assert!(text.contains(part), "{part:?} in {text}");
+    }
+    assert!(!text.contains('1') || !text.contains("\"1"), "the cached number is not used: {text}");
+}
+
 /// A section with a first page of its own and no header for it has that of the section before.
 #[test]
 fn docx_sections_go_on_with_the_first_header() {

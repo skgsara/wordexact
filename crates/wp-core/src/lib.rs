@@ -45,6 +45,8 @@ mod macro_layout;
 mod macro_more;
 mod macro_parts;
 mod macro_refs;
+mod as_you_go;
+mod macro_select;
 mod macro_tables;
 pub mod merge;
 pub mod merge_codes;
@@ -63,6 +65,8 @@ pub mod print;
 pub mod proofing;
 pub mod reference_tools;
 pub mod refs;
+pub mod selection;
+mod web_page;
 mod table_edit;
 pub mod stroke_signs;
 pub mod style_contents;
@@ -144,10 +148,11 @@ pub use wp_charsets::{
     WpCharsetInfo, WP_CHARSET_COUNT,
 };
 pub use document::{
-    CaseMode, CopiedText, DirtyRange, Document, FindOptions, PageGeometry, TableCursorContext,
+    CaseMode, CellBlock, CellCopy, CopiedCells, DeleteTable, CopiedText, DirtyRange, Document, FindOptions, PageGeometry, TableCursorContext,
     TabKeyPlace, DEFAULT_HIGHLIGHT,
 };
 pub use gap_buffer::GapBuffer;
+pub use selection::{delete_words, space_pasted_words, SelectKind, SelectShape};
 pub use macro_layout::{move_by_character, step_to_letter, MacroLayout};
 pub use token_buffer::TokenBuffer;
 pub use undo::{PrefixDelta, TokenPatch, UndoEntry, UndoLog};
@@ -192,7 +197,7 @@ pub use print::{
     PrintJobReport, PrintPayloadFormat, PrintTargetOs, PrinterInfo,
 };
 pub use proofing::{
-    scan_document_words, QuickCorrectEngine, QuickCorrectEvent, QuickCorrectOptions,
+    scan_document_words, QuickCorrectEngine, QuickCorrectEvent, QuickCorrectOptions, SentenceSpaces,
     SpellCheckOptions, SpellDictionary, SpellIssue, SpellIssueKind, Thesaurus, ThesaurusEntry,
 };
 pub use units::{

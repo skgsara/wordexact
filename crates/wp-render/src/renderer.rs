@@ -138,7 +138,28 @@ pub enum ViewMode {
     Draft,
     /// Side-by-side 2-up spread scaled to fit inside the viewport.
     TwoPage,
+    /// As wide as the window, without page ends, on a gray ground: View > Web Page.
+    WebPage,
 }
+
+impl ViewMode {
+    /// Only the text, one page right behind the other.
+    pub fn is_continuous(self) -> bool {
+        matches!(self, Self::Draft | Self::WebPage)
+    }
+
+    /// Room for the line between two pages.
+    fn break_gap_px(self) -> i32 {
+        if self == Self::Draft { DRAFT_BREAK_GAP_PX } else { 0 }
+    }
+}
+
+fn workspace_color(config: &RenderConfig) -> [u8; 4] {
+    if config.view_mode == ViewMode::WebPage { WEB_GROUND } else { [211, 211, 211, 255] }
+}
+
+/// The ground of a page of the Web.
+const WEB_GROUND: [u8; 4] = [0xC0, 0xC0, 0xC0, 255];
 
 /// Exact rational scaling factor (`num / den`) eliminating floating-point drift across CPUs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -310,7 +331,11 @@ pub struct RenderConfig {
     pub enable_kerning: bool,
     /// Optional active token selection `(anchor_token, active_cursor_token)`.
     pub selection: Option<(usize, usize)>,
+    /// Whole cells, a rectangle or tabular columns instead of a run of text.
+    pub selection_shape: wp_core::SelectShape,
     pub show_table_gridlines: bool,
+    /// Gray lines for tables and columns, and below headers and above footers.
+    pub guides: crate::Guides,
     pub reveal_wrap_lines: bool,
     pub reveal_show_spaces_as_diamonds: bool,
     pub doc_bg_rgb: [u8; 3],
@@ -356,7 +381,9 @@ impl Default for RenderConfig {
             page_index: None,
             enable_kerning: false,
             selection: None,
+            selection_shape: wp_core::SelectShape::Text,
             show_table_gridlines: true,
+            guides: crate::Guides::default(),
             reveal_wrap_lines: false,
             reveal_show_spaces_as_diamonds: true,
             doc_bg_rgb: [255, 255, 255],
@@ -384,6 +411,11 @@ impl RenderConfig {
         self.show_margin_guides = prefs.display.show_margin_guides;
         self.show_link_icons = prefs.file_menu.link_icons;
         self.show_table_gridlines = prefs.display.show_table_gridlines;
+        self.guides = crate::Guides {
+            table: prefs.display.table_guides,
+            columns: prefs.display.column_guides,
+            header_footer: prefs.display.header_footer_guides,
+        };
         self.reveal_codes_ratio_bps = u16::from(prefs.display.reveal_codes_ratio_pct.clamp(12, 70)) * 100;
         self.reveal_wrap_lines = prefs.display.reveal_wrap_lines;
         self.reveal_show_spaces_as_diamonds = prefs.display.reveal_show_spaces_as_diamonds;
@@ -470,6 +502,11 @@ pub struct RenderedView {
 }
 
 impl RenderedView {
+    /// Whether the picture was made from `doc` as it is now.
+    pub fn shows(&self, doc: &Document) -> bool {
+        self.last_doc_id == doc.doc_id() && self.last_doc_revision == doc.revision()
+    }
+
     /// Drop cached identity metadata so the next `render_with_cache_into` repaints fully
     /// while still reusing this view's `PixelBuffer` allocation.
     pub fn invalidate_pixel_cache(&mut self) {
@@ -536,13 +573,38 @@ impl RenderedView {
         if let Some(rect) = self.page_rect_for_point(px_x, px_y) {
             let wpu_x = self.scale.unscale_px_to_wpu(px_x - rect.x, dpi);
             let wpu_y = rect.content_y_offset_wpu + self.scale.unscale_px_to_wpu(px_y - rect.y, dpi);
-            return self
-                .document_layout
-                .hit_test_page_wpu(rect.page_index, wpu_x, wpu_y, min_cursor);
+            let page = self.document_layout.pages.get(rect.page_index).filter(|p| !p.lines.is_empty());
+            let in_letters = page.and_then(|p| self.hit_test_line(p.line_at_pos_wpu(wpu_x, wpu_y), px_x - rect.x, min_cursor));
+            return in_letters.unwrap_or_else(|| {
+                self.document_layout.hit_test_page_wpu(rect.page_index, wpu_x, wpu_y, min_cursor)
+            });
         }
         let wpu_x = self.scale.unscale_px_to_wpu(px_x - self.sheet_x_px, dpi);
         let wpu_y = self.scale.unscale_px_to_wpu(px_y - self.sheet_y_px, dpi);
         self.layout.hit_test_wpu(wpu_x, wpu_y, min_cursor)
+    }
+
+    /// The place between two letters of `line` nearest to a pixel column of the page, by the columns
+    /// in which the letters are drawn. `None` in front of the first letter.
+    fn hit_test_line(&self, line: &LayoutLine, x: i32, min_cursor: usize) -> Option<usize> {
+        let text_dpi = i128::from(self.scale.text_dpi(self.dpi.max(1)));
+        let px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, text_dpi, 1200) };
+        let mut columns = Vec::new();
+        run_columns(&line.glyphs, &px, &mut columns);
+        if x <= *columns.first()? {
+            return None;
+        }
+        let end = |i: usize| {
+            let g = &line.glyphs[i];
+            let behind = g.x_wpu.saturating_add(g.advance_wpu);
+            column_at(&line.glyphs, &columns, &px, behind).unwrap_or_else(|| px(i64::from(behind)))
+        };
+        let hit = (0..line.glyphs.len()).find(|&i| 2 * x < columns[i] + end(i));
+        let at = match hit {
+            Some(i) => line.glyphs[i].token_index,
+            None => (line.glyphs.last()?.token_index + 1).min(line.end_token),
+        };
+        Some(at.max(min_cursor))
     }
 
     pub fn page_rect_for_point(&self, px_x: i32, px_y: i32) -> Option<PageScreenRect> {
@@ -694,7 +756,7 @@ impl RenderedView {
             return None;
         }
         let cfg = self.last_config.as_ref()?;
-        if !cfg.show_comments || cfg.view_mode == ViewMode::Draft {
+        if !cfg.show_comments || cfg.view_mode.is_continuous() {
             return None;
         }
         let rect = self.page_rect_for_point(px_x, px_y)?;
@@ -969,6 +1031,11 @@ impl PageRenderer {
             enable_kerning: config.enable_kerning,
             size_ratios: config.size_ratios,
             hide_highlight: !config.show_highlight,
+            web_width_wpu: match config.view_mode {
+                ViewMode::WebPage => ScaleRatio::from_percent(config.zoom_percent)
+                    .unscale_px_to_wpu(config.width_px as i32, config.dpi.max(1)),
+                _ => 0,
+            },
             ..LayoutOptions::default()
         }
     }
@@ -1001,7 +1068,7 @@ impl PageRenderer {
                 .map_or(first, |r| r.page_index);
             // Text that is left for later can be longer than thought, and reach into the window.
             let short = !paged.is_complete()
-                && matches!(config.view_mode, ViewMode::PageDirect | ViewMode::Draft)
+                && (config.view_mode == ViewMode::PageDirect || config.view_mode.is_continuous())
                 && rects.last().is_none_or(|r| r.y + r.h < split_y as i32 + 16);
             let last = if short { layout.pages.len() } else { last };
             let exact = paged.is_complete() || paged.exact_pages() > last;
@@ -1024,7 +1091,8 @@ impl PageRenderer {
         }
     }
 
-    fn render_layout_into(
+    /// Render `doc` as `doc_layout` has it. [`Self::render_with_cache_into`] lays it out first.
+    pub fn render_layout_into(
         &self,
         doc: &Document,
         config: &RenderConfig,
@@ -1039,20 +1107,23 @@ impl PageRenderer {
             config.height_px
         };
         let reveal_active = config.show_reveal_codes && split_y < config.height_px;
-        let sel = config.selection.and_then(|(a, b)| {
-            if a != b {
-                Some((a.min(b), a.max(b)))
-            } else {
-                None
-            }
-        });
+        let selected = crate::select::Selected::of(doc, doc_layout, config);
+        let sel = selected.as_ref();
+        // What decides whether the same places are selected as before.
+        let same_selection = |before: &RenderConfig| {
+            let pair = |c: &RenderConfig| {
+                let pair = c.selection.map(|(a, b)| (a.min(b), a.max(b)));
+                pair.filter(|(a, b)| a != b || c.selection_shape == wp_core::SelectShape::Cells)
+            };
+            pair(before) == pair(config) && before.selection_shape == config.selection_shape
+        };
         let ink = [
             config.doc_fg_rgb[0],
             config.doc_fg_rgb[1],
             config.doc_fg_rgb[2],
             255,
         ];
-        let workspace_bg = [211, 211, 211, 255];
+        let workspace_bg = workspace_color(config);
 
         // Always restore any previously drawn caret overlay first so underlay stays pristine.
         let mut old_caret_dirty = DirtyRect::EMPTY;
@@ -1152,15 +1223,9 @@ impl PageRenderer {
         if can_reuse_buf {
             let rv = view.as_mut().expect("checked is_some");
             let prev_cfg = rv.last_config.expect("checked is_some");
-            let prev_sel = prev_cfg.selection.and_then(|(a, b)| {
-                if a != b {
-                    Some((a.min(b), a.max(b)))
-                } else {
-                    None
-                }
-            });
+            let selection_changed = !same_selection(&prev_cfg);
             let is_cursor_only =
-                rv.last_doc_revision == rev && prev_sel == sel && scrolled_by.is_none();
+                rv.last_doc_revision == rev && !selection_changed && scrolled_by.is_none();
             // What a window must paint after it has moved the rows on its side.
             let mut then = [DirtyRect::EMPTY; 5];
             if let Some(dy) = scrolled_by {
@@ -1204,14 +1269,14 @@ impl PageRenderer {
                 let page_count = doc_layout.pages.len();
                 let is_multipage_direct =
                     config.view_mode == ViewMode::PageDirect && page_count > 1;
-                let is_multipage_draft = config.view_mode == ViewMode::Draft && page_count > 1;
+                let is_multipage_draft = config.view_mode.is_continuous() && page_count > 1;
                 let marks_then = [&rv.spell_spans[..], &rv.grammar_spans].concat();
                 let marks_now = [&spell_spans[..], &grammar_spans].concat();
                 for rect in &page_rects {
                     let gap_after = if is_multipage_direct && rect.page_index + 1 < page_count {
                         INTER_PAGE_GAP_PX
                     } else if is_multipage_draft && rect.page_index + 1 < page_count {
-                        DRAFT_BREAK_GAP_PX
+                        config.view_mode.break_gap_px()
                     } else {
                         0
                     };
@@ -1225,7 +1290,7 @@ impl PageRenderer {
                         new_p,
                         rect,
                         gap_after,
-                        prev_sel != sel,
+                        selection_changed,
                         [&marks_then, &marks_now],
                         [&rv.symbol_marks, &symbol_marks],
                         config.dpi,
@@ -1427,7 +1492,7 @@ impl PageRenderer {
         doc_layout: &DocumentLayout,
         page_rects: &[PageScreenRect],
         config: &RenderConfig,
-        sel: Option<(usize, usize)>,
+        sel: Option<&crate::select::Selected>,
         spell_spans: Option<[&[(usize, usize)]; 2]>,
         split_y: u32,
         scale: ScaleRatio,
@@ -1437,7 +1502,7 @@ impl PageRenderer {
             return;
         }
         // Exact Motif palette sampled from live WordPerfect 8.1 (`xwp` under Xvfb).
-        let workspace_bg = [211, 211, 211, 255];
+        let workspace_bg = workspace_color(config);
         let paper = [
             config.doc_bg_rgb[0],
             config.doc_bg_rgb[1],
@@ -1472,7 +1537,9 @@ impl PageRenderer {
 
         let page_count = doc_layout.pages.len();
         let render_dpi = scale.text_dpi(config.dpi);
-        let is_draft = config.view_mode == ViewMode::Draft;
+        let is_draft = config.view_mode.is_continuous();
+        let is_web = config.view_mode == ViewMode::WebPage;
+        let (paper, paper_border) = if is_web { (WEB_GROUND, WEB_GROUND) } else { (paper, paper_border) };
         let is_multipage_direct = config.view_mode == ViewMode::PageDirect && page_count > 1;
         let is_multipage_draft = is_draft && page_count > 1;
 
@@ -1496,7 +1563,7 @@ impl PageRenderer {
             let gap_after_px = if draw_gap_after {
                 INTER_PAGE_GAP_PX
             } else if draw_draft_break {
-                DRAFT_BREAK_GAP_PX
+                config.view_mode.break_gap_px()
             } else {
                 0
             };
@@ -1508,7 +1575,7 @@ impl PageRenderer {
 
             // White paper sheet + crisp Motif outline (clipped cleanly when scrolled/dirty).
             let paper_h = if draw_draft_break {
-                sheet_h + DRAFT_BREAK_GAP_PX
+                sheet_h + gap_after_px
             } else {
                 sheet_h
             };
@@ -1551,7 +1618,7 @@ impl PageRenderer {
                 buf.fill_rect_clipped(sheet_x - 1, gy, sheet_w + 2, 5, ink, doc_clip);
                 buf.fill_rect_clipped(sheet_x - 1, gy + 5, sheet_w + 2, 3, gap_mid, doc_clip);
                 buf.fill_rect_clipped(sheet_x - 1, gy + 8, sheet_w + 2, 1, ink, doc_clip);
-            } else if draw_draft_break {
+            } else if draw_draft_break && !is_web {
                 // Draft View page break indicator: single rule (soft break) vs double rule (hard break).
                 let gy = sheet_y + sheet_h;
                 if page.ended_by_hard_page {
@@ -1577,7 +1644,7 @@ impl PageRenderer {
                 // Labels that touch are told apart by a line.
                 buf.fill_rect_clipped(sheet_x, sheet_y, sheet_w, 1, LABEL_SHEET, doc_clip);
                 buf.fill_rect_clipped(sheet_x, sheet_y + sheet_h - 1, sheet_w, 1, LABEL_SHEET, doc_clip);
-            } else if config.show_margin_guides {
+            } else if config.show_margin_guides && !is_web {
                 let ml_x = wpu_to_screen_x(page.margin_left_wpu);
                 let mr_x = wpu_to_screen_x(page.page_width_wpu - page.margin_right_wpu);
                 guide_cols = [ml_x, mr_x];
@@ -1589,14 +1656,16 @@ impl PageRenderer {
                     buf.fill_rect_clipped(sheet_x, mt_y, sheet_w, 1, margin_guide, doc_clip);
                     buf.fill_rect_clipped(sheet_x, mb_y, sheet_w, 1, margin_guide, doc_clip);
 
-                    if let Some(sep_y_wpu) = page.header_separator_y_wpu {
-                        let sy = wpu_to_screen_y(sep_y_wpu);
-                        buf.fill_rect_clipped(sheet_x, sy, sheet_w, 1, margin_guide, doc_clip);
-                    }
-                    if let Some(sep_y_wpu) = page.footer_separator_y_wpu {
-                        let sy = wpu_to_screen_y(sep_y_wpu);
-                        buf.fill_rect_clipped(sheet_x, sy, sheet_w, 1, margin_guide, doc_clip);
-                    }
+                }
+            }
+            if !is_label && !is_draft && config.guides.header_footer {
+                if let Some(sep_y_wpu) = page.header_separator_y_wpu {
+                    let sy = wpu_to_screen_y(sep_y_wpu);
+                    buf.fill_rect_clipped(sheet_x, sy, sheet_w, 1, margin_guide, doc_clip);
+                }
+                if let Some(sep_y_wpu) = page.footer_separator_y_wpu {
+                    let sy = wpu_to_screen_y(sep_y_wpu);
+                    buf.fill_rect_clipped(sheet_x, sy, sheet_w, 1, margin_guide, doc_clip);
                 }
             }
 
@@ -1667,10 +1736,15 @@ impl PageRenderer {
                     doc_clip,
                 );
             }
+            for (a, b) in crate::guides::lines(page, config.guides, config.table_gridlines) {
+                let (x0, y0) = (wpu_to_screen_x(a[0]), wpu_to_screen_y(a[1]));
+                let (x1, y1) = (wpu_to_screen_x(b[0]), wpu_to_screen_y(b[1]));
+                buf.fill_rect_clipped(x0, y0, x1 - x0 + 1, y1 - y0 + 1, margin_guide, doc_clip);
+            }
             if config.show_table_gridlines {
                 for rule in &page.table_rules {
                     let (thick, rgba) = if config.table_gridlines {
-                        (1, margin_guide)
+                        continue;
                     } else {
                         let [r, g, b] = rule.rgb;
                         (table_rule_px(rule.thickness_wpu, scale, config.dpi), [r, g, b, 255])
@@ -1732,17 +1806,71 @@ impl PageRenderer {
             }
 
             // Crisp WP 8.1 black selection highlight behind selected body tokens.
-            if let Some((sel_lo, sel_hi)) = sel {
-                for srect in page.selection_rects_wpu(sel_lo, sel_hi) {
-                    let rx0 = wpu_to_screen_x(srect.x_start_wpu);
-                    let rx1 = wpu_to_screen_x(srect.x_end_wpu);
-                    let ry0 = wpu_to_screen_y(srect.y_top_wpu);
-                    let rh = scale
-                        .wpu_to_px(srect.line_height_wpu, config.dpi)
-                        .max(1);
-                    buf.fill_rect_clipped(rx0, ry0, (rx1 - rx0).max(1), rh, ink, doc_clip);
+            for place in sel.map(|s| s.places(page)).unwrap_or_default() {
+                let [x0, y0, x1, y1] = place.rect;
+                // The edges stand where the letters beside them are drawn.
+                let text_px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, i128::from(render_dpi), 1200) };
+                let columns = place.line.and_then(|i| page.lines.get(i)).map(|line| {
+                    let mut columns = Vec::new();
+                    run_columns(&line.glyphs, &text_px, &mut columns);
+                    (line, columns)
+                });
+                let edge = |wpu: i32| {
+                    let at = columns.as_ref().and_then(|(line, c)| column_at(&line.glyphs, c, &text_px, wpu));
+                    at.map_or_else(|| wpu_to_screen_x(wpu), |c| sheet_x + c)
+                };
+                let (left, right) = (edge(x0), edge(x1));
+                let top = wpu_to_screen_y(y0);
+                // A line of text keeps its height in pixels wherever it stands; cells touch.
+                let bottom = if place.is_cell {
+                    wpu_to_screen_y(y1)
+                } else {
+                    top + scale.wpu_to_px(y1 - y0, config.dpi)
+                };
+                let (w, h) = ((right - left).max(1), (bottom - top).max(1));
+                buf.fill_rect_clipped(left, top, w, h, ink, doc_clip);
+                if place.is_cell {
+                    let clip = [
+                        doc_clip[0].max(left),
+                        doc_clip[1].max(top),
+                        doc_clip[2].min(left + w),
+                        doc_clip[3].min(top + h),
+                    ];
+                    for rule in page.table_rules.iter().filter(|_| config.show_table_gridlines) {
+                        // The lines between cells; the outline of the cells stays as it is.
+                        let (rx, ry) = (rule.x0_wpu.min(rule.x1_wpu), rule.y0_wpu.min(rule.y1_wpu));
+                        let thick = table_rule_px(rule.thickness_wpu, scale, config.dpi);
+                        let (sx, sy) = (wpu_to_screen_x(rx), wpu_to_screen_y(ry));
+                        let (rw, rh) = if rule.y0_wpu == rule.y1_wpu {
+                            (wpu_to_screen_x(rule.x0_wpu.max(rule.x1_wpu)) - sx + thick, thick)
+                        } else {
+                            (thick, wpu_to_screen_y(rule.y0_wpu.max(rule.y1_wpu)) - sy + thick)
+                        };
+                        if clip[2] > clip[0] && clip[3] > clip[1] {
+                            buf.fill_rect_clipped(sx, sy, rw, rh, paper, clip);
+                        }
+                    }
                 }
             }
+
+            // The text of the document while a part on the page is edited.
+            self.draw_layout_lines(
+                buf,
+                &page.other_lines,
+                &page.table_rules,
+                None,
+                sheet_x,
+                sheet_y,
+                y_off_wpu,
+                scale,
+                config.dpi,
+                render_dpi,
+                config.raster_mode,
+                doc_clip,
+                ink,
+                paper,
+                redline_ink,
+            );
 
             // Draw body lines (selection-aware), footnotes/endnotes, then non-editable header/footer/page-number lines (omitted in Draft View).
             self.draw_layout_lines(
@@ -2585,7 +2713,7 @@ impl PageRenderer {
         buf: &mut PixelBuffer,
         lines: &[LayoutLine],
         table_rules: &[LayoutRule],
-        sel: Option<(usize, usize)>,
+        sel: Option<&crate::select::Selected>,
         sheet_x: i32,
         sheet_y: i32,
         content_y_offset_wpu: i32,
@@ -2632,7 +2760,7 @@ impl PageRenderer {
                 wpu_to_screen_y(base) + rows.shift + if y < base { -off } else { off }
             };
             let ink_of = |g: &wp_core::layout::PositionedGlyph| {
-                if sel.is_some_and(|(lo, hi)| g.token_index >= lo && g.token_index < hi) {
+                if sel.is_some_and(|s| s.holds(g.token_index)) {
                     paper
                 } else if g.redline {
                     redline_ink
@@ -2660,7 +2788,7 @@ impl PageRenderer {
                 let gy = row_of(g.baseline_y_wpu);
                 let adv_px = scale.wpu_to_px(g.advance_wpu, dpi).max(1);
 
-                let in_sel = sel.is_some_and(|(lo, hi)| g.token_index >= lo && g.token_index < hi);
+                let in_sel = sel.is_some_and(|s| s.holds(g.token_index));
                 if let Some([r, g_, b]) = g.highlight_rgb.filter(|_| !in_sel) {
                     let height = (line_bot_px - line_top_px).max(1);
                     buf.fill_rect_clipped(gx, line_top_px, adv_px, height, [r, g_, b, 255], doc_clip);
@@ -3596,6 +3724,7 @@ fn static_config_eq(a: &RenderConfig, b: &RenderConfig) -> bool {
         && a.page_index == b.page_index
         && a.enable_kerning == b.enable_kerning
         && a.show_table_gridlines == b.show_table_gridlines
+        && a.guides == b.guides
         && a.reveal_wrap_lines == b.reveal_wrap_lines
         && a.reveal_show_spaces_as_diamonds == b.reveal_show_spaces_as_diamonds
         && a.doc_bg_rgb == b.doc_bg_rgb
@@ -3738,7 +3867,7 @@ fn compute_page_geometry(
         .unwrap_or(0)
         .min(page_count.saturating_sub(1));
 
-    let zoom_scale = if matches!(config.view_mode, ViewMode::PageDirect | ViewMode::Draft)
+    let zoom_scale = if (config.view_mode == ViewMode::PageDirect || config.view_mode.is_continuous())
         && config.zoom_percent != 100
     {
         ScaleRatio::from_percent(config.zoom_percent)
@@ -3814,17 +3943,20 @@ fn compute_page_geometry(
             let primary = rects[p_idx];
             (rects, primary, zoom_scale, p_idx)
         }
-        ViewMode::Draft => {
+        ViewMode::Draft | ViewMode::WebPage => {
             let mut draft_w_px = 0i32;
             let mut draft_h_px = 0i32;
             let mut draft_stack_y: Vec<i32> = Vec::with_capacity(page_count);
             let mut draft_strips: Vec<(i32, i32, i32)> = Vec::with_capacity(page_count);
             for (i, p) in doc_layout.pages.iter().enumerate() {
                 if i > 0 {
-                    draft_h_px += DRAFT_BREAK_GAP_PX;
+                    draft_h_px += config.view_mode.break_gap_px();
                 }
                 draft_stack_y.push(draft_h_px);
-                let (y_start_wpu, y_end_wpu) = p.draft_bounds_wpu();
+                let (mut y_start_wpu, y_end_wpu) = p.draft_bounds_wpu();
+                if i == 0 && config.view_mode == ViewMode::WebPage {
+                    y_start_wpu = 0;
+                }
                 let pw_raw = Wpu(p.page_width_wpu).to_pixels(config.dpi).max(1);
                 let sh_raw = Wpu(y_end_wpu - y_start_wpu).to_pixels(config.dpi).max(24);
                 let (pw, sh) = if zoom_scale.is_one() {
@@ -4022,6 +4154,7 @@ fn page_diff_vertical_band(
         || old_p.footer_separator_y_wpu != new_p.footer_separator_y_wpu
         || old_p.header_lines != new_p.header_lines
         || old_p.footer_lines != new_p.footer_lines
+        || old_p.other_lines != new_p.other_lines
         || old_p.page_number_line != new_p.page_number_line
         || old_p.table_fills != new_p.table_fills
         || old_p.table_rules != new_p.table_rules

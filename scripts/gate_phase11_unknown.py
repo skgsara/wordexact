@@ -577,11 +577,53 @@ StyleOn ("Mine")
 Type ("two")""")
 
 
+def blocks(s):
+    """Cells, rows and columns cut, copied and pasted, their look, and lines cut as a rectangle (docs/re/39)."""
+    s.text("Lines one\nLines two\nLines six")
+    at = cursor(s)
+    s.send(cmd="select_block", kind="rectangle", anchor=at - 27, cursor=at - 2)
+    s.send(cmd="cut_block")
+    s.send(cmd="press_key", key="ctrl+End")
+    s.send(cmd="paste_block")
+    s.send(cmd="press_key", key="ctrl+End")
+    s.enter()
+    s.send(cmd="insert_table", cols=3, rows=3, cells=[f"{c}{r}" for r in "123" for c in "abc"])
+    s.send(cmd="press_key", key="Up")
+    b3 = cursor(s)
+    s.send(cmd="select_block", kind="cells", anchor=b3, cursor=b3)
+    s.send(cmd="format_cells", attribute=12, justify="center")
+    for cells in ("row", "column", "selection"):
+        s.send(cmd="select_block", kind="cells", anchor=b3, cursor=b3)
+        s.send(cmd="cut_block", cells=cells, copy=True)
+        s.send(cmd="set_cursor", pos=b3)
+        s.send(cmd="paste_block")
+    s.send(cmd="press_key", key="ctrl+End")
+    s.send(cmd="paste_block")
+
+
+def web_page(s):
+    """View > Web Page: the codes WP puts into the style the document begins with (docs/re/39, section 15)."""
+    s.text("First line\nSecond line with some words")
+    s.send(cmd="set_web_page", on=True)
+
+
+def quick_typing(s):
+    """What QuickCorrect makes of typed text: lists, lines, ordinals, links and marks (docs/re/39)."""
+    s.send(cmd="set_quick_correct", enabled=True)
+    for text in ("*\tone\ntwo\n\tsub\n", "BACK", "3.\tfirst\nsecond\n", "BACK", "a)\tfirst\nsecond\n", "BACK",
+                 "i.\tfirst\n", "BACK", "----\n", "====\n", "\"The 3rd\" -- it's www.x.org, me@x.org end\n"):
+        if text == "BACK":
+            s.send(cmd="press_key", key="Backspace")
+        else:
+            s.send(cmd="type_text", text=text)
+    s.send(cmd="set_quick_correct", enabled=False)
+
+
 FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
     subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps,
-    format_menu, note_options, definitions, own_outlines, wp_outlines, note_styles, language, greek_map, cyrillic_map, macro_parts,
+    format_menu, note_options, blocks, quick_typing, web_page, definitions, own_outlines, wp_outlines, note_styles, language, greek_map, cyrillic_map, macro_parts,
     sheetlink, sheetmerge, template_forms, template_invoice, template_report,
     template_resume, *map(imported, ("doc", "docx", "rtf", "html")))}
 

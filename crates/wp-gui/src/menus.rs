@@ -4,6 +4,7 @@
 
 use crate::canvas::UiAction;
 use crate::file_actions::FileAction as X;
+use crate::edit_actions::EditAction as E;
 use crate::format_actions::FormatAction as F;
 use crate::tool_bar::BarKind;
 use crate::tools_actions::ToolsAction as T;
@@ -166,6 +167,9 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Edit/Se&lect/&Paragraph", none, normal, A::SelectParagraph);
     add("&Edit/Se&lect/Pa&ge", none, normal, A::SelectPage);
     add("&Edit/Se&lect/&All", none, div, A::SelectAll);
+    add("&Edit/Se&lect/Tabular &Column", none, normal, A::Edit(E::SelectTabularColumn));
+    add("&Edit/Se&lect/&Rectangle", none, normal, A::Edit(E::SelectRectangle));
+    add("&Edit/Se&lect/&Table", none, normal, A::Edit(E::SelectTable));
     add("&Edit/Edit Graphic Bo&x...", shift | f(11), div, A::EditBox(None));
     add("&Edit/&Find and Replace...", ctrl | f(2), normal, A::ShowFindReplaceDialog);
     add("&Edit/&Go To...", ctrl | 'g', normal, A::ShowGoToDialog);
@@ -174,10 +178,12 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&View/&Draft", ctrl | f(5), radio, A::SetDraftView);
     add("&View/&Page", sc | f(5), radio, A::SetPageDirectView);
     // ours: WP 8.1 for Linux has no two-page view.
+    add("&View/We&b Page", none, radio, A::SetWebPageView);
     add("&View/Two Pages", none, radio | div, A::SetTwoPageView);
     add("&View/&Toolbars...", none, normal, A::ShowToolbarsDialog);
     add("&View/&Ruler", none, toggle | div, A::ToggleRulerBar);
-    add("&View/G&uidelines...", none, div, A::Format(F::Guidelines));
+    add("&View/G&uidelines...", none, normal, A::Format(F::Guidelines));
+    add("&View/Shado&w Cursor", none, toggle | div, A::Edit(E::ToggleShadowCursor));
     add("&View/&Graphics", none, toggle, A::Format(F::ToggleGraphics));
     add("&View/Tab&le Gridlines", none, toggle, A::Format(F::ToggleTableGridlines));
     add("&View/Hidden Te&xt", none, toggle, A::Format(F::ToggleHiddenText));
@@ -413,6 +419,8 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Tools/Re&ference/&Generate...", ctrl | f(9), normal, A::Tools(T::Generate));
 
     // Window
+    add("&Window/&New Window", none, normal, A::Edit(E::NewWindow));
+    add("&Window/&Open Window...", none, div, A::Edit(E::OpenWindow));
     add("&Window/&Cascade", none, radio, A::SetMdiCascade);
     add("&Window/&Tile Top to Bottom", none, normal, A::TileWindows(false));
     add("&Window/Tile &Side by Side", none, div, A::TileWindows(true));
@@ -421,7 +429,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     // ours: one frame holds all documents, so these four have no counterpart in WP.
     add("&Window/Maximize", none, radio, A::SetMdiMaximized);
     add("&Window/Document Tabs", none, toggle, A::ToggleDocTabs);
-    add("&Window/&Next Document", none, normal, A::NextDocument);
+    add("&Window/Ne&xt Document", none, normal, A::NextDocument);
     add("&Window/&Previous Document", none, normal, A::PrevDocument);
     add("&Window/Reset Layout", none, div, A::ResetView);
 
@@ -552,6 +560,7 @@ mod tests {
             "Tools/Proofread/Spell-As-You-Go",
             "View/Draft",
             "View/Page",
+            "View/Web Page",
             "View/Two Pages",
             "View/Ruler",
             "View/Graphics",

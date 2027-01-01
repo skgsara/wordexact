@@ -39,6 +39,14 @@ pub enum FileAction {
     SheetOptions,
 }
 
+impl FileAction {
+    /// Whether it works on the file or all of the document, never on a header, note or box that is
+    /// being edited.
+    pub fn is_for_whole_document(&self) -> bool {
+        !matches!(self, Self::SheetImport | Self::SheetLink | Self::SheetEdit | Self::SheetOptions)
+    }
+}
+
 type State = Rc<RefCell<AppState>>;
 
 fn fail(r: Result<(), String>) {

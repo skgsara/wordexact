@@ -140,8 +140,8 @@ its own faces as bitmaps at 300 dpi ("soft fonts") and uses the fonts of the pri
 
 Open (reviewer, 2027-01-01): 25% of WP's lines in the 48 WP 6-8 files and 21% in the shipped ones still have another baseline
 here or other text. Nearly half of the lines without a partner are in the Russian file `2495467f5690`: its text is now nearly as long as
-WP's (71 of 74 pages, 49 before). The next causes are a header of `d8226e38bd20` that
-stands 132 too low on 77 pages, and page ends that fall one or two lines apart.
+WP's (71 of 74 pages, 49 before). The next cause is page ends that fall one or two lines apart. (The header of
+`d8226e38bd20` is corrected, see [note 39](39-editing-selections.md), section 13.)
 
 ## 2. Verified Binary Schemas & WP 8.1 Quirks
 

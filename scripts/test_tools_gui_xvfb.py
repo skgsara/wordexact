@@ -197,7 +197,8 @@ class Tools(P.Phase14):
         self.answer(g, "Generate")
         time.sleep(0.5)
         self.saved(g, doc)
-        assert "Ames v. Bell  (1999)1" in self.plain(doc), self.plain(doc)
+        # The space behind "Bell" is there already; QuickCorrect drops the second one, as WP does.
+        assert "Ames v. Bell (1999)1" in self.plain(doc), self.plain(doc)
         refs = self.state(doc, {"cmd": "list_references"})[0]
         assert refs["full_forms"][0]["short_form"] == "Ames" and refs["sections"] == ["Cases"], refs
         return "OK (full form edited in its window)"

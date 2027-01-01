@@ -244,6 +244,43 @@ struct TableRow {
     open: bool,
 }
 
+/// The space between the lines of a table and its text. WP 5.x counts it from the inside of the line, and WP 6
+/// from the edge of the cell: WP's converter adds the lines, for every row the thickest above and below it, and for a
+/// column the thickest at each side in any of its rows.
+#[derive(Default)]
+struct TableMargins {
+    top: u16,
+    bottom: u16,
+    /// Where the left margin of every column was written, and the thickest lines so far.
+    columns: Vec<(usize, [u16; 2])>,
+}
+
+impl TableMargins {
+    /// A cell in columns `first..=last` has lines this thick at its left and right.
+    fn widen(&mut self, first: usize, last: usize, lines: [u16; 2], out: &mut [u8]) {
+        for (col, side) in [(first, 0), (last, 1)] {
+            let Some((at, most)) = self.columns.get_mut(col) else { continue };
+            let more = lines[side].saturating_sub(most[side]);
+            if more == 0 {
+                continue;
+            }
+            most[side] = lines[side];
+            if let Some([lo, hi]) = out.get_mut(*at + side * 2..*at + side * 2 + 2) {
+                [*lo, *hi] = u16::from_le_bytes([*lo, *hi]).saturating_add(more).to_le_bytes();
+            }
+        }
+    }
+}
+
+/// Thickness of a WP 5.x line style as `Translator::border` writes it.
+fn line_thickness(line: u8) -> u16 {
+    match line {
+        0 => 0,
+        2 => 48,
+        _ => 16,
+    }
+}
+
 struct Translator<'a> {
     src: &'a Source<'a>,
     prefix: WpdPrefix,
@@ -284,6 +321,9 @@ struct Stream {
     column_def: Vec<u8>,
     in_columns: bool,
     row: Option<TableRow>,
+    table: TableMargins,
+    /// Top and bottom margin in force.
+    top_and_bottom: [u16; 2],
     /// Something was printed on the current page.
     page_used: bool,
     /// Automatic line height of the current font in WPU.
@@ -303,6 +343,8 @@ impl Stream {
             column_def: Vec::new(),
             in_columns: false,
             row: None,
+            table: TableMargins::default(),
+            top_and_bottom: [1200; 2],
             page_used: false,
             line,
             style_half: 0,
@@ -740,9 +782,10 @@ impl Translator<'_> {
         let mut rest = s;
         while let Some((code, len)) = read_code(rest) {
             rest = &rest[len..];
-            // The first cell of a row belongs to the row code; anything else closes the row.
+            // The first cell of a row belongs to the row code; anything else closes the row. WP puts the code of a
+            // header between them in front of the row.
             if st.row.as_ref().is_some_and(|r| r.open)
-                && !matches!(code, Code::Var(0xD4 | 0xDC, ..))
+                && !matches!(code, Code::Var(0xD4 | 0xD5 | 0xDC, ..))
             {
                 self.table_cell(st, &[0x13, 0, 1, 1], out);
             }
@@ -777,14 +820,18 @@ impl Translator<'_> {
                 if let Some([a0, b0, a, b]) = last_words(body) {
                     let to = if sub == 0x01 { 0xD2 } else { 0xD1 };
                     let mut codes = Vec::new();
-                    if a != a0 {
+                    // The old values in the code can be out of date: text around it was moved or deleted.
+                    let now = if sub == 0x01 { [st.format.left, st.format.right] } else { st.top_and_bottom };
+                    if a != a0 || a != now[0] {
                         put_nd(&mut codes, to, 0x00, &a.to_le_bytes());
                     }
-                    if b != b0 {
+                    if b != b0 || b != now[1] {
                         put_nd(&mut codes, to, 0x01, &b.to_le_bytes());
                     }
                     if sub == 0x01 {
                         (st.format.left, st.format.right) = (a, b);
+                    } else {
+                        st.top_and_bottom = [a, b];
                     }
                     self.page_code(sub == 0x05, st, &codes, out);
                 }
@@ -855,7 +902,7 @@ impl Translator<'_> {
                 }
             }
             (0xD2, 0x0B) => {
-                self.table_def(body, out);
+                st.table = self.table_def(body, out);
                 st.row = None;
             }
             // ---- Set codes ----
@@ -979,7 +1026,21 @@ impl Translator<'_> {
             }
             // ---- Display ----
             (0xD8, 0x00) => self.date(body, out),
-            (0xD8, 0x03) => page_number(out),
+            (0xD8, 0x03) => {
+                for code in [0x40, 0x41] {
+                    put_var(out, 0xD4, code, &[3, 0, 0]);
+                }
+            }
+            // Page number style: the old and the new text of 30 letters, in which 2 is the number.
+            (0xD3, 0x12) if body.len() >= 60 => {
+                let text = body[30..60].iter().take_while(|&&c| c != 0);
+                let units = text.map(|&c| if c == 2 { 0xF920 } else { u16::from(c) }).chain([0]);
+                if let Some(pid) = self.packet(0, 0x62, units.flat_map(u16::to_le_bytes).collect()) {
+                    let mut code = Vec::new();
+                    put_pid(&mut code, 0xD1, 0x18, 0x80, pid, &[]);
+                    self.page_code(true, st, &code, out);
+                }
+            }
             (0xD8, 0x01) if body.len() >= 5 => {
                 let level = body[0] & 0x7F;
                 put_var(out, 0xD4, 0x32, &[3, 4, 0, 0, 0, level, body[0] >> 7]);
@@ -1172,14 +1233,15 @@ impl Translator<'_> {
     }
 
     /// Table Definition: two 24-byte headers with column arrays, the second one current.
-    fn table_def(&mut self, body: &[u8], out: &mut Vec<u8>) {
+    fn table_def(&mut self, body: &[u8], out: &mut Vec<u8>) -> TableMargins {
+        let mut margins = TableMargins::default();
         let first = usize::from(word(body, 2).unwrap_or(0));
         let Some(def) = body.get(24 + first * 5..) else {
-            return;
+            return margins;
         };
         let cols = usize::from(word(def, 2).unwrap_or(0));
         if cols == 0 || cols > 32 || def.len() < 24 + cols * 5 {
-            return;
+            return margins;
         }
         // WP numbers tables (`0x66`) and names them (`0x61`, total length then "Table_A").
         let index = self.tables;
@@ -1191,7 +1253,7 @@ impl Translator<'_> {
             self.packet(0, 0x66, index.to_le_bytes().to_vec()),
             self.packet(0, 0x61, name),
         ) else {
-            return;
+            return margins;
         };
         let mut head = vec![0x83, 4];
         for pid in [number, 0, 0, name] {
@@ -1207,9 +1269,13 @@ impl Translator<'_> {
             nd[1..3].copy_from_slice(&def[w..w + 2]);
             nd[3..7].copy_from_slice(&def[8..12]);
             nd[12] = def[24 + cols * 4 + c];
+            // Group, subgroup, size, flags and size of the data come first.
+            margins.columns.push((out.len() + 7 + 3, [0; 2]));
             put_nd(out, 0xD4, 0x2C, &nd);
         }
         put_var(out, 0xD4, 0x2B, &[3, 0, 0]);
+        (margins.top, margins.bottom) = (word(def, 12).unwrap_or(0), word(def, 14).unwrap_or(0));
+        margins
     }
 
     fn table_cell(&mut self, st: &mut Stream, body: &[u8], out: &mut Vec<u8>) {
@@ -1220,16 +1286,22 @@ impl Translator<'_> {
         let col = usize::from(body.get(1).copied().unwrap_or(0));
         let attr = row.cells.get(col).copied().unwrap_or([0, 0]);
         let (subgroup, height) = (row.subgroup, row.height);
+        let most = |side: usize| row.cells.iter().map(|c| line_thickness(c[side] & 7)).max().unwrap_or(0);
+        let edges = [st.table.top.saturating_add(most(0)), st.table.bottom.saturating_add(most(1))];
         let flags = body.first().copied().unwrap_or(0);
         let (cs, rs) = match body.get(2..4) {
             Some(&[c, r]) => (c, r),
             _ => (1, 1),
         };
+        let sides = attr.map(|a| line_thickness(a >> 3 & 7));
+        st.table.widen(col, col + usize::from(cs.max(1)) - 1, sides, out);
         let mut nd = vec![0, 0];
         if first {
             let [h0, h1] = height.1.to_le_bytes();
             nd.extend_from_slice(&[0x80, height.0, h0, h1, 0x80]);
-            nd.extend_from_slice(&[0x82, 0, 0, 0x82, 0x83, 0, 0, 0x83]);
+            let [t0, t1] = edges[0].to_le_bytes();
+            let [b0, b1] = edges[1].to_le_bytes();
+            nd.extend_from_slice(&[0x82, t0, t1, 0x82, 0x83, b0, b1, 0x83]);
         }
         let just = body.get(9).copied().unwrap_or(0) & 7;
         nd.extend_from_slice(&[
@@ -2011,6 +2083,57 @@ mod tests {
         assert_eq!(doc.plain_text(), "desired");
         assert_eq!(doc.plain_text_range(0, usize::MAX), "desired");
         assert_eq!(&doc.to_wpd_bytes()[14..16], &[0, 0]);
+    }
+
+    /// A definition of two columns with margins of 100, 100, 120 and 10, and a row whose cells have lines: double
+    /// above and at the left of the first, single below.
+    fn table(between: &[u8]) -> Vec<u8> {
+        let one: Vec<u8> = [words(&[0, 2, 0, 1200, 100, 100, 120, 10]), vec![0; 8], words(&[3000, 3000]), vec![0; 6]].concat();
+        let mut half = one.clone();
+        half[12..16].fill(0);
+        let row = [vec![0, 0, 0, 0], vec![0, 0, 0, 0x84], vec![2 | 2 << 3, 1, 2, 1]].concat();
+        let cell = |col: u8| var(0xDC, 0x00, &[0, col, 1, 1, 0, 0, 0, 0, 0, 0]);
+        [var(0xD2, 0x0B, &[half, one].concat()), var(0xDC, 0x01, &row), between.to_vec(), cell(0), b"a".to_vec(), cell(1), b"b".to_vec()].concat()
+    }
+
+    /// The numbers `cvt` writes for such tables: 16 for a single and 48 for a double line.
+    #[test]
+    fn cell_margins_of_wp5_count_from_the_line() {
+        let doc = import(&table(b""));
+        let columns: Vec<Vec<u8>> = doc
+            .tokens()
+            .iter()
+            .filter_map(|t| match t {
+                Token::RawVariable(v) if (v.group, v.subgroup) == (0xD4, 0x2C) => Some(v.body[6..10].to_vec()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(columns, [words(&[148, 100]), words(&[100, 100])]);
+        let row = doc.tokens().iter().find_map(|t| match t {
+            Token::RawVariable(v) if (v.group, v.subgroup) == (0xD0, 0x0B) => Some(v.body.clone()),
+            _ => None,
+        });
+        let row = row.expect("a row");
+        let at = row.iter().position(|&b| b == 0x82).expect("margins");
+        assert_eq!(row[at + 1..at + 3], words(&[168]));
+        assert_eq!(row[at + 5..at + 7], words(&[26]));
+    }
+
+    #[test]
+    fn margins_with_old_values_out_of_date_still_change() {
+        let area = [var(0xD0, 0x05, &words(&[1200, 1200, 960, 960])), var(0xD0, 0x05, &words(&[1200, 1200, 1200, 960]))].concat();
+        let codes: Vec<(u8, u16)> = translated(&area).chunks(12).map(|c| (c[1], u16::from_le_bytes([c[7], c[8]]))).collect();
+        assert_eq!(codes, [(0, 960), (1, 960), (0, 1200), (1, 960)]);
+    }
+
+    #[test]
+    fn page_numbers_keep_the_text_around_them() {
+        let mut format = vec![0u8; 60];
+        format[30..33].copy_from_slice(b"B-\x02");
+        let doc = import(&[var(0xD3, 0x12, &format), b"See ".to_vec(), var(0xD8, 0x03, b"B-\x02\0")].concat());
+        let layout = crate::layout::layout_document_pages(&doc, &crate::layout::FallbackMetrics, &Default::default());
+        assert_eq!(layout.pages[0].lines[0].text(), "See B-1");
+        assert!(doc.reveal_codes_string().contains("[Formatted Pg Num"), "{}", doc.reveal_codes_string());
     }
 
     #[test]

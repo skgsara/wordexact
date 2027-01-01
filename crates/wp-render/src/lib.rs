@@ -11,9 +11,12 @@ pub mod local_time;
 pub mod renderer;
 mod sheet;
 mod link_icons;
+mod guides;
+mod select;
 pub mod show_symbols;
 pub mod t1;
 
+pub use guides::Guides;
 pub use buffer::PixelBuffer;
 pub use fallback_glyphs::is_box_drawing_char;
 pub use font::{

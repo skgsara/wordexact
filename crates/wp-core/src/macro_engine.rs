@@ -1733,6 +1733,8 @@ struct Interpreter {
     call_depth: usize,
     on_error: Option<String>,
     last_selection: Option<(usize, usize)>,
+    /// Cells, rectangles and tabular columns.
+    selection: crate::macro_select::Selection,
     /// `SelectMode (On!)`: cursor commands extend the block until it is switched off.
     select_mode: bool,
     /// `Typeover (On!)`: typed letters take the place of those behind the cursor.
@@ -1846,6 +1848,7 @@ impl Interpreter {
             call_depth: 0,
             on_error: None,
             last_selection: None,
+            selection: Default::default(),
             select_mode: false,
             typeover: false,
             highlight: crate::DEFAULT_HIGHLIGHT,
@@ -2919,6 +2922,10 @@ impl Interpreter {
     }
 
     fn delete_active_selection(&mut self, host: &mut dyn MacroHost) {
+        if self.selection.delete(host) {
+            self.select_mode = false;
+            return;
+        }
         if let Some(anchor) = host.selection_anchor() {
             let cur = host.document().cursor();
             if anchor != cur {
@@ -3143,6 +3150,9 @@ impl Interpreter {
             return Ok(());
         }
         if crate::macro_format::run(&mut self.format, &lower, &args, host, Self::parse_attr_enum) {
+            return Ok(());
+        }
+        if self.selection.run(&lower, &args, host) {
             return Ok(());
         }
         if crate::macro_tables::run_grid(&lower, &args, host) {
@@ -3989,25 +3999,48 @@ impl Interpreter {
                 }
             }
             "editcut" => {
-                if let Some(a) = host.selection_anchor() {
+                if self.selection.copy(host, true) {
+                    self.select_mode = false;
+                } else if let Some(a) = host.selection_anchor() {
                     let c = host.document().cursor();
                     self.copy(host, a.min(c), a.max(c));
                     self.delete_block(host);
                 }
             }
             "editcopy" => {
-                if let Some(a) = host.selection_anchor() {
+                let text = !self.selection.copy(host, false);
+                if let Some(a) = host.selection_anchor().filter(|_| text) {
                     let c = host.document().cursor();
                     self.copy(host, a.min(c), a.max(c));
                 }
             }
-            "editpaste" => {
+            "editpaste" | "editpastesimple" | "pastespecial" => {
+                // `PasteSpecial` pastes everything, the text alone or the codes alone.
+                let kind = args.first().map(|(_, v)| v.as_string().trim_end_matches('!').to_ascii_lowercase());
+                let only = match kind.as_deref() {
+                    Some("onlytext" | "1") => Some(true),
+                    Some("onlyfunctions" | "2") => Some(false),
+                    _ => (lower == "editpastesimple").then_some(true),
+                };
                 let text = host.clipboard_get();
                 // A box alone has no text, but there is something to paste.
                 let codes = matches!(&self.copied, Some((of, copied, _)) if *of == text && !copied.is_plain());
                 if !text.is_empty() || codes {
                     self.delete_active_selection(host);
+                    if only.is_none() && self.selection.paste(host) {
+                        return Ok(());
+                    }
                     match &self.copied {
+                        Some((of, copied, prefix)) if *of == text && only == Some(false) => {
+                            let codes: crate::CopiedText =
+                                copied.iter().filter(|t| t.to_plain_text().is_none() && !matches!(t, Token::AttrOn(_) | Token::AttrOff(_))).collect();
+                            host.document_mut().insert_copied_from(prefix.as_ref(), &codes);
+                        }
+                        _ if only == Some(false) => {}
+                        _ if only == Some(true) => {
+                            let text: crate::CopiedText = Self::typed_tokens(&text).collect();
+                            host.document_mut().insert_copied_from(None, &text);
+                        }
                         Some((of, copied, prefix)) if *of == text => {
                             host.document_mut().insert_copied_from(prefix.as_ref(), copied);
                         }

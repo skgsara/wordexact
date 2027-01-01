@@ -152,7 +152,8 @@ fn bullets_are_paragraph_styles() {
     doc.set_cursor(doc.tokens().len());
     doc.insert_str("Tail");
     let rt = reload(&doc);
-    assert_eq!(lines(&rt), ["•One", "◦Two", "Tail"]);
+    // Return goes on with the bullet, as WP 8.1 does.
+    assert_eq!(lines(&rt), ["•One", "◦Two", "•Tail"]);
     assert_no_private_codes(&rt);
     let names: Vec<String> = rt.styles().into_iter().map(|s| s.name).collect();
     assert!(names.contains(&"Bullet 1".to_string()) && names.contains(&"Bullet 2".to_string()));
@@ -243,6 +244,7 @@ fn sample() -> Document {
     doc.insert_str("Intro\n");
     doc.insert_bullet_item(1);
     doc.insert_str("b\n");
+    doc.delete_backward(); // the next bullet
     doc.insert_outline_define(OutlinePreset::Legal, None);
     doc.insert_outline_item(2, false, "");
     doc.insert_str("n");
@@ -632,7 +634,9 @@ fn styled(doc: &Document) -> Vec<(String, String)> {
 fn a_heading_over_a_selection_styles_each_paragraph() {
     let mut doc = Document::new();
     doc.insert_bullet_item(1);
-    doc.insert_str("Alpha\n\nBeta two\nGamma\nlast");
+    doc.insert_str("Alpha\n");
+    doc.delete_backward(); // the next bullet
+    doc.insert_str("\nBeta two\nGamma\nlast");
     let pid = doc.ensure_builtin_heading_style(1);
     // From inside the bullet's paragraph up to the very start of "Gamma".
     let (lo, hi) = (find(&doc, "pha").0, find(&doc, "Gamma").0);
@@ -699,7 +703,7 @@ fn a_heading_replaces_a_style_as_wp_writes_it() {
     let mut split = wp_like;
     split.set_cursor(find(&split, "pha").0);
     split.insert_str("\n");
-    assert_eq!(lines(&reload(&split)), ["•Al", "pha", "Beta"]);
+    assert_eq!(lines(&reload(&split)), ["•Al", "•pha", "•Beta"]);
 }
 
 /// Paragraph ends in text that WP keeps for its own undo do not split a paragraph.
@@ -753,8 +757,7 @@ fn a_style_stretched_by_enter_is_saved_per_paragraph() {
     doc.set_cursor(find(&doc, "One").1);
     doc.insert_str("\n");
     let rt = reload(&doc);
-    assert_eq!(lines(&rt), ["•One", " two"]);
-    assert_eq!(styled(&rt)[1].0, "");
+    assert_eq!(lines(&rt), ["•One", "• two"]);
 }
 
 /// The first heading of a new document was placed two tokens too early.

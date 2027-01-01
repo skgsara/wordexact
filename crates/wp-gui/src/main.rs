@@ -16,6 +16,7 @@ mod box_edit;
 mod canvas;
 mod console;
 mod dialogs;
+mod edit_actions;
 mod expert;
 mod file_lock;
 mod file_actions;
@@ -38,11 +39,14 @@ mod macro_forms;
 mod merge_actions;
 mod merge_forms;
 mod proof_forms;
+mod quick_correct;
 mod reference_forms;
 mod state;
 mod tool_bar;
 mod tools_actions;
 mod table_dialogs;
+mod toolbars;
+mod windows;
 mod wp_dialogs;
 
 use canvas::{DocumentCanvas, UiAction, CANVAS_BEZEL_PX};
@@ -333,6 +337,7 @@ struct Startup {
 }
 
 fn build_initial_state(opts: &CliOptions) -> Result<Startup, String> {
+    windows::join();
     // A test option or a macro must not run on without its file.
     let may_ask =
         opts.dump_canvas.is_none() && opts.smoke_exit_ms.is_none() && opts.macro_path.is_none();
@@ -372,6 +377,11 @@ fn build_initial_state(opts: &CliOptions) -> Result<Startup, String> {
             ViewMode::PageDirect
         },
         show_margin_guides: opts.show_margin_guides,
+        guides: wp_render::Guides {
+            table: opts.show_margin_guides,
+            columns: opts.show_margin_guides,
+            header_footer: opts.show_margin_guides,
+        },
         show_spell_as_you_go: opts.show_spell_as_you_go,
         show_cursor: !opts.hide_cursor,
         ..RenderConfig::default()
@@ -548,6 +558,8 @@ struct ChromeHandles {
     root_col: Flex,
     menu: MenuBar,
     toolbar: Group,
+    /// The other bars of View > Toolbars.
+    more_bars: toolbars::Rows,
     propbar: Group,
     tool_bar: tool_bar::ToolBar,
     ruler_bar: RulerBar,
@@ -784,6 +796,14 @@ impl ChromeHandles {
     }
 
     fn sync(&mut self, shared_state: &Rc<RefCell<AppState>>) {
+        if self.more_bars.has_table_buttons() {
+            let in_table = shared_state.try_borrow().is_ok_and(|st| st.document().is_in_table());
+            self.more_bars.sync(in_table);
+        }
+        if let Ok(st) = shared_state.try_borrow() {
+            let (face, size, ..) = st.font_and_layout_at_cursor();
+            self.more_bars.show_font(&face, size);
+        }
         let snapshot = shared_state.try_borrow().ok().map(|st| {
             let doc = st.document();
             let cfg = st.config();
@@ -931,9 +951,15 @@ impl ChromeHandles {
         }
         set_active(&mut self.btn_prev_page, cur_page > 0);
         set_active(&mut self.btn_next_page, cur_page + 1 < total_pages);
-        let views = shared_state.try_borrow().map_or([true, false, false, true], |s| {
+        let views = shared_state.try_borrow().map_or([true, false, false, true, true], |s| {
             let c = s.config();
-            [c.show_graphics, c.table_gridlines, s.document().shows_hidden_text(), c.show_highlight]
+            [
+                c.show_graphics,
+                c.table_gridlines,
+                s.document().shows_hidden_text(),
+                c.show_highlight,
+                s.shadow_cursor(),
+            ]
         });
         let (proofread, show_comments, show_symbols) = shared_state.try_borrow().map_or(((0, false), true, false), |s| {
             ((s.proofread(), s.preferences().proofing.prompt_as_you_go), s.config().show_comments, s.config().show_symbols)
@@ -1151,7 +1177,7 @@ impl ChromeHandles {
         set_menu_checked(&mut self.menu, "View/Ruler", vis_rl);
         set_menu_checked(&mut self.menu, "Window/Document Tabs", tabs_override || tabs_vis);
         set_menu_checked(&mut self.menu, "View/Reveal Codes", show_reveal);
-        for (path, on) in ["View/Graphics", "View/Table Gridlines", "View/Hidden Text", "Tools/Highlight/Print\\/Show"]
+        for (path, on) in ["View/Graphics", "View/Table Gridlines", "View/Hidden Text", "Tools/Highlight/Print\\/Show", "View/Shadow Cursor"]
             .into_iter()
             .zip(views)
         {
@@ -1169,6 +1195,7 @@ impl ChromeHandles {
             "View/Draft",
             view_mode == ViewMode::Draft,
         );
+        set_menu_checked(&mut self.menu, "View/Web Page", view_mode == ViewMode::WebPage);
         set_menu_checked(
             &mut self.menu,
             "View/Two Pages",
@@ -1272,6 +1299,14 @@ impl ChromeHandles {
             self.toolbar.hide();
             self.root_col.fixed(&self.toolbar, 0);
         }
+        let names = shared_state.try_borrow().map(|st| st.preferences().display.toolbars.clone()).unwrap_or_default();
+        let height = self.more_bars.show(&names, &PRESET_FONT_FAMILIES, &PRESET_FONT_SIZES);
+        if height > 0 {
+            self.more_bars.group.show();
+        } else {
+            self.more_bars.group.hide();
+        }
+        self.root_col.fixed(&self.more_bars.group, height);
         if vis_pb {
             self.propbar.show();
             self.root_col.fixed(&self.propbar, PROPBAR_H);
@@ -1710,7 +1745,12 @@ fn main() {
             let mut need_full_redraw = false;
             // What editing windows hold goes into their documents before those are saved,
             // printed, left or closed.
-            if matches!(
+            let of_whole_document = match &action {
+                UiAction::File(action) => action.is_for_whole_document(),
+                UiAction::Tools(action) => action.is_for_whole_document(),
+                _ => false,
+            };
+            if of_whole_document || matches!(
                 action,
                 UiAction::SaveDoc
                     | UiAction::SaveDocAs
@@ -1732,13 +1772,41 @@ fn main() {
                     dialogs::show_error_dialog(&problem);
                 }
             }
+            // A part is never printed or exported by itself: the document it belongs to is.
+            if of_whole_document || matches!(
+                action,
+                UiAction::ExportPdf
+                    | UiAction::ExportPostScript
+                    | UiAction::ShowPrintExportDialog
+                    | UiAction::SaveDocEncrypted
+                    | UiAction::SaveAll
+                    | UiAction::ExitApp
+            ) {
+                need_full_redraw |= st_rc.borrow_mut().show_whole_document();
+            }
             match action {
+                UiAction::CloseDoc if st_rc.borrow().on_page() => {
+                    need_full_redraw = st_rc.borrow_mut().leave_part();
+                }
                 UiAction::NewDoc => {
                     st_rc.borrow_mut().new_document_tab();
                     need_full_redraw = true;
                 }
                 UiAction::OpenDoc => {
                     need_full_redraw |= file_actions::open(&st_rc, false);
+                }
+                UiAction::Edit(edit_actions::EditAction::NewWindow) => {
+                    if let Err(e) = windows::open(&st_rc.borrow(), None) {
+                        dialogs::show_error_dialog(&e);
+                    }
+                }
+                UiAction::Edit(edit_actions::EditAction::OpenWindow) => {
+                    let doc_dir = st_rc.borrow().file_path().and_then(Path::parent).map(Path::to_path_buf);
+                    if let Some(path) = file_dialog::choose_file(doc_dir.as_deref()) {
+                        if let Err(e) = windows::open(&st_rc.borrow(), Some(&path)) {
+                            dialogs::show_error_dialog(&e);
+                        }
+                    }
                 }
                 UiAction::CloseDoc => {
                     let active = st_rc.borrow().active_document_index();
@@ -1811,6 +1879,14 @@ fn main() {
                         handles.apply_bar_visibility(&st_rc);
                     }
                     return;
+                }
+                UiAction::SaveDoc | UiAction::SaveDocAs if st_rc.borrow().on_page() => {
+                    let place = st_rc.borrow_mut().suspend_part();
+                    let _ = try_save_current(&st_rc, matches!(action, UiAction::SaveDocAs));
+                    if let Some(place) = place {
+                        st_rc.borrow_mut().resume_part(place);
+                    }
+                    need_full_redraw = true;
                 }
                 UiAction::SaveDoc | UiAction::SaveDocAs if st_rc.borrow().in_part_view() => {
                     // Save in an editing window saves the document it belongs to, as in WP.
@@ -1974,13 +2050,13 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::Cut => {
-                    if let Some(text) = st_rc.borrow_mut().cut() {
+                    if let Some(text) = edit_actions::cut_or_copy(&st_rc, true) {
                         app::copy(&text);
-                        need_redraw = true;
                     }
+                    need_redraw = true;
                 }
                 UiAction::Copy => {
-                    if let Some(text) = st_rc.borrow_mut().copy() {
+                    if let Some(text) = edit_actions::cut_or_copy(&st_rc, false) {
                         app::copy(&text);
                     }
                 }
@@ -2081,6 +2157,23 @@ fn main() {
                 }
                 UiAction::SetDraftView => {
                     st_rc.borrow_mut().set_view_mode(ViewMode::Draft);
+                    need_full_redraw = true;
+                }
+                UiAction::SetWebPageView => {
+                    let warns = {
+                        let st = st_rc.borrow();
+                        st.preferences().display.web_page_warning && !st.document().is_web_page()
+                    };
+                    match if warns { format_forms::web_page_warning() } else { Some(false) } {
+                        Some(no_more) => {
+                            let mut st = st_rc.borrow_mut();
+                            if no_more {
+                                st.stop_web_page_warning();
+                            }
+                            st.set_view_mode(ViewMode::WebPage);
+                        }
+                        None => return,
+                    }
                     need_full_redraw = true;
                 }
                 UiAction::SetTwoPageView => {
@@ -2525,14 +2618,8 @@ fn main() {
                     }
                 }
                 UiAction::ShowTextBoxDialog => {
-                    if let Some(res) = dialogs::show_text_box_dialog() {
-                        st_rc.borrow_mut().insert_text_box(
-                            &res.body,
-                            res.def,
-                            res.caption.as_deref(),
-                        );
-                        need_full_redraw = true;
-                    }
+                    st_rc.borrow_mut().create_text_box();
+                    need_full_redraw = true;
                 }
                 UiAction::InsertGraphicsLine(vertical) => {
                     st_rc.borrow_mut().insert_graphics_line(vertical);
@@ -2702,6 +2789,7 @@ fn main() {
                         need_full_redraw = true;
                     }
                 }
+                UiAction::Edit(action) => need_full_redraw |= edit_actions::run(action, &st_rc),
                 UiAction::Format(action) => need_full_redraw |= format_actions::run(action, &st_rc),
                 UiAction::File(action) => need_full_redraw |= file_actions::run(action, &st_rc),
                 UiAction::ShowParagraphFormatDialog => {
@@ -2806,11 +2894,11 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::DeleteBackward => {
-                    st_rc.borrow_mut().delete_backward();
+                    edit_actions::delete(&st_rc, false);
                     need_redraw = true;
                 }
                 UiAction::DeleteForward => {
-                    st_rc.borrow_mut().delete_forward();
+                    edit_actions::delete(&st_rc, true);
                     need_redraw = true;
                 }
                 UiAction::MoveLeft(ext) => {
@@ -3233,8 +3321,13 @@ fn main() {
                 }
                 UiAction::ShowToolbarsDialog => {
                     let (tb, pb, rl, ab) = bar_vis_cb.get();
-                    if let Some((tb, pb, ab)) = dialogs::show_toolbars_dialog((tb, pb, ab)) {
-                        bar_vis_cb.set((tb, pb, rl, ab));
+                    let shown = st_rc.borrow().preferences().display.toolbars.clone();
+                    let mut bars = vec![("Property Bar", pb), ("Application Bar", ab), ("WordPerfect 8", tb)];
+                    bars.extend(toolbars::BARS.iter().map(|b| (b.name, shown.iter().any(|n| n == b.name))));
+                    if let Some(on) = dialogs::show_toolbars_dialog(&bars) {
+                        bar_vis_cb.set((on[2], on[0], rl, on[1]));
+                        let names = toolbars::BARS.iter().zip(&on[3..]).filter(|(_, &on)| on).map(|(b, _)| b.name.to_string());
+                        st_rc.borrow_mut().set_toolbars(names.collect());
                         if let Some(mut handles) = chrome_rc.borrow().clone() {
                             handles.apply_bar_visibility(&st_rc);
                             handles.sync(&st_rc);
@@ -3295,38 +3388,16 @@ fn main() {
                     }
                 }
                 UiAction::ShowQuickCorrectDialog => {
-                    loop {
-                        let (entries, enabled) = {
-                            let st = st_rc.borrow();
-                            let qc = st.quick_correct();
-                            (qc.entries().clone(), qc.options.enabled)
-                        };
-                        let Some(res) = dialogs::show_quick_correct_dialog(&entries, enabled)
-                        else {
-                            break;
-                        };
-                        match res {
-                            dialogs::QuickCorrectDialogResult::Add { from, to } => {
-                                st_rc.borrow_mut().quick_correct_mut().add_entry(&from, &to);
-                            }
-                            dialogs::QuickCorrectDialogResult::Delete(from) => {
-                                st_rc.borrow_mut().quick_correct_mut().remove_entry(&from);
-                            }
-                            dialogs::QuickCorrectDialogResult::ToggleEnabled(en) => {
-                                let mut prefs = st_rc.borrow().preferences().clone();
-                                prefs.proofing.quick_correct_enabled = en;
-                                let mut st = st_rc.borrow_mut();
-                                st.set_preferences(prefs);
-                                st.quick_correct_mut().options.enabled = en;
-                            }
-                            dialogs::QuickCorrectDialogResult::RunBatch => {
-                                let n = st_rc.borrow_mut().run_quick_correct_batch();
-                                st_rc
-                                    .borrow_mut()
-                                    .set_status_message(format!("QuickCorrect: {n} replacement(s)"));
-                                need_full_redraw = true;
-                                break;
-                            }
+                    let (entries, options) = {
+                        let st = st_rc.borrow();
+                        (st.quick_correct().entries().clone(), st.preferences().proofing.quick_correct_options())
+                    };
+                    if let Some(new) = quick_correct::show(&entries, &options) {
+                        let mut st = st_rc.borrow_mut();
+                        st.set_quick_correct(&entries, &new);
+                        if new.check_document {
+                            let n = st.run_quick_correct_batch();
+                            st.set_status_message(format!("QuickCorrect: {n} replacement(s)"));
                         }
                         need_full_redraw = true;
                     }
@@ -3423,6 +3494,24 @@ fn main() {
                 }
                 refocus(&mut handles.canvas);
                 schedule_background(&st_rc, &chrome_rc);
+            }
+        })
+    };
+    // Edit > Repeat Next Action holds for commands from menus and buttons too.
+    let dispatch: Rc<dyn Fn(UiAction)> = {
+        let st_rc = Rc::clone(&shared_state);
+        Rc::new(move |action: UiAction| {
+            let times = st_rc.try_borrow_mut().map_or(1, |mut st| st.take_repeat_for(&action));
+            if let UiAction::PasteText(text) = &action {
+                windows::fetch_clipboard(&mut st_rc.borrow_mut(), text);
+            }
+            for _ in 1..times {
+                dispatch(action.clone());
+            }
+            let copies = matches!(action, UiAction::Copy | UiAction::Cut | UiAction::AppendToClipboard);
+            dispatch(action);
+            if copies {
+                windows::share_clipboard(&st_rc.borrow());
             }
         })
     };
@@ -3550,6 +3639,8 @@ fn main() {
     );
     toolbar.end();
     root_col.fixed(&toolbar, TOOLBAR_H);
+    let more_bars = toolbars::Rows::new(0, MENU_H + TOOLBAR_H, win_w, Rc::clone(&dispatch));
+    root_col.fixed(&more_bars.group, 0);
 
     // Classic WP 8.1 context-sensitive Property Bar.
     let prop_y = MENU_H + TOOLBAR_H;
@@ -3980,6 +4071,7 @@ fn main() {
         root_col: root_col.clone(),
         menu,
         toolbar,
+        more_bars,
         propbar,
         tool_bar,
         ruler_bar,
@@ -4141,11 +4233,12 @@ fn main() {
     for path in &to_ask {
         opened |= open_asking(&shared_state, path);
     }
-    if (interactive && offer_leftover_backups(&shared_state)) || opened {
+    let more_bars = !shared_state.borrow().preferences().display.toolbars.is_empty();
+    if (interactive && offer_leftover_backups(&shared_state)) || opened || more_bars {
         let handles = chrome_cell.borrow().clone();
         if let Some(mut h) = handles {
-            h.sync(&shared_state);
             h.apply_bar_visibility(&shared_state);
+            h.sync(&shared_state);
             h.workspace.layout_children(&shared_state.borrow());
             h.workspace.redraw();
             h.canvas.redraw();
@@ -4154,6 +4247,7 @@ fn main() {
     }
 
     app.run().expect("FLTK event loop exited with error");
+    windows::leave();
 }
 
 #[cfg(test)]

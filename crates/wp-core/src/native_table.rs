@@ -747,6 +747,19 @@ impl CellCode {
         }
     }
 
+    /// Take everything of the cell `from` but what belongs to its row and its place in the table.
+    pub(crate) fn take_cell_from(&mut self, from: Option<&Self>) {
+        const PLACE: [u8; 4] = [0x80, 0x82, 0x83, 0x85];
+        self.gates.retain(|(gate, _)| PLACE.contains(gate));
+        self.pids.clear();
+        let Some(from) = from else { return };
+        self.flags = from.flags;
+        self.pids = from.pids.clone();
+        for (gate, payload) in from.gates.iter().filter(|(gate, _)| !PLACE.contains(gate)) {
+            self.set_gate(*gate, Some(payload.clone()));
+        }
+    }
+
     pub(crate) fn has_fill(&self) -> bool {
         self.pids.get(FILL).is_some_and(|&p| p != 0)
     }

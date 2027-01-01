@@ -1,6 +1,7 @@
 //! Headless CLI and JSON line-protocol runner for automated differential testing.
 
 mod diff;
+mod edit_commands;
 mod file_commands;
 mod format_commands;
 mod json_session;
@@ -864,6 +865,11 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 raster_mode: raster_mode.into(),
                 show_margin_guides: !no_margin_guides,
+                guides: wp_render::Guides {
+                    table: !no_margin_guides,
+                    columns: !no_margin_guides,
+                    header_footer: !no_margin_guides,
+                },
                 show_cursor,
                 scroll_x_px: 0,
                 scroll_y_px: scroll_y,

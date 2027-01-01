@@ -62,6 +62,14 @@ pub enum ToolsAction {
     CharacterMap,
 }
 
+impl ToolsAction {
+    /// Whether it works on all of the document, never on a header, note or box that is being edited.
+    pub fn is_for_whole_document(&self) -> bool {
+        matches!(self, Self::Generate | Self::IncludeSubdocument | Self::ExpandMaster | Self::CondenseMaster)
+            || matches!(self, Self::Merge(crate::merge_actions::MergeAction::Start))
+    }
+}
+
 /// The dialog a macro command such as `FontDlg` opens.
 pub fn dialog_for_command(name: &str) -> Option<crate::canvas::UiAction> {
     use crate::canvas::UiAction as A;

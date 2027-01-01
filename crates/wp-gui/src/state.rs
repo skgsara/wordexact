@@ -49,6 +49,13 @@ pub enum SaveNeed {
 }
 
 /// A file's path in full, as a file name code shows it.
+mod on_page;
+mod select;
+mod shadow;
+pub use shadow::{ShadowAlign, ShadowPlace};
+pub use select::DeleteCells;
+use wp_core::CellCopy;
+
 fn full_path_text(path: &Path) -> String {
     std::path::absolute(path)
         .unwrap_or_else(|_| path.to_path_buf())
@@ -125,6 +132,8 @@ pub struct DocumentSession {
     backed_up_rev: Option<(u64, u64)>,
     dirty: bool,
     selection_anchor: Option<usize>,
+    /// What the selection is made of, as long as it starts at the place kept with it.
+    select_kind: (wp_core::SelectKind, Option<usize>),
     preferred_x_wpu: Option<i32>,
     undo_log: UndoLog,
     layout_cache: PagedLayout,
@@ -158,10 +167,11 @@ impl DocumentSession {
             backed_up_rev: None,
             dirty: false,
             selection_anchor: None,
+            select_kind: Default::default(),
             preferred_x_wpu: None,
             undo_log: UndoLog::default(),
             layout_cache: PagedLayout::new(),
-            view_mode: cfg.view_mode,
+            view_mode: if cfg.view_mode == ViewMode::WebPage { ViewMode::PageDirect } else { cfg.view_mode },
             zoom_percent: cfg.zoom_percent,
             show_reveal_codes: cfg.show_reveal_codes,
             reveal_codes_ratio_bps: cfg.reveal_codes_ratio_bps,
@@ -217,8 +227,13 @@ impl DocumentSession {
         }
     }
 
+    /// How the window shows the document. A page of the Web is always shown as one.
+    fn view(&self) -> ViewMode {
+        if self.part.is_none() && self.document.is_web_page() { ViewMode::WebPage } else { self.view_mode }
+    }
+
     fn apply_view_to_config(&self, cfg: &mut RenderConfig) {
-        cfg.view_mode = self.view_mode;
+        cfg.view_mode = self.view();
         cfg.zoom_percent = self.zoom_percent;
         cfg.show_reveal_codes = self.show_reveal_codes;
         cfg.reveal_codes_ratio_bps = self.reveal_codes_ratio_bps;
@@ -259,6 +274,8 @@ struct PartLink {
     title: String,
     /// Revision of the window's document that the parent holds.
     stored_rev: u64,
+    /// Edited on the page and not in a window.
+    live: Option<on_page::Live>,
 }
 
 /// Shown on the canvas and status bar when a document cannot be drawn.
@@ -316,6 +333,10 @@ pub struct AppState {
     show_tabs_override: bool,
     /// Copied plain text and tokens, with the prefix of the document they came from.
     internal_clipboard: Option<(String, CopiedText, Option<WpdPrefix>)>,
+    /// The cells or lines the clipboard was cut or copied from, if it was not a run of text.
+    clip_shape: Option<select::ClipShape>,
+    /// Edits belong to one entry of the history, which is made when the group ends.
+    undo_group: bool,
     /// The last deletions, the newest last, for Undelete (Shift+Ctrl+Z). WP keeps three.
     deletions: Vec<Deletion>,
     config: RenderConfig,
@@ -339,6 +360,8 @@ pub struct AppState {
     pub interactive: bool,
     /// Dialogs of the program that the last macro asked for; they open when it has ended.
     pub after_macro: Vec<crate::canvas::UiAction>,
+    /// The preferences as they were last read or written.
+    kept_preferences: Preferences,
     /// The graphics box with handles: document, its revision, and the token of the box.
     pub(crate) selected_box: Option<(u64, u64, usize)>,
     macro_recorder: MacroRecorder,
@@ -396,6 +419,8 @@ impl AppState {
             mdi_mode: MdiMode::Maximized,
             show_tabs_override: false,
             internal_clipboard: None,
+            clip_shape: None,
+            undo_group: false,
             deletions: Vec::new(),
             config,
             renderer,
@@ -412,6 +437,7 @@ impl AppState {
             prefs_path: None,
             interactive: false,
             after_macro: Vec::new(),
+            kept_preferences: Preferences::default(),
             selected_box: None,
             macro_recorder: MacroRecorder::new(),
             quick_format: None,
@@ -439,11 +465,8 @@ impl AppState {
         qc: &mut wp_core::QuickCorrectEngine,
         prefs: &wp_core::ProofingPrefs,
     ) {
-        qc.options.enabled = prefs.quick_correct_enabled;
-        qc.options.capitalize_sentence = prefs.quick_correct_caps_sentence;
-        qc.options.correct_two_caps = prefs.quick_correct_two_caps;
-        qc.options.smart_quotes = prefs.quick_correct_smart_quotes;
-        qc.options.double_space_to_single = prefs.quick_correct_double_space;
+        qc.options = prefs.quick_correct_options();
+        prefs.apply_quick_correct_words(qc);
     }
 
     #[inline]
@@ -496,6 +519,9 @@ impl AppState {
         f: impl FnOnce(&mut Document, &mut Option<usize>) -> R,
     ) -> (R, bool) {
         let s = &mut self.sessions[self.active_session];
+        if self.undo_group {
+            return (f(&mut s.document, &mut s.selection_anchor), true);
+        }
         let sel_before = s.selection_anchor;
         s.document.begin_undo_capture();
         let ret = f(&mut s.document, &mut s.selection_anchor);
@@ -515,15 +541,15 @@ impl AppState {
     // ---- MDI Multi-Document APIs ----
 
     pub fn document_count(&self) -> usize {
-        self.sessions.len()
+        self.windows()
     }
 
     pub fn active_document_index(&self) -> usize {
-        self.active_session
+        self.page_session()
     }
 
     pub fn document_tab_labels(&self) -> Vec<String> {
-        self.sessions.iter().map(DocumentSession::tab_label).collect()
+        self.sessions.iter().take(self.windows()).map(DocumentSession::tab_label).collect()
     }
 
     pub fn document_display_name(&self, index: usize) -> String {
@@ -551,7 +577,7 @@ impl AppState {
     }
 
     pub fn tab_bar_visible(&self) -> bool {
-        self.sessions.len() > 1 || self.show_tabs_override
+        self.windows() > 1 || self.show_tabs_override
     }
 
     pub fn show_tabs_override(&self) -> bool {
@@ -594,6 +620,7 @@ impl AppState {
 
     /// Open a new untitled MDI tab, switch to it, and return its 0-based index.
     pub fn new_document_tab(&mut self) -> usize {
+        self.leave_part();
         let mut base_cfg = self.config;
         self.preferences.display.default_view.apply_to_render_view(&mut base_cfg.view_mode);
         base_cfg.zoom_percent = self.preferences.display.default_zoom.percent();
@@ -620,6 +647,7 @@ impl AppState {
 
     /// Load a `.wpd` file into a brand-new MDI tab without touching existing open tabs on error.
     pub fn open_wpd_in_new_tab(&mut self, path: &Path) -> Result<usize, String> {
+        self.leave_part();
         let bytes = fs::read(path).map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
         let mut doc = Document::from_wpd_bytes(&bytes)
             .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
@@ -696,6 +724,7 @@ impl AppState {
             Some(Token::RawVariable(v)) => v.subgroup,
             _ => 0,
         };
+        let live = self.begin_on_page(kind, pid, at);
         let letter = if subgroup % 2 == 0 { "A" } else { "B" };
         let what = match kind {
             K::Header => format!("Header {letter}"),
@@ -711,19 +740,32 @@ impl AppState {
         let title = format!("{} - {what}", self.sessions[parent_index].display_name());
         doc.refresh_dates(&DateTime::now());
         let mut base_cfg = self.config;
-        base_cfg.scroll_x_px = 0;
-        base_cfg.scroll_y_px = 0;
-        base_cfg.page_index = None;
+        if live.is_none() {
+            base_cfg.scroll_x_px = 0;
+            base_cfg.scroll_y_px = 0;
+            base_cfg.page_index = None;
+        }
         let mut session = DocumentSession::new(1, doc, &base_cfg);
-        session.part = Some(PartLink { parent, pid, at, caption, style: None, title, stored_rev: session.document.revision() });
+        if live.is_some() {
+            let from = self.active();
+            (session.scroll_x_px, session.scroll_y_px) = (from.scroll_x_px, from.scroll_y_px);
+            session.page_index = from.page_index;
+        }
+        let stored_rev = session.document.revision();
+        session.part = Some(PartLink { parent, pid, at, caption, style: None, title, stored_rev, live });
         self.sessions.push(session);
         self.active_session = self.sessions.len() - 1;
         if let Some(ref mut rv) = self.rendered_opt {
             rv.invalidate_pixel_cache();
         }
         self.note_activity();
-        self.set_status_message(format!("Editing {what}: File > Close puts it back"));
+        self.set_status_message(match live {
+            Some(_) => format!("Editing {what}: click in the text to go back"),
+            None => format!("Editing {what}: File > Close puts it back"),
+        });
+        // A part that is not in the window comes into it with the cursor.
         self.re_render();
+        self.re_render_at_caret();
         true
     }
 
@@ -739,6 +781,7 @@ impl AppState {
     pub fn store_part_views(&mut self) -> Option<String> {
         let mut problem = None;
         let mut stored = false;
+        self.keep_part();
         let back = self.active_session;
         for i in 0..self.sessions.len() {
             let Some(link) = self.sessions[i].part.clone() else { continue };
@@ -810,6 +853,7 @@ impl AppState {
 
     /// Switch the active MDI tab, reusing the single shared `PixelBuffer`.
     pub fn switch_document(&mut self, index: usize) -> bool {
+        self.leave_part();
         if index >= self.sessions.len() || index == self.active_session {
             return false;
         }
@@ -823,6 +867,7 @@ impl AppState {
     }
 
     pub fn next_document(&mut self) -> bool {
+        self.leave_part();
         if self.sessions.len() <= 1 {
             return false;
         }
@@ -831,6 +876,7 @@ impl AppState {
     }
 
     pub fn prev_document(&mut self) -> bool {
+        self.leave_part();
         if self.sessions.len() <= 1 {
             return false;
         }
@@ -964,7 +1010,7 @@ impl AppState {
         let s = self.active();
         let anchor = s.selection_anchor?;
         let cursor = s.document.cursor();
-        if anchor == cursor {
+        if anchor == cursor && !self.selects_cells() {
             None
         } else {
             Some((anchor, cursor))
@@ -1200,7 +1246,7 @@ impl AppState {
 
     /// Shift+F5: show the whole page, or go back to the view before.
     pub fn toggle_full_page_zoom(&mut self) {
-        let now = self.active().view_mode;
+        let now = self.active().view();
         if now == ViewMode::FitPage {
             let back = self.view_before_full_page.take().unwrap_or(ViewMode::PageDirect);
             self.set_view_mode(back);
@@ -1214,8 +1260,9 @@ impl AppState {
     /// the document is saved under.
     pub fn insert_filename(&mut self, with_path: bool) {
         let path = self.active().file_path.as_deref().map(full_path_text);
+        let area = self.selected_area();
         self.apply_m1_edit("Filename", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_filename(with_path, path.as_deref());
         });
     }
@@ -1232,8 +1279,9 @@ impl AppState {
     pub(crate) fn insert_document(&mut self, other: &Document, title: &str) -> usize {
         let from = other.min_cursor();
         let tokens: Vec<Token> = other.tokens().iter_range(from..other.tokens().len()).cloned().collect();
+        let area = self.selected_area();
         self.apply_m1_edit(title, |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_tokens_from(other.wpd_prefix(), &tokens);
         });
         tokens.len()
@@ -1388,38 +1436,19 @@ impl AppState {
         self.status_message = None;
     }
 
-    fn delete_active_selection_in(doc: &mut Document, sel_anchor: &mut Option<usize>) -> bool {
-        let pair = sel_anchor.and_then(|a| {
-            let c = doc.cursor();
-            if a == c {
-                None
-            } else {
-                Some((a.min(c), a.max(c)))
-            }
-        });
-        if let Some((lo, hi)) = pair {
-            doc.delete_range_quietly(lo, hi);
-            *sel_anchor = None;
-            true
-        } else {
-            *sel_anchor = None;
-            false
-        }
-    }
-
     pub fn insert_text(&mut self, text: &str) {
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         if normalized.is_empty() && self.normalized_selection().is_none() {
             return;
         }
         let typeover = self.typeover_mode;
-        let qc_on = self.preferences.proofing.quick_correct_enabled
-            && self.quick_correct.options.enabled
-            && normalized.chars().count() == 1;
+        // The source of a macro stays as it is typed: curly quotation marks would spoil it.
+        let qc_on = normalized.chars().count() == 1 && self.active().macro_window.is_none();
         let trigger_ch = normalized.chars().next();
         let qc = std::mem::take(&mut self.quick_correct);
+        let area = self.selected_area();
         self.edit_with_undo(|doc, sel| {
-            let had_selection = Self::delete_active_selection_in(doc, sel);
+            let had_selection = select::take_out(&area, doc, sel);
             if typeover && !had_selection && !normalized.contains('\n') {
                 for ch in normalized.chars() {
                     if matches!(doc.tokens().get(doc.cursor()), Some(Token::Char(_))) {
@@ -1431,7 +1460,7 @@ impl AppState {
                 doc.insert_str(&normalized);
             }
             if let (true, Some(ch)) = (qc_on, trigger_ch) {
-                let _ = qc.apply_on_boundary(doc, ch);
+                qc.after_typing(doc, ch);
             }
         });
         self.quick_correct = qc;
@@ -1454,14 +1483,14 @@ impl AppState {
     }
 
     pub fn insert_token(&mut self, token: Token) {
-        let boundary_ch = match &token {
+        let typed = match &token {
             Token::HardReturn => {
                 self.macro_recorder.record(RecordedAction::HardReturn);
-                Some('\n')
+                None
             }
             Token::Tab => {
                 self.macro_recorder.record(RecordedAction::Tab);
-                Some('\t')
+                None
             }
             Token::HardSpace => {
                 self.macro_recorder.record(RecordedAction::HardSpace);
@@ -1482,23 +1511,31 @@ impl AppState {
             }
             _ => None,
         };
-        let qc_on =
-            self.preferences.proofing.quick_correct_enabled && self.quick_correct.options.enabled;
         // The Tab key writes a tab or an indent, depending on the line.
         let tab = (token == Token::Tab).then(|| match self.selection_pair() {
             None => wp_core::TabKeyPlace::of(self.document(), &self.rendered().document_layout),
             Some(_) => wp_core::TabKeyPlace::default(),
         });
         let qc = std::mem::take(&mut self.quick_correct);
+        let area = self.selected_area();
+        let corrects = self.active().macro_window.is_none();
         self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
-            match tab {
-                Some(place) => doc.press_tab_key(place),
-                None if token == Token::HardReturn => doc.press_enter_key(),
-                None => doc.insert_token(token),
+            select::take_out(&area, doc, sel);
+            let is_list = corrects && tab.is_some() && qc.before_tab(doc);
+            if corrects && !is_list && tab.is_some() {
+                qc.apply_to_word_before(doc);
             }
-            if let (true, Some(ch)) = (qc_on, boundary_ch) {
-                let _ = qc.apply_on_boundary(doc, ch);
+            if corrects && token == Token::HardReturn {
+                qc.before_return(doc);
+            }
+            match tab {
+                _ if is_list => {}
+                Some(place) if qc.options.quick_indent => doc.press_tab_key(place),
+                None if token == Token::HardReturn => doc.press_enter_key(),
+                _ => doc.insert_token(token),
+            }
+            if let Some(ch) = typed.filter(|_| corrects) {
+                qc.after_typing(doc, ch);
             }
         });
         self.quick_correct = qc;
@@ -1511,10 +1548,7 @@ impl AppState {
     // ---- Undelete (Shift+Ctrl+Z) ----
 
     fn selected_tokens(&self) -> Vec<Token> {
-        match self.normalized_selection() {
-            Some((lo, hi)) => self.document().copied_range(lo, hi).tokens(),
-            None => Vec::new(),
-        }
+        self.selected_area().and_then(|area| self.copy_area(&area, CellCopy::Selection)).map_or_else(Vec::new, |c| c.codes.tokens())
     }
 
     /// The token Backspace (`before`) or Delete is about to take out.
@@ -1598,8 +1632,9 @@ impl AppState {
     pub fn delete_backward(&mut self) {
         if self.normalized_selection().is_some() {
             let gone = self.selected_tokens();
+            let area = self.selected_area();
             self.edit_with_undo(|doc, sel| {
-                Self::delete_active_selection_in(doc, sel);
+                select::cut_out(&area, doc, sel);
             });
             self.note_selection_deleted(gone);
             self.macro_recorder.record(RecordedAction::DeleteBackward);
@@ -1635,8 +1670,9 @@ impl AppState {
     pub fn delete_forward(&mut self) {
         if self.normalized_selection().is_some() {
             let gone = self.selected_tokens();
+            let area = self.selected_area();
             self.edit_with_undo(|doc, sel| {
-                Self::delete_active_selection_in(doc, sel);
+                select::cut_out(&area, doc, sel);
             });
             self.note_selection_deleted(gone);
             self.macro_recorder.record(RecordedAction::DeleteForward);
@@ -1669,16 +1705,26 @@ impl AppState {
     }
 
     pub fn toggle_attribute(&mut self, attr: Attribute) {
-        let maybe_sel = self.normalized_selection();
+        if self.toggle_attribute_of_cells(attr) {
+            self.macro_recorder.record(RecordedAction::ToggleAttr(attr));
+            return;
+        }
+        let area = self.selected_area();
         self.edit_with_undo(|doc, sel| {
-            *sel = None;
             // In a heading whose style is automatic WP changes the style, block or not.
-            let (lo, hi) = maybe_sel.unwrap_or((doc.cursor(), doc.cursor()));
-            if doc.switch_in_automatic_style(attr, lo, hi) {
+            let whole = match &area {
+                None => Some((doc.cursor(), doc.cursor())),
+                Some(area) => <[_; 1]>::try_from(area.spans.clone()).ok().map(|[span]| span),
+            };
+            if whole.is_some_and(|(lo, hi)| doc.switch_in_automatic_style(attr, lo, hi)) {
+                *sel = None;
                 return;
             }
-            if maybe_sel.is_some() {
-                doc.toggle_attribute_over(attr, lo, hi);
+            if let Some(area) = &area {
+                for &(lo, hi) in area.spans.iter().rev().filter(|(lo, hi)| lo < hi) {
+                    doc.toggle_attribute_over(attr, lo, hi);
+                }
+                *sel = None;
             } else {
                 doc.toggle_attribute(attr);
             }
@@ -1692,6 +1738,10 @@ impl AppState {
 
     /// Highlight the selected text. Returns `false` when nothing is selected.
     pub fn highlight_selection(&mut self) -> bool {
+        if self.selects_parts() {
+            self.on_every_part(|s| _ = s.highlight_selection());
+            return true;
+        }
         let Some((lo, hi)) = self.normalized_selection() else { return false };
         let color = self.highlight_color;
         self.set_highlight(lo, hi, Some(color));
@@ -1701,6 +1751,9 @@ impl AppState {
 
     /// Take highlighting from the selected text, or from all of the highlighted text at the cursor.
     pub fn remove_highlight(&mut self) {
+        if self.selects_parts() {
+            return self.on_every_part(|s| s.remove_highlight());
+        }
         let doc = &self.active().document;
         let at_cursor = || doc.highlight_at(doc.cursor()).map(|r| (r.start, r.end));
         let Some((lo, hi)) = self.normalized_selection().or_else(at_cursor) else { return };
@@ -1856,8 +1909,9 @@ impl AppState {
     pub fn insert_table(&mut self, cols: usize, rows: usize) {
         let c = cols.clamp(1, 32);
         let r = rows.clamp(1, 100);
+        let area = self.selected_area();
         let (inserted, changed) = self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             let cells = vec![Vec::new(); c * r];
             doc.insert_table(c, r, None, &cells, None)
         });
@@ -1884,8 +1938,9 @@ impl AppState {
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().map(Token::Char).collect());
         let mut err_out = None;
+        let area = self.selected_area();
         self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             if let Err(e) = doc.insert_image_box(image_bytes, def, cap_toks.as_deref()) {
                 err_out = Some(e.to_string());
             }
@@ -1903,34 +1958,11 @@ impl AppState {
     }
 
     pub fn insert_graphics_line(&mut self, vertical: bool) {
+        let area = self.selected_area();
         self.apply_m1_edit("Inserted graphics line", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             let line = wp_core::native_graphics::LineSpec::new(vertical, (None, None), None, None, [0; 3]);
             doc.insert_graphics_line(&line);
-        });
-    }
-
-    pub fn insert_text_box(
-        &mut self,
-        body_text: &str,
-        def: wp_core::GraphicsBoxDef,
-        caption: Option<&str>,
-    ) {
-        let mut body_toks = Vec::new();
-        for (i, line) in body_text.split('\n').enumerate() {
-            if i > 0 {
-                body_toks.push(Token::HardReturn);
-            }
-            for ch in line.chars().filter(|&c| c != '\r') {
-                body_toks.push(Token::Char(ch));
-            }
-        }
-        let cap_toks: Option<Vec<Token>> = caption
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().map(Token::Char).collect());
-        self.apply_m1_edit("Inserted text box", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
-            doc.insert_text_box(&body_toks, def, cap_toks.as_deref());
         });
     }
 
@@ -1943,8 +1975,9 @@ impl AppState {
         let cap_toks: Option<Vec<Token>> = caption
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().map(Token::Char).collect());
+        let area = self.selected_area();
         self.apply_m1_edit("Inserted vector drawing", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_vector_box(scene, def, cap_toks.as_deref());
         });
     }
@@ -1958,8 +1991,9 @@ impl AppState {
         let cap_toks: Option<Vec<Token>> = caption
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().map(Token::Char).collect());
+        let area = self.selected_area();
         self.apply_m1_edit("Inserted chart", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_chart_box(chart, def, cap_toks.as_deref());
         });
     }
@@ -1979,8 +2013,9 @@ impl AppState {
         } else {
             "Inserted equation box"
         };
+        let area = self.selected_area();
         self.apply_m1_edit(label, |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_equation_box(source, def, inline, cap_toks.as_deref());
         });
     }
@@ -2183,8 +2218,9 @@ impl AppState {
         formula: &str,
         num_format: wp_core::CellNumberFormat,
     ) {
+        let area = self.selected_area();
         self.apply_m1_edit(format!("Inserted floating cell '{name}'"), |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_floating_cell(name, formula, num_format);
         });
     }
@@ -2256,8 +2292,9 @@ impl AppState {
     }
 
     pub fn insert_wp_char(&mut self, set: u8, char_num: u8) {
+        let area = self.selected_area();
         self.apply_m1_edit(format!("Inserted WP char ({set},{char_num})"), |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_wp_char(set, char_num);
         });
     }
@@ -2271,8 +2308,9 @@ impl AppState {
     }
 
     pub fn insert_tab_action(&mut self, action: TabAction) {
+        let area = self.selected_area();
         self.apply_m1_edit(action.reveal_label(), |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_tab_action(action);
         });
     }
@@ -2283,8 +2321,9 @@ impl AppState {
     }
 
     pub fn insert_hanging_indent(&mut self) {
+        let area = self.selected_area();
         self.apply_m1_edit("Inserted Hanging Indent", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_hanging_indent();
         });
     }
@@ -2319,45 +2358,51 @@ impl AppState {
     }
 
     pub fn insert_soft_hyphen(&mut self) {
+        let area = self.selected_area();
         self.apply_m1_edit("Inserted Soft Hyphen", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_soft_hyphen();
         });
     }
 
     /// Other Codes > Thousands Separator.
     pub fn insert_thousands_separator(&mut self, ch: char) {
+        let area = self.selected_area();
         self.apply_m1_edit(format!("Thousands separator: {ch}"), |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_thousands_separator(ch);
         });
     }
 
     /// Other Codes > Left [Hd Left Tab]: a left tab that stays one when the tab stops change.
     pub fn insert_hard_left_tab(&mut self) {
+        let area = self.selected_area();
         self.apply_m1_edit("Hd Left Tab", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_hard_left_tab();
         });
     }
 
     pub fn insert_hard_hyphen(&mut self) {
+        let area = self.selected_area();
         self.apply_m1_edit("Inserted Hyphen", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_hard_hyphen();
         });
     }
 
     pub fn insert_hyphenation_soft_return(&mut self) {
+        let area = self.selected_area();
         self.apply_m1_edit("Inserted Hyph SRt", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_hyphenation_soft_return();
         });
     }
 
     pub fn insert_cancel_hyphenation(&mut self) {
+        let area = self.selected_area();
         self.apply_m1_edit("Inserted Cancel Hyph", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_cancel_hyphenation();
         });
     }
@@ -2892,31 +2937,11 @@ impl AppState {
     }
 
     pub fn copy(&mut self) -> Option<String> {
-        let (lo, hi) = self.normalized_selection()?;
-        let doc = &self.active().document;
-        let plain = doc.plain_text_range(lo, hi);
-        let tokens = doc.copied_range(lo, hi);
-        self.internal_clipboard = Some((plain.clone(), tokens, doc.wpd_prefix().cloned()));
-        self.set_status_message("Copied selection");
-        Some(plain)
+        self.take_selection(false, wp_core::CellCopy::Selection)
     }
 
     pub fn cut(&mut self) -> Option<String> {
-        let (lo, hi) = self.normalized_selection()?;
-        let doc = &self.active().document;
-        let plain = doc.plain_text_range(lo, hi);
-        let tokens = doc.copied_range(lo, hi);
-        self.internal_clipboard = Some((plain.clone(), tokens, doc.wpd_prefix().cloned()));
-        self.edit_with_undo(|doc, sel| {
-            doc.delete_range_quietly(lo, hi);
-            *sel = None;
-        });
-        self.active_mut().dirty = true;
-        self.active_mut().preferred_x_wpu = None;
-        self.note_activity();
-        self.set_status_message("Cut selection");
-        self.re_render_at_caret();
-        Some(plain)
+        self.take_selection(true, wp_core::CellCopy::Selection)
     }
 
     pub fn paste(&mut self, os_text: &str) {
@@ -2928,16 +2953,23 @@ impl AppState {
             .filter(|(plain, ..)| plain == &normalized && !plain_only)
             .map(|(_, toks, prefix)| (toks.clone(), prefix.clone()));
 
+        let shaped = self.internal_clipboard.as_ref().is_some_and(|(plain, ..)| plain == &normalized);
+        if shaped && !plain_only && self.paste_shape() {
+            return;
+        }
         if rich.is_none() && normalized.is_empty() {
             return;
         }
+        let area = self.selected_area();
         self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
+            let start = doc.cursor();
             if let Some((copied, prefix)) = rich {
                 doc.insert_copied_from(prefix.as_ref(), &copied);
             } else {
                 doc.insert_str(&normalized);
             }
+            wp_core::space_pasted_words(doc, start);
         });
         self.active_mut().dirty = true;
         self.active_mut().preferred_x_wpu = None;
@@ -2948,11 +2980,9 @@ impl AppState {
     /// Edit > Append: add the selection to what the clipboard holds. Returns the whole text for
     /// the system clipboard.
     pub fn append_to_clipboard(&mut self) -> Option<String> {
-        let (lo, hi) = self.normalized_selection()?;
-        let doc = &self.active().document;
-        let plain = doc.plain_text_range(lo, hi);
-        let added = doc.copied_range(lo, hi);
-        let prefix = doc.wpd_prefix().cloned();
+        let area = self.selected_area()?;
+        let select::Copied { plain, codes: added, .. } = self.copy_area(&area, CellCopy::Selection)?;
+        let prefix = self.document().wpd_prefix().cloned();
         let (text, tokens) = match self.internal_clipboard.take() {
             Some((old_plain, old, old_prefix)) => {
                 let old_tokens = old.tokens();
@@ -2983,6 +3013,7 @@ impl AppState {
             None => (plain, added),
         };
         self.internal_clipboard = Some((text.clone(), tokens, prefix));
+        self.clip_shape = None;
         self.set_status_message("Appended selection to the clipboard");
         Some(text)
     }
@@ -3062,9 +3093,14 @@ impl AppState {
     }
 
     /// How often to carry out `action`, which is about to happen once. Any action uses up a
-    /// pending Repeat; only typing, deleting and cursor moves are repeated.
+    /// pending Repeat; commands that open a dialog are carried out once, as in WP 8.1.
     pub fn take_repeat_for(&mut self, action: &crate::canvas::UiAction) -> u32 {
         use crate::canvas::UiAction as A;
+        use crate::edit_actions::EditAction as E;
+        // The text of the clipboard comes later, as an action of its own.
+        if matches!(action, A::RequestPaste | A::SyncChrome) {
+            return 1;
+        }
         let Some(times) = self.repeat_next.take() else {
             return 1;
         };
@@ -3088,6 +3124,30 @@ impl AppState {
                 | A::MovePageDown(_)
                 | A::Undo
                 | A::Redo
+                | A::PasteText(_)
+                | A::InsertDateText
+                | A::ToggleAttr(_)
+                | A::InsertTabOrIndent
+                | A::InsertHangingIndent
+                | A::InsertSoftHyphen
+                | A::InsertNumber(_)
+                | A::InsertFilename(_)
+                | A::InsertGraphicsLine(_)
+                | A::InsertJustification(_)
+                | A::InsertOutlineItem { .. }
+                | A::PromoteOutline
+                | A::DemoteOutline
+                | A::TableNextCell
+                | A::TablePrevCell
+                | A::TableInsertRow
+                | A::TableDeleteRow
+                | A::TableInsertCol
+                | A::TableDeleteCol
+                | A::NextPage
+                | A::PrevPage
+                | A::MoveLineStart(_)
+                | A::MoveLineEnd(_)
+                | A::Edit(E::FontSizeBy(_) | E::FindWord { .. } | E::FindHyperlink { .. })
         );
         if repeats {
             times
@@ -3160,7 +3220,9 @@ impl AppState {
             }
         }
         self.prepare_cursor_move(extend);
-        self.move_one_place(false);
+        if !((extend || self.select_mode) && self.extend_by_cell(false)) {
+            self.move_one_place(false);
+        }
         self.finish_cursor_move(true);
     }
 
@@ -3175,7 +3237,9 @@ impl AppState {
             }
         }
         self.prepare_cursor_move(extend);
-        self.move_one_place(true);
+        if !((extend || self.select_mode) && self.extend_by_cell(true)) {
+            self.move_one_place(true);
+        }
         self.finish_cursor_move(true);
     }
 
@@ -3270,14 +3334,20 @@ impl AppState {
     fn move_vertical(&mut self, delta_lines: isize, extend: bool) {
         self.prepare_cursor_move(extend);
         let opts = PageRenderer::layout_options(&self.config);
-        let s = &mut self.sessions[self.active_session];
-        let moved = s.layout_cache.move_cursor_vertical(
-            &s.document,
-            self.renderer.catalog(),
-            &opts,
-            delta_lines,
-            s.preferred_x_wpu,
-        );
+        let moved = if self.on_page() {
+            let (at, x) = (self.document().cursor(), self.active().preferred_x_wpu);
+            let min = self.document().min_cursor();
+            self.rendered().document_layout.move_cursor_vertical(at, delta_lines, x, min)
+        } else {
+            let s = &mut self.sessions[self.active_session];
+            s.layout_cache.move_cursor_vertical(
+                &s.document,
+                self.renderer.catalog(),
+                &opts,
+                delta_lines,
+                s.preferred_x_wpu,
+            )
+        };
         let s = self.active_mut();
         if let Some((new_tok, target_x)) = moved {
             s.preferred_x_wpu = Some(target_x);
@@ -3298,6 +3368,9 @@ impl AppState {
     }
 
     pub fn click_at(&mut self, px_x: i32, px_y: i32, clicks: i32, shift: bool) -> CanvasHit {
+        if clicks == 0 && !shift && self.follow_click(px_x, px_y) {
+            self.active_mut().selection_anchor = None;
+        }
         let hit = self.hit_test(px_x, px_y);
         let shift = shift || (self.select_mode && clicks == 0);
         let token_index = match hit {
@@ -3346,6 +3419,8 @@ impl AppState {
         } else {
             self.rendered().hit_test_document_only(px_x, px_y, min)
         };
+        let words = self.preferences.environment.select_whole_words;
+        let (anchor, target) = if in_reveal || !words { (anchor, target) } else { self.whole_words(anchor, target) };
         let s = self.active_mut();
         let clamped_anchor = anchor.clamp(min, s.document.tokens().len());
         let clamped_target = target.clamp(min, s.document.tokens().len());
@@ -3387,7 +3462,7 @@ impl AppState {
         let rv = self.rendered();
         let viewport_w = self.config.width_px as i32;
         let viewport_h = rv.split_y_px as i32;
-        if s.view_mode == ViewMode::FitPage {
+        if s.view() == ViewMode::FitPage {
             return ScrollMetrics {
                 scroll_x: 0,
                 max_x: 0,
@@ -3423,7 +3498,7 @@ impl AppState {
     }
 
     pub fn scroll_by(&mut self, dx: i32, dy: i32) {
-        if self.active().view_mode == ViewMode::FitPage {
+        if self.active().view() == ViewMode::FitPage {
             return;
         }
         let m = self.scroll_metrics();
@@ -3438,7 +3513,7 @@ impl AppState {
     }
 
     pub fn set_scroll_x(&mut self, x: i32) {
-        if self.active().view_mode == ViewMode::FitPage {
+        if self.active().view() == ViewMode::FitPage {
             return;
         }
         let m = self.scroll_metrics();
@@ -3450,7 +3525,7 @@ impl AppState {
     }
 
     pub fn set_scroll_y(&mut self, y: i32) {
-        if self.active().view_mode == ViewMode::FitPage {
+        if self.active().view() == ViewMode::FitPage {
             return;
         }
         let m = self.scroll_metrics();
@@ -3471,8 +3546,24 @@ impl AppState {
         self.re_render_at_caret();
     }
 
+    /// View > Web Page changes the document, as in WP 8.1, and any other view but the whole page changes it back.
     pub fn set_view_mode(&mut self, mode: ViewMode) {
-        if self.active().view_mode != mode {
+        let is_web = self.active().view() == ViewMode::WebPage;
+        if is_web && mode == ViewMode::FitPage {
+            return;
+        }
+        if is_web != (mode == ViewMode::WebPage) {
+            self.leave_part();
+            self.apply_m1_edit(if is_web { "Page view" } else { "Web Page" }, |doc, sel| {
+                *sel = None;
+                doc.set_web_page(!is_web);
+            });
+            self.active_mut().scroll_x_px = 0;
+        }
+        if mode == ViewMode::WebPage {
+            return;
+        }
+        if self.active().view() != mode {
             let s = self.active_mut();
             s.view_mode = mode;
             if mode == ViewMode::FitPage {
@@ -3500,6 +3591,36 @@ impl AppState {
         self.re_render();
     }
 
+    /// The answer of the Guidelines dialog: Table, Margins, Columns and Headers/Footers.
+    pub fn set_guidelines(&mut self, [table, margins, columns, header_footer]: [bool; 4], default: bool) {
+        self.active_mut().show_margin_guides = margins;
+        self.config.guides = wp_render::Guides { table, columns, header_footer };
+        if default {
+            let d = &mut self.preferences.display;
+            (d.table_guides, d.show_margin_guides) = (table, margins);
+            (d.column_guides, d.header_footer_guides) = (columns, header_footer);
+            self.keep_preferences();
+        }
+        self.re_render();
+    }
+
+    /// The bars of View > Toolbars. They come back with the next start.
+    pub fn set_toolbars(&mut self, names: Vec<String>) {
+        if self.preferences.display.toolbars != names {
+            self.preferences.display.toolbars = names;
+            self.keep_preferences();
+        }
+    }
+
+    pub(crate) fn keep_preferences(&mut self) {
+        let path = self.prefs_path.clone().unwrap_or_else(Self::default_prefs_path);
+        let status = self.status_message.take();
+        match self.save_preferences_file(&path) {
+            Ok(()) => self.status_message = status,
+            Err(problem) => self.set_status_message(problem),
+        }
+    }
+
     pub fn toggle_show_comments(&mut self) {
         let next = !self.active().show_comments;
         self.active_mut().show_comments = next;
@@ -3524,7 +3645,7 @@ impl AppState {
     /// The choice the Zoom dialog starts with.
     pub fn zoom_choice(&self) -> ZoomChoice {
         let s = self.active();
-        if s.view_mode == ViewMode::FitPage {
+        if s.view() == ViewMode::FitPage {
             ZoomChoice::FullPage
         } else {
             ZoomChoice::Percent(s.zoom_percent)
@@ -3657,6 +3778,9 @@ impl AppState {
         if self.defer {
             // Keep page positions in step with each edit; everything else waits for the frame.
             let opts = PageRenderer::layout_options(&self.config);
+            if self.on_page() {
+                return;
+            }
             let s = &mut self.sessions[self.active_session];
             s.layout_cache.sync(&s.document, &opts);
         } else {
@@ -3675,12 +3799,21 @@ impl AppState {
         if !std::mem::take(&mut self.pending) {
             return false;
         }
+        if self.undo_group {
+            self.re_render();
+            return true;
+        }
         self.sync_config_from_active();
         let mut moved = false;
-        if self.active().view_mode == ViewMode::PageDirect {
-            let s = &mut self.sessions[self.active_session];
-            let (_, caret) =
-                self.renderer.visible_layout(&s.document, &self.config, &mut s.layout_cache);
+        if self.active().view() == ViewMode::PageDirect {
+            let caret = if self.on_page() {
+                self.re_render();
+                let at = self.rendered().cursor_screen_rect();
+                at.map(|(_, y, _, h)| (y, y + h))
+            } else {
+                let s = &mut self.sessions[self.active_session];
+                self.renderer.visible_layout(&s.document, &self.config, &mut s.layout_cache).1
+            };
             let split = self.rendered().split_y_px as i32;
             if let (Some((top, bottom)), true) = (caret, split > 24) {
                 let dy = if top < 8 { top - 8 } else { (bottom - (split - 8)).max(0) };
@@ -3700,7 +3833,8 @@ impl AppState {
 
     /// Lay out a few more pages after the ones in the window. `true` while there is more.
     pub fn layout_step(&mut self, pages: usize) -> bool {
-        let s = &mut self.sessions[self.active_session];
+        let index = self.page_session();
+        let s = &mut self.sessions[index];
         s.layout_cache
             .advance(pages, &s.document, self.renderer.catalog())
     }
@@ -3722,19 +3856,31 @@ impl AppState {
     }
 
     pub fn layout_complete(&self) -> bool {
-        self.active().layout_cache.is_complete()
+        self.sessions[self.page_session()].layout_cache.is_complete()
     }
 
     pub fn re_render(&mut self) {
         self.pending = false;
+        if self.undo_group {
+            // The picture is made when the last edit is done; the places of pages are kept up.
+            let opts = PageRenderer::layout_options(&self.config);
+            let s = &mut self.sessions[self.active_session];
+            return s.layout_cache.sync(&s.document, &opts);
+        }
         self.sync_config_from_active();
         let sel = self.selection_pair();
         self.config.selection = sel;
+        self.config.selection_shape = self.selection_shape();
         self.config.show_cursor =
             !self.suppress_cursor && self.has_focus && self.cursor_blink_on && sel.is_none();
+        let part = if self.on_page() { self.layout_with_part() } else { None };
         let s = &mut self.sessions[self.active_session];
-        let (dirty, failure) =
-            render_or_notice(&self.renderer, s, &self.config, &mut self.rendered_opt);
+        let (dirty, failure) = match part {
+            Some(layout) => {
+                (self.renderer.render_layout_into(&s.document, &self.config, &layout, &mut self.rendered_opt), None)
+            }
+            None => render_or_notice(&self.renderer, s, &self.config, &mut self.rendered_opt),
+        };
         if let Some(msg) = failure {
             self.set_status_message(msg);
         }
@@ -3880,7 +4026,7 @@ impl AppState {
         s.show_margin_guides = show_guides;
         s.reveal_codes_ratio_bps = reveal_ratio_bps;
         s.zoom_percent = zoom_pct;
-        s.view_mode = view_mode;
+        s.view_mode = if view_mode == ViewMode::WebPage { ViewMode::PageDirect } else { view_mode };
         self.note_activity();
         self.clamp_scroll();
         self.re_render();
@@ -3895,6 +4041,7 @@ impl AppState {
         in_new_tab: bool,
         password: Option<&str>,
     ) -> Result<usize, OpenDocError> {
+        self.leave_part();
         let bytes = fs::read(path)
             .map_err(|e| OpenDocError::Message(format!("Failed to read {}: {e}", path.display())))?;
         let (mut doc, fmt) = wp_core::import_document(&bytes, None, Some(path), password).map_err(|e| {
@@ -4334,6 +4481,11 @@ impl AppState {
         &mut self.quick_correct
     }
 
+    pub fn set_proofing(&mut self, proofing: wp_core::ProofingPrefs) {
+        self.preferences.proofing = proofing;
+        Self::sync_quick_correct_from_prefs(&mut self.quick_correct, &self.preferences.proofing);
+    }
+
     pub fn run_quick_correct_batch(&mut self) -> usize {
         let qc = self.quick_correct.clone();
         let (count, _) = self.edit_with_undo(|doc, sel| {
@@ -4374,8 +4526,9 @@ impl AppState {
         if command == wp_core::merge_codes::cmd::FIELD {
             self.macro_recorder.record(RecordedAction::MergeField(params.to_string()));
         }
+        let area = self.selected_area();
         self.edit_with_undo(|doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             doc.insert_merge_command(command, params);
         });
         self.active_mut().dirty = true;
@@ -4446,6 +4599,7 @@ impl AppState {
         merged: Document,
         report: &wp_core::MergeReport,
     ) -> usize {
+        self.leave_part();
         let mut base_cfg = self.config;
         base_cfg.scroll_x_px = 0;
         base_cfg.scroll_y_px = 0;
@@ -4470,6 +4624,7 @@ impl AppState {
     }
 
     pub fn create_envelope(&mut self, spec: &wp_core::EnvelopeSpec, append_to_active: bool) {
+        self.leave_part();
         if append_to_active {
             self.edit_with_undo(|doc, sel| {
                 *sel = None;
@@ -4515,8 +4670,9 @@ impl AppState {
     /// Insert the present date, as text or as a code that stays up to date.
     pub fn insert_date(&mut self, request: &crate::dialogs::DateDialogResult) {
         let now = DateTime::now();
+        let area = self.selected_area();
         self.apply_m1_edit("Date", |doc, sel| {
-            Self::delete_active_selection_in(doc, sel);
+            select::take_out(&area, doc, sel);
             if request.format != doc.date_format_at_cursor() {
                 doc.insert_date_format(&request.format);
             }
@@ -4533,6 +4689,7 @@ impl AppState {
         form: &wp_core::sheet::LabelForm,
         entries: &[String],
     ) -> usize {
+        self.leave_part();
         let lbl_doc = wp_core::labels_document(form, entries);
         let mut base_cfg = self.config;
         base_cfg.scroll_x_px = 0;
@@ -4657,6 +4814,7 @@ impl AppState {
             .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
         let prefs = Preferences::from_ini_str(&raw)
             .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
+        self.kept_preferences = prefs.clone();
         self.set_preferences(prefs);
         self.set_status_message(format!("Loaded preferences from {}", path.display()));
         Ok(())
@@ -4684,9 +4842,16 @@ impl AppState {
                     .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
             }
         }
+        // Another window may have changed the file since.
+        let theirs = fs::read_to_string(path).ok().and_then(|raw| Preferences::from_ini_str(&raw).ok());
+        if let Some(theirs) = theirs.filter(|t| *t != self.kept_preferences) {
+            self.preferences = theirs.with_changes(&self.kept_preferences, &self.preferences);
+            Self::sync_quick_correct_from_prefs(&mut self.quick_correct, &self.preferences.proofing);
+        }
         let ini = self.preferences.to_ini_string();
         wp_core::atomic_write(path, ini.as_bytes())
             .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+        self.kept_preferences = self.preferences.clone();
         self.set_status_message(format!("Saved preferences to {}", path.display()));
         Ok(())
     }
@@ -4831,6 +4996,7 @@ impl AppState {
                 if !clip_text.is_empty() {
                     let toks: CopiedText = clip_text.chars().map(Token::Char).collect();
                     self.internal_clipboard = Some((clip_text, toks, None));
+                    self.clip_shape = None;
                 }
                 self.active_mut().preferred_x_wpu = None;
                 self.note_activity();
@@ -4865,6 +5031,7 @@ impl AppState {
         last: MacroFileState,
         displaced: Vec<(Document, MacroFileState)>,
     ) {
+        self.leave_part();
         let idx = self.active_session;
         let mut displaced = displaced.into_iter();
         let Some((first_doc, first)) = displaced.next() else {
@@ -5015,6 +5182,10 @@ impl AppState {
     }
 
     pub fn convert_case(&mut self, mode: CaseMode) -> bool {
+        if self.selects_parts() {
+            self.on_every_part(|s| _ = s.convert_case(mode));
+            return true;
+        }
         let (lo, hi) = self.normalized_selection().unwrap_or_else(|| {
             let doc = &self.active().document;
             doc.word_bounds_at(doc.cursor())
@@ -5032,6 +5203,7 @@ impl AppState {
     }
 
     fn go_to_page_index(&mut self, page_idx: usize) -> bool {
+        self.leave_part();
         let s = &mut self.sessions[self.active_session];
         let start = s
             .layout_cache
@@ -5049,7 +5221,7 @@ impl AppState {
             let min = s.document.min_cursor();
             let tok = start.unwrap_or(min).max(min);
             let disp_num = pg.displayed_page_number;
-            let is_fit = s.view_mode == ViewMode::FitPage;
+            let is_fit = s.view() == ViewMode::FitPage;
             let target_y = if is_fit {
                 0
             } else {
@@ -5093,7 +5265,8 @@ impl AppState {
     pub fn finish_layout(&mut self) {
         self.flush_render();
         if !self.layout_complete() {
-            let s = &mut self.sessions[self.active_session];
+            let index = self.page_session();
+            let s = &mut self.sessions[index];
             s.layout_cache
                 .ensure_page(usize::MAX, &s.document, self.renderer.catalog());
             self.re_render();
@@ -5143,6 +5316,9 @@ impl AppState {
     }
 
     pub fn set_font_face_only(&mut self, family: &str) {
+        if self.selects_parts() {
+            return self.on_every_part(|s| s.set_font_face_only(family));
+        }
         self.change_font(Some(family), None);
         self.macro_recorder.record(RecordedAction::FontFace {
             family: family.to_string(),
@@ -5155,6 +5331,9 @@ impl AppState {
     }
 
     pub fn set_font_size_only(&mut self, size_pt: f64) {
+        if self.selects_parts() {
+            return self.on_every_part(|s| s.set_font_size_only(size_pt));
+        }
         let clamped_pt = size_pt.clamp(4.0, 144.0);
         let size_50pt = (clamped_pt * 50.0).round() as u32;
         self.change_font(None, Some(size_50pt));
@@ -5165,6 +5344,12 @@ impl AppState {
     }
 
     pub fn insert_justification(&mut self, just: Justification) {
+        if self.justify_cells(just) {
+            return self.macro_recorder.record(RecordedAction::Justification(just));
+        }
+        if self.selects_parts() {
+            return self.on_every_part(|s| s.insert_justification(just));
+        }
         self.change_justification(just);
         self.macro_recorder
             .record(RecordedAction::Justification(just));
@@ -5175,6 +5360,9 @@ impl AppState {
     }
 
     pub fn insert_line_spacing(&mut self, spacing: f64) {
+        if self.selects_parts() {
+            return self.on_every_part(|s| s.insert_line_spacing(spacing));
+        }
         let sp = spacing.clamp(0.5, 8.0);
         self.change_line_spacing(sp);
         self.macro_recorder.record(RecordedAction::LineSpacing(sp));
@@ -5191,6 +5379,9 @@ impl AppState {
         color_rgb: Option<[u8; 3]>,
         attrs: &[Attribute],
     ) {
+        if self.selects_parts() {
+            return self.on_every_part(|s| s.apply_font_selection(family, size_pt, color_rgb, attrs));
+        }
         let clamped_pt = size_pt.clamp(4.0, 144.0);
         let size_50pt = (clamped_pt * 50.0).round() as u32;
         let cur_sel = self.normalized_selection();
@@ -5267,13 +5458,13 @@ impl AppState {
         let s = self.active();
         let name = s.shown_name();
         let star = if s.dirty { " *" } else { "" };
-        if self.sessions.len() <= 1 {
+        if self.windows() <= 1 {
             format!("wordexact — {name}{star}")
         } else {
             format!(
                 "wordexact — {name}{star} [{}/{}]",
-                self.active_session + 1,
-                self.sessions.len()
+                self.page_session() + 1,
+                self.windows()
             )
         }
     }
@@ -5785,10 +5976,10 @@ mod tests {
         state.move_doc_end(false);
         state.paste_unformatted_next();
         state.paste(&text);
-        assert!(state.document().reveal_codes_string().ends_with("[Bold Off]bold"));
+        assert!(state.document().reveal_codes_string().ends_with("[Bold Off] bold"));
         state.paste(&text);
         let codes = state.document().reveal_codes_string();
-        assert!(codes.ends_with("[Bold Off]bold[Bold On]bold[Bold Off]"), "{codes}");
+        assert!(codes.ends_with("[Bold Off] bold [Bold On]bold[Bold Off]"), "{codes}");
     }
 
     #[test]
@@ -5821,6 +6012,10 @@ mod tests {
         state.set_repeat_next(5);
         assert_eq!(state.take_repeat_for(&UiAction::ShowFontDialog), 1, "a dialog is not repeated");
         assert_eq!(state.take_repeat_for(&UiAction::MoveRight(false)), 1, "and ends the repeat");
+        // Edit > Paste: the text comes after the command.
+        state.set_repeat_next(3);
+        assert_eq!(state.take_repeat_for(&UiAction::RequestPaste), 1);
+        assert_eq!(state.take_repeat_for(&UiAction::PasteText("x".into())), 3);
     }
 
     #[test]
@@ -6654,6 +6849,9 @@ mod tests {
     #[test]
     fn parts_are_edited_in_windows_of_their_own_and_put_back() {
         let mut state = test_state("Body", false);
+        // Draft view does not show a header on the page.
+        state.active_mut().view_mode = ViewMode::Draft;
+        state.re_render();
         state.insert_header_footer(HeaderFooterKind::HeaderA, HeaderFooterOccurrence::Every, "");
         assert!(state.open_part_before_cursor());
         assert_eq!(state.document_count(), 2);
@@ -6697,6 +6895,7 @@ mod tests {
         doc.insert_str("Body");
         let cfg = RenderConfig { width_px: 850, height_px: 568, ..RenderConfig::default() };
         let mut state = AppState::new(doc, cfg);
+        state.active_mut().view_mode = ViewMode::Draft;
         assert!(state.dirty_document_indices().is_empty());
         let at = state.document().header_code_near(0, 0).unwrap();
         assert!(state.open_part_view(at, false));
@@ -6829,7 +7028,7 @@ mod tests {
         state.forget_unformatted_paste();
         state.paste(&text);
         let codes = state.document().reveal_codes_string();
-        assert!(codes.ends_with("[Bold Off][Bold On]bold[Bold Off]"), "{codes}");
+        assert!(codes.ends_with("[Bold Off] [Bold On]bold[Bold Off]"), "{codes}");
     }
 
     #[test]
@@ -7013,7 +7212,7 @@ mod tests {
         state.insert_text("ef");
         let layout = wp_core::layout_document_pages(state.document(), &wp_core::FallbackMetrics, &Default::default());
         let lines: Vec<_> = layout.pages[0].lines.iter().map(|l| (l.text(), l.glyphs[0].style.bold)).collect();
-        assert_eq!(lines, [("abcd".to_string(), true), ("ef".to_string(), true)]);
+        assert_eq!(lines, [("Abcd".to_string(), true), ("ef".to_string(), true)]);
     }
 
     #[test]

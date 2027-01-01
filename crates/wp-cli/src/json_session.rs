@@ -1013,6 +1013,9 @@ pub enum Command {
     /// Commands of the Tools menu, read by [`Command::parse`].
     #[serde(skip)]
     Tools(crate::tools_commands::ToolsCommand),
+    /// Commands for cells, rectangles and tabular columns, read by [`Command::parse`].
+    #[serde(skip)]
+    Edit(crate::edit_commands::EditCommand),
 }
 
 impl Command {
@@ -1028,6 +1031,9 @@ impl Command {
             }
             if let Some(command) = other(json) {
                 return command.map(Self::File);
+            }
+            if let Some(command) = other(json) {
+                return command.map(Self::Edit);
             }
             other(json).map_or(Err(err), |command| command.map(Self::Tools))
         })
@@ -1163,6 +1169,8 @@ pub struct JsonSession {
     pub preferences: Preferences,
     pub macro_recorder: MacroRecorder,
     pub clipboard: String,
+    /// Cells or parts of lines, if the last cut or copy took those.
+    pub block_clip: Option<crate::edit_commands::BlockClip>,
     pub macro_messages: Vec<String>,
     pub doc_path: Option<String>,
     /// Password of the file at `doc_path`, so that a macro's `FileSave` keeps it.
@@ -1186,6 +1194,7 @@ impl JsonSession {
             preferences: Preferences::default(),
             macro_recorder: MacroRecorder::new(),
             clipboard: String::new(),
+            block_clip: None,
             macro_messages: Vec::new(),
             doc_path: None,
             doc_password: None,
@@ -1219,6 +1228,7 @@ impl JsonSession {
 
     fn sync_render_selection(&mut self) {
         self.config.selection = self.normalized_selection();
+        self.config.selection_shape = wp_core::SelectShape::Text;
     }
 
     fn ensure_parent_dir(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -1295,13 +1305,28 @@ impl JsonSession {
 
     fn insert_typed_text(&mut self, text: &str) {
         self.delete_active_selection();
+        let quick = self.quick_correct.options.enabled.then(|| self.quick_correct.clone());
         for ch in text.chars() {
             match ch {
-                '\n' => self.doc.insert_token(Token::HardReturn),
-                '\t' => self.press_tab_key(),
+                '\n' => {
+                    if let Some(q) = &quick {
+                        q.before_return(&mut self.doc);
+                    }
+                    self.doc.insert_token(Token::HardReturn);
+                }
+                '\t' if quick.as_ref().is_some_and(|q| q.before_tab(&mut self.doc)) => {}
+                '\t' => {
+                    if let Some(q) = &quick {
+                        q.apply_to_word_before(&mut self.doc);
+                    }
+                    self.press_tab_key();
+                }
                 // Live WP 8.1 keyboard '-' emits breakable hyphen 0x84, not ASCII 0x2D.
                 '-' => self.doc.insert_token(Token::RawSingleByte(0x84)),
                 other => self.doc.insert_token(Token::Char(other)),
+            }
+            if let Some(q) = quick.as_ref().filter(|_| !matches!(ch, '\n' | '\t')) {
+                q.after_typing(&mut self.doc, ch);
             }
         }
         self.preferred_x_wpu = None;
@@ -2607,6 +2632,8 @@ impl JsonSession {
                 }
                 if let Some(guides) = show_margin_guides {
                     self.config.show_margin_guides = guides;
+                    let on = guides;
+                    self.config.guides = wp_render::Guides { table: on, columns: on, header_footer: on };
                 }
                 if let Some(sc) = show_comments {
                     self.config.show_comments = sc;
@@ -2627,6 +2654,7 @@ impl JsonSession {
                         "fit_page" | "fit" => ViewMode::FitPage,
                         "draft" => ViewMode::Draft,
                         "two_page" | "twopage" => ViewMode::TwoPage,
+                        "web_page" => ViewMode::WebPage,
                         other => return Err(format!("unknown view_mode '{other}'").into()),
                     };
                 }
@@ -3283,6 +3311,7 @@ impl JsonSession {
                 self.sync_render_selection();
                 Ok(done)
             }
+            Command::Edit(command) => Ok(self.run_edit(command)?),
             Command::InsertOverstrike { chars } => {
                 self.delete_active_selection();
                 self.doc.insert_overstrike(&chars);
@@ -4351,6 +4380,7 @@ fn parse_number_kind(part: &str) -> Result<InlineNumberKind, Box<dyn std::error:
     use wp_core::PartNumber;
     Ok(match part {
         "page" => InlineNumberKind::PageNumber,
+        "formatted_page" => InlineNumberKind::FormattedPage,
         "secondary_page" => InlineNumberKind::Part(PartNumber::SecondaryPage),
         "chapter" => InlineNumberKind::Part(PartNumber::Chapter),
         "volume" => InlineNumberKind::Part(PartNumber::Volume),

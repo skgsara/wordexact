@@ -1528,9 +1528,50 @@ pub struct QuickCorrectOptions {
     pub enabled: bool,
     pub capitalize_sentence: bool,
     pub correct_two_caps: bool,
+    /// Two spaces between words become one.
     pub double_space_to_single: bool,
+    pub sentence_spaces: SentenceSpaces,
     pub smart_quotes: bool,
+    pub smart_single_quotes: bool,
+    /// A mark behind a digit stays straight: 6'.
+    pub straight_after_numbers: bool,
+    pub double_marks: [char; 2],
+    pub single_marks: [char; 2],
     pub quick_ordinals: bool,
+    pub quick_symbols: bool,
+    pub quick_lines: bool,
+    pub quick_bullets: bool,
+    /// The Tab key makes indents behind text and at the start of later lines.
+    pub quick_indent: bool,
+    /// Addresses become hypertext links.
+    pub quick_links: bool,
+}
+
+impl QuickCorrectOptions {
+    /// The choices with a name of their own in the preferences file.
+    pub(crate) fn named(&mut self) -> [(&'static str, &mut bool); 8] {
+        [
+            ("single_quotes", &mut self.smart_single_quotes),
+            ("straight_after_numbers", &mut self.straight_after_numbers),
+            ("ordinals", &mut self.quick_ordinals),
+            ("symbols", &mut self.quick_symbols),
+            ("lines", &mut self.quick_lines),
+            ("bullets", &mut self.quick_bullets),
+            ("indent", &mut self.quick_indent),
+            ("links", &mut self.quick_links),
+        ]
+    }
+}
+
+/// What QuickCorrect does with the spaces behind a sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SentenceSpaces {
+    #[default]
+    Any,
+    /// One space becomes two.
+    Two,
+    /// Two spaces become one.
+    One,
 }
 
 impl Default for QuickCorrectOptions {
@@ -1539,9 +1580,19 @@ impl Default for QuickCorrectOptions {
             enabled: true,
             capitalize_sentence: true,
             correct_two_caps: true,
-            double_space_to_single: false,
-            smart_quotes: false,
+            double_space_to_single: true,
+            sentence_spaces: SentenceSpaces::Any,
+            smart_quotes: true,
+            smart_single_quotes: true,
+            straight_after_numbers: true,
+            double_marks: ['\u{201C}', '\u{201D}'],
+            single_marks: ['\u{2018}', '\u{2019}'],
             quick_ordinals: true,
+            quick_symbols: true,
+            quick_lines: true,
+            quick_bullets: true,
+            quick_indent: true,
+            quick_links: true,
         }
     }
 }
@@ -1603,59 +1654,10 @@ impl QuickCorrectEngine {
     ) -> Option<QuickCorrectEvent> {
         use crate::codes::Token;
 
-        if !self.options.enabled {
-            return None;
-        }
         let cursor = doc.cursor();
         let min_c = doc.min_cursor();
         if cursor <= min_c {
             return None;
-        }
-
-        // Optional double-space collapse (`' '` after `' '`).
-        if self.options.double_space_to_single && trigger_char == ' ' && cursor >= min_c + 2 {
-            if matches!(doc.tokens().get(cursor - 1), Some(Token::Char(' ')))
-                && matches!(doc.tokens().get(cursor - 2), Some(Token::Char(' ')))
-            {
-                doc.delete_backward();
-                return Some(QuickCorrectEvent {
-                    original: "  ".to_string(),
-                    replacement: " ".to_string(),
-                    start_tok: cursor - 2,
-                });
-            }
-        }
-
-        // Smart quotes when typing `"` or `'`.
-        if self.options.smart_quotes && (trigger_char == '"' || trigger_char == '\'') {
-            let prev = if cursor >= min_c + 2 {
-                doc.tokens().get(cursor - 2).map(|t| t.typed().into_owned())
-            } else {
-                None
-            };
-            let is_open = matches!(
-                prev,
-                None | Some(Token::Char(' '))
-                    | Some(Token::HardReturn)
-                    | Some(Token::Tab)
-                    | Some(Token::Char('('))
-                    | Some(Token::Char('['))
-            );
-            let q = match (trigger_char, is_open) {
-                ('"', true) => '\u{201C}',
-                ('"', false) => '\u{201D}',
-                ('\'', true) => '\u{2018}',
-                _ => '\u{2019}',
-            };
-            if matches!(doc.tokens().get(cursor - 1), Some(Token::Char(c)) if *c == trigger_char) {
-                doc.delete_backward();
-                doc.insert_char(q);
-                return Some(QuickCorrectEvent {
-                    original: trigger_char.to_string(),
-                    replacement: q.to_string(),
-                    start_tok: cursor - 1,
-                });
-            }
         }
 
         // Only expand preceding token on word-boundary triggers.
@@ -1691,7 +1693,8 @@ impl QuickCorrectEngine {
         // Handle punctuation symbols like `(c)` or `...` directly, otherwise strip outer quotes.
         let lower = raw_word.to_ascii_lowercase();
 
-        let mut replacement = if let Some(rep) = self.entries.get(&lower) {
+        let entry = self.entries.get(&lower).filter(|_| self.options.enabled);
+        let mut replacement = if let Some(rep) = entry {
             if lower.chars().any(|c| c.is_ascii_alphabetic()) {
                 match_word_case(&raw_word, rep)
             } else {
@@ -1807,7 +1810,7 @@ fn is_abbreviation_stop(doc: &Document, min_c: usize, dot: usize) -> bool {
     (letters.chars().count() == 1 && lower != "i") || ABBREVIATIONS.contains(&lower.as_str())
 }
 
-fn is_sentence_start(doc: &Document, min_c: usize, word_start: usize) -> bool {
+pub(crate) fn is_sentence_start(doc: &Document, min_c: usize, word_start: usize) -> bool {
     use crate::codes::Token;
     let mut i = word_start;
     let mut saw_space = false;
@@ -1817,8 +1820,13 @@ fn is_sentence_start(doc: &Document, min_c: usize, word_start: usize) -> bool {
             Some(Token::Char(' ')) | Some(Token::HardSpace) | Some(Token::Tab) => {
                 saw_space = true;
             }
-            Some(Token::HardReturn) | Some(Token::HardPage) => return true,
+            // A paragraph after one without an end mark goes on with its sentence, as in WP 8.1.
+            Some(t) if t.is_paragraph_end() => saw_space = true,
             Some(Token::AttrOn(_)) | Some(Token::AttrOff(_)) => {}
+            Some(Token::RawVariable(rv)) => saw_space |= rv.group == 0xE0,
+            Some(t) if t.is_unseen_mark() => {}
+            // Marks that open a quotation or a remark.
+            Some(Token::Char('(' | '[' | '"' | '\'' | '\u{201C}' | '\u{2018}')) if !saw_space => {}
             Some(Token::Char('.')) => {
                 return saw_space && !is_abbreviation_stop(doc, min_c, i);
             }
@@ -2151,7 +2159,8 @@ const BUILTIN_QUICK_CORRECT: &[(&str, &str)] = &[
     ("(c)", "©"),
     ("(r)", "®"),
     ("(tm)", "™"),
-    ("--", "—"),
+    ("--", "–"),
+    ("---", "—"),
     ("...", "…"),
     ("1/2", "½"),
     ("1/4", "¼"),

@@ -658,6 +658,9 @@ impl RawVariableFunction {
 
     /// Decode an inline Display Number On token (`0xDA 0x04` Page Number, `0xDA 0x14` Total Pages).
     pub fn inline_number_on(&self) -> Option<InlineNumberKind> {
+        if (self.group, self.subgroup) == (0xD4, 0x40) {
+            return Some(InlineNumberKind::FormattedPage);
+        }
         if self.group != 0xDA {
             return None;
         }
@@ -675,6 +678,9 @@ impl RawVariableFunction {
 
     /// Decode an inline Display Number Off token (`0xDA 0x05/0x0F/0x11/0x15`).
     pub fn inline_number_off(&self) -> Option<InlineNumberKind> {
+        if (self.group, self.subgroup) == (0xD4, 0x41) {
+            return Some(InlineNumberKind::FormattedPage);
+        }
         if self.group != 0xDA {
             return None;
         }
@@ -695,6 +701,7 @@ impl RawVariableFunction {
         // WP 8.1 writes 13 bytes for a page number and 11 for the number of a note (620 note
         // references of the corpus, and its own save of a wordexact file).
         let body = match kind {
+            InlineNumberKind::FormattedPage => return RawVariableFunction::new(0xD4, 0x40, vec![0x03, 0x00, 0x00]),
             InlineNumberKind::FootnoteNumber | InlineNumberKind::EndnoteNumber => vec![0x03, 0x01, 0x00, 0x00],
             _ => vec![0x03, 0x01, 0x00, 0x00, 0x00, 0x00],
         };
@@ -703,7 +710,8 @@ impl RawVariableFunction {
 
     /// Build an inline Display Number Off (`0xDA 0x05` / `0x15`, 10 bytes matching WP 8.1) function.
     pub fn inline_number_off_code(kind: InlineNumberKind) -> Self {
-        RawVariableFunction::new(0xDA, kind.off_subgroup(), vec![0x03, 0x00, 0x00])
+        let group = if kind == InlineNumberKind::FormattedPage { 0xD4 } else { 0xDA };
+        RawVariableFunction::new(group, kind.off_subgroup(), vec![0x03, 0x00, 0x00])
     }
 
     /// Build a clean non-deletable Justification (`0xD3 0x05`) variable function (`0=Left..4=All`).
@@ -1071,7 +1079,7 @@ impl RawVariableFunction {
         if let Some((kind, _pid)) = self.note_on() {
             return Some(kind.reveal_name().to_string());
         }
-        if self.endnote_placement().is_some() {
+        if self.is_endnote_placement() {
             return Some("Endnote Place".to_string());
         }
         if let Some((kind, val)) = self.note_set_number() {
@@ -2320,14 +2328,9 @@ impl RawVariableFunction {
         Self::style_off_marker(0x0B)
     }
 
-    /// Decode Endnote Placement On (`0xD3 0x14`, live-verified `p_ftn2.wpd`), returning `restart_numbering`.
-    pub fn endnote_placement(&self) -> Option<bool> {
-        if self.group == 0xD3 && self.subgroup == 0x14 {
-            let restart = self.body.get(4).copied().unwrap_or(0) != 0;
-            Some(restart)
-        } else {
-            None
-        }
+    /// Returns `true` for Endnote Placement On (`0xD3 0x14`).
+    pub fn is_endnote_placement(&self) -> bool {
+        self.group == 0xD3 && self.subgroup == 0x14
     }
 
     /// Returns `true` for Endnote Placement Off (`0xD3 0x15`).
@@ -2335,14 +2338,14 @@ impl RawVariableFunction {
         self.group == 0xD3 && self.subgroup == 0x15
     }
 
-    /// Build Endnote Placement On (`0xD3 0x14`, 22 B matching live `p_ftn2.wpd`).
-    pub fn endnote_placement_on(restart_numbering: bool) -> Self {
-        let r = u8::from(restart_numbering);
+    /// Build Endnote Placement On (`0xD3 0x14`, 22 B matching live `p_ftn2.wpd`). Whether the numbers restart is not
+    /// in it: WP writes a code that sets the number behind it.
+    pub fn endnote_placement_on() -> Self {
         RawVariableFunction::new(
             0xD3,
             0x14,
             vec![
-                0x03, 0x00, 0x00, 0x01, r, 0x00, 0x00, 0xE0, 0x00, 0x00, 0x00, 0xC0, 0x01, 0xE0,
+                0x03, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xE0, 0x00, 0x00, 0x00, 0xC0, 0x01, 0xE0,
                 0x00,
             ],
         )
@@ -4083,6 +4086,8 @@ pub enum InlineNumberKind {
     TotalPages,
     /// `0xDA 0x06`..`0x0B`
     Part(PartNumber),
+    /// The page number with the text of its format around it: `0xD4 0x40` and `0x41`.
+    FormattedPage,
 }
 
 impl InlineNumberKind {
@@ -4101,6 +4106,7 @@ impl InlineNumberKind {
             Self::FootnoteNumber => 0x0E,
             Self::EndnoteNumber => 0x10,
             Self::TotalPages => 0x14,
+            Self::FormattedPage => 0x40,
             Self::Part(part) => 2 * part.level(),
         }
     }
@@ -4111,6 +4117,7 @@ impl InlineNumberKind {
             Self::FootnoteNumber => 0x0F,
             Self::EndnoteNumber => 0x11,
             Self::TotalPages => 0x15,
+            Self::FormattedPage => 0x41,
             Self::Part(part) => 2 * part.level() + 1,
         }
     }
@@ -4118,6 +4125,7 @@ impl InlineNumberKind {
     pub fn reveal_name(self) -> &'static str {
         match self {
             Self::PageNumber => "Pg Num",
+            Self::FormattedPage => "Formatted Pg Num",
             Self::FootnoteNumber => "Ftn Num",
             Self::EndnoteNumber => "End Num",
             Self::TotalPages => "Total Pgs",

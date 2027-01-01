@@ -276,3 +276,15 @@ fn spreadsheets_and_formats_by_macro() {
     assert!(execute_macro(&wrong, &mut host, DEFAULT_MAX_MACRO_STEPS).is_err(), "a format that is not written");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Live WP 8.1 pastes with `PasteSpecial` itself, and the next `EditPaste` has the codes again.
+#[test]
+fn paste_special_pastes_the_text_alone() {
+    let (doc, _) = play(
+        "Type (\"a\")\nAttributeAppearanceToggle (Bold!)\nType (\"b\")\nAttributeAppearanceToggle (Bold!)\nType (\"c\")\n\
+         SelectAll ()\nEditCopy ()\nPosDocBottom ()\nHardReturn ()\nPasteSpecial (OnlyText!)\nHardReturn ()\n\
+         PasteSpecial (OnlyFunctions!)\nEditPaste ()\n",
+    );
+    let codes = doc.reveal_codes_string();
+    assert!(codes.ends_with("[HRt]abc[HRt]a[Bold On]b[Bold Off]c"), "{codes}");
+}

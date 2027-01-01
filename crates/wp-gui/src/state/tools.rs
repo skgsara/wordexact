@@ -261,7 +261,7 @@ impl AppState {
         // Nearly everything in a style is a code.
         session.show_reveal_codes = true;
         let stored_rev = session.document.revision();
-        session.part = Some(PartLink { parent, pid: 0, at: 0, caption: false, style: Some(style), title, stored_rev });
+        session.part = Some(PartLink { parent, pid: 0, at: 0, caption: false, style: Some(style), title, stored_rev, live: None });
         self.show_new_session(session);
         true
     }

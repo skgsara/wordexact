@@ -21,12 +21,12 @@
 ## Headers and footers
 <!-- index: Headers/Footers; header; footer -->
 
-**Header/Footer...** has two headers and two footers, A and B, so that left and right pages can have different ones. Create opens a window of its own for the text; File > Close puts it on the pages from here on. Edit opens it again. Discontinue ends it from this page on. To leave it off one page, use [Suppress](format.md#page).
+**Header/Footer...** has two headers and two footers, A and B, so that left and right pages can have different ones. Create puts the cursor into the new header on the page: type its text, then click in the text of the document to go back. It stands on the pages from here on. To change it, click on it, or choose Edit. Discontinue ends it from this page on. To leave it off one page, use [Suppress](format.md#page).
 
 ## Footnotes and endnotes
 <!-- index: Footnote; Endnote; Edit Footnote; Edit Endnote; notes; Footnote Number; Endnote Number; Footnote Options; Endnote Options; Endnote Placement -->
 
-- **Footnote > Create** and **Endnote > Create** put a number at the cursor and open a window for the note. File > Close puts the note into the document.
+- **Footnote > Create** and **Endnote > Create** put a number at the cursor and go to the note on the page. Type its text, then click in the text of the document to go back. To change a note, click on it.
 - **Footnote > Edit...** and **Endnote > Edit...** ask for the number of the note to change.
 - **Footnote > New Number...** and **Endnote > New Number...** set the number of the next note.
 - **Footnote > Options...** and **Endnote > Options...** choose the kind of numbers; for footnotes also the line above them and the space between them. Edit Numbering Style opens the number in the text or in the note, so that you can write it as `1)` or in another font.
@@ -44,7 +44,7 @@
 - **Graphics > Draw Picture** opens a small drawing program.
 - **Graphics > Chart...** draws a chart from numbers you type.
 - **Shape > Horizontal Line** draws a line from margin to margin (Ctrl+F11), **Shape > Vertical Line** one from top to bottom.
-- **Text Box** puts in a box with text of its own (Alt+F11).
+- **Text Box** puts in an empty box with the cursor in it (Alt+F11). Type its text, then click beside the box. To change the text later, click on it.
 - **Equation...** sets a formula from words such as `SUM FROM {i=1} TO n`.
 
 Shift+F11 changes a box later. See [Edit a graphics box](edit.md#edit-a-graphics-box).

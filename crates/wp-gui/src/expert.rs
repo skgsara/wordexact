@@ -5,6 +5,7 @@
 //! left out: add a line to [`pages`] when a command is built.
 
 use crate::canvas::UiAction;
+use crate::edit_actions::EditAction;
 use crate::file_actions::FileAction;
 use crate::format_actions::FormatAction;
 use crate::tool_bar::BarKind;
@@ -63,7 +64,7 @@ fn pages() -> Vec<Page> {
             title: "wordexact",
             intro: "",
             buttons: vec![
-                ("Start", List(vec![("Blank Document", A::NewDoc), ("Open...", A::OpenDoc)])),
+                ("Start", List(vec![("Blank Document", A::NewDoc), ("New Window", A::Edit(EditAction::NewWindow)), ("Open Window", A::Edit(EditAction::OpenWindow)), ("Open...", A::OpenDoc)])),
                 ("Write a Draft", Go(DRAFT)),
                 ("Set Up the Document", Go(SET_UP)),
                 ("Typing", Go(TYPING)),

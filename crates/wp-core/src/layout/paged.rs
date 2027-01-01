@@ -158,6 +158,8 @@ fn outline_of(p: &PageLayout) -> PageLayout {
         printer_commands: Vec::new(),
         redline_in_margin: false,
         lines: Vec::new(),
+        other_lines: Vec::new(),
+        column_frames: Vec::new(),
         watermark_lines: Arc::default(),
         footnote_lines: Vec::new(),
         footnote_rules: Vec::new(),
@@ -385,6 +387,33 @@ impl PagedLayout {
         }
     }
 
+    /// The text of a header, a note or a box that page `page` shows has changed, and nothing in front
+    /// of that page: lay out from there. Pages before it that show the same header are left as they
+    /// are until the document is laid out anew.
+    pub fn part_changed(&mut self, doc: &Document, options: &LayoutOptions, page: usize) {
+        let same = self.doc_id == doc.doc_id() && self.options == *options;
+        if !same || page >= self.head.len() {
+            return self.sync(doc, options);
+        }
+        self.revision = doc.revision();
+        self.total_passes = 0;
+        let mut moved = self.head.split_off(page);
+        let first = moved[0].entry.clone();
+        if let Some(last) = moved.last_mut() {
+            last.after = match self.frontier.take() {
+                Some(f) => After::Exit(Box::new(f)),
+                None => After::EndOfDocument,
+            };
+        }
+        self.frontier = Some(first);
+        moved.extend(self.tail.drain(..));
+        self.tail = moved.into();
+        for s in self.tail.iter_mut() {
+            s.clean = false;
+            s.drop_detail();
+        }
+    }
+
     /// Take over old pages that are exact again at the frontier: the same start, the same state,
     /// and nothing they read has changed. Clean pages that follow such a page are exact too.
     fn confirm(&mut self) -> bool {
@@ -499,7 +528,12 @@ impl PagedLayout {
         let holds_caret = cursor.is_some_and(|c| index == 0 || c - entry.tok.min(c) <= a_page + a_page / 2);
         let sparse = !within(&self.wanted) && !within(&self.window) && !holds_caret;
         let cursor = cursor.filter(|_| !sparse);
-        let out = self.lay_out(index, &entry, doc, metrics, cursor, scratch, sparse);
+        let mut out = self.lay_out(index, &entry, doc, metrics, cursor, scratch, sparse);
+        // Cells kept from the page before know nothing of a caret that came to this page: with them
+        // another line can claim it. `place_cursor` asks for the caret again.
+        if entry.state.table_resume.is_some() || !entry.state.parallel_resume.is_empty() {
+            out.page_layout.cursor = None;
+        }
         let (next, more) = next_page_entry(doc, &out);
         let text = text_span(&out.page_layout);
         let page = if out.sparse { outline_of(&out.page_layout) } else { out.page_layout };

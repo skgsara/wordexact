@@ -27,6 +27,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod outlines;
 mod block_edit;
+mod cell_block;
+pub use cell_block::{CellBlock, CellCopy, CopiedCells, DeleteTable};
 pub(crate) use block_edit::nested_tables_as_text;
 pub use block_edit::DEFAULT_HIGHLIGHT;
 mod aligned_text;
@@ -1204,6 +1206,7 @@ impl Document {
         let token = match ch {
             '\n' => Token::HardReturn,
             '\t' => Token::Tab,
+            '\u{A0}' => Token::HardSpace,
             other => Token::Char(other),
         };
         self.insert_token(token);
@@ -1226,6 +1229,7 @@ impl Document {
             let map_ch = |ch: char| match ch {
                 '\n' => Token::HardReturn,
                 '\t' => Token::Tab,
+                '\u{A0}' => Token::HardSpace,
                 other => Token::Char(other),
             };
             let mut batch = Vec::with_capacity(text.len());
@@ -1394,6 +1398,7 @@ impl Document {
         if let Some(removed) = self.delete_char_style_at(self.cursor - 1) {
             return Some(removed);
         }
+        self.free_tabs_of_list_mark();
         if let Some(removed) = self.delete_expansion_at(self.cursor - 1) {
             return Some(removed);
         }
@@ -1808,7 +1813,8 @@ impl Document {
                     _ => Some(end),
                 }
             }
-            (0xD4 | 0xD5 | 0xD7 | 0xDA, ..) | (0xDD, 0x08 | 0x0A, true) => close(start),
+            // `06` begins a unit of its own where tabs stand between the two pairs of start codes.
+            (0xD4 | 0xD5 | 0xD7 | 0xDA, ..) | (0xDD, 0x06 | 0x08 | 0x0A, true) => close(start),
             _ => None,
         }
     }
@@ -2513,6 +2519,11 @@ impl Document {
                 self.ensure_wpd_prefix_mut().adopt_packets(source, &mut tokens);
             }
         }
+        // A table does not stand in a paragraph style.
+        if tokens.iter().any(|t| matches!(t, Token::RawVariable(v) if v.is_table_def_on())) && !self.is_inside_table(self.cursor) {
+            self.leave_expansion();
+            self.end_paragraph_style_here();
+        }
         self.insert_owned_tokens(tokens);
     }
 
@@ -2570,7 +2581,7 @@ impl Document {
                 || rv.note_number_step().is_some()
                 || rv.note_numbering().is_some()
                 || rv.hidden_text().is_some()
-                || rv.endnote_placement().is_some())
+                || rv.is_endnote_placement())
     }
 
     /// After an edit that added or removed a note, write the numbers of all notes anew.
@@ -2629,8 +2640,6 @@ impl Document {
                 seq[slot(kind)] = crate::note_options::stepped(seq[slot(kind)], step, 0);
             } else if let Some((kind, method)) = rv.note_numbering() {
                 methods[slot(kind)] = method;
-            } else if rv.endnote_placement() == Some(true) {
-                seq[1] = 0;
             } else if let Some((kind, pid)) = rv.note_on().filter(|_| !unseen) {
                 seq[slot(kind)] += 1;
                 let text = methods[slot(kind)].format_number(seq[slot(kind)]);
@@ -4749,9 +4758,13 @@ impl Document {
     /// Insert an Endnote Placement (`0xD3 0x14/0x15`) marker at the cursor.
     pub fn insert_endnote_placement(&mut self, restart_numbering: bool) {
         self.insert_tokens(&[
-            Token::RawVariable(RawVariableFunction::endnote_placement_on(restart_numbering)),
+            Token::RawVariable(RawVariableFunction::endnote_placement_on()),
             Token::RawVariable(RawVariableFunction::endnote_placement_off()),
         ]);
+        if restart_numbering {
+            // WP 8.1 restarts the numbers with a code of its own.
+            self.set_note_number(crate::codes::NoteKind::Endnote, 1);
+        }
     }
 
     /// Insert a Footnote (`0xD8 0x03`) or Endnote (`0xD8 0x04`) Set Number token at the cursor.

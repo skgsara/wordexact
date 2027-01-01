@@ -275,7 +275,7 @@ def main() -> int:
             assert typed_diff > 100, f"Expected canvas change after typing in Tab 3, got {typed_diff} px"
 
             # Window > Next Document. Ctrl+F6 opens Other Codes, as in WP 8.1.
-            for k in ("alt+w", "n"):
+            for k in ("alt+w", "x"):
                 subprocess.run(["xdotool", "key", "--window", wid, k], env=env, check=True)
                 time.sleep(0.4)
             time.sleep(0.5)

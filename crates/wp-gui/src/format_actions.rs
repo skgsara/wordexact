@@ -222,6 +222,9 @@ impl AppState {
 
     /// The Hidden box of the Font dialog.
     pub fn toggle_hidden_text(&mut self) {
+        if self.selects_parts() {
+            return self.on_every_part(|s| s.toggle_hidden_text());
+        }
         let range = self.normalized_selection();
         let begins = !self.in_hidden_text();
         let command = format!("HiddenText (State: {})", on_off(begins));
@@ -242,6 +245,10 @@ impl AppState {
 
     /// Give the selected text the look QuickFormat took. `true` if there was something to do.
     pub fn apply_quick_format(&mut self) -> bool {
+        if self.selects_parts() {
+            self.on_every_part(|s| _ = s.apply_quick_format());
+            return true;
+        }
         let Some(format) = self.quick_format.clone() else { return false };
         let Some((lo, hi)) = self.normalized_selection() else { return false };
         if format.what != QuickFormatWhat::Attributes {
@@ -653,11 +660,13 @@ pub fn run(action: FormatAction, state: &Rc<RefCell<AppState>>) -> bool {
             return state.borrow_mut().apply_quick_format();
         }
         FormatAction::Guidelines => {
-            let now = state.borrow().config().show_margin_guides;
-            if forms::guidelines(now).is_none_or(|new| new == now) {
-                return false;
-            }
-            state.borrow_mut().toggle_margin_guides();
+            let now = {
+                let st = state.borrow();
+                let g = st.config().guides;
+                [g.table, st.config().show_margin_guides, g.columns, g.header_footer]
+            };
+            let Some((new, default)) = forms::guidelines(now) else { return false };
+            state.borrow_mut().set_guidelines(new, default);
         }
         FormatAction::ToggleHiddenText => {
             let show = !state.borrow().document().shows_hidden_text();

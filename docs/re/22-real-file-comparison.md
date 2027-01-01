@@ -143,7 +143,7 @@ Table cells have no inner block (`00 00` followed by the gates `80..`); spans in
 
 Not translated or different: graphics (`DF`, 2.x lines and boxes), blank lines between parallel column blocks (WP puts them into the column definition as
 row spacing), `D3 0E`/`D8 06` paragraph number definitions, hyphenation zones of WP 4.2. Page numbers in text are
-written as `DA 04/05`, where `cvt` writes `D4 40/41` for some, because wordexact shows only the former.
+written as `D4 40/41`, as `cvt` does (see [note 39](39-editing-selections.md), section 14).
 
 ### WP 4.2
 

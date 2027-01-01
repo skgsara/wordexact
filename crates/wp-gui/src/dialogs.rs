@@ -6,7 +6,7 @@ use fltk::app;
 use fltk::browser::HoldBrowser;
 use fltk::button::{Button, CheckButton, RadioRoundButton, ReturnButton};
 use fltk::dialog::{self, FileDialog, FileDialogOptions, FileDialogType};
-use fltk::enums::{Align, Color, FrameType};
+use fltk::enums::{Align, Color, Font, FrameType};
 use fltk::frame::Frame;
 use fltk::group::{Group, Scroll, Tabs};
 use fltk::input::{FloatInput, Input, IntInput, MultilineInput};
@@ -1010,18 +1010,10 @@ fn run_buttons(win: &mut Window, buttons: &mut [&mut Button]) -> Option<usize> {
 
 /// Edit > Paste Special: `Some(true)` for unformatted text, `Some(false)` for WordPerfect text.
 pub fn show_paste_special_dialog() -> Option<bool> {
-    let mut win = Window::default().with_size(300, 150).with_label("Paste Special");
-    win.make_modal(true);
-    let _ = Frame::new(12, 8, 276, 20, "Paste the clipboard as:").with_align(Align::Left | Align::Inside);
-    let mut formatted = RadioRoundButton::new(24, 34, 250, 22, "WordPerfect text");
-    let unformatted = RadioRoundButton::new(24, 58, 250, 22, "Unformatted text");
-    formatted.set_value(true);
-    let mut ok = Button::new(122, 108, 78, 26, "OK");
-    let mut cancel = Button::new(210, 108, 78, 26, "Cancel");
-    match run_buttons(&mut win, &mut [&mut ok, &mut cancel]) {
-        Some(0) => Some(unformatted.value()),
-        _ => None,
-    }
+    let form = crate::format_forms::Form::new("Paste Special", 196, 136);
+    form.frame(6, 18, 184, 60, "Paste type:");
+    let what = form.radios(&[(12, 24, "WordPerfect formatted text"), (12, 50, "Unformatted Text Only")], 0);
+    form.run(88).then(|| what.chosen() == 1)
 }
 
 /// What the Undo/Redo History dialog asks for: so many entries, undone or redone.
@@ -1233,53 +1225,34 @@ pub fn show_paragraph_format_dialog(
     })
 }
 
-/// View > Toolbars: which bars are shown. The names are those of WP's list; "WordPerfect 8" is
-/// its toolbar.
-pub fn show_toolbars_dialog(shown: (bool, bool, bool)) -> Option<(bool, bool, bool)> {
-    let mut win = Window::default().with_size(260, 170).with_label("Toolbars");
+/// WP's Toolbars dialog: a list of bars with check boxes. Returns which are on, in the same order.
+pub fn show_toolbars_dialog(bars: &[(&str, bool)]) -> Option<Vec<bool>> {
+    let mut win = Window::default().with_size(260, 258).with_label("Toolbars");
     win.make_modal(true);
-    let _ = Frame::new(12, 8, 200, 20, "Available toolbars")
-        .with_align(Align::Left | Align::Inside);
-    let mut list = Frame::new(12, 30, 236, 84, "");
-    list.set_frame(FrameType::DownBox);
-    list.set_color(Color::White);
-    let mut checks = Vec::new();
-    for (i, (label, on)) in [
-        ("Property Bar", shown.1),
-        ("Application Bar", shown.2),
-        ("WordPerfect 8", shown.0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut c = CheckButton::new(18, 36 + 24 * i as i32, 220, 22, label);
-        c.set_color(Color::White);
-        c.set_value(on);
-        checks.push(c);
+    let mut title = Frame::new(6, 4, 200, 20, "Available toolbars");
+    title.set_align(Align::Left | Align::Inside);
+    title.set_label_font(Font::HelveticaBold);
+    title.set_label_size(12);
+    let mut list = fltk::browser::CheckBrowser::new(6, 26, 248, 176, None);
+    list.set_text_size(12);
+    for (name, on) in bars {
+        list.add(name, *on);
     }
-    let mut ok = ReturnButton::new(12, 130, 78, 26, "OK");
-    let mut cancel = Button::new(170, 130, 78, 26, "Cancel");
-    let accepted = Rc::new(Cell::new(false));
-    {
-        let mut w = win.clone();
-        let a = Rc::clone(&accepted);
-        ok.set_callback(move |_| {
-            a.set(true);
-            w.hide();
-        });
+    let mut sep = Frame::new(0, 208, 260, 2, None);
+    sep.set_frame(FrameType::EngravedFrame);
+    let ok = ReturnButton::new(8, 220, 56, 26, "OK");
+    let cancel = Button::new(103, 220, 54, 26, "Cancel");
+    let _help = crate::part_dialogs::help_button(202, 220, 50, 26);
+    if !run_modal(win, ok, cancel) {
+        return None;
     }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
+    let on: Vec<bool> = (1..=bars.len() as i32).map(|i| list.checked(i)).collect();
+    // Two of the names are the property bar and the application bar.
+    if on.iter().skip(3).filter(|&&b| b).count() > crate::toolbars::MOST {
+        show_error_dialog("The most toolbars that can be shown has been reached. Close one of them first.");
+        return None;
     }
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    accepted
-        .get()
-        .then(|| (checks[2].value(), checks[0].value(), checks[1].value()))
+    Some(on)
 }
 
 pub fn show_about_dialog() {
@@ -3672,13 +3645,6 @@ pub struct ImageBoxDialogResult {
 }
 
 #[derive(Debug, Clone)]
-pub struct TextBoxDialogResult {
-    pub body: String,
-    pub def: wp_core::GraphicsBoxDef,
-    pub caption: Option<String>,
-}
-
-#[derive(Debug, Clone)]
 pub struct VectorDrawDialogResult {
     pub scene: wp_core::VectorScene,
     pub def: wp_core::GraphicsBoxDef,
@@ -3933,87 +3899,6 @@ pub fn show_insert_image_box_dialog() -> Option<ImageBoxDialogResult> {
                 ..wp_core::GraphicsBoxDef::default()
             };
             *res.borrow_mut() = Some(ImageBoxDialogResult { bytes, def, caption });
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        cancel.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
-
-/// Insert a shaded/bordered Text Box (`0xDB 0x80`).
-pub fn show_text_box_dialog() -> Option<TextBoxDialogResult> {
-    let mut win = Window::default().with_size(420, 310).with_label("Insert Text Box");
-    win.make_modal(true);
-
-    let mut body_in = MultilineInput::new(90, 16, 314, 96, "Text:");
-    body_in.set_value("Callout text box");
-
-    let mut w_in = FloatInput::new(90, 124, 90, 24, "Width (in):");
-    w_in.set_value("3.0");
-    let mut h_in = FloatInput::new(284, 124, 90, 24, "Height (in):");
-    h_in.set_value("1.0");
-
-    let mut border_ch = Choice::new(90, 158, 120, 24, "Border:");
-    border_ch.add_choice("None|Single|Double|Thick|Dashed|Dotted");
-    border_ch.set_value(1);
-    let mut fill_in = Input::new(284, 158, 90, 24, "Fill RGB:");
-    fill_in.set_value("#F0F4FA");
-
-    let mut wrap_ch = Choice::new(90, 192, 160, 24, "Wrap:");
-    wrap_ch.add_choice("Square Both|Square Left|Square Right|Square Largest|Neither Side|Behind Text|In Front|Contour Both");
-    wrap_ch.set_value(0);
-    let cap_in = Input::new(90, 226, 314, 24, "Caption:");
-
-    let mut ok = ReturnButton::new(234, 266, 80, 28, "OK");
-    let mut cancel = Button::new(324, 266, 80, 28, "Cancel");
-
-    let result: Rc<RefCell<Option<TextBoxDialogResult>>> = Rc::new(RefCell::new(None));
-    {
-        let res = result.clone();
-        let mut w = win.clone();
-        ok.set_callback(move |_| {
-            let cap = {
-                let s = cap_in.value();
-                if s.trim().is_empty() { None } else { Some(s) }
-            };
-            let def = wp_core::GraphicsBoxDef {
-                kind: wp_core::GraphicsBoxKind::TextBox,
-                anchor: wp_core::BoxAnchor::Paragraph,
-                wrap: choice_to_wrap_type(wrap_ch.value()),
-                width_wpu: Wpu::from_inches(w_in.value().parse::<f64>().unwrap_or(3.0).max(0.5)).0,
-                height_wpu: {
-                    let h = h_in.value().parse::<f64>().unwrap_or(1.0);
-                    if h > 0.1 { Wpu::from_inches(h).0 } else { 0 }
-                },
-                border: wp_core::BorderEdgeStyle {
-                    style: choice_to_border_style(border_ch.value()),
-                    thickness_wpu: 12,
-                    rgb: [0, 0, 0],
-                },
-                fill_rgb: parse_rgb_hex(&fill_in.value()),
-                caption_pos: if cap.is_some() {
-                    wp_core::CaptionPosition::BottomOutside
-                } else {
-                    wp_core::CaptionPosition::None
-                },
-                caption_label: cap.clone().unwrap_or_default(),
-                ..wp_core::GraphicsBoxDef::default()
-            };
-            *res.borrow_mut() = Some(TextBoxDialogResult {
-                body: body_in.value(),
-                def,
-                caption: cap,
-            });
             w.hide();
         });
     }
@@ -4870,102 +4755,6 @@ pub fn show_spell_checker_dialog(
     {
         let mut w = win.clone();
         btn_close.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
-}
-
-/// Action returned from the QuickCorrect modal dialog.
-#[derive(Debug, Clone)]
-pub enum QuickCorrectDialogResult {
-    Add { from: String, to: String },
-    Delete(String),
-    RunBatch,
-    ToggleEnabled(bool),
-}
-
-/// Classic Motif QuickCorrect editor & batch runner dialog.
-pub fn show_quick_correct_dialog(
-    entries: &std::collections::BTreeMap<String, String>,
-    enabled: bool,
-) -> Option<QuickCorrectDialogResult> {
-    let result: Rc<RefCell<Option<QuickCorrectDialogResult>>> = Rc::new(RefCell::new(None));
-    let mut win = Window::default().with_size(450, 340).with_label("QuickCorrect");
-    win.make_modal(true);
-
-    let chk_enabled = CheckButton::new(16, 12, 260, 22, "Replace words as you type");
-    chk_enabled.set_checked(enabled);
-
-    let from_in = Input::new(72, 42, 130, 24, "Replace:");
-    let to_in = Input::new(252, 42, 180, 24, "With:");
-
-    let mut list = HoldBrowser::new(16, 78, 314, 210, "Entries:");
-    list.set_align(Align::TopLeft);
-    for (k, v) in entries.iter().take(200) {
-        list.add(&format!("{k} -> {v}"));
-    }
-
-    let mut btn_add = ReturnButton::new(342, 78, 94, 26, "Add Entry");
-    let mut btn_del = Button::new(342, 110, 94, 26, "Delete");
-    let mut btn_run = Button::new(342, 148, 94, 26, "Check Doc");
-    let mut btn_ok = Button::new(342, 262, 94, 26, "Close");
-
-    let mut toggle_cb = chk_enabled.clone();
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        toggle_cb.set_callback(move |b| {
-            *res.borrow_mut() = Some(QuickCorrectDialogResult::ToggleEnabled(b.is_checked()));
-            w.hide();
-        });
-    }
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        let fi = from_in.clone();
-        let ti = to_in.clone();
-        btn_add.set_callback(move |_| {
-            let f = fi.value().trim().to_string();
-            let t = ti.value().to_string();
-            if !f.is_empty() {
-                *res.borrow_mut() = Some(QuickCorrectDialogResult::Add { from: f, to: t });
-                w.hide();
-            }
-        });
-    }
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        let lb = list.clone();
-        btn_del.set_callback(move |_| {
-            let idx = lb.value();
-            if idx > 0 {
-                if let Some(txt) = lb.text(idx) {
-                    if let Some((k, _)) = txt.split_once(" -> ") {
-                        *res.borrow_mut() = Some(QuickCorrectDialogResult::Delete(k.to_string()));
-                        w.hide();
-                    }
-                }
-            }
-        });
-    }
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        btn_run.set_callback(move |_| {
-            *res.borrow_mut() = Some(QuickCorrectDialogResult::RunBatch);
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        btn_ok.set_callback(move |_| w.hide());
     }
 
     win.end();

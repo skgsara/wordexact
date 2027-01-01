@@ -103,12 +103,15 @@ struct Walk<'a> {
     /// What stands up to this code is what WP last showed there.
     skip: Option<Skip>,
     outline: crate::outline::OutlineState,
+    /// Text around a formatted page number, with a mark for each number.
+    page_number_format: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Skip {
     Note,
     Number,
+    FormattedPage,
     ParagraphNumber,
 }
 
@@ -257,6 +260,7 @@ impl<'a> Walk<'a> {
             link: false,
             skip: None,
             outline: Default::default(),
+            page_number_format: None,
         }
     }
 
@@ -534,6 +538,7 @@ impl<'a> Walk<'a> {
                 let ends = match skip {
                     Skip::Note => f.note_off().is_some(),
                     Skip::Number => f.inline_number_off().is_some(),
+                    Skip::FormattedPage => f.inline_number_off() == Some(InlineNumberKind::FormattedPage),
                     Skip::ParagraphNumber => f.is_para_number_display_off(),
                 };
                 if ends {
@@ -674,6 +679,8 @@ impl<'a> Walk<'a> {
                 let blocks = self.part_of(sub);
                 self.push(Inline::Comment(blocks));
             }
+        } else if let Some(pid) = f.page_number_format_pid() {
+            self.page_number_format = self.doc.page_num_format_by_pid(pid).or(self.page_number_format.take());
         } else if let Some(kind) = f.inline_number_on() {
             self.number(kind);
         } else if let Some(level) = f.para_number_display_on() {
@@ -766,6 +773,21 @@ impl<'a> Walk<'a> {
         match kind {
             InlineNumberKind::PageNumber => self.push(Inline::Field(Field::PageNumber, f)),
             InlineNumberKind::TotalPages => self.push(Inline::Field(Field::PageCount, f)),
+            InlineNumberKind::FormattedPage => {
+                // The cached text can hold a page number of its own, so it is not used.
+                self.skip = Some(Skip::FormattedPage);
+                for c in self.page_number_format.clone().unwrap_or_else(|| "\u{F920}".into()).chars() {
+                    match c {
+                        '\u{F920}' => self.push(Inline::Field(Field::PageNumber, f.clone())),
+                        c if crate::wpd::FORMAT_TOTAL_PAGES.contains(&c) => self.push(Inline::Field(Field::PageCount, f.clone())),
+                        // Chapters and volumes have no number in the other formats.
+                        c if crate::wpd::FORMAT_PARTS.contains(&c) => {}
+                        c => self.text(c),
+                    }
+                }
+                self.begun = true;
+                return;
+            }
             InlineNumberKind::FootnoteNumber | InlineNumberKind::EndnoteNumber => {
                 self.skip = Some(Skip::Number);
                 return;

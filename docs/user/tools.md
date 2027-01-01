@@ -2,12 +2,13 @@
 <!-- index: Tools menu -->
 
 ## Spelling and words
-<!-- index: Spell Checker; spelling; dictionary; Thesaurus; synonyms; QuickCorrect; Spell-As-You-Go; Line Hyphenation; hyphenation -->
+<!-- index: Spell Checker; spelling; dictionary; Thesaurus; synonyms; QuickCorrect; QuickBullets; smart quotes; Spell-As-You-Go; Line Hyphenation; hyphenation -->
 
 - **Spell Check...** goes through the document and stops at every word it does not know (Ctrl+F1). Add keeps a word, Skip All passes it. Load Dict... adds a word list or a Hunspell dictionary.
 - **Thesaurus...** shows words of similar and opposite meaning (Alt+F1).
 - **Grammatik...** checks grammar, punctuation and style in English (Alt+Shift+F1). See [Grammatik](tools.md#grammatik).
-- **QuickCorrect...** corrects usual slips while you type, and expands abbreviations of your own.
+- **QuickCorrect...** corrects usual slips while you type, and expands abbreviations of your own. Its pages also switch curly quotation marks, capitals at the start of a sentence, links from addresses, and what the line below tells.
+  Type `*` or `1.` and press Tab to begin a list; Return makes the next item and Backspace ends the list. `----` and Return draws a line, `--` becomes a dash, and `1st` gets raised letters.
 - **Proofread > Spell-As-You-Go** puts a red line under unknown words while you type. **Proofread > Grammar-As-You-Go** also puts a blue line under mistakes in grammar. Click on a mark with the right button for suggestions. **Proofread > Off** ends both. They are on until you switch them off.
 - **Proofread > Prompt-As-You-Go** shows other words for the one at the cursor in a field on the property bar: corrections in red and blue, or words of a similar meaning in black. Choose one and it takes the place of the word.
 - **Language > Settings...** says in which language the text from here on, or the selected text, is written. Spelling, grammar and hyphenation are for English. For other languages wordexact checks the spelling when a free word list of the hunspell kind is installed, and otherwise checks nothing there. You can also switch the writing tools off for a part of the text.
