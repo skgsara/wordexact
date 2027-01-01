@@ -38,6 +38,7 @@ pub use aligned_text::TabKeyPlace;
 mod named_styles;
 mod places;
 pub use places::{TablePlace, TextCounts};
+mod search;
 mod settings_at;
 mod copied_text;
 pub use copied_text::CopiedText;

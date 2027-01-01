@@ -19,7 +19,7 @@ use wp_core::{
     compare_documents, decode_wcm_source, encode_wcm_bytes,
     execute_macro, remove_compare_markings, AdvanceKind,
     Attribute, CaseMode, CenterPageMode, CompareOptions, CompareSummary, CounterAction,
-    CopiedText, CounterPacketDef, CrossRefKind, Document, DocumentSummary, ExportOptions,
+    CopiedText, CrossRefKind, Document, DocumentSummary, ExportOptions,
     FindOptions, FontEmbedMode, GenerateReport, HeaderFooterKind,
     HeaderFooterOccurrence, HyperlinkDef, PagedLayout, InlineNumberKind, Justification,
     LayoutOptions, MacroHost, MacroRecorder, MacroRunResult,
@@ -2670,7 +2670,7 @@ impl AppState {
     }
 
     #[cfg(test)]
-    pub fn define_counter(&mut self, def: &CounterPacketDef) {
+    pub fn define_counter(&mut self, def: &wp_core::CounterPacketDef) {
         let def = def.clone();
         self.apply_m1_edit(format!("Defined Counter: {}", def.name), move |doc, sel| {
             *sel = None;
@@ -4001,6 +4001,7 @@ impl AppState {
 
     pub fn set_preferences(&mut self, prefs: Preferences) {
         self.preferences = prefs;
+        self.renderer.spell_dictionary_mut().options = self.preferences.proofing.spell_options();
         Self::sync_quick_correct_from_prefs(&mut self.quick_correct, &self.preferences.proofing);
         self.config.apply_preferences(&self.preferences);
         let show_guides = self.config.show_margin_guides;
@@ -4400,6 +4401,7 @@ impl AppState {
     }
 
     /// All issues in the active document; only the first one carries suggestions.
+    #[cfg(test)]
     pub fn spell_issues(&self) -> Vec<wp_core::SpellIssue> {
         self.renderer
             .spell_dictionary()
@@ -4427,6 +4429,7 @@ impl AppState {
         let added = self.renderer.spell_dictionary_mut().add_user_word(word);
         if added {
             self.set_status_message(format!("Added '{word}' to user dictionary"));
+            self.keep_user_words(&[word.to_string()], &[]);
             self.re_render();
         }
         added
@@ -4471,7 +4474,57 @@ impl AppState {
 
     pub fn set_proofing(&mut self, proofing: wp_core::ProofingPrefs) {
         self.preferences.proofing = proofing;
+        self.renderer.spell_dictionary_mut().options = self.preferences.proofing.spell_options();
         Self::sync_quick_correct_from_prefs(&mut self.quick_correct, &self.preferences.proofing);
+    }
+
+    /// Proofing settings that a writing tool changed: used at once and kept.
+    pub fn keep_proofing(&mut self, proofing: wp_core::ProofingPrefs) {
+        self.set_proofing(proofing);
+        self.change_proofing(|_| ());
+        self.re_render();
+    }
+
+    /// The user's words: `old` is what was shown, `new` what is to be there.
+    pub fn change_user_words(&mut self, old: &[String], new: &[String]) {
+        let gone: Vec<String> = old.iter().filter(|w| !new.contains(w)).cloned().collect();
+        let added: Vec<String> = new.iter().filter(|w| !old.contains(w)).cloned().collect();
+        let dictionary = self.renderer.spell_dictionary_mut();
+        gone.iter().for_each(|w| _ = dictionary.remove_user_word(w));
+        added.iter().for_each(|w| _ = dictionary.add_user_word(w));
+        self.keep_user_words(&added, &gone);
+        self.re_render();
+    }
+
+    /// The file with the words the user has added: that of the preferences, or one beside the settings.
+    fn user_words_path(&self) -> Option<PathBuf> {
+        let own = self.preferences.proofing.user_dictionary_path.trim();
+        let settings = self.prefs_path.as_ref()?;
+        Some(if own.is_empty() { settings.with_file_name("words.dic") } else { PathBuf::from(own) })
+    }
+
+    /// Put words into the file and take others out. Other windows may have changed it since.
+    fn keep_user_words(&mut self, added: &[String], gone: &[String]) {
+        let Some(path) = self.user_words_path() else { return };
+        let mut all = wp_core::SpellDictionary::empty();
+        all.import_user_dic(&fs::read_to_string(&path).unwrap_or_default());
+        gone.iter().for_each(|w| _ = all.remove_user_word(w));
+        added.iter().for_each(|w| _ = all.add_user_word(w));
+        if let Err(e) = wp_core::atomic_write(&path, all.export_user_dic().as_bytes()) {
+            self.set_status_message(format!("The words count only in this session: {}: {e}", path.display()));
+        }
+    }
+
+    /// Read the words the user added before.
+    pub fn load_user_words(&mut self) {
+        if let Some(text) = self.user_words_path().and_then(|p| fs::read_to_string(p).ok()) {
+            self.renderer.spell_dictionary_mut().import_user_dic(&text);
+        }
+    }
+
+    /// Take the entries of a thesaurus file in. Returns how many there were.
+    pub fn load_thesaurus(&mut self, text: &str) -> usize {
+        std::cell::LazyCell::force_mut(&mut self.thesaurus).load_custom_str(text)
     }
 
     pub fn run_quick_correct_batch(&mut self) -> usize {
@@ -5116,6 +5169,81 @@ impl AppState {
         }
     }
 
+    /// Find Next and Find Prev of the dialog. What went wrong is said there.
+    pub fn find_and(
+        &mut self,
+        text: &str,
+        opts: FindOptions,
+        settings: &crate::find_forms::FindSettings,
+        within: Option<(usize, usize)>,
+    ) -> Result<(), String> {
+        use crate::find_forms::AtMatch;
+        self.last_find = text.to_string();
+        let (anchor, cursor) = (self.active().selection_anchor, self.document().cursor());
+        let start = match self.normalized_selection() {
+            _ if settings.from_top => if opts.backward { self.document().tokens().len() } else { 0 },
+            // The whole selection is searched, not what stands behind it.
+            Some(pair) if within == Some(pair) => if opts.backward { pair.1 } else { pair.0 },
+            Some((lo, hi)) => if opts.backward { lo } else { hi },
+            None => cursor,
+        };
+        let found = self.document().find_with_codes(text, start, opts, within.map(|(a, b)| a..b));
+        let Some((lo, hi)) = found else { return Err(format!("Not found: \"{text}\"")) };
+        let s = self.active_mut();
+        let (anchor, cursor) = match settings.action {
+            AtMatch::Select => (Some(lo), hi),
+            AtMatch::Before => (None, lo),
+            AtMatch::After => (None, hi),
+            AtMatch::Extend => (Some(anchor.unwrap_or(cursor)), if opts.backward { lo } else { hi }),
+        };
+        s.selection_anchor = anchor;
+        s.document.set_cursor(cursor);
+        s.preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render_at_caret();
+        Ok(())
+    }
+
+    /// The Replace button: the match that is selected is replaced and the next one shown.
+    pub fn replace_and(
+        &mut self,
+        text: &str,
+        new: &str,
+        settings: &crate::find_forms::FindSettings,
+        within: Option<(usize, usize)>,
+    ) -> Result<(), String> {
+        (self.last_find, self.last_replace) = (text.to_string(), new.to_string());
+        let opts = FindOptions { wrap: false, ..settings.options(false) };
+        let here = self.normalized_selection().filter(|&(lo, hi)| self.document().find_with_codes(text, lo, opts, Some(lo..hi)) == Some((lo, hi)));
+        let select = crate::find_forms::FindSettings { action: crate::find_forms::AtMatch::Select, ..*settings };
+        let Some((lo, hi)) = here else { return self.find_and(text, settings.options(false), &select, within) };
+        self.edit_with_undo(|doc, sel| {
+            doc.replace_range_with_text(lo, hi, new);
+            *sel = None;
+        });
+        self.active_mut().dirty = true;
+        self.note_activity();
+        self.re_render_at_caret();
+        let within = within.map(|(a, b)| (a, (b + new.chars().count()).saturating_sub(hi - lo).max(a)));
+        self.find_and(text, settings.options(false), &select, within).map_err(|e| format!("Replaced. {e}"))
+    }
+
+    pub fn replace_all_and(&mut self, text: &str, new: &str, opts: FindOptions, within: Option<(usize, usize)>, most: usize) -> usize {
+        (self.last_find, self.last_replace) = (text.to_string(), new.to_string());
+        let (count, _) = self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            doc.replace_with_codes(text, new, opts, within.map(|(a, b)| a..b), most)
+        });
+        if count > 0 {
+            self.active_mut().dirty = true;
+        }
+        self.active_mut().preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render_at_caret();
+        count
+    }
+
+    #[cfg(test)]
     pub fn replace_current(&mut self, needle: &str, replacement: &str, opts: FindOptions) -> bool {
         self.last_find = needle.to_string();
         self.last_replace = replacement.to_string();
@@ -5148,6 +5276,7 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     pub fn replace_all(&mut self, needle: &str, replacement: &str, opts: FindOptions) -> usize {
         self.last_find = needle.to_string();
         self.last_replace = replacement.to_string();

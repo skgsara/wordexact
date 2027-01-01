@@ -749,6 +749,16 @@ impl ProofingPrefs {
         options
     }
 
+    /// What the speller reports.
+    pub fn spell_options(&self) -> crate::SpellCheckOptions {
+        crate::SpellCheckOptions {
+            check_duplicate_words: self.check_duplicate_words,
+            check_irregular_caps: self.check_irregular_caps,
+            ignore_words_with_numbers: self.ignore_words_with_numbers,
+            ignore_all_caps: self.ignore_all_caps,
+        }
+    }
+
     pub fn quick_correct_options(&self) -> crate::QuickCorrectOptions {
         use crate::SentenceSpaces;
         let mut options = crate::QuickCorrectOptions {

@@ -64,6 +64,14 @@ impl AppState {
         Some((first.start_token.max(self.document().min_cursor()), end - usize::from(ends)))
     }
 
+    /// The tokens of `n` pages from that of the cursor on.
+    pub fn pages_from_cursor(&self, n: usize) -> Option<std::ops::Range<usize>> {
+        let layout = &self.rendered().document_layout;
+        let first = layout.cursor?.page_index;
+        let last = (first + n - 1).min(layout.pages.len().checked_sub(1)?);
+        Some(layout.pages.get(first)?.lines.first()?.start_token..layout.pages.get(last)?.lines.last()?.end_token)
+    }
+
     pub fn delete_document_summary(&mut self) {
         self.apply_m1_edit("Deleted Document Summary", |doc, _| doc.delete_document_summary());
     }

@@ -24,9 +24,11 @@ mod draw_editor;
 mod equation_editor;
 mod expert;
 mod file_lock;
+mod find_forms;
 mod fit_text;
 mod list_forms;
 mod pictures;
+mod speller;
 mod style_forms;
 mod file_actions;
 mod file_dialog;
@@ -410,6 +412,7 @@ fn build_initial_state(opts: &CliOptions) -> Result<Startup, String> {
     if let Some(prefs_path) = &opts.prefs_path {
         state.load_preferences_file(prefs_path)?;
         state.prefs_path = Some(prefs_path.clone());
+        state.load_user_words();
     } else if opts.dump_canvas.is_none() && opts.smoke_exit_ms.is_none() {
         // Captures and smoke tests must not depend on who runs them.
         let path = AppState::default_prefs_path();
@@ -419,6 +422,7 @@ fn build_initial_state(opts: &CliOptions) -> Result<Startup, String> {
         if warning.is_none() {
             state.prefs_path = Some(path);
         }
+        state.load_user_words();
         // Options on the command line win over the saved preferences.
         if opts.two_page || opts.draft || opts.fit_page {
             state.set_view_mode(config.view_mode);
@@ -2843,26 +2847,15 @@ fn main() {
                     }
                 }
                 UiAction::ShowFindReplaceDialog => {
-                    let (def_f, def_r) = {
-                        let st = st_rc.borrow();
-                        (st.last_find().to_string(), st.last_replace().to_string())
-                    };
-                    if let Some(res) = dialogs::show_find_replace_dialog(&def_f, &def_r) {
-                        let mut st = st_rc.borrow_mut();
-                        match res.action {
-                            dialogs::FindReplaceAction::FindNext
-                            | dialogs::FindReplaceAction::FindPrev => {
-                                st.find_next(&res.find, res.opts);
-                            }
-                            dialogs::FindReplaceAction::Replace => {
-                                st.replace_current(&res.find, &res.replace, res.opts);
-                            }
-                            dialogs::FindReplaceAction::ReplaceAll => {
-                                st.replace_all(&res.find, &res.replace, res.opts);
-                            }
+                    let (chrome, st) = (Rc::clone(&chrome_rc), Rc::clone(&st_rc));
+                    find_forms::show(&st_rc, Rc::new(move || {
+                        if let Some(mut handles) = chrome.borrow().clone() {
+                            handles.sync(&st);
+                            handles.canvas.redraw();
                         }
-                        need_redraw = true;
-                    }
+                        app::flush();
+                    }));
+                    need_redraw = true;
                 }
                 UiAction::ConvertCase(mode) => {
                     if st_rc.borrow_mut().convert_case(mode) {
@@ -3019,40 +3012,7 @@ fn main() {
                     st_rc.borrow_mut().spell_ignore_word(&w);
                     need_full_redraw = true;
                 }
-                UiAction::ShowSpellCheckerDialog => {
-                    loop {
-                        let issues = st_rc.borrow().spell_issues();
-                        let Some(act) = dialogs::show_spell_checker_dialog(&issues) else {
-                            break;
-                        };
-                        match act {
-                            dialogs::SpellDialogAction::Replace {
-                                start,
-                                end,
-                                replacement,
-                            } => {
-                                st_rc
-                                    .borrow_mut()
-                                    .spell_replace_span(start, end, &replacement);
-                            }
-                            dialogs::SpellDialogAction::AddWord(w) => {
-                                st_rc.borrow_mut().spell_add_word(&w);
-                            }
-                            dialogs::SpellDialogAction::IgnoreAll(w) => {
-                                st_rc.borrow_mut().spell_ignore_word(&w);
-                            }
-                            dialogs::SpellDialogAction::LoadHunspell { dic_path, aff_path } => {
-                                if let Err(err) = st_rc
-                                    .borrow_mut()
-                                    .spell_load_hunspell(&dic_path, aff_path.as_deref())
-                                {
-                                    dialogs::show_error_dialog(&err);
-                                }
-                            }
-                        }
-                        need_full_redraw = true;
-                    }
-                }
+                UiAction::ShowSpellCheckerDialog => need_full_redraw |= speller::spell_check(&st_rc),
                 UiAction::ShowQuickCorrectDialog => {
                     let (entries, options) = {
                         let st = st_rc.borrow();
@@ -3069,15 +3029,9 @@ fn main() {
                     }
                 }
                 UiAction::ShowThesaurusDialog => {
-                    let (span, th) = {
-                        let st = st_rc.borrow();
-                        (st.current_word_span(), st.thesaurus().clone())
-                    };
-                    let initial_word = span
-                        .as_ref()
-                        .map(|(_, _, w)| w.as_str())
-                        .unwrap_or("");
-                    if let Some(rep) = dialogs::show_thesaurus_dialog(&th, initial_word) {
+                    let span = st_rc.borrow().current_word_span();
+                    let initial = span.as_ref().map_or(String::new(), |s| s.2.clone());
+                    if let Some(rep) = speller::thesaurus(&st_rc, &initial) {
                         if let Some((start, end, _)) = span {
                             st_rc.borrow_mut().replace_word_span(start, end, &rep);
                         } else {
