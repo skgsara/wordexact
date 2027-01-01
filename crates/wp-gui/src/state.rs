@@ -49,6 +49,7 @@ mod select;
 mod shadow;
 pub use shadow::{ShadowAlign, ShadowPlace};
 pub use select::DeleteCells;
+use wp_core::CellCopy;
 
 fn full_path_text(path: &Path) -> String {
     std::path::absolute(path)
@@ -1485,10 +1486,7 @@ impl AppState {
     // ---- Undelete (Shift+Ctrl+Z) ----
 
     fn selected_tokens(&self) -> Vec<Token> {
-        match self.normalized_selection() {
-            Some((lo, hi)) => self.document().copied_range(lo, hi).tokens(),
-            None => Vec::new(),
-        }
+        self.selected_area().and_then(|area| self.copy_area(&area, CellCopy::Selection)).map_or_else(Vec::new, |c| c.codes.tokens())
     }
 
     /// The token Backspace (`before`) or Delete is about to take out.
@@ -3063,11 +3061,9 @@ impl AppState {
     /// Edit > Append: add the selection to what the clipboard holds. Returns the whole text for
     /// the system clipboard.
     pub fn append_to_clipboard(&mut self) -> Option<String> {
-        let (lo, hi) = self.normalized_selection()?;
-        let doc = &self.active().document;
-        let plain = doc.plain_text_range(lo, hi);
-        let added = doc.copied_range(lo, hi);
-        let prefix = doc.wpd_prefix().cloned();
+        let area = self.selected_area()?;
+        let select::Copied { plain, codes: added, .. } = self.copy_area(&area, CellCopy::Selection)?;
+        let prefix = self.document().wpd_prefix().cloned();
         let (text, tokens) = match self.internal_clipboard.take() {
             Some((old_plain, old, old_prefix)) => {
                 let old_tokens = old.tokens();

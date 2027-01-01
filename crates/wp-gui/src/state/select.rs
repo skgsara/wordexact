@@ -30,6 +30,13 @@ pub(super) enum ClipShape {
     Rows(CopiedRows),
 }
 
+/// What was copied: its text, with codes, and what it was made of if not of a run of text.
+pub(super) struct Copied {
+    pub(super) plain: String,
+    pub(super) codes: wp_core::CopiedText,
+    pub(super) shape: Option<ClipShape>,
+}
+
 /// Take out what is selected, as typing over it does. `true` if something was selected.
 pub(super) fn take_out(area: &Option<SelectedArea>, doc: &mut Document, sel: &mut Option<usize>) -> bool {
     *sel = None;
@@ -296,12 +303,10 @@ impl AppState {
 
     // ---- Clipboard ----
 
-    /// Cut or copy the selection, whatever it is made of. `cells` is the answer of WP's Table Cut/Copy
-    /// dialog. Returns the text for the clipboard of the system.
-    pub fn take_selection(&mut self, cut: bool, cells: CellCopy) -> Option<String> {
-        let area = self.selected_area()?;
+    /// A copy of `area`. Nothing outside of it is taken along.
+    pub(super) fn copy_area(&self, area: &SelectedArea, cells: CellCopy) -> Option<Copied> {
         let doc = self.document();
-        let (plain, tokens, shape) = match (&area.block, area.spans.as_slice()) {
+        let (plain, codes, shape) = match (&area.block, area.spans.as_slice()) {
             (Some(block), _) => {
                 let plain = doc.cells_plain_text(block);
                 let copied = doc.copy_cells(block, cells)?;
@@ -323,7 +328,15 @@ impl AppState {
                 (plain.join("\n"), all, Some(ClipShape::Rows(rows)))
             }
         };
-        self.internal_clipboard = Some((plain.clone(), tokens, doc.wpd_prefix().cloned()));
+        Some(Copied { plain, codes, shape })
+    }
+
+    /// Cut or copy the selection, whatever it is made of. `cells` is the answer of WP's Table Cut/Copy
+    /// dialog. Returns the text for the clipboard of the system.
+    pub fn take_selection(&mut self, cut: bool, cells: CellCopy) -> Option<String> {
+        let area = self.selected_area()?;
+        let Copied { plain, codes, shape } = self.copy_area(&area, cells)?;
+        self.internal_clipboard = Some((plain.clone(), codes, self.document().wpd_prefix().cloned()));
         self.clip_shape = shape;
         if !cut {
             self.set_status_message("Copied selection");
@@ -514,4 +527,32 @@ pub enum DeleteCells {
     Rows,
     Columns,
     Table(DeleteTable),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wp_render::RenderConfig;
+
+    /// Undelete and Append take the letters of the rectangle, not the text between its corners.
+    #[test]
+    fn a_rectangle_is_undeleted_and_appended_as_it_was_selected() {
+        let mut doc = Document::new();
+        doc.insert_font_face("Courier 10cpi", None);
+        let first = doc.cursor();
+        doc.insert_str("abcd\nefgh\nijkl");
+        let mut s = AppState::new(doc, RenderConfig { width_px: 900, height_px: 700, ..RenderConfig::default() });
+        let select = |s: &mut AppState| {
+            s.select_as(SelectKind::Text, first + 1, first + 13);
+            assert!(s.select_shape_of_lines(SelectKind::Rectangle));
+        };
+        select(&mut s);
+        assert_eq!(s.append_to_clipboard().as_deref(), Some("bc\nfg\njk"));
+        select(&mut s);
+        s.delete_forward();
+        assert_eq!(s.document().plain_text(), "ad\neh\nil");
+        assert!(s.undelete_show(0));
+        s.undelete_keep();
+        assert!(s.document().plain_text().contains("bc\nfg\njk"), "{}", s.document().plain_text());
+    }
 }

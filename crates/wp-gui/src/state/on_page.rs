@@ -83,6 +83,8 @@ impl AppState {
         let (to, from) = (&mut front[parent], &mut back[0]);
         if live.shown_rev != 0 || link.stored_rev != rev {
             to.document.set_part_document(link.at, link.caption, &from.document);
+            // Timed backups keep the text of the part from now on.
+            to.dirty |= link.stored_rev != rev;
             to.layout_cache.part_changed(&to.document, &opts, live.page);
         }
         let pid = to.document.part_at(link.at, link.caption).map_or(link.pid, |p| p.1);
@@ -341,6 +343,27 @@ mod tests {
         assert_eq!(text(&s, header), "The header");
         s.redo();
         assert_eq!(text(&s, header), ">The big headers");
+    }
+
+    /// A document in which only a part was changed so far is not saved: the timed backup must write it while
+    /// the part is still open.
+    #[test]
+    fn the_timed_backup_holds_the_text_of_an_open_part() {
+        let mut doc = Document::new();
+        doc.insert_header_footer(HeaderFooterKind::HeaderA, HeaderFooterOccurrence::Every, &chars("Top"));
+        doc.insert_str("Body");
+        let mut s = state(doc);
+        let root = std::env::temp_dir().join(format!("wx_part_backup_{}", std::process::id()));
+        s.enable_backups(root.clone());
+        let at = s.document().header_code_near(0, 0).unwrap();
+        assert!(s.open_part_view(at, false) && s.on_page());
+        assert!(!s.sessions[0].dirty);
+        s.insert_text("x");
+        assert_eq!(s.write_backups(), None);
+        assert!(s.sessions[0].backup_slot.is_some(), "no backup was written");
+        s.leave_part();
+        s.close_backups();
+        _ = std::fs::remove_dir_all(root);
     }
 
     /// The text of a box and its caption, a header that is new and empty, and the places of the page

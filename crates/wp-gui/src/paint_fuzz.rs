@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use wp_core::Token;
 use wp_render::{PageRenderer, RenderConfig, ViewMode};
 
+type Step = fn(&mut AppState, &mut Rng) -> &'static str;
+
 struct Rng(u64);
 
 impl Rng {
@@ -133,7 +135,87 @@ fn step(st: &mut AppState, r: &mut Rng) -> &'static str {
     }
 }
 
-fn run(path: &PathBuf, seed: usize, rounds: usize) -> Option<Result<(), String>> {
+/// Selections of every kind and what is done to them, and parts that are edited on the page.
+fn select_step(st: &mut AppState, r: &mut Rng) -> &'static str {
+    let (w, h) = (st.framebuffer().width() as usize, st.framebuffer().height() as usize);
+    let (x, y) = (r.below(w) as i32, r.below(h) as i32);
+    let op = r.below(22);
+    st.flush_render();
+    match op {
+        0..=4 => {
+            if let wp_render::CanvasHit::Document { token_index } = st.click_at(x, y, 0, r.below(5) == 0) {
+                if r.below(2) == 0 {
+                    st.drag_select_to(r.below(w) as i32, r.below(h) as i32, token_index, false);
+                }
+            }
+            "click and drag"
+        }
+        5 | 6 => {
+            (0..1 + r.below(8)).for_each(|_| if r.below(4) == 0 { st.move_down(true) } else { st.move_right(true) });
+            "extend"
+        }
+        7 => {
+            let kind = [wp_core::SelectKind::Rectangle, wp_core::SelectKind::TabularColumn][r.below(2)];
+            st.select_shape_of_lines(kind);
+            "rectangle"
+        }
+        8 => {
+            let at = st.document().cursor();
+            st.select_cells_at(at, r.below(2) == 0, r.below(2) == 0);
+            "cells"
+        }
+        9 => {
+            let cells = [wp_core::CellCopy::Selection, wp_core::CellCopy::Row, wp_core::CellCopy::Column][r.below(3)];
+            st.take_selection(r.below(2) == 0, cells);
+            "cut"
+        }
+        10 | 11 => {
+            let text = st.clipboard().map(|c| c.0.clone()).unwrap_or_default();
+            st.paste(&text);
+            "paste"
+        }
+        12 => {
+            st.delete_backward();
+            "backspace"
+        }
+        13 => {
+            st.toggle_attribute(wp_core::Attribute::Bold);
+            "bold"
+        }
+        14 => {
+            st.set_font_size_only(18.0);
+            "size"
+        }
+        15 => {
+            st.insert_justification(wp_core::Justification::Center);
+            "centre"
+        }
+        16 => {
+            st.undo();
+            "undo"
+        }
+        17 => {
+            if let Some(place) = st.shadow_at_px(x, y) {
+                st.go_to_shadow(place);
+            }
+            "shadow cursor"
+        }
+        18 => {
+            st.leave_part();
+            "leave the part"
+        }
+        19 => {
+            st.insert_token([Token::HardReturn, Token::Tab][r.below(2)].clone());
+            "return"
+        }
+        _ => {
+            ["a", " ", "1st ", "-", "*"].into_iter().take(1 + r.below(5)).for_each(|t| st.insert_text(t));
+            "text"
+        }
+    }
+}
+
+fn run(path: &PathBuf, seed: usize, rounds: usize, step: Step) -> Option<Result<(), String>> {
     let bytes = std::fs::read(path).ok()?;
     let doc = wp_core::import_document(&bytes, None, Some(path), None)
         .ok()?
@@ -151,6 +233,7 @@ fn run(path: &PathBuf, seed: usize, rounds: usize) -> Option<Result<(), String>>
     };
     let mut st = AppState::with_renderer(doc, config, renderer);
     st.defer = true;
+    let untouched: Vec<Token> = st.document().tokens().iter().cloned().collect();
     if std::env::var_os("PAINT_SYMBOLS").is_some() {
         st.toggle_show_symbols();
         st.flush_render();
@@ -160,7 +243,10 @@ fn run(path: &PathBuf, seed: usize, rounds: usize) -> Option<Result<(), String>>
     st.take_last_dirty_rect();
     let mut r = Rng(0x2545_F491_4F6C_DD1D ^ bytes.len() as u64 ^ ((seed as u64) << 32));
     for round in 0..rounds {
-        let op = step(&mut st, &mut r);
+        let op = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(&mut st, &mut r))) {
+            Ok(op) => op,
+            Err(_) => return Some(Err(format!("{} seed {seed} round {round}: stopped", path.display()))),
+        };
         st.flush_render();
         let shown = st.framebuffer().as_bytes().to_vec();
         if let Some(d) = st.take_last_dirty_rect() {
@@ -170,6 +256,13 @@ fn run(path: &PathBuf, seed: usize, rounds: usize) -> Option<Result<(), String>>
                 let b = a + d.w as usize * 4;
                 screen[a..b].copy_from_slice(&shown[a..b]);
             }
+        }
+        if st.on_page() {
+            if shown != screen {
+                let name = path.display();
+                return Some(Err(format!("{name} seed {seed} round {round} ({op}): window wrong with a part open")));
+            }
+            continue;
         }
         let want = st.renderer().render(st.document(), st.config());
         let first = |a: &[u8], b: &[u8]| {
@@ -188,11 +281,32 @@ fn run(path: &PathBuf, seed: usize, rounds: usize) -> Option<Result<(), String>>
             )));
         }
     }
+    st.leave_part();
+    let bytes = st.document().to_wpd_bytes();
+    let again = wp_core::Document::from_wpd_bytes(&bytes).map(|d| d.to_wpd_bytes());
+    if again.ok().as_ref() != Some(&bytes) {
+        return Some(Err(format!("{} seed {seed}: the saved file changes when it is read", path.display())));
+    }
+    while st.can_undo() {
+        st.undo();
+    }
+    if !st.document().tokens().iter().eq(&untouched) {
+        return Some(Err(format!("{} seed {seed}: Undo does not lead back to the file", path.display())));
+    }
     Some(Ok(()))
 }
 
 #[test]
 fn the_window_shows_a_complete_layout_painted_from_scratch() {
+    compare(step, 30);
+}
+
+#[test]
+fn selections_and_parts_keep_the_window_and_undo_right() {
+    compare(select_step, 40);
+}
+
+fn compare(step: Step, rounds: usize) {
     let fixtures = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures"));
     let dirs = std::env::var("PAINT_DOCS").map_or_else(
         |_| vec![fixtures],
@@ -208,7 +322,7 @@ fn the_window_shows_a_complete_layout_painted_from_scratch() {
     let (mut runs, mut bad) = (0, Vec::new());
     for path in &paths {
         for seed in first..first + setting("PAINT_SEEDS", 1) {
-            let Some(result) = run(path, seed, setting("PAINT_ROUNDS", 30)) else {
+            let Some(result) = run(path, seed, setting("PAINT_ROUNDS", rounds), step) else {
                 continue;
             };
             runs += 1;
