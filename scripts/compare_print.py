@@ -455,10 +455,11 @@ def read_ours(path: Path) -> list[dict]:
     k = 50 / 3
     pages = []
     data = path.read_bytes()
+    first = re.search(rb"/PageSize \[([\d.]+) ([\d.]+)\]", data)
     for chunk in re.split(rb"^%%Page: .*$", data, flags=re.M)[1:]:
         p = Page()
-        size = re.search(rb"/PageSize \[([\d.]+) ([\d.]+)\]", chunk) or \
-            re.search(rb"%%PageBoundingBox: 0 0 (\d+) (\d+)", chunk)
+        # The bounding box is in whole points; the paper that is set is exact.
+        size = re.search(rb"/PageSize \[([\d.]+) ([\d.]+)\]", chunk) or first
         if size:
             p.width, p.height = float(size[1]) * k, float(size[2]) * k
         h, face, pt = p.height, (False, False, False), 0.0

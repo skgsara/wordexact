@@ -2989,7 +2989,7 @@ impl PageRenderer {
                 push_row(&mut rows, &mut cur_row, &mut cx);
             }
             let selected = sel_range.is_some_and(|(lo, hi)| idx >= lo && idx < hi);
-            let mut place = |item: RevealItem, iw: i32, cx: &mut i32, cur_row: &mut Vec<PlacedRevealItem>| {
+            let place = |item: RevealItem, iw: i32, cx: &mut i32, cur_row: &mut Vec<PlacedRevealItem>| {
                 let gap = i32::from(matches!(item, RevealItem::Chip { .. }));
                 let x = if cur_row.is_empty() { *cx } else { *cx + gap };
                 cur_row.push(PlacedRevealItem { x, w: iw, token_index: Some(idx), selected, item });
