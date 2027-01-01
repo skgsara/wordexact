@@ -972,7 +972,8 @@ impl LineSpec {
         nd.extend(self.h_offset.to_le_bytes());
         nd.extend([self.column, self.v_flags]);
         nd.extend(self.v_offset.to_le_bytes());
-        for v in [self.thickness, self.length, self.space[0], self.space[1]] {
+        // A thickness that is not in use is that of a new line in files of live WP 8.1.
+        for v in [if changed { self.thickness } else { 16 }, self.length, self.space[0], self.space[1]] {
             nd.extend(v.to_le_bytes());
         }
         nd.extend([5, 0, u8::from(!self.style_color)]);

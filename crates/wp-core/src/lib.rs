@@ -24,6 +24,7 @@ pub mod exchange;
 pub mod export;
 pub mod filename;
 pub mod find_codes;
+pub mod find_format;
 mod formula_eval;
 pub mod fit;
 pub mod format_codes;

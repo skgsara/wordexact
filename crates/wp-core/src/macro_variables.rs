@@ -179,7 +179,7 @@ pub(crate) fn value(name: &str, host: &dyn MacroHost, around: &Around) -> Option
         "unprintableleftmargin" => MacroValue::Measure(0.29, MeasureUnit::Inches),
         "unprintablebottommargin" => MacroValue::Measure(0.22, MeasureUnit::Inches),
         "unprintablerightmargin" | "unprintabletopmargin" => MacroValue::Measure(0.25, MeasureUnit::Inches),
-        "font" => MacroValue::Str(format().family().to_string()),
+        "font" => MacroValue::Str(doc.face_at(doc.cursor())),
         "fontsize" => number((i64::from(format().size_50pt()) + 1) / 3),
         "documentfont" => MacroValue::Str(CaretFormat::at(doc, 0).family().to_string()),
         "justification" => number(doc.justification_code_at(doc.cursor()).unwrap_or(0)),

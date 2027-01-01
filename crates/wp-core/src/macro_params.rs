@@ -1168,6 +1168,11 @@ pub(crate) fn in_order(command: &str, args: Vec<(Option<String>, MacroValue)>) -
     if names.is_empty() {
         return args;
     }
+    // Groups that repeat (`{Attribute: Bold!; Attribute: Italics!}`) stay as they are.
+    let twice = |i: usize, n: &Option<String>| n.is_some() && args[..i].iter().any(|a| a.0 == *n);
+    if args.iter().enumerate().any(|(i, a)| twice(i, &a.0)) {
+        return args;
+    }
     let mut out: Vec<(Option<String>, MacroValue)> = Vec::new();
     let mut others = Vec::new();
     for (i, (name, value)) in args.into_iter().enumerate() {

@@ -4571,6 +4571,11 @@ impl Document {
         (ins_start, self.cursor)
     }
 
+    /// The next typed text is not one change with what came before.
+    pub(crate) fn forget_typed(&mut self) {
+        self.typed_last = None;
+    }
+
     /// Replace every occurrence matching `needle` according to `opts`, returning replacement count.
     pub fn replace_all(&mut self, needle: &str, replacement: &str, opts: FindOptions) -> usize {
         if needle.is_empty() {

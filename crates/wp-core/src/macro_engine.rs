@@ -19,6 +19,7 @@ use crate::codes::{
 use crate::compare::{compare_documents, remove_compare_markings, CompareOptions, RemoveMarkingsMode};
 use crate::convert::{detect_format, export_document, import_document, DocumentFormat};
 use crate::document::{CaseMode, Document, FindOptions};
+use crate::find_format::{ReplaceFrom, TextFormat};
 use crate::generate::{condense_master_document_with, CondenseOptions, expand_master_document};
 use crate::layout::{layout_document_pages, FallbackMetrics, Justification, LayoutOptions};
 use crate::dates::{date_format_from_text, DateTime};
@@ -1843,7 +1844,11 @@ struct SearchSettings {
     case_sensitive: bool,
     whole_word: bool,
     in_selection: bool,
-    wrap: bool,
+    /// The format the text must have, and the one the new text gets.
+    like: TextFormat,
+    new: TextFormat,
+    /// How many `ReplaceAll` replaces.
+    limit: Option<usize>,
     place: MatchPlace,
 }
 
@@ -2455,13 +2460,14 @@ impl Interpreter {
     fn search(&mut self, backward: bool, host: &mut dyn MacroHost) -> Result<(), MacroError> {
         let doc = host.document();
         let cursor = doc.cursor();
-        let options = FindOptions { backward, wrap: self.search.wrap, case_sensitive: self.search.case_sensitive, whole_word: self.search.whole_word };
+        // `SearchWrap` has no effect on a macro in live WP 8.1: behind the last match the search fails.
+        let options = FindOptions { backward, wrap: false, case_sensitive: self.search.case_sensitive, whole_word: self.search.whole_word };
         let block = host.selection_anchor().map(|a| (a.min(cursor), a.max(cursor))).filter(|_| self.search.in_selection);
         let from = match block {
             Some((lo, hi)) => if backward { hi } else { lo },
             None => cursor,
         };
-        let found = doc.find_with_codes(&self.search_string, from, options);
+        let found = doc.find_formatted(&self.search_string, &self.search.like, from, options);
         let Some((lo, hi)) = found.filter(|f| block.is_none_or(|b| f.0 >= b.0 && f.1 <= b.1)) else {
             host.set_selection_anchor(None);
             return self.not_found("the search");
@@ -4135,22 +4141,38 @@ impl Interpreter {
                 }
             }
             "searchnext" | "searchprevious" => self.search(lower == "searchprevious", host)?,
-            "searchcasesensitive" | "searchfindwholewordsonly" | "searchinselection" | "searchwrap" => {
+            "searchcasesensitive" | "searchfindwholewordsonly" | "searchinselection" => {
                 let on = Self::arg(&args, &["state"], 0).is_none_or(MacroValue::as_bool);
                 let set = &mut self.search;
                 *match lower.as_str() {
                     "searchcasesensitive" => &mut set.case_sensitive,
                     "searchfindwholewordsonly" => &mut set.whole_word,
-                    "searchinselection" => &mut set.in_selection,
-                    _ => &mut set.wrap,
+                    _ => &mut set.in_selection,
                 } = on;
             }
             "matchselection" => self.search.place = MatchPlace::Select,
             "matchextendselection" => self.search.place = MatchPlace::Extend,
             "matchpositionbefore" => self.search.place = MatchPlace::Before,
             "matchpositionafter" => self.search.place = MatchPlace::After,
-            // Off is how every search here works; a search for a font is not built.
-            "matchwithattributes" | "matchwithfont" | "matchwithfontsize" if !Self::arg(&args, &["state"], 0).is_none_or(MacroValue::as_bool) => {}
+            "searchwrap" => {}
+            // Yes or No; then the attributes, the name of the font and its family, or the size.
+            "matchwithattributes" | "matchwithfont" | "matchwithfontsize" | "replacewithattributes" | "replacewithfont" | "replacewithfontsize" => {
+                let on = Self::arg(&args, &["state"], 0).is_none_or(MacroValue::as_bool);
+                let format = if lower.starts_with("match") { &mut self.search.like } else { &mut self.search.new };
+                let value = args.get(1).map(|a| &a.1).filter(|_| on);
+                if lower.ends_with("attributes") {
+                    let given = args.iter().skip(1).filter(|_| on);
+                    format.attributes = given.filter_map(|a| Self::parse_attr_enum(&a.1)).collect();
+                } else if lower.ends_with("size") {
+                    format.size = value.map(|v| (v.as_f64() * 3.0).round() as u32);
+                } else {
+                    format.font = value.map(MacroValue::as_string).filter(|f| !f.is_empty());
+                }
+            }
+            "matchlimit" => {
+                let on = Self::arg(&args, &["state"], 0).is_none_or(MacroValue::as_bool);
+                self.search.limit = args.get(1).filter(|_| on).map(|a| a.1.as_i64().max(0) as usize);
+            }
             "notfound" => {
                 self.not_found_off = Self::arg(&args, &["state"], 0).is_some_and(|v| v.as_string().to_ascii_lowercase().starts_with("off"));
             }
@@ -4159,19 +4181,25 @@ impl Interpreter {
             // Only the person starts programs.
             "appexecute" => self.messages.push(format!("AppExecute: {} was not started", Self::arg(&args, &["commandline"], 0).map(MacroValue::as_string).unwrap_or_default())),
             "replacecurrent" => {
-                if let Some(a) = host.selection_anchor() {
-                    host.set_selection_anchor(None);
-                    let c = host.document().cursor();
-                    host.document_mut()
-                        .replace_range_with_text(a, c, &self.replace_string);
-                    self.replacements += 1;
-                }
+                // Without a block the text comes in at the cursor.
+                let c = host.document().cursor();
+                let a = host.selection_anchor().unwrap_or(c);
+                host.set_selection_anchor(None);
+                let (like, new) = (&self.search.like, &self.search.new);
+                host.document_mut().replace_formatted(a.min(c), a.max(c), &self.replace_string, like, new);
+                self.replacements += 1;
             }
-            "replaceall" => {
-                let opts = FindOptions::default();
-                let n = host
-                    .document_mut()
-                    .replace_all(&self.search_string, &self.replace_string, opts);
+            "replaceall" | "replaceforward" | "replacebackward" => {
+                let from = match &lower[7..] {
+                    "all" => ReplaceFrom::Start,
+                    "forward" => ReplaceFrom::CursorOn,
+                    _ => ReplaceFrom::CursorBack,
+                };
+                let set = &self.search;
+                let opts = FindOptions { case_sensitive: set.case_sensitive, whole_word: set.whole_word, ..Default::default() };
+                let texts = (&self.search_string[..], &self.replace_string[..]);
+                let n = host.document_mut().replace_matches(texts, (&set.like, &set.new), from, opts, set.limit);
+                host.set_selection_anchor(None);
                 self.replacements += n;
             }
             "findandreplace" => {

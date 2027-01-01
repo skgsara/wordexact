@@ -91,7 +91,7 @@ fn same_setting(doc: &Document, at: usize, code: &Token) -> bool {
         (0xD4, 0x1A) => {
             let pid = new.font_face_pid();
             let name = pid.and_then(|p| doc.wpd_prefix()?.packet_by_id(p)?.desired_font_name());
-            name.is_some_and(|n| n.eq_ignore_ascii_case(&now().family()))
+            name.is_some_and(|n| n.eq_ignore_ascii_case(&doc.face_at(at)))
         }
         _ => {
             let value = |v: &RawVariableFunction| v.non_deletable_and_deletable().map(|(nd, _)| nd.to_vec());

@@ -504,10 +504,8 @@ fn line_command(l: &mut LineSpec, name: &str, args: &Args) {
                 n.eq_ignore_ascii_case(&text) || word.trim_matches(|c| c == '!' || c == '"').eq_ignore_ascii_case(text.trim_end_matches('!'))
             });
             if let Some(name) = number.and_then(crate::line_styles::by_number).or(named) {
-                // The thickness in the code stays; that of the style is in its packet.
-                let (color, own, thickness) = (l.rgb, l.style_color, l.thickness);
+                let (color, own) = (l.rgb, l.style_color);
                 l.set_style(name);
-                l.thickness = thickness;
                 if !own {
                     (l.rgb, l.style_color) = (color, false);
                 }
