@@ -2,7 +2,8 @@
 """Drive the real wp-gui in Xvfb through the ways a save can go wrong.
 
 Checks: Return at the unsaved-changes prompt saves; Escape keeps the document open; a full disk
-leaves the old file intact and the document open; Save on a file that another window changed;
+leaves the old file intact and the document open; a file open in two windows is read-only in the second, and
+Save replaces what another program wrote;
 preferences saved in their usual place are used at the next start; Save on a WP 5.1 file asks for the format;
 Original Document Backup; Timed Backup + `kill -9` + recovery; no recovery files after a clean
 exit. The full-disk check mounts a tiny tmpfs and is skipped when not root.
@@ -328,40 +329,33 @@ class Suite:
         g.key("ctrl+shift+F4")
         assert g.exited() == 0
 
-    # ---- 5. The file was changed by another window; default preferences ----
+    # ---- 5. The file is open in another program, or changed by one; default preferences ----
     def changed(self) -> None:
         ini = self.home / ".wprc" / "wordexact.ini"
         ini.parent.mkdir(exist_ok=True)
         ini.write_text("[files]\noriginal_doc_backup = true\n")
         d = self.doc("shared.wpd")
         original = d.read_bytes()
-        a, b = self.start(d), self.start(d)
+        a = self.start(d)
+        b = self.start(d)
+        assert "(Read Only)" in b.name(b.main) and "(Read Only)" not in a.name(a.main)
         a.type("AAAA ")
         a.key("ctrl+s")
         assert (self.tmp / "shared.wpdBK!").read_bytes() == original, "preferences not loaded"
         first = d.read_bytes()
         b.type("BBBB ")
         b.key("ctrl+s")
-        b.dialog("File Changed")
-        b.shot("file_changed")
-        b.key("Escape")
-        b.no_dialog()
-        assert d.read_bytes() == first and b.name(b.main).endswith("*")
-        b.key("ctrl+s")
-        b.dialog("File Changed")
-        b.key("Return")
         b.dialog("Save As")
+        b.shot("read_only")
         b.key("Escape")
         b.no_dialog()
-        assert d.read_bytes() == first
-        b.key("ctrl+s")
-        b.dialog("File Changed")
-        b.key("alt+o")
-        b.no_dialog()
-        assert "BBBB" in self.text(d)
-        b.type("CC ")
-        b.key("ctrl+s")
-        assert b.windows() == [b.main], "a file this window wrote itself is not a change"
+        assert d.read_bytes() == first and "*" in b.name(b.main)
+        # A program without the lock: WP 8.1 replaces what it wrote, without a question.
+        d.write_bytes(original)
+        a.type("CC ")
+        a.key("ctrl+s")
+        assert a.windows() == [a.main]
+        assert "AAAA" in self.text(d) and "CC" in self.text(d)
         ini.unlink()
 
 

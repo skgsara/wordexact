@@ -314,13 +314,17 @@ fn enclosed(kind: &str) -> Document {
             doc.insert_tokens(&tokens);
         }
         _ => {
-            let dir = std::env::temp_dir().join(format!("wx_enclosed_{}", std::process::id()));
+            // Tests that run at the same time must not write the same file.
+            static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("wx_enclosed_{}_{made}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let mut sub = Document::new();
             sub.insert_str("bbbb");
             std::fs::write(dir.join("sub.wpd"), sub.to_wpd_bytes()).unwrap();
             doc.insert_subdoc_link("sub.wpd");
             expand_master_document(&mut doc, &dir).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
         }
     }
     doc.set_cursor(doc.tokens().len());

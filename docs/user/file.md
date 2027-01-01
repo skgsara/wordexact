@@ -11,7 +11,7 @@
 ## Save
 <!-- index: Save; Save As; Save Format; Save Password-Protected; password, save with; Save All -->
 
-- **Save** writes the document to its file (Ctrl+S or F10). A document that came from another format asks which format to write. If another program changed the file in the meantime you are asked what to do.
+- **Save** writes the document to its file (Ctrl+S or F10). A document that came from another format asks which format to write. A document marked (Read Only) is open in another window, and Save asks for another name.
 - **Save As...** writes it under another name or in another format (F3).
 - **Save Password-Protected...** asks for a password. Nobody can open the file without it, you included.
 - **Save All** saves every open document that was changed (Shift+Ctrl+S).

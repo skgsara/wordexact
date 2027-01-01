@@ -149,7 +149,7 @@ Window:
    converters including MS Word; macro commands.
 2. Phase 12: run the speed gate several times on a quiet machine; memory.
 3. Phase 13: boxes and tables on the canvas, rules and baselines in print, rows at other zooms.
-4. Phase 15: the two open questions below; macOS.
+4. Phase 15: the open question below; macOS.
 
 ## Decisions
 
@@ -165,6 +165,8 @@ Settled by the owner:
   - Text at an aligned tab that is too wide runs off the paper in print, with a warning.
   - A box whose OLE object has only a Windows metafile stays empty. The picture stays in the file.
   - Attributes switched in an automatic heading change the style, and WP's opening undoes that.
+  - Save writes over a file that another program changed, without a question. A file that is open in
+    another window or another wordexact is read-only, as in WP ([note 28](re/28-performance.md)).
 - The widths of 14 display faces measured from live WP are wanted (2027-01-01).
 - Packages: the `no-pango` build, no code signing, the id `io.github.skgsara.wordexact` and the maintainer
   line "The wordexact contributors" are right (2027-01-01).
@@ -176,8 +178,6 @@ Chosen without the owner, who left it open (2027-01-01):
   100 ms if that is more (5 ms for one typed character). Runs differ by about 100 ms.
 
 Open:
-- A file changed by another program while it is open: WP 8.1 saves over it and says nothing (live, three
-  cases, [note 28](re/28-performance.md)). wordexact asks first. Keep the question, or follow WP?
 - The text of the public release page `corpus-v1` still calls all its files public domain or permissively
   licensed. Stating the copyright is not a permission to publish the five IMO files; a new release could leave them out.
 
@@ -193,7 +193,7 @@ cargo build --workspace && cargo build --workspace --release
 
 | Check | Command | Needs |
 |---|---|---|
-| All tests and offline suites | `python3 scripts/run_checks.py` (850 tests, 9 suites, about 2 minutes) | nothing |
+| All tests and offline suites | `python3 scripts/run_checks.py` (848 tests, 9 suites, about 2 minutes) | nothing |
 | Unedited save | `python3 scripts/test_lossless_roundtrip.py` | corpus |
 | Comparison with WP | `python3 scripts/compare_real_files.py oracle`, then `printed`, then `compare` | corpus, Docker, WP |
 | WP accepts our files | `python3 scripts/gate_phase10_live.py`, `python3 scripts/gate_phase11_unknown.py` | Docker, WP |

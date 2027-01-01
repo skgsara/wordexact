@@ -6,6 +6,7 @@
 //! dirty-rect caret blinking.
 
 use crate::backup::{self, BackupSlot, BackupStore, LeftoverBackup};
+use crate::file_lock::FileLock;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -110,12 +111,8 @@ pub struct DocumentSession {
     file_path: Option<PathBuf>,
     /// Format of the file at `file_path` (what "Save" would overwrite).
     disk_format: wp_core::DocumentFormat,
-    /// Mark (`wp_core::content_mark`) of the file at `file_path` as this document last read or
-    /// wrote it.
-    disk_digest: Option<FileMark>,
-    /// Size and time of that file right after it was read or written. While they are the same,
-    /// the file need not be read again to know that nobody else has changed it.
-    disk_stamp: Option<DiskStamp>,
+    /// Lock on the file at `file_path`.
+    file_lock: FileLock,
     /// Password of an encrypted file, so that saving it again keeps it encrypted.
     password: Option<String>,
     /// Name (and original location) of a document reopened from a Timed Backup.
@@ -148,8 +145,7 @@ impl DocumentSession {
             document,
             file_path: None,
             disk_format: wp_core::DocumentFormat::Wpd68,
-            disk_digest: None,
-            disk_stamp: None,
+            file_lock: FileLock::None,
             password: None,
             recovered: None,
             backup_slot: None,
@@ -190,8 +186,21 @@ impl DocumentSession {
             .unwrap_or_else(|| format!("Document{}", self.untitled_num))
     }
 
+    /// Lock the file at `path`, which this document was just read from or saved to.
+    fn lock_file(&mut self, path: &Path) {
+        // The document can have that very file already.
+        self.file_lock = FileLock::None;
+        self.file_lock = FileLock::take(path);
+    }
+
+    /// The name as windows show it. WP 8.1 marks a file that somebody else has open.
+    fn shown_name(&self) -> String {
+        let mark = if self.file_lock.is_read_only() { " (Read Only)" } else { "" };
+        self.display_name() + mark
+    }
+
     fn tab_label(&self) -> String {
-        let base = self.display_name();
+        let base = self.shown_name();
         if self.dirty {
             format!("{base} *")
         } else {
@@ -605,6 +614,7 @@ impl AppState {
         base_cfg.page_index = None;
         let mut session = DocumentSession::new(1, doc, &base_cfg);
         session.file_path = Some(path.to_path_buf());
+        session.lock_file(path);
         self.sessions.push(session);
         self.active_session = self.sessions.len() - 1;
         if let Some(ref mut rv) = self.rendered_opt {
@@ -883,14 +893,11 @@ impl AppState {
         &mut self,
         path: PathBuf,
         format: wp_core::DocumentFormat,
-        digest: FileMark,
-        stamp: Option<DiskStamp>,
     ) {
         let s = self.active_mut();
+        s.lock_file(&path);
         s.file_path = Some(path);
         s.disk_format = format;
-        s.disk_digest = Some(digest);
-        s.disk_stamp = stamp;
         release_freed_memory();
     }
 
@@ -3853,8 +3860,7 @@ impl AppState {
         let s = self.active_mut();
         s.document = doc;
         s.file_path = Some(path.to_path_buf());
-        s.disk_digest = Some(wp_core::content_mark(&bytes));
-        s.disk_stamp = disk_stamp(path, bytes.len());
+        s.lock_file(path);
         s.dirty = false;
         s.selection_anchor = None;
         s.preferred_x_wpu = None;
@@ -3884,8 +3890,7 @@ impl AppState {
             .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
         let s = self.active_mut();
         s.file_path = Some(path.to_path_buf());
-        s.disk_digest = Some(wp_core::content_mark(&bytes));
-        s.disk_stamp = disk_stamp(path, bytes.len());
+        s.lock_file(path);
         s.dirty = false;
         let name = path
             .file_name()
@@ -3997,7 +4002,7 @@ impl AppState {
         in_new_tab: bool,
         password: Option<&str>,
     ) -> Result<usize, OpenDocError> {
-        let (bytes, stamp) = read_stamped(path)
+        let bytes = fs::read(path)
             .map_err(|e| OpenDocError::Message(format!("Failed to read {}: {e}", path.display())))?;
         let (mut doc, fmt) = wp_core::import_document(&bytes, None, Some(path), password).map_err(|e| {
             match e {
@@ -4026,8 +4031,7 @@ impl AppState {
             self.next_untitled_num += 1;
             session.file_path = Some(path.to_path_buf());
             session.disk_format = fmt;
-            session.disk_digest = Some(wp_core::content_mark(&bytes));
-            session.disk_stamp = stamp;
+            session.lock_file(path);
             session.password = file_password;
             self.sessions.push(session);
             self.active_session = self.sessions.len() - 1;
@@ -4038,8 +4042,7 @@ impl AppState {
             s.document = doc;
             s.file_path = Some(path.to_path_buf());
             s.disk_format = fmt;
-            s.disk_digest = Some(wp_core::content_mark(&bytes));
-            s.disk_stamp = stamp;
+            s.lock_file(path);
             s.password = file_password;
             s.recovered = None;
             s.dirty = false;
@@ -4066,24 +4069,13 @@ impl AppState {
     pub fn save_need(&self) -> SaveNeed {
         use wp_core::DocumentFormat as F;
         let s = self.active();
-        if s.file_path.is_none() {
+        if s.file_path.is_none() || s.file_lock.is_read_only() {
             return SaveNeed::FileName;
         }
         match s.disk_format {
             F::Wpd68 => SaveNeed::Nothing,
             F::WpdEncrypted if s.password.is_some() => SaveNeed::Nothing,
             other => SaveNeed::Format(other),
-        }
-    }
-
-    /// Whether the active document's file no longer holds what this document last read or
-    /// wrote, so that "Save" would discard somebody else's changes. A file that is gone does
-    /// not count: saving creates it again and nothing is lost.
-    pub fn file_changed_on_disk(&self) -> bool {
-        let s = self.active();
-        match (&s.file_path, &s.disk_digest) {
-            (Some(p), Some(d)) => differs_on_disk(p, d, s.disk_stamp),
-            _ => false,
         }
     }
 
@@ -4238,6 +4230,7 @@ impl AppState {
         self.open_document_file(leftover.data_path(), !replace_empty, password)?;
         let s = self.active_mut();
         s.file_path = None;
+        s.file_lock = FileLock::None;
         s.disk_format = wp_core::DocumentFormat::Wpd68;
         s.recovered = Some((leftover.title.clone(), leftover.original.clone()));
         s.dirty = true;
@@ -4288,6 +4281,10 @@ impl AppState {
                 | wp_core::DocumentFormat::WpdOle2
                 | wp_core::DocumentFormat::WpdEncrypted
         );
+        let s = self.active();
+        if s.file_lock.refuses(s.file_path.as_deref(), path) {
+            return Err(format!("{} {IN_USE}", path.display()));
+        }
         // A command like any other: work put off for idle time does not start during it.
         self.note_activity();
         let opts = PageRenderer::layout_options(&self.config);
@@ -4318,14 +4315,19 @@ impl AppState {
                 ));
             }
         }
-        wp_core::atomic_write(path, &bytes)
-            .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+        let s = self.active_mut();
+        s.file_lock = FileLock::None;
+        if let Err(e) = wp_core::atomic_write(path, &bytes) {
+            if let Some(own) = s.file_path.clone() {
+                s.lock_file(&own);
+            }
+            return Err(format!("Failed to write {}: {e}", path.display()));
+        }
         self.drop_backup(self.active_session);
         let s = self.active_mut();
         s.file_path = Some(path.to_path_buf());
         s.disk_format = fmt;
-        s.disk_digest = Some(wp_core::content_mark(&bytes));
-        s.disk_stamp = disk_stamp(path, bytes.len());
+        s.lock_file(path);
         s.password = if fmt == wp_core::DocumentFormat::WpdEncrypted {
             encrypt_password.map(str::to_string)
         } else {
@@ -4797,10 +4799,6 @@ impl AppState {
             .as_deref()
             .map(|p| p.to_string_lossy().into_owned());
         let password = self.active().password.clone();
-        let disk = {
-            let s = self.active();
-            s.disk_digest.map(|d| (s.disk_format, d))
-        };
         let mut save_warning = None;
         let mut reveal_flag = self.active().show_reveal_codes;
         let prefs = &self.preferences;
@@ -4828,7 +4826,8 @@ impl AppState {
                 file: MacroFileState {
                     path: doc_path_str,
                     password,
-                    disk,
+                    format: s.disk_format,
+                    lock: std::mem::take(&mut s.file_lock),
                     clean_rev,
                     file_changed: false,
                 },
@@ -4931,6 +4930,12 @@ impl AppState {
         }
         if replace_first {
             self.sessions.remove(idx);
+        }
+        // A file that the macro opened twice is free again when the first copy was not kept.
+        for s in self.sessions.iter_mut().filter(|s| s.file_lock.is_read_only()) {
+            if let Some(own) = s.file_path.clone() {
+                s.lock_file(&own);
+            }
         }
         self.active_session = self.sessions.len() - 1;
         self.active_mut().selection_anchor = last_sel;
@@ -5282,7 +5287,7 @@ impl AppState {
 
     pub fn window_title(&self) -> String {
         let s = self.active();
-        let name = s.display_name();
+        let name = s.shown_name();
         let star = if s.dirty { " *" } else { "" };
         if self.sessions.len() <= 1 {
             format!("wordexact — {name}{star}")
@@ -5507,57 +5512,16 @@ pub fn release_freed_memory() {
     }
 }
 
-/// Size and modification time of a file.
-pub type DiskStamp = (u64, std::time::SystemTime);
-
-/// Read a file, with its stamp if size and time were the same before and after reading.
-pub fn read_stamped(path: &Path) -> std::io::Result<(Vec<u8>, Option<DiskStamp>)> {
-    let before = fs::metadata(path).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
-    let bytes = fs::read(path)?;
-    let stamp = disk_stamp(path, bytes.len()).filter(|after| before == Some(*after));
-    Ok((bytes, stamp))
-}
-
-/// The stamp of the regular file at `path` that was just read or written with `len` bytes.
-/// `None` if the file is not that long, or its time is not known.
-fn disk_stamp(path: &Path, len: usize) -> Option<DiskStamp> {
-    let meta = fs::metadata(path).ok().filter(|m| m.is_file())?;
-    (meta.len() == len as u64).then_some((meta.len(), meta.modified().ok()?))
-}
-
-/// Whether a file with this size and time is the one that `stamp` was taken of. A time in
-/// whole seconds says too little: such a clock does not show a change made a moment later.
-fn same_stamp(meta: &fs::Metadata, stamp: Option<DiskStamp>) -> bool {
-    let (Some((len, time)), Ok(now)) = (stamp, meta.modified()) else {
-        return false;
-    };
-    let fine = time
-        .duration_since(std::time::UNIX_EPOCH)
-        .is_ok_and(|d| d.subsec_nanos() != 0);
-    fine && meta.len() == len && now == time
-}
-
-/// What is kept of a file's contents to see later whether somebody else has changed it: a
-/// 128-bit mark that is not cryptographic. A change that nobody hides gives another mark; a
-/// file made on purpose to have the same mark would be taken for unchanged.
-pub type FileMark = [u64; 2];
-
-/// Whether the regular file at `path` has other contents than those with the mark `digest`.
-/// One that cannot be read counts as different. The file is read only if its size or time are
-/// not those of `stamp`.
-fn differs_on_disk(path: &Path, digest: &FileMark, stamp: Option<DiskStamp>) -> bool {
-    let Some(meta) = fs::metadata(path).ok().filter(|m| m.is_file()) else {
-        return false;
-    };
-    !same_stamp(&meta, stamp) && fs::read(path).map_or(true, |bytes| wp_core::content_mark(&bytes) != *digest)
-}
+/// Why a document is not saved to a file that is open elsewhere.
+const IN_USE: &str = "is open in another window or program. Save the document under another name.";
 
 /// File a macro's current document belongs to, and the revision that file holds.
 struct MacroFileState {
     path: Option<String>,
     password: Option<String>,
-    /// Format and mark of that file when the document was last read from it or written to it.
-    disk: Option<(wp_core::DocumentFormat, FileMark)>,
+    /// Format of that file when the document was last read from it or written to it.
+    format: wp_core::DocumentFormat,
+    lock: FileLock,
     clean_rev: Option<(u64, u64)>,
     /// The macro opened, saved or created the document.
     file_changed: bool,
@@ -5570,19 +5534,14 @@ impl MacroFileState {
 
     fn apply_to(self, s: &mut DocumentSession) {
         s.dirty = !self.is_clean(&s.document);
+        s.file_lock = self.lock;
         if !self.file_changed {
             return;
         }
         s.recovered = None;
         s.password = self.password;
         s.file_path = self.path.map(PathBuf::from);
-        let (format, digest) = match self.disk {
-            Some((f, d)) => (f, Some(d)),
-            None => (wp_core::DocumentFormat::Wpd68, None),
-        };
-        s.disk_format = format;
-        s.disk_digest = digest;
-        s.disk_stamp = None;
+        s.disk_format = self.format;
     }
 }
 
@@ -5633,12 +5592,13 @@ impl MacroHost for GuiMacroHost<'_> {
         self.file.path.as_deref()
     }
     fn set_doc_path(&mut self, path: Option<String>) {
-        self.file.disk = path
-            .as_deref()
-            .map(Path::new)
-            .filter(|p| p.is_file())
-            .and_then(|p| Some((p, fs::read(p).ok()?)))
-            .map(|(p, bytes)| (wp_core::detect_format(&bytes, Some(p)), wp_core::content_mark(&bytes)));
+        let file = path.as_deref().map(Path::new).filter(|p| p.is_file());
+        self.file.format = file
+            .and_then(|p| Some(wp_core::detect_format(&fs::read(p).ok()?, Some(p))))
+            .unwrap_or(wp_core::DocumentFormat::Wpd68);
+        // What the document had of a file is given back first: it can be the same one.
+        self.file.lock = FileLock::None;
+        self.file.lock = file.map_or(FileLock::None, FileLock::take);
         self.file.path = path;
         self.file.file_changed = true;
         self.file.clean_rev = Some((self.doc.doc_id(), self.doc.revision()));
@@ -5649,11 +5609,14 @@ impl MacroHost for GuiMacroHost<'_> {
     fn doc_password(&self) -> Option<&str> {
         self.file.password.as_deref()
     }
-    fn doc_changed_on_disk(&self) -> bool {
-        match (&self.file.path, &self.file.disk) {
-            (Some(p), Some((_, digest))) => differs_on_disk(Path::new(p), digest, None),
-            _ => false,
-        }
+    fn file_in_use(&self, path: &str) -> bool {
+        self.file.lock.refuses(self.file.path.as_deref().map(Path::new), Path::new(path))
+    }
+    fn write_document(&mut self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
+        self.file.lock = FileLock::None;
+        wp_core::atomic_write(path, bytes).inspect_err(|_| {
+            self.file.lock = self.file.path.as_deref().map_or(FileLock::None, |p| FileLock::take(Path::new(p)));
+        })
     }
     fn on_save_warning(&mut self, msg: &str) {
         *self.save_warning = Some(msg.to_string());
@@ -5663,7 +5626,8 @@ impl MacroHost for GuiMacroHost<'_> {
         let untitled = MacroFileState {
             path: None,
             password: None,
-            disk: None,
+            format: wp_core::DocumentFormat::Wpd68,
+            lock: FileLock::None,
             clean_rev: None,
             file_changed: true,
         };
@@ -7166,78 +7130,76 @@ mod tests {
         assert!(state.is_dirty(), "a failed save keeps the modified flag");
     }
 
+    /// As in WP 8.1: nobody is asked when a program that knows nothing of the lock changed the file.
     #[test]
-    fn a_file_changed_by_something_else_is_noticed() {
+    fn save_replaces_what_another_program_wrote() {
         let d = TestDir::new("changed");
-        let (a, b) = (d.path("a.wpd"), d.path("b.wpd"));
-        let mut state = test_state("one", false);
-        assert!(!state.file_changed_on_disk(), "no file yet");
-        state.save_document_file(&a, None, None).unwrap();
-        let mut other = test_state("", false);
-        other.open_document_file(&a, false, None).unwrap();
-        state.insert_text(" mine");
-        assert!(!state.file_changed_on_disk());
-        state.save_in_place(None).unwrap();
-        assert!(!state.file_changed_on_disk(), "our own save is not somebody else's");
-        assert!(other.file_changed_on_disk());
-        // A macro has nobody to ask, so it must not save either.
-        let mine = fs::read(&a).unwrap();
-        let err = other.play_macro_source("Type (\"theirs\")\nFileSave ()\n").unwrap_err();
-        assert!(err.contains("changed"), "{err}");
-        assert_eq!(fs::read(&a).unwrap(), mine);
-        assert!(other.is_dirty());
-        other.save_in_place(None).unwrap();
-        assert!(!other.file_changed_on_disk());
-
-        // Another tab that is saved under this name.
-        state.save_in_place(None).unwrap();
-        state.new_document_tab();
-        state.insert_text("tab two");
-        state.save_document_file(&b, None, None).unwrap();
-        state.save_document_file(&a, None, None).unwrap();
-        assert!(!state.file_changed_on_disk());
-        state.switch_document(0);
-        assert!(state.file_changed_on_disk());
-        // A macro's own save counts as ours; a deleted file has nothing to lose.
-        state.save_in_place(None).unwrap();
-        state.play_macro_source("Type (\"x\")\nFileSave ()\nType (\"y\")\nFileSave ()\n").unwrap();
-        assert!(!state.file_changed_on_disk());
-        fs::remove_file(&a).unwrap();
-        assert!(!state.file_changed_on_disk());
-    }
-
-    /// Every save read the whole file back and hashed it to see whether somebody had changed it.
-    #[test]
-    fn a_file_with_the_size_and_time_we_left_is_not_read_again() {
-        let d = TestDir::new("stamp");
         let a = d.path("a.wpd");
         let mut state = test_state("one", false);
         state.save_document_file(&a, None, None).unwrap();
-        let meta = || fs::metadata(&a).unwrap();
-        let stamp = state.active().disk_stamp;
-        assert_eq!(stamp, Some((meta().len(), meta().modified().unwrap())));
-        let nanos = |t: std::time::SystemTime| {
-            t.duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()
-        };
-        // A clock in whole seconds cannot be trusted; then the file is read as before.
-        assert_eq!(same_stamp(&meta(), stamp), nanos(stamp.unwrap().1) != 0);
-        assert!(!state.file_changed_on_disk());
-        // Other bytes of the same number: the time gives the change away, the contents decide.
         let mine = fs::read(&a).unwrap();
-        let mut theirs = mine.clone();
-        *theirs.last_mut().unwrap() ^= 1;
-        std::thread::sleep(Duration::from_millis(20));
-        fs::write(&a, &theirs).unwrap();
-        assert!(!same_stamp(&meta(), stamp) && state.file_changed_on_disk());
-        // The same bytes written again by somebody else are no change.
-        fs::write(&a, &mine).unwrap();
-        assert!(!state.file_changed_on_disk());
-        // A file opened is stamped as well, and a longer or shorter file never passes.
+        for macro_too in [false, true] {
+            fs::write(&a, b"something else").unwrap();
+            assert_eq!(state.save_need(), SaveNeed::Nothing);
+            if macro_too {
+                state.play_macro_source("FileSave ()\n").unwrap();
+            } else {
+                state.save_in_place(None).unwrap();
+            }
+            assert_eq!(fs::read(&a).unwrap(), mine);
+            assert_eq!(state.save_need(), SaveNeed::Nothing);
+        }
+        fs::remove_file(&a).unwrap();
+        state.save_in_place(None).unwrap();
+        assert_eq!(fs::read(&a).unwrap(), mine);
+    }
+
+    /// As in WP 8.1: the second window of a file is read-only, in the same program or another one, and
+    /// no other document is saved over a file that is open.
+    #[test]
+    fn a_file_that_is_open_elsewhere_is_read_only() {
+        let d = TestDir::new("locked");
+        let (a, b, c) = (d.path("a.wpd"), d.path("b.wpd"), d.path("c.wpd"));
+        let mut state = test_state("one", false);
+        state.save_document_file(&a, None, None).unwrap();
+        let mine = fs::read(&a).unwrap();
+        // Another program, then a second window here.
         let mut other = test_state("", false);
         other.open_document_file(&a, false, None).unwrap();
-        assert_eq!(other.active().disk_stamp, Some((meta().len(), meta().modified().unwrap())));
-        assert!(!same_stamp(&meta(), Some((meta().len() + 1, meta().modified().unwrap()))));
-        assert!(!same_stamp(&meta(), None));
+        state.open_document_file(&a, true, None).unwrap();
+        for s in [&mut other, &mut state] {
+            assert!(s.window_title().contains("a.wpd (Read Only)"), "{}", s.window_title());
+            s.insert_text("two");
+            assert_eq!(s.save_need(), SaveNeed::FileName);
+            let err = s.save_document_file(&a, None, None).unwrap_err();
+            assert!(err.contains("open in another window"), "{err}");
+            let err = s.play_macro_source("FileSave ()\n").unwrap_err();
+            assert!(err.contains("open in another window"), "{err}");
+            assert!(s.is_dirty());
+            assert_eq!(fs::read(&a).unwrap(), mine);
+        }
+        // Under another name the document is an ordinary one, and that file is taken now.
+        other.save_document_file(&b, None, None).unwrap();
+        assert!(!other.window_title().contains("Read Only"));
+        assert_eq!(other.save_need(), SaveNeed::Nothing);
+        assert!(state.save_document_file(&b, None, None).is_err());
+        // The first window keeps its file through its own saves, a macro's too.
+        state.switch_document(0);
+        state.insert_text("more");
+        state.save_in_place(None).unwrap();
+        state.play_macro_source("Type (\"x\")\nFileSave ()\nType (\"y\")\nFileSave ()\n").unwrap();
+        other.insert_text("more");
+        assert!(other.save_document_file(&a, None, None).is_err());
+        // Saved elsewhere or closed, it lets go of it.
+        state.save_document_file(&c, None, None).unwrap();
+        other.save_document_file(&a, None, None).unwrap();
+        drop(other);
+        state.open_document_file(&b, false, None).unwrap();
+        assert!(!state.window_title().contains("Read Only"));
+        // A failed save keeps the file.
+        fs::create_dir_all(d.path("dir.wpd")).unwrap();
+        assert!(state.save_document_file(&d.path("dir.wpd"), None, None).is_err());
+        assert!(test_state("new", false).save_document_file(&b, None, None).is_err());
     }
 
     #[test]
@@ -7308,6 +7270,7 @@ mod tests {
         state
             .save_document_file(&p, Some(F::WpdEncrypted), Some("pw"))
             .unwrap();
+        drop(state);
         let mut state = test_state("", false);
         state.open_document_file(&p, false, Some("pw")).unwrap();
         state.insert_text("x");
@@ -7391,6 +7354,7 @@ mod tests {
         let esc = |p: &Path| p.display().to_string().replace('\\', "/");
         let mut st = test_state("Doc B", false);
         st.save_document_file(&b, None, None).unwrap();
+        drop(st);
         let mut state = test_state("Doc A", false);
         state.save_document_file(&a, None, None).unwrap();
         let a_bytes = fs::read(&a).unwrap();

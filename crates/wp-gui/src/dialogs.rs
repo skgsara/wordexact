@@ -266,28 +266,6 @@ pub fn confirm_drop_password_dialog(doc_name: &str, format: wp_core::DocumentFor
     button_dialog("Password Protection", &msg, ["&Cancel", "&Save"]) == Some(1)
 }
 
-/// What to do when the file of a document was changed by something else.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChangedFileChoice {
-    SaveAs,
-    Overwrite,
-    Cancel,
-}
-
-/// Warn that saving would replace changes this document does not have. Return saves under
-/// another name.
-pub fn show_changed_file_dialog(doc_name: &str) -> ChangedFileChoice {
-    let msg = format!(
-        "The file {doc_name} was changed by another window or program since it was opened here. \
-         Overwriting it discards those changes."
-    );
-    match button_dialog("File Changed", &msg, ["&Save As...", "&Overwrite", "&Cancel"]) {
-        Some(0) => ChangedFileChoice::SaveAs,
-        Some(1) => ChangedFileChoice::Overwrite,
-        _ => ChangedFileChoice::Cancel,
-    }
-}
-
 /// Ask whether condensing may replace subdocument files that were changed by something else.
 pub fn show_changed_subdocuments_dialog(paths: &[String]) -> bool {
     let msg = format!(

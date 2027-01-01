@@ -1466,9 +1466,14 @@ pub trait MacroHost {
     fn doc_password(&self) -> Option<&str> {
         None
     }
-    /// Whether something else changed the file at `doc_path` since it was opened or saved.
-    fn doc_changed_on_disk(&self) -> bool {
+    /// Whether the file at `path` is open in another window or program, so that the current
+    /// document may not be saved over it.
+    fn file_in_use(&self, _path: &str) -> bool {
         false
+    }
+    /// Write the saved form of the current document; `set_doc_path` follows if that went well.
+    fn write_document(&mut self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
+        atomic_write(path, bytes)
     }
     /// A document was saved, but not everything went as asked.
     fn on_save_warning(&mut self, msg: &str) {
@@ -4674,12 +4679,11 @@ impl Interpreter {
                 let fmt = macro_save_format(&p, host.doc_path(), pw.is_some())?;
                 let bytes = export_document(host.document(), fmt, pw.as_deref())
                     .map_err(|e| file_error("FileSave", &p, e))?;
-                if host.doc_path() == Some(p.as_str()) && host.doc_changed_on_disk() {
+                if host.file_in_use(&p) {
                     return Err(file_error(
                         "FileSave",
                         &p,
-                        "the file was changed by something else since it was opened; \
-                         save under a new name",
+                        "the file is open in another window or program; save under a new name",
                     ));
                 }
                 if host.preferences().files.original_doc_backup {
@@ -4689,7 +4693,7 @@ impl Interpreter {
                         ));
                     }
                 }
-                atomic_write(&p, &bytes).map_err(|e| file_error("FileSave", &p, e))?;
+                host.write_document(&p, &bytes).map_err(|e| file_error("FileSave", &p, e))?;
                 host.set_doc_password(pw);
                 host.set_doc_path(Some(p));
             }

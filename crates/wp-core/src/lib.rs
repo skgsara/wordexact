@@ -139,7 +139,7 @@ pub use export::{
     parse_pfb_segments, pfb_to_pfa, winansi_to_unicode, EmbeddedType1Font, ExportError,
     ExportMetadata, ExportOptions, FontEmbedMode, FontEmbedProvider, PageSubset, PfbSegments,
 };
-pub use hash::{content_mark, sha256_hex};
+pub use hash::sha256_hex;
 pub use layout::{
     collect_layout_index, layout_document, layout_document_pages, AfmMetricsProvider, CaretFormat,
     CrossRefTargetValue, DocumentCursor, DocumentLayout, FallbackMetrics, FontLineMetrics,

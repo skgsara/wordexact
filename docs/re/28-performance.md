@@ -141,7 +141,7 @@ Second round, 2027-01-01 (instruction counts from callgrind on the 200-page docu
   0.85 instead of 1.3.
 - **Saving read every token several times**: 135 million instructions at 200 pages. One SHA-256 of
   the new bytes was 44 million of them; a 128-bit checksum that is not cryptographic takes its
-  place (`wp_core::content_mark`, 1 million). The passes for file names, short codes, table
+  place (1 million), and since 2027-01-01 nothing does. The passes for file names, short codes, table
   numbers, paragraph styles and unpaired codes read only the codes of the document now, which the
   token buffer can list without a look at the text, and the text is written as bytes straight from
   the buffer. 51 million instructions were left before the last two of these steps, which were
@@ -292,14 +292,20 @@ No step, in the run above. What is left:
   If nothing is to be replaced or added, the text goes into the file as bytes straight from the
   buffer (`TokenBuffer::encode_text`), otherwise through `PatchedTokens` as before. Tests compare
   with a save in which every pass runs (`encode_wpd_with(.., true)`).
-  What remains of the check that nobody else has changed the file: the size and the time of the
-  file as we left it (a time in whole seconds is not trusted); only if they differ, the file is
-  read and its 128-bit mark (MurmurHash3) compared with the mark of what we read or wrote. The
-  mark is no protection against a file made on purpose to have the same mark; SHA-256 is still
-  used where files are compared for tests.
-  **WP 8.1 has no such check** (live, 2027-01-01): a file was opened, `ZZQ` typed, and the file on disk
-  left alone, given a later time, or replaced by another document. Ctrl+S wrote WP's document over it
-  each time, without a question.
+  The file is no longer read and compared before a save (see below).
+- **A file that somebody else uses** (live WP 8.1, 2027-01-01). wordexact does the same since the owner
+  decided it that day (`wp-gui/src/file_lock.rs`):
+
+  | Case | WP 8.1 |
+  |---|---|
+  | Another program gives the open file a later time, or replaces what is in it | Save writes over it without a question |
+  | The file is opened again, in a second window or by a second WP | That window has `(Read Only)` in its title, and Save opens Save As |
+  | A macro saves another document over a file that is open | Refused, and Save As opens |
+
+  Not tried: what WP does with a read-only window after the first one is closed. There wordexact asks for a
+  name, and accepts the old one. A macro's `FileSave` ends with an error here instead of opening Save As.
+  The lock is `flock` on Linux and macOS and one byte far behind the end of the file on Windows, so other
+  programs can still read and write the file. It is not WP's own lock: wordexact and WP do not see each other's.
 
 `layout_single_page` must stay a function of its arguments. A new field in `LayoutState` that holds
 a token number must be moved in `LayoutState::shift_tokens`, as `table_resume.table_start_tok` and
@@ -349,7 +355,6 @@ Added in the second round:
 | `scripts/test_phase3_gui_xvfb.py`, step 5 | the screen after 16 scroll steps (wheel and arrow) with the program's own picture, with and without another window over the text: 0 pixels differ |
 | `saving_leaves_out_only_passes_that_find_nothing` (`document.rs`) | the file with the file in which every pass runs, for the fixtures as they are and after edits that add each kind of code |
 | `token_buffer::tests` | 4000 random edits against a list of tokens, the lists of codes, the bytes of the text, JSON |
-| `content_mark_is_murmur3_x64_128` (`hash.rs`) | the reference values |
 | `freed_memory_goes_back_to_the_system` (`wp-gui`, glibc) | resident memory before and after |
 
 Runs of the second round, all without a difference unless said: `paged_layout` with seeds 7 to 8

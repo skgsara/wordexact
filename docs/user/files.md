@@ -16,10 +16,11 @@
 - PDF and PostScript, with File > Export
 
 ## Your files are safe
-<!-- index: disk full; file changed by another program; data loss -->
+<!-- index: disk full; file changed by another program; read-only; file open in two windows; data loss -->
 
 - A document is first written to a new file beside the old one. The old file is replaced only when the new one is complete. If the disk is full, the old file stays as it was, and the document stays open.
-- If another program has changed the file since you opened it, you are asked before it is replaced.
+- A file that is already open in another window opens as **(Read Only)**. Save then asks for another name.
+- As in WordPerfect, Save does not notice what other programs did to the file: it replaces their changes without asking.
 - Codes the program does not know are kept and written back unchanged.
 
 ## Backups
