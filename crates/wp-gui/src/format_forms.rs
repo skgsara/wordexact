@@ -5,7 +5,8 @@ use crate::dialogs::{inches_to_wpu, run_modal, wpu_to_inches};
 use crate::part_dialogs::help_button;
 use crate::wp_dialogs;
 use fltk::button::{Button, CheckButton, RadioRoundButton, ReturnButton};
-use fltk::enums::{Align, Color, Font, FrameType};
+use fltk::app;
+use fltk::enums::{Align, Color, Event, Font, FrameType, Key};
 use fltk::frame::Frame;
 use fltk::group::Group;
 use fltk::input::{Input, IntInput};
@@ -27,13 +28,15 @@ const PX: i32 = 12;
 pub(crate) struct Form {
     win: Window,
     width: i32,
+    /// The OK button once it is there, for the Return key.
+    ok: Rc<RefCell<Option<ReturnButton>>>,
 }
 
 impl Form {
     pub(crate) fn new(title: &str, width: i32, height: i32) -> Self {
         let mut win = Window::default().with_size(width, height).with_label(title);
         win.make_modal(true);
-        Self { win, width }
+        Self { win, width, ok: Rc::default() }
     }
 
     /// An engraved frame with its title on the top line.
@@ -71,6 +74,14 @@ impl Form {
             })
             .collect();
         group.end();
+        // A group of FLTK takes the Return key for Down.
+        let ok = self.ok.clone();
+        let mut group = group;
+        group.handle(move |_, event| {
+            let enter = matches!(app::event_key(), Key::Enter | Key::KPEnter);
+            let button = ok.borrow().clone().filter(|_| event == Event::Shortcut && enter);
+            button.map(|mut ok| ok.do_callback()).is_some()
+        });
         Radios(buttons)
     }
 
@@ -147,6 +158,7 @@ impl Form {
         let mut sep = Frame::new(0, y, w, 2, "");
         sep.set_frame(FrameType::EngravedFrame);
         let ok = ReturnButton::new(8, y + 9, 56, 26, "OK");
+        *self.ok.borrow_mut() = Some(ok.clone());
         let cancel = Button::new((w - 54) / 2, y + 9, 54, 26, "Cancel");
         let _help = help_button(w - 58, y + 9, 50, 26);
         run_modal(self.win, ok, cancel)

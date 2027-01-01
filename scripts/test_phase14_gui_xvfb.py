@@ -333,7 +333,7 @@ class Phase14(Suite):
     def fill(self, g: Gui, wid: str, dx: int, dy: int, text: str) -> None:
         self.click_in(g, wid, dx, dy)
         g.run("key", "ctrl+a")
-        g.run("type", text)
+        g.run("type", "--", text)
         time.sleep(0.2)
 
     def format(self) -> str:
@@ -363,7 +363,7 @@ class Phase14(Suite):
         g.key("Return")  # Return presses OK from any field
         g.no_dialog()
         # Format > Typesetting > Word/Letter Spacing: letterspacing 120% of optimal.
-        self.menu(g, "r", "t", sub=1)
+        self.menu(g, "r", "t", sub=3)
         wid = g.dialog("Word Spacing", 5.0)
         self.click_in(g, wid, 232, 85)
         self.fill(g, wid, 374, 86, "120")
@@ -525,7 +525,7 @@ class Phase14(Suite):
         doc = self.make("borders.wpd", {"cmd": "insert_text", "text": "First.\nSecond paragraph.\nThird.\n"})
         g = self.start("--no-reveal-codes", doc)
         g.key("ctrl+Home", "Down")
-        self.menu(g, "r", "p", sub=1)
+        self.menu(g, "r", "p", sub=2)
         wid = g.dialog("Paragraph Border", 5.0)
         # Border Style: the entry after <None> (Single); Fill Style: the second (10% Fill).
         self.click_in(g, wid, 170, 39)
@@ -744,10 +744,221 @@ class Phase14(Suite):
         shutil.copy(doc, self.shots / "linenum.wpd")
         return "OK (D3 12 and D8 09 as WP writes them)"
 
+    def submenu(self, g: Gui, *letters: str, at: list[int]) -> None:
+        """Like `menu`, through submenus by the index of the item in each."""
+        g.key(f"alt+{letters[0]}")
+        time.sleep(0.3)
+        for letter in letters[1:]:
+            g.key(letter)
+            time.sleep(0.2)
+        for index in at:
+            g.key("Right", *["Down"] * index)
+            time.sleep(0.2)
+        g.key("Return")
+
+    def answer(self, g: Gui, title: str, *fills: tuple, clicks: tuple = (), shot: str = "") -> None:
+        """Click in the dialog, fill its fields (x, y, text) and press OK."""
+        wid = g.dialog(title, 5.0)
+        for x, y in clicks:
+            self.click_in(g, wid, x, y)
+        for x, y, text in fills:
+            self.fill(g, wid, x, y, text)
+        g.shot(shot or title.lower().replace(" ", "_"))
+        g.key("Return")
+        g.no_dialog()
+
+    def saved(self, g: Gui, doc: Path) -> tuple[str, bytes]:
+        g.key("ctrl+s")
+        time.sleep(0.5)
+        shutil.copy(doc, self.shots / doc.name)
+        return self.codes(doc), doc.read_bytes()
+
+    def dropcap(self) -> str:
+        """Format > Paragraph > Drop Cap inserts WP's default one, and then shows its settings."""
+        doc = self.make("dropcap.wpd", {"cmd": "insert_text", "text": "Once upon a time.\nEnd.\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+Home")
+        self.menu(g, "r", "p", sub=1)
+        time.sleep(0.5)
+        g.no_dialog()
+        codes, data = self.saved(g, doc)
+        assert codes.count("[Dropcap Definition]") == 1, codes
+        first = data.index(bytes.fromhex("d317"))
+        assert data[first + 14] == 1 and data[first + 29] == 3, data[first:first + 50].hex(" ")
+        self.menu(g, "r", "p", sub=1)
+        self.answer(g, "Drop Cap", (90, 61, "4"), (320, 140, "50"), clicks=((24, 341 - 24),))
+        codes, data = self.saved(g, doc)
+        assert codes.count("[Dropcap Definition]") == 1, codes
+        code = data[data.index(bytes.fromhex("d317")):]
+        assert code[29] == 4 and code[37:39] == bytes.fromhex("0080"), code[:50].hex(" ")
+        return "OK (one D3 17; 4 lines, half in the margin)"
+
+    def pageborder(self) -> str:
+        """Format > Page > Border/Fill, for the current page only."""
+        doc = self.make("pageborder.wpd", {"cmd": "insert_text", "text": "Page one.\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        before = self.pixels(g, "700x500+100+150", "black")
+        self.submenu(g, "r", "g", at=[6])
+        wid = g.dialog("Page Border", 5.0)
+        self.click_in(g, wid, 170, 39)
+        g.key("Down", "Down", "Down", "Down", "Return")  # Thick
+        self.click_in(g, wid, 20, 200)
+        g.shot("page_border")
+        g.key("Return")
+        g.no_dialog()
+        codes, _ = self.saved(g, doc)
+        g.shot("page_border_drawn")
+        assert "[Pg Border][Delay:1]Page one." in codes, codes
+        after = self.pixels(g, "700x500+100+150", "black")
+        assert after > before + 1000, f"no frame: {before} -> {after} black px"
+        return f"OK (D1 10 and a Delay code; {before} -> {after} black px)"
+
+    def typesetting(self) -> str:
+        """The five commands of Format > Typesetting but Advance."""
+        doc = self.make("typesetting.wpd", {"cmd": "insert_text", "text": "Words to space.\n"})
+        g = self.start("--no-reveal-codes", doc)
+        g.key("ctrl+Home")
+        self.menu(g, "r", "t", sub=1)
+        self.answer(g, "Overstrike", (140, 21, "a/"))
+        self.menu(g, "r", "t", sub=1)
+        self.answer(g, "Overstrike", (140, 21, "W/"), shot="overstrike_edit")
+        self.menu(g, "r", "t", sub=2)
+        self.answer(g, "Printer Command", (150, 61, "<27>E"))
+        self.menu(g, "r", "t", sub=4)
+        self.answer(g, "Manual Kerning", (48, 37, "-0.05"))
+        self.menu(g, "r", "t", sub=3)
+        self.answer(g, "Word Spacing", (225, 133, "50"), (330, 208, "0.1"), clicks=((24, 208), (18, 243), (18, 267)),
+                    shot="word_letter_spacing")
+        codes, data = self.saved(g, doc)
+        want = "[Leading Adj][Ovrstk][Ptr Cmnd][Adv Left:60][Just Lim][Kern]Words to space."
+        assert want in codes, codes
+        for name, code in {"leading": "d3070e0000020078", "kerning": "d4160c000001000100",
+                           "limits": "d4241200000400320090013c009001"}.items():
+            assert bytes.fromhex(code) in data, f"{name}: not the bytes WP writes"
+        assert b"<27>E" in data
+        return "OK (six codes as WP writes them)"
+
+    def notes(self) -> str:
+        """Number and Options of footnotes and endnotes."""
+        doc = self.make("notes.wpd", {"cmd": "insert_text", "text": "Text"},
+                        {"cmd": "insert_footnote", "text": "one"}, {"cmd": "insert_text", "text": " more"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+End")
+        self.menu(g, "i", "f", sub=2)
+        self.answer(g, "Footnote Number", clicks=((24, 59),))  # Decrease
+        self.menu(g, "i", "f", sub=2)
+        self.answer(g, "Footnote Number")  # Increase
+        g.key("ctrl+Home")
+        self.menu(g, "i", "f", sub=3)
+        self.answer(g, "Footnote Options", (90, 108, "0.3"), (270, 160, "0.7"), clicks=((24, 184), (24, 233)))
+        self.menu(g, "i", "e", sub=3)
+        self.answer(g, "Endnote Options", (90, 108, "0.25"))
+        codes, data = self.saved(g, doc)
+        for name, code in {"decrease": "dc070e0000010000" "0100", "increase": "db070e0000010000" "0000",
+                           "space": "d1070e000002006801c800", "minimum": "d1090e0000020048035802",
+                           "message": "d10c0c00000100" "01", "below": "d10d0c00000100" "01",
+                           "endnotes": "d1080e000002002c01c800"}.items():
+            want = bytes.fromhex(code)
+            if name in ("decrease", "increase"):
+                want = want[:8] + bytes([1]) + want[8:]
+            assert want in data, f"{name}: not the bytes WP writes ({codes})"
+        return "OK (DB 07, DC 07 and D1 07, 08, 09, 0C, 0D as WP writes them)"
+
+    def document_settings(self) -> str:
+        """File > Document: Default Font, Current Document Style, Redline Method; Two-Sided Printing
+        and Count Pages."""
+        doc = self.make("settings.wpd", {"cmd": "insert_text", "text": "Text of the document.\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        self.menu(g, "f", "d", sub=7)
+        self.answer(g, "Font", (210, 33, "20"), shot="default_font")
+        self.menu(g, "f", "d", sub=8)
+        self.answer(g, "Current Document Style", (90, 35, "2"))
+        self.menu(g, "f", "d", sub=9)
+        self.answer(g, "Redline Method", clicks=((24, 57),))  # Mark Left Margin
+        self.submenu(g, "r", "g", at=[0, 3])
+        self.answer(g, "Two-Sided Printing", (96, 101, "0.5"))
+        self.submenu(g, "r", "g", at=[5, 3])
+        self.answer(g, "Count Pages")
+        codes, data = self.saved(g, doc)
+        assert "[Binding Width]" in codes, codes
+        out = subprocess.check_output([str(self.cli), "layout", "--wpd", str(doc)], env=self.env, text=True)
+        layout = json.loads(out)
+        line = layout["pages"][0]["lines"][0]
+        # 20 point letters stand 224 * 20 / 12 WP units apart (WP rounds), 12 point letters 224.
+        assert line["x_start_wpu"] == 2400 + 600 and 350 < line["line_height_wpu"] < 390, line
+        g.shot("document_settings")
+        return "OK (20 point, left margin 2 inches and binding 0.5)"
+
+    def view_toggles(self) -> str:
+        """Hidden text in the Font dialog, and the switches of the View menu and Highlight."""
+        doc = self.make("views.wpd", {"cmd": "insert_text", "text": "Seen and hidden words\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        ink = lambda: self.pixels(g, "700x400+100+150", "black")
+        g.key("ctrl+Home", "shift+End")
+        g.key("F9")
+        self.answer(g, "Font", clicks=((368, 129),), shot="font_hidden")
+        time.sleep(0.5)
+        g.shot("hidden_before")
+        hidden = ink()
+        self.menu(g, "v", "x")
+        time.sleep(0.5)
+        shown = ink()
+        g.shot("hidden_shown")
+        codes, data = self.saved(g, doc)
+        assert "[Hidden On]Seen" in codes and bytes.fromhex("d4420a0001000000"[:12]) in data, codes
+        assert hidden == 0 < shown, f"{hidden} -> {shown} black px"
+        g.stop()
+        g = self.start("--no-reveal-codes", "--hide-cursor", REPO_ROOT / "tests/fixtures/phase9_m3_graphics_tables_eq.wpd")
+        color = lambda: subprocess.check_output(
+            ["bash", "-c", "import -window root png:- | convert - -crop 700x500+100+150 +repage -format %k info:"],
+            env=self.env, text=True)
+        many = int(color())
+        self.menu(g, "v", "g")
+        time.sleep(0.6)
+        g.shot("graphics_off")
+        few = int(color())
+        assert few < many / 2, f"{many} -> {few} colors"
+        self.menu(g, "v", "u")
+        self.answer(g, "Guidelines", clicks=((24, 34),))
+        return f"OK (hidden text {hidden} -> {shown} black px; Graphics off {many} -> {few} colors)"
+
+    def quickformat(self) -> str:
+        """QuickFormat gives a dragged block the attributes of the text at the cursor."""
+        doc = self.make("quick.wpd", {"cmd": "insert_text", "text": "x "}, {"cmd": "toggle_attr", "attr": "Bold"},
+                        {"cmd": "insert_text", "text": "Model"}, {"cmd": "toggle_attr", "attr": "Bold"},
+                        {"cmd": "insert_text", "text": " plain words of the line\nsecond line\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+Home", "Right", "Right", "Right", "Right")
+        self.menu(g, "r", "q")
+        self.answer(g, "QuickFormat")
+        # The second line, from its margin to behind its last letter.
+        g.run("mousemove", 104, 236)
+        g.run("mousedown", 1)
+        g.run("mousemove", 150, 236)
+        g.run("mousemove", 300, 236)
+        g.run("mouseup", 1)
+        time.sleep(0.6)
+        g.key("Escape")
+        codes, _ = self.saved(g, doc)
+        g.shot("quickformat_done")
+        assert "[Bold On]second line[Bold Off]" in codes, codes
+        return "OK"
+
+    def outline(self) -> str:
+        """Tools > Define Outline."""
+        doc = self.make("outline.wpd", {"cmd": "insert_text", "text": "Text\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        self.menu(g, "t", "o")
+        self.answer(g, "Define Outline")
+        codes, _ = self.saved(g, doc)
+        assert "[Outline" in codes, codes
+        return "OK"
+
 
 CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows", "format", "bars", "symbols",
           "parts", "borders", "fit", "othercodes", "undelete",
-          "wpdialogs", "faults", "linenumbers")
+          "wpdialogs", "faults", "linenumbers", "dropcap", "pageborder", "typesetting", "notes", "document_settings",
+          "view_toggles", "quickformat", "outline")
 
 
 def main() -> int:

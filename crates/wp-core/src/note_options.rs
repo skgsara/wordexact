@@ -247,14 +247,12 @@ impl Document {
         }
     }
 
-    /// Insert the codes for what differs from the options in force, in WP's order.
-    pub fn set_note_options(&mut self, kind: NoteKind, new: &NoteOptions) {
+    /// Write what differs from the options in force: the numbering method at the cursor, the rest
+    /// at the start of the page, where WP puts it. In the middle of a line these codes end it.
+    pub fn set_note_options(&mut self, kind: NoteKind, new: &NoteOptions, page_start: usize) {
         use FootnoteOption::{BelowText, ContinuedMessage, KeepTogether, RestartEachPage, SpaceBetween};
         let old = self.note_options_at_cursor(kind);
         let mut codes = Vec::new();
-        if new.numbering != old.numbering {
-            codes.push(RawVariableFunction::note_numbering_code(kind, new.numbering));
-        }
         let mut add = |changed: bool, option: FootnoteOption| {
             if changed {
                 codes.push(RawVariableFunction::note_option_code(option));
@@ -278,8 +276,9 @@ impl Document {
                 }));
             }
         }
-        if !codes.is_empty() {
-            self.insert_tokens(&codes.into_iter().map(Token::RawVariable).collect::<Vec<_>>());
+        self.put_page_codes(codes, page_start);
+        if new.numbering != old.numbering {
+            self.insert_token(Token::RawVariable(RawVariableFunction::note_numbering_code(kind, new.numbering)));
         }
     }
 
@@ -325,7 +324,7 @@ mod tests {
         let mut doc = Document::new();
         doc.insert_str("x");
         let old = doc.note_options_at_cursor(NoteKind::Footnote);
-        doc.set_note_options(NoteKind::Footnote, &old);
+        doc.set_note_options(NoteKind::Footnote, &old, 0);
         assert_eq!(doc.tokens().len(), 1);
         let new = NoteOptions {
             numbering: PageNumberMethod::LowerAlpha.into(),
@@ -336,24 +335,27 @@ mod tests {
             below_text: true,
             separator: Separator { style: None, place: SeparatorPlace::At(3600), above_wpu: 120, ..old.separator },
         };
-        doc.set_note_options(NoteKind::Footnote, &new);
-        let codes: Vec<String> = (doc.cursor() - 7..doc.cursor()).map(|i| bytes(&doc, i)).collect();
+        doc.set_note_options(NoteKind::Footnote, &new, 0);
+        let start = doc.min_cursor();
+        assert_eq!(doc.cursor(), start + 8);
+        let codes: Vec<String> = (start..start + 6).chain([start + 7]).map(|i| bytes(&doc, i)).collect();
         assert_eq!(
             codes,
             [
-                "D9 07 00 02 00 00 01",
                 "D1 07 00 02 00 68 01 C8 00",
                 "D1 09 00 02 00 48 03 58 02",
                 "D1 0B 00 01 00 01 00",
                 "D1 0C 00 01 00 01 00",
                 "D1 0D 00 01 00 01 00",
                 "D1 0E 80 01 00 00 09 00 78 00 C0 00 04 60 09 10 0E",
+                "D9 07 00 02 00 00 01",
             ]
         );
         assert_eq!(doc.note_options_at_cursor(NoteKind::Footnote), new);
         for name in line_styles::names() {
             let separator = Separator { style: Some(name), ..new.separator };
-            doc.set_note_options(NoteKind::Footnote, &NoteOptions { separator, ..new.clone() });
+            doc.set_note_options(NoteKind::Footnote, &NoteOptions { separator, ..new.clone() }, 0);
+            assert_eq!(doc.reveal_codes_string().matches("[Footnote Sep Ln]").count(), 1);
             assert_eq!(doc.note_options_at_cursor(NoteKind::Footnote).separator, separator);
         }
     }
@@ -384,7 +386,7 @@ mod tests {
         let old = doc.note_options_at_cursor(NoteKind::Footnote);
         let separator = Separator { style: None, above_wpu: 120, below_wpu: 120, ..old.separator };
         let new = NoteOptions { below_text: true, continued_message: true, separator, ..old };
-        doc.set_note_options(NoteKind::Footnote, &new);
+        doc.set_note_options(NoteKind::Footnote, &new, 0);
         let words: Vec<Token> = "word ".repeat(1600).chars().map(Token::Char).collect();
         doc.insert_footnote(&words);
         let layout = layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default());

@@ -305,7 +305,8 @@ impl FormatCommand {
                         below_wpu: s.below_wpu,
                     };
                 }
-                doc.set_note_options(kind, &o);
+                let start = doc.hard_page_start();
+                doc.set_note_options(kind, &o, start);
             }
         }
         Ok(serde_json::json!({ "ok": true }))

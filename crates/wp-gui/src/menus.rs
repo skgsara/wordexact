@@ -158,10 +158,10 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&View/Two Pages", none, radio | div, A::SetTwoPageView);
     add("&View/&Toolbars...", none, normal, A::ShowToolbarsDialog);
     add("&View/&Ruler", none, toggle | div, A::ToggleRulerBar);
-    add("&View/&Guidelines...", none, div, A::Format(F::Guidelines));
-    add("&View/G&raphics", none, toggle, A::Format(F::ToggleGraphics));
-    add("&View/Ta&ble Gridlines", none, toggle, A::Format(F::ToggleTableGridlines));
-    add("&View/&Hidden Text", none, toggle, A::Format(F::ToggleHiddenText));
+    add("&View/G&uidelines...", none, div, A::Format(F::Guidelines));
+    add("&View/&Graphics", none, toggle, A::Format(F::ToggleGraphics));
+    add("&View/Tab&le Gridlines", none, toggle, A::Format(F::ToggleTableGridlines));
+    add("&View/Hidden Te&xt", none, toggle, A::Format(F::ToggleHiddenText));
     // ours: WP shows comments always.
     add("&View/Show Comments", none, toggle, A::ToggleShowComments);
     add("&View/&Show \u{b6}", none, toggle, A::ToggleShowSymbols);

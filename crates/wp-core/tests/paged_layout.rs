@@ -26,7 +26,7 @@ fn chars(s: &str) -> Vec<Token> {
 
 fn edit(doc: &mut Document, undo: &mut UndoLog, r: &mut Rng) -> &'static str {
     let mut none = None;
-    let op = r.below(22);
+    let op = r.below(34);
     match op {
         0 => {
             undo.undo(doc, &mut none);
@@ -125,6 +125,84 @@ fn edit(doc: &mut Document, undo: &mut UndoLog, r: &mut Rng) -> &'static str {
         20 => {
             doc.insert_str(&"\n".repeat(r.below(70)));
             "empty lines"
+        }
+        21 => {
+            doc.toggle_hidden_text(pos, (pos + r.below(300)).min(len));
+            "hidden text"
+        }
+        22 => {
+            doc.show_hidden_text(!doc.shows_hidden_text());
+            "view hidden text"
+        }
+        23 => {
+            let on = r.below(3) > 0;
+            let numbering = line_number::LineNumbering {
+                on,
+                restart_each_page: r.below(2) > 0,
+                from_margin: r.below(2) > 0,
+                ..line_number::LineNumbering::default()
+            };
+            doc.set_line_numbering(&numbering);
+            "line numbering"
+        }
+        24 => {
+            let cap = drop_cap::DropCap {
+                characters: r.below(4) as u8,
+                lines: 2 + r.below(4) as u8,
+                text_down: r.below(3) as u8,
+                no_wrap: r.below(4) == 0,
+                allow_descender: r.below(2) > 0,
+                ..drop_cap::DropCap::default()
+            };
+            doc.set_drop_cap(Some(&cap).filter(|_| r.below(4) > 0));
+            "drop cap"
+        }
+        25 | 26 => {
+            let border = Some(&border_styles::BORDER_STYLES[r.below(30)]).filter(|_| r.below(4) > 0);
+            let fill = Some(&border_styles::FILL_STYLES[r.below(31)]).filter(|_| r.below(2) > 0);
+            let choice = border_styles::BorderFill { border, fill, ..Default::default() };
+            let only_this = r.below(2) > 0;
+            if op == 25 {
+                doc.set_paragraph_border(&choice, only_this);
+                "paragraph border"
+            } else {
+                let start = doc.hard_page_start();
+                doc.set_page_border(&choice, start, only_this);
+                "page border"
+            }
+        }
+        27 => {
+            doc.set_leading(r.below(300) as i16 - 60);
+            "leading"
+        }
+        28 => {
+            doc.step_note_number(NoteKind::Footnote, r.below(2) > 0);
+            "note number"
+        }
+        29 => {
+            let mut options = doc.note_options_at_cursor(NoteKind::Footnote);
+            options.below_text = r.below(2) > 0;
+            options.continued_message = r.below(2) > 0;
+            options.keep_together_wpu = r.below(1500) as i32;
+            options.separator.style = line_styles::names().nth(r.below(40));
+            let start = doc.hard_page_start();
+            doc.set_note_options(NoteKind::Footnote, &options, start);
+            "note options"
+        }
+        30 => {
+            doc.set_baseline_placement(r.below(2) > 0);
+            "baseline placement"
+        }
+        31 => {
+            let method = [RedlineMethod::MarkLeftMargin, RedlineMethod::MarkAlternatingMargins, RedlineMethod::PrinterDependent];
+            doc.set_redline_method(method[r.below(3)], '|');
+            doc.toggle_attribute(Attribute::Redline);
+            "redline"
+        }
+        32 => {
+            doc.insert_overstrike("a/");
+            doc.insert_printer_command(&typesetting::PrinterCommand::Text("x".into()));
+            "overstrike"
         }
         _ => {
             doc.insert_str(&"More text to push the lines down. ".repeat(r.below(12) + 1));

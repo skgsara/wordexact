@@ -7317,6 +7317,8 @@ fn layout_single_page(
                         || rv.graphics_box_full().is_some()
                         || crate::native_graphics::is_graphics_code(rv)
                         || rv.merge_code().is_some()
+                        || rv.hidden_text().is_some()
+                        || rv.overstrike_chars().is_some()
                     {
                         break;
                     }
@@ -9881,7 +9883,13 @@ fn layout_single_page(
                 page_ended_by_overflow |= !page_ended_by_hpg;
             }
             let at_foot = chrome.body_bottom_wpu - footnote_block_height_wpu(&page_footnotes, gap);
-            let fn_block_top = if state.footnote_options.below_text { content_end_y.min(at_foot) } else { at_foot };
+            // WP leaves a line of the text free between endnotes and footnotes below them.
+            let after_endnotes =
+                if endnote_lines.is_empty() { 0 } else { default_metrics_for(&state, metrics).line_height_wpu };
+            let fn_block_top = match state.footnote_options.below_text {
+                true => (content_end_y + after_endnotes).min(at_foot),
+                false => at_foot,
+            };
             if !page_footnotes.is_empty() {
                 let margins = (page_margin_left, page_width_wpu - page_margin_right);
                 footnote_rules.extend(separator_rules(doc, &state.footnote_options, margins, fn_block_top));

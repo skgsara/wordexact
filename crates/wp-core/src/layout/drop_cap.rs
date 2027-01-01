@@ -131,7 +131,10 @@ pub(super) fn place(
     }
     let width: i32 = items.iter().map(|i| i.advance_wpu).sum();
     let whole = width + 2 * side + edge(0) + edge(1) + if framed { OUTSIDE_WPU } else { 0 };
-    let left = x - (i64::from(whole) * i64::from(cap.into_margin) / 0xFFFF) as i32;
+    // Only what stands wholly in the margin keeps its distance from the text too.
+    let frame_width = width + 2 * side + edge(0) + edge(1);
+    let moved = if cap.into_margin == 0xFFFF { whole } else { frame_width };
+    let left = x - (i64::from(moved) * i64::from(cap.into_margin) / 0xFFFF) as i32;
     // The letters with what reaches above and below capitals take as much as a line of their size.
     let own = font.line_metrics(metrics, &items.first()?.glyph.as_ref()?.1);
     let down = if cap.allow_diacritic { (own.ascender_wpu - height).max(0) } else { 0 };
@@ -166,7 +169,6 @@ pub(super) fn place(
         }
         at_x += item.advance_wpu;
     }
-    let frame_width = width + 2 * side + edge(0) + edge(1);
     let top = y_top + down;
     let mut rules = Vec::new();
     for (e, vertical, x, y, length) in [

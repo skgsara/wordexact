@@ -236,6 +236,11 @@ mod tests {
         let (from, to) = (doc.tokens().len() - 9, doc.tokens().len() - 4);
         doc.toggle_hidden_text(from, to);
         assert_eq!(shown(&doc), ["one two", "last"]);
+        // Hidden text may be the first thing on a page.
+        let mut first = Document::new();
+        first.insert_str("seen and");
+        first.toggle_hidden_text(0, 5);
+        assert_eq!(shown(&first), ["and"]);
         // Showing a part of hidden text leaves the rest hidden.
         let at = doc.min_cursor() + 6;
         doc.toggle_hidden_text(at, at + 2);

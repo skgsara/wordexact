@@ -654,7 +654,8 @@ pub fn run(action: FormatAction, state: &Rc<RefCell<AppState>>) -> bool {
             let now = state.borrow().document().note_options_at_cursor(kind);
             let Some(new) = note_forms::note_options(kind, &now).filter(|new| *new != now) else { return false };
             let command = note_options_command(kind, &now, &new);
-            state.borrow_mut().format_edit("Note Options", command, |doc, _| doc.set_note_options(kind, &new));
+            let start = state.borrow().page_start();
+            state.borrow_mut().format_edit("Note Options", command, |doc, _| doc.set_note_options(kind, &new, start));
         }
         FormatAction::QuickFormat => {
             if state.borrow_mut().stop_quick_format() {

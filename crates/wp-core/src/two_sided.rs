@@ -80,20 +80,27 @@ impl Document {
         if new.duplex != old.duplex {
             codes.push(RawVariableFunction::duplex_code(new.duplex, old.duplex));
         }
+        self.put_page_codes(codes, at);
+    }
+
+    /// Put codes for a whole page where its text begins, as WP does, in place of those of the same
+    /// kind that stand there.
+    pub(crate) fn put_page_codes(&mut self, codes: Vec<RawVariableFunction>, page_start: usize) {
         if codes.is_empty() {
             return;
         }
-        // Codes of this page that the new ones replace.
+        let at = page_start.clamp(self.min_cursor(), self.tokens().len());
         let replaced = |rv: &RawVariableFunction| codes.iter().any(|c| (c.group, c.subgroup) == (rv.group, rv.subgroup));
-        let mut first = at;
-        while let Some(Token::RawVariable(rv)) = self.tokens().get(first) {
+        let mut cursor = self.cursor();
+        let mut next = at;
+        while let Some(Token::RawVariable(rv)) = self.tokens().get(next) {
             if replaced(rv) {
-                self.remove_code(first);
+                self.remove_code(next);
+                cursor -= usize::from(cursor > next);
             } else {
-                first += 1;
+                next += 1;
             }
         }
-        let cursor = self.cursor();
         self.set_cursor(at);
         let count = codes.len();
         self.insert_tokens(&codes.into_iter().map(Token::RawVariable).collect::<Vec<_>>());

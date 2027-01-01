@@ -459,7 +459,8 @@ pub(crate) fn run(
             let kind = if command.starts_with("foot") { NoteKind::Footnote } else { NoteKind::Endnote };
             let mut options = doc.note_options_at_cursor(kind);
             read_note_options(&command[if kind == NoteKind::Footnote { 8 } else { 7 }..], &args, &mut options);
-            doc.set_note_options(kind, &options);
+            let start = doc.hard_page_start();
+            doc.set_note_options(kind, &options, start);
         }
         "linenumbering" => line_numbering(&args, doc, attribute),
         "linenumberingmethod" => {
