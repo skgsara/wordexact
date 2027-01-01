@@ -94,9 +94,21 @@ impl TokenBuffer {
         Self { cells: GapBuffer::with_capacity(cap), ..Self::default() }
     }
 
-    pub fn from_vec(tokens: Vec<Token>) -> Self {
+    /// The tokens of a list. A long list is taken over from its end in pieces and gives its room
+    /// back piece by piece, so that the list and the buffer are never both in memory in full: a
+    /// file is read into a list of 16-byte tokens first.
+    pub fn from_vec(mut tokens: Vec<Token>) -> Self {
+        const PIECE: usize = 1 << 16;
         let mut all = Self::default();
-        let cells: Vec<u32> = tokens.into_iter().map(|t| all.cell_of(t)).collect();
+        // Room that is not touched takes no memory yet.
+        let mut cells = vec![0u32; tokens.len()];
+        while !tokens.is_empty() {
+            let start = tokens.len().saturating_sub(PIECE);
+            for (cell, token) in cells[start..].iter_mut().zip(tokens.drain(start..)) {
+                *cell = all.cell_of(token);
+            }
+            tokens.shrink_to_fit();
+        }
         all.cells = GapBuffer::from_vec(cells);
         all
     }
@@ -498,10 +510,17 @@ mod tests {
         assert_eq!(format!("{buf:?}"), format!("{all:?}"));
         // Nine of them are plain; the other nine have a place each.
         assert_eq!(buf.kept.len(), 9);
-        // The text of a long document is nothing but numbers.
-        let text: Vec<Token> = "The quick brown fox.\n".repeat(500).chars().map(Token::Char).collect();
+        // The text of a long document is nothing but numbers. It is taken over in pieces.
+        let mut text: Vec<Token> = "The quick brown fox.\n".repeat(9000).chars().map(Token::Char).collect();
         let long = TokenBuffer::from_vec(text.clone());
-        assert!(long.kept.is_empty());
+        assert!(long.kept.is_empty() && text.len() > 2 * (1 << 16));
+        assert_eq!(long, text);
+        // With codes in every piece, each at its place.
+        for at in (0..text.len()).step_by(7001) {
+            text[at] = code((at % 251) as u8);
+        }
+        let long = TokenBuffer::from_vec(text.clone());
+        assert_eq!(long.kept.len(), text.len().div_ceil(7001));
         assert_eq!(long, text);
     }
 
