@@ -9966,13 +9966,19 @@ fn layout_single_page(
                 options,
             };
             let margins = line_numbers::margins(doc, &numbered);
-            line_numbers.extend(marker.marks(lines.iter(), |line| {
+            let switches = redline::switches(doc, page_start_tok..next_page_start_tok, page_entry_state);
+            // An empty line in redlined text has a mark as well.
+            let redlined = |line: &LayoutLine| {
+                let on = || switches.iter().rfind(|s| s.0 < line.start_token.max(1)).is_some_and(|s| s.1);
+                redline::has_redline(line) || line.glyphs.is_empty() && on()
+            };
+            line_numbers.extend(marker.marks(lines.iter(), redlined, |line| {
                 let page = margins.iter().rfind(|m| m.0 < line.end_token.max(1)).and_then(|m| m.1);
                 page.unwrap_or((line.margin_left_wpu, line.margin_right_wpu))
             }));
             let others = [&chrome.header_lines, &chrome.footer_lines, &footnote_lines, &endnote_lines];
             let own = |line: &LayoutLine| (line.margin_left_wpu, line.margin_right_wpu);
-            line_numbers.extend(marker.marks(others.into_iter().flatten(), own));
+            line_numbers.extend(marker.marks(others.into_iter().flatten(), redline::has_redline, own));
         }
 
         // Center Current Page applies strictly to the single page where it was active.

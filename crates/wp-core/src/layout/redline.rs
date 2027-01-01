@@ -17,12 +17,33 @@ pub(super) struct Marker<'a> {
     pub(super) options: &'a LayoutOptions,
 }
 
+/// Whether a line has redlined text.
+pub(super) fn has_redline(line: &LayoutLine) -> bool {
+    line.glyphs.iter().any(|g| g.redline)
+}
+
+/// Where the redline attribute changes in `range`, and whether it is on from there.
+pub(super) fn switches(doc: &Document, range: std::ops::Range<usize>, entry: &LayoutState) -> Vec<(usize, bool)> {
+    let mut depth = entry.attr_counts[usize::from(Attribute::Redline.to_wpd_code())];
+    let mut out = vec![(0, depth > 0)];
+    for at in range.start..range.end.min(doc.tokens().len()) {
+        match &doc.tokens()[at] {
+            Token::AttrOn(Attribute::Redline) => depth += 1,
+            Token::AttrOff(Attribute::Redline) => depth = depth.saturating_sub(1),
+            _ => continue,
+        }
+        out.push((at, depth > 0));
+    }
+    out
+}
+
 impl Marker<'_> {
     /// One mark for each baseline and margin that has redlined text. `margins` gives the margins in force at
     /// a line, as distances from the edges of the paper.
     pub(super) fn marks<'l>(
         &self,
         lines: impl Iterator<Item = &'l LayoutLine>,
+        redlined: impl Fn(&LayoutLine) -> bool,
         margins: impl Fn(&LayoutLine) -> (i32, i32),
     ) -> Vec<LayoutLine> {
         let (method, mark) = self.doc.redline_method();
@@ -33,7 +54,7 @@ impl Marker<'_> {
             RedlineMethod::MarkAlternatingMargins => self.page_number.is_multiple_of(2),
         };
         let mut out: Vec<LayoutLine> = Vec::new();
-        for line in lines.filter(|l| l.glyphs.iter().any(|g| g.redline)) {
+        for line in lines.filter(|l| redlined(l)) {
             let (from_left, from_right) = margins(line);
             let x = if left { from_left - FROM_MARGIN_WPU } else { self.entry.page_width_wpu - from_right + FROM_MARGIN_WPU };
             if !out.iter().any(|m| (m.baseline_y_wpu, m.x_start_wpu) == (line.baseline_y_wpu, x)) {

@@ -107,7 +107,7 @@ Font dialog makes it, View > Hidden Text shows it.
 
 Packet 02, byte 0, bits 1-2: 0 printer dependent, 4 left margin, 6 alternating, 2 right margin; bytes 2-3
 the character. The character stands 240 WPU outside of the margin on every line that has redlined text, in
-the initial font, once for a table row and beside each column of its own; alternating puts it right on odd page numbers and left on
+the initial font, once for a table row and beside each column of its own; an empty line in redlined text has one as well; alternating puts it right on odd page numbers and left on
 even ones. On paper the text is red only with "Printer Dependent" (WP's red is 1, .25, .25).
 
 ## Two-sided printing, default font, document style
@@ -173,3 +173,9 @@ named every code in Reveal Codes, and printed; their rows match but for the drop
 families `format_menu` and `note_options` of `scripts/gate_phase11_unknown.py` repeat the first part. The
 dialogs are driven by the checks `linenumbers`, `dropcap`, `pageborder`, `typesetting`, `notes`,
 `document_settings`, `view_toggles`, `quickformat` and `outline` of `scripts/test_phase14_gui_xvfb.py`.
+
+Real files: the PostScript of wordexact before and after this work was compared for files of the corpus and
+of `reference/real_files` (the run was stopped before the end). The number of pages changed in two: one now has
+WP's 5 (it had 6), the other 81 (it had 80, WP has 89). Rows at WP's place rose in
+`f3e76282921f` from 185 to 370 of 538 and in `4a1db5730c85` from 2046 to 2092 of 2757; redline marks in `c4ad052906d7`
+from 0 to 181 of 184. No file examined had fewer rows right than before.
