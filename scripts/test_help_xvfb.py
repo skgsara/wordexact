@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Use the Help menu of the real wp-gui in Xvfb: the pages, their links and search, F1 and the
-Help button in dialogs, PerfectExpert, and the question before Online Help opens a browser.
+Help button in dialogs, PerfectExpert, and the question before Online Help opens a browser. Also
+what happens with files named at the start that need a password or are not there.
 
 What WP 8.1 does with each is in docs/re/35-help.md.
 """
@@ -172,8 +173,33 @@ class Help(Phase14):
         assert said.read_text().split() == ["https://github.com/skgsara/wordexact"], said.read_text()
         return "OK (asks first, then opens the project's page)"
 
+    def start_files(self) -> str:
+        """Files named at the start that cannot be opened at once, as from a file manager."""
+        plain, locked = self.doc("plain.wpd"), self.tmp / "locked.wpd"
+        subprocess.check_output([str(self.cli), "convert", "--in", str(plain), "--out", str(locked),
+                                 "--encrypt-password", "sesame"], env=self.env)
+        g = self.start("--no-reveal-codes", locked)
+        g.dialog("Password", 5.0)
+        g.run("type", "--delay", "30", "sesame")
+        g.key("Return")
+        self.titled(g, "locked.wpd")
+        g = self.start("--no-reveal-codes", self.tmp / "not_there.wpd", plain)
+        g.shot("not_there")
+        others = [w for w in g.windows() if w != g.main]
+        assert others, "no message about the missing file"
+        g.run("windowfocus", "--sync", others[0])
+        g.key("Return")
+        g.no_dialog()
+        g.key("alt+w")
+        g.shot("window_menu")
+        g.key("Escape")
+        got = subprocess.run([str(self.gui), "--dump-canvas", str(self.tmp / "x.png"), str(self.tmp / "not_there.wpd")],
+                             env=self.env, capture_output=True, text=True)
+        assert got.returncode == 1 and "not_there" in got.stderr, got
+        return "OK (a password is asked for, a missing file is reported in the window, and ends a test option)"
 
-CHECKS = ("pages", "search", "dialogs", "expert", "online")
+
+CHECKS = ("pages", "search", "dialogs", "expert", "online", "start_files")
 
 
 def main() -> int:

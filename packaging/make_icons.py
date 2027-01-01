@@ -114,3 +114,5 @@ if __name__ == "__main__":
     (OUT / "wordexact.ico").write_bytes(ico())
     for size in SIZES:
         (OUT / f"wordexact-{size}.png").write_bytes(png(size))
+    # For the window of the program, which needs no picture decoder this way.
+    (OUT / "wordexact-48.rgba").write_bytes(b"".join(raster(48)))

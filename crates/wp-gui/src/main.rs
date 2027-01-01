@@ -6,7 +6,7 @@
 //! via `fltk::draw::draw_image()`.
 
 // A window program on Windows: no console opens beside it (see `console`).
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod backup;
 mod box_edit;
