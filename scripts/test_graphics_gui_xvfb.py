@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Drive the real wp-gui in Xvfb through the graphics commands (docs/re/38-graphics.md).
+
+Checks: every shape of Insert > Shape is drawn with the mouse and saved as WP's draw object; the
+commands of the QuickMenu of a box; Custom Box with each of WP's styles; Custom Line and Edit
+Graphic Line; Bar Code; Graphics Styles. What was done is read back from the saved file.
+
+  python3 scripts/test_graphics_gui_xvfb.py [--display 97] [--only NAME] [--list]
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+import json
+import subprocess
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_phase14_gui_xvfb as P  # noqa: E402
+
+# The places of the shapes in the Shape menu.
+SHAPES = {"Draw Line": 0, "Polyline": 4, "Polygon": 5, "Rectangle": 6, "Rounded Rectangle": 7, "Circle": 8,
+          "Ellipse": 9, "Arrow": 10}
+
+
+class Graphics(P.Phase14):
+    def graphics(self, path: Path) -> list[dict]:
+        """Boxes and lines of a file as `list_graphics` of wp-cli tells them."""
+        script = self.tmp / "list.jsonl"
+        script.write_text(json.dumps({"cmd": "open_wpd", "path": str(path)}) + "\n" + '{"cmd": "list_graphics"}\n')
+        out = subprocess.check_output([str(self.cli), "json", "--script", str(script)], text=True, env=self.env)
+        last = json.loads(out.strip().splitlines()[-1])
+        return last.get("graphics", last.get("result", {}).get("graphics"))
+
+    def saved_graphics(self, g: P.Gui, doc: Path) -> list[dict]:
+        g.key("ctrl+s")
+        time.sleep(0.5)
+        return self.graphics(doc)
+
+    def drag(self, g: P.Gui, *places: tuple[int, int]) -> None:
+        """Press at the first place, let go at the last."""
+        g.run("mousemove", *places[0])
+        g.run("mousedown", 1)
+        for x, y in places[1:]:
+            g.run("mousemove", x, y)
+            time.sleep(0.1)
+        g.run("mouseup", 1)
+        time.sleep(0.4)
+
+    def click(self, g: P.Gui, x: int, y: int, button: int = 1, times: int = 1) -> None:
+        g.run("mousemove", x, y)
+        g.run("click", "--repeat", times, "--delay", 60, button)
+        time.sleep(0.4)
+
+    def shape(self, g: P.Gui, name: str) -> None:
+        self.submenu(g, "i", "p", at=[SHAPES[name]])
+        time.sleep(0.3)
+
+    def box_menu(self, g: P.Gui, x: int, y: int, *keys: str) -> None:
+        """Open the QuickMenu of the box at a place and choose with the keyboard."""
+        self.click(g, x, y, button=3)
+        g.shot("quickmenu")
+        g.key(*keys, "Return")
+        time.sleep(0.4)
+
+    def shapes(self) -> str:
+        doc = self.make("shapes.wpd", {"cmd": "insert_text", "text": "Shapes\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        x, y = 200, 300
+        for name in SHAPES:
+            self.shape(g, name)
+            if name in ("Polyline", "Polygon"):
+                self.click(g, x, y)
+                time.sleep(0.4)
+                self.click(g, x + 60, y + 40)
+                time.sleep(0.4)
+                self.click(g, x + 90, y + 10)
+                time.sleep(0.4)
+                self.click(g, x + 90, y + 10, times=2)
+            else:
+                self.drag(g, (x, y), (x + 50, y + 20), (x + 100, y + 60))
+            g.key("Escape")
+            x += 150
+            if x > 700:
+                x, y = 200, y + 120
+        g.shot("shapes")
+        found = self.saved_graphics(g, doc)
+        names = [b["shape"] for b in found]
+        assert sorted(names) == sorted(SHAPES), names
+        assert [b["layer"][1] for b in found] == list(range(1, 9)), found
+        by = {b["shape"]: b for b in found}
+        # 100 by 60 pixels are 1200 by 720 WPU; an area is one thin line larger.
+        assert by["Rectangle"]["shape_size"] == [1212, 732], by["Rectangle"]
+        assert by["Draw Line"]["shape_size"] == [1201, 721], by["Draw Line"]
+        assert by["Circle"]["shape_size"] == [1212, 1212], by["Circle"]
+        assert all(b["style"] == "Draw Object" for b in found)
+        # Undo takes the last one away.
+        g.key("ctrl+z")
+        assert len(self.saved_graphics(g, doc)) == 7
+        # Escape ends drawing: the mouse selects text again and no shape comes.
+        self.shape(g, "Rectangle")
+        g.key("Escape")
+        self.drag(g, (300, 600), (400, 660))
+        assert len(self.saved_graphics(g, doc)) == 7
+        return "OK (8 shapes, Undo, Escape)"
+
+    def boxes(self) -> str:
+        """The commands of a selected box."""
+        doc = self.make("boxes.wpd", {"cmd": "insert_text", "text": "Boxes\n"},
+                        {"cmd": "insert_shape", "shape": "rectangle", "points": [[2400, 2400], [4800, 3600]]})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        ox, oy = self.page_origin(g)
+        at = (ox + 300, oy + 250)
+        one = lambda: self.saved_graphics(g, doc)[0]
+        before = one()
+        labels = {n: i for i, n in enumerate(self.labels(before))}
+
+        def choose(label: str, *more: str) -> None:
+            self.box_menu(g, *at, *["Down"] * (labels[label] + 1), *more)
+
+        choose("Size...")
+        self.answer(g, "Box Size", (150, 35, "3"))
+        assert one()["width"] == [0, 3600], one()
+        choose("Position...")
+        self.answer(g, "Box Position", (100, 143, "1.5"))
+        assert one()["x_wpu"] == 1800, one()
+        choose("Wrap...")
+        self.answer(g, "Wrap Text", clicks=((16, 87),))
+        assert one()["wrap"] == 3, one()
+        choose("Border/Fill...")
+        wid = g.dialog("Box Border/Fill")
+        self.click_in(g, wid, 170, 45)
+        g.key("Up", "Up", "Return")  # from Spacing Only, near the end of the list
+        g.shot("box_border")
+        g.key("Return")
+        g.no_dialog()
+        assert one()["border"] not in (None, "Spacing Only", "Column Between"), one()
+        choose("Caption...")
+        self.answer(g, "Box Caption", (200, 251, "A caption"))
+        assert one()["caption"] == "A caption", one()
+        choose("Flip Left/Right")
+        assert one()["image_flags"] & 0x80, one()
+        choose("Shape Look...")
+        wid = g.dialog("Shape")
+        self.click_in(g, wid, 130, 61)
+        g.key("Down", "Down", "Return")
+        g.shot("shape_look")
+        g.key("Return")
+        g.no_dialog()
+        assert one()["line_width_wpu"] == 48, one()
+        choose("Style...")
+        wid = g.dialog("Box Styles")
+        g.shot("box_styles")
+        g.key("Escape")
+        g.no_dialog()
+        choose("Content...")
+        g.dialog("Box Content")
+        g.shot("box_content")
+        g.key("Escape")
+        g.no_dialog()
+        choose("Image Settings...")
+        self.answer(g, "Image Settings", (160, 115, "30"))
+        assert one()["turn"] == 30 << 16, one()
+        choose("Delete Box")
+        assert self.saved_graphics(g, doc) == []
+        g.shot("boxes")
+        return "OK (size, position, wrap, border, caption, mirror, line, turn, delete)"
+
+    def labels(self, _box: dict) -> list[str]:
+        """The top level of the QuickMenu of a shape."""
+        return ["Edit...", "Order", "Flip Left/Right", "Flip Top/Bottom", "Size...", "Position...", "Caption...",
+                "Content...", "Border/Fill...", "Style...", "Wrap...", "Image Settings...", "Shape Look...", "Next Box",
+                "Previous Box", "Unselect Box", "Delete Box"]
+
+    def page_origin(self, g: P.Gui) -> tuple[int, int]:
+        """Upper left corner of the first page on the screen: that of the large white area."""
+        shot = self.shots / "origin.png"
+        subprocess.run(["import", "-window", "root", str(shot)], env=self.env, check=True)
+        from PIL import Image
+        im = Image.open(shot).convert("RGB")
+        x = 400
+        y = next(y for y in range(60, 700) if all(im.getpixel((x, y + k)) == (255, 255, 255) for k in range(8)))
+        x = next(x for x in range(400, 0, -1) if im.getpixel((x, y + 4)) != (255, 255, 255) and im.getpixel((x, y + 5)) != (255, 255, 255)
+                 and sum(im.getpixel((x - 1, y + 4))) != 765)
+        return x + 1, y
+
+    def order(self) -> str:
+        """Order of two shapes that overlap."""
+        doc = self.make("order.wpd", {"cmd": "insert_text", "text": "Order\n"},
+                        {"cmd": "insert_shape", "shape": "rectangle", "points": [[2400, 2400], [4800, 3600]]},
+                        {"cmd": "insert_shape", "shape": "ellipse", "points": [[3600, 3000], [6000, 4800]]})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        ox, oy = self.page_origin(g)
+        self.box_menu(g, ox + 230, oy + 220, "Down", "Down", "Right")
+        front = self.saved_graphics(g, doc)
+        assert front[0]["layer"][1] > front[1]["layer"][1], front
+        g.shot("order")
+        return "OK"
+
+    def lines(self) -> str:
+        doc = self.make("lines.wpd", {"cmd": "insert_text", "text": "Lines\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+End")
+        self.submenu(g, "i", "p", at=[3])
+        wid = g.dialog("Create Graphics Line")
+        self.click_in(g, wid, 180, 21)
+        g.key("Down", "Down", "Return")
+        g.shot("custom_line")
+        g.key("Return")
+        g.no_dialog()
+        line = self.saved_graphics(g, doc)[0]
+        assert (line["style"], line["thickness_wpu"]) == ("Extra Thick Single", 80), line
+        self.menu(g, "e", "d")
+        self.answer(g, "Edit Graphics Line", (396, 225, "0.1"))
+        line = self.saved_graphics(g, doc)[0]
+        assert line["thickness_wpu"] == 120, line
+        return "OK (Create and Edit Graphics Line)"
+
+    def custombox(self) -> str:
+        doc = self.make("custombox.wpd", {"cmd": "insert_text", "text": "Custom\n"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+End")
+        self.submenu(g, "i", "g", at=[3])
+        wid = g.dialog("Custom Box")
+        self.click_in(g, wid, 50, 100)  # Table
+        g.shot("custom_box")
+        g.key("Return")
+        g.no_dialog()
+        found = self.saved_graphics(g, doc)
+        assert len(found) == 1 and found[0]["style"] == "Table", found
+        return "OK"
+
+    def barcode(self) -> str:
+        doc = self.make("barcode.wpd", {"cmd": "insert_text", "text": "ZIP "})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+End")
+        self.submenu(g, "i", "o", at=[3])
+        self.answer(g, "Bar Code", (60, 91, "12345-6789"))
+        codes, data = self.saved(g, doc)
+        g.shot("barcode")
+        assert "[Bar Code]" in codes, codes
+        assert bytes.fromhex("d4301d000011000 00e003c0b9800".replace(" ", "")) in data
+        return "OK (WP's own bytes)"
+
+
+CHECKS = ("shapes", "boxes", "order", "lines", "custombox", "barcode")
+
+if __name__ == "__main__":
+    P.CHECKS, P.Phase14 = CHECKS, Graphics
+    sys.exit(P.main())

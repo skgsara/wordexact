@@ -685,7 +685,7 @@ pub fn arc_polygon_points(
     }
     let sweep = sweep as i32;
     let start_deg10 = start_deg10.rem_euclid(3600);
-    let steps = (sweep.abs() / 100).clamp(4, 48);
+    let steps = (sweep.abs() / 50).clamp(4, 72);
     let mut pts = Vec::with_capacity(steps as usize + 2);
     if pie {
         pts.push([cx, cy]);

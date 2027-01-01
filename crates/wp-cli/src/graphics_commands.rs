@@ -316,6 +316,31 @@ pub enum GraphicsCommand {
     },
     /// Insert > Other > Bar Code.
     InsertBarCode { digits: String },
+    /// Every box and graphics line of the text, with WP's own numbers.
+    ListGraphics,
+}
+
+fn describe(doc: &Document, at: usize) -> Option<serde_json::Value> {
+    if let Some(l) = doc.graphics_line_at(at) {
+        return Some(serde_json::json!({
+            "token_index": at, "kind": "line", "vertical": l.vertical, "style": l.style_name,
+            "h_flags": l.h_flags, "x_wpu": l.h_offset, "v_flags": l.v_flags, "y_wpu": l.v_offset,
+            "length_wpu": l.length, "thickness_wpu": l.thickness, "space_wpu": l.space, "rgb": l.rgb,
+        }));
+    }
+    let b = doc.box_at(at)?;
+    let looks = doc.box_looks(at)?;
+    Some(serde_json::json!({
+        "token_index": at, "kind": "box", "style": wp_core::native_graphics::box_style_name(b.style),
+        "anchor": b.general & 7, "h_flags": b.h_flags, "x_wpu": b.h_offset, "v_flags": b.v_flags, "y_wpu": b.v_offset,
+        "width": b.width, "height": b.height, "wrap": b.wrap, "layer": b.layer, "content": b.content,
+        "text_turns": b.text_turns, "image_flags": b.image_flags, "turn": b.turn,
+        "caption": doc.caption_text(at), "caption_flags": b.caption_flags, "text": doc.part_text(at).map(|p| p.1),
+        "border": looks.border.map(|s| s.name), "fill": looks.fill.map(|s| s.name),
+        "shape": b.shape.as_ref().map(|s| s.kind.name()), "shape_size": b.shape.as_ref().map(|s| s.size),
+        "line_width_wpu": b.shape.as_ref().and_then(|s| s.line).map(|l| l.width),
+        "dash": b.shape.as_ref().and_then(|s| s.line).map(|l| l.dash),
+    }))
 }
 
 fn style_number(name: &str) -> Result<i16, String> {
@@ -401,6 +426,11 @@ impl GraphicsCommand {
                 let mut result = Ok(());
                 let ok = doc.change_box(token_index, |b| result = look.apply(b));
                 change(ok, result)
+            }
+            Self::ListGraphics => {
+                let all = wp_core::native_graphics::graphics_codes(doc.tokens().iter());
+                let list: Vec<_> = all.into_iter().filter_map(|at| describe(doc, at)).collect();
+                Ok(serde_json::json!({ "ok": true, "graphics": list }))
             }
             Self::InsertBarCode { digits } => {
                 if !doc.insert_bar_code(&digits) {

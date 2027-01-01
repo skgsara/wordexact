@@ -10,6 +10,7 @@ use fltk::enums::{Align, Color, Event, Font, FrameType, Key};
 use fltk::frame::Frame;
 use fltk::group::Group;
 use fltk::input::{Input, IntInput};
+use fltk::browser::HoldBrowser;
 use fltk::menu::Choice;
 use fltk::prelude::*;
 use fltk::window::Window;
@@ -151,6 +152,15 @@ impl Form {
         out
     }
 
+    /// A list of which one line is chosen.
+    pub(crate) fn list<S: AsRef<str>>(&self, x: i32, y: i32, w: i32, h: i32, items: &[S], chosen: usize) -> HoldBrowser {
+        let mut b = HoldBrowser::new(x, y, w, h, None);
+        b.set_text_size(PX);
+        items.iter().for_each(|i| b.add(i.as_ref()));
+        b.select(chosen as i32 + 1);
+        b
+    }
+
     /// The line above the buttons, then OK, Cancel and Help. Shows the dialog; `true` for OK.
     pub(crate) fn run(mut self, y: i32) -> bool {
         let w = self.width;
@@ -169,6 +179,14 @@ impl Form {
 pub(crate) struct Radios(Vec<RadioRoundButton>);
 
 impl Radios {
+    /// Call `done` with the button that is chosen.
+    pub(crate) fn on_choose(&self, done: impl FnMut(usize) + Clone + 'static) {
+        for (i, b) in self.0.iter().enumerate() {
+            let mut done = done.clone();
+            b.clone().set_callback(move |_| done(i));
+        }
+    }
+
     pub(crate) fn choose(&self, which: usize) {
         for (i, b) in self.0.iter().enumerate() {
             b.clone().set_value(i == which);

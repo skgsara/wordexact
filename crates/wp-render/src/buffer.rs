@@ -746,7 +746,7 @@ impl PixelBuffer {
         if rx <= 0 || ry <= 0 {
             return;
         }
-        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, 36);
+        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, 72);
         self.fill_polygon_clipped(&pts, rgba, clip);
     }
 
@@ -764,7 +764,7 @@ impl PixelBuffer {
         if rx <= 0 || ry <= 0 {
             return;
         }
-        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, 36);
+        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, 72);
         self.stroke_polyline_clipped(&pts, true, thickness, rgba, false, clip);
     }
 }

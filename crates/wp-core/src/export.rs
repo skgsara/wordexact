@@ -2152,7 +2152,7 @@ fn render_ps_graphics_box(
                         stroke_wpu,
                     } => {
                         let pts: Vec<(i64, i64)> =
-                            crate::graphics::ellipse_polygon_points(*cx, *cy, *rx, *ry, 36)
+                            crate::graphics::ellipse_polygon_points(*cx, *cy, *rx, *ry, 72)
                                 .into_iter()
                                 .map(|p| vec_pt_centipt(gbox, vw, vh, page_height_wpu, p[0], p[1]))
                                 .collect();
@@ -2966,7 +2966,7 @@ fn render_pdf_graphics_box(
                     } => {
                         close_text(content, in_text);
                         let pts: Vec<(i64, i64)> =
-                            crate::graphics::ellipse_polygon_points(*cx, *cy, *rx, *ry, 36)
+                            crate::graphics::ellipse_polygon_points(*cx, *cy, *rx, *ry, 72)
                                 .into_iter()
                                 .map(|p| vec_pt_centipt(gbox, vw, vh, page_height_wpu, p[0], p[1]))
                                 .collect();

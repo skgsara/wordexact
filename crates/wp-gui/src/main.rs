@@ -19,6 +19,8 @@ mod expert;
 mod format_actions;
 mod format_dialogs;
 mod format_forms;
+mod graphics_actions;
+mod graphics_forms;
 mod help;
 mod icons;
 mod mdi;
@@ -564,6 +566,7 @@ struct ChromeHandles {
     ch_spacing: Choice,
     ch_style: Choice,
     ch_zoom: Choice,
+    graphics_bar: graphics_actions::GraphicsBar,
     bar_vis: Rc<Cell<(bool, bool, bool, bool)>>,
     syncing_chrome: Rc<Cell<bool>>,
     last_styles_sig: Rc<RefCell<Vec<String>>>,
@@ -719,6 +722,9 @@ impl ChromeHandles {
     }
 
     fn sync(&mut self, shared_state: &Rc<RefCell<AppState>>) {
+        if let Ok(st) = shared_state.try_borrow() {
+            self.graphics_bar.sync(&st);
+        }
         let snapshot = shared_state.try_borrow().ok().map(|st| {
             let doc = st.document();
             let cfg = st.config();
@@ -2579,7 +2585,16 @@ fn main() {
                     need_full_redraw = true;
                 }
                 UiAction::EditBox(at) => {
-                    need_full_redraw |= box_edit::edit_box(&st_rc, at);
+                    use graphics_actions::{BoxCommand, GraphicsAction};
+                    if at.is_some() {
+                        st_rc.borrow_mut().select_box(at);
+                    }
+                    let edit = at.is_some() || st_rc.borrow().selected_box().is_some();
+                    let action = if edit { GraphicsAction::Box(BoxCommand::Edit) } else { GraphicsAction::FindBox };
+                    need_full_redraw |= graphics_actions::run(action, &st_rc);
+                }
+                UiAction::Graphics(action) => {
+                    need_full_redraw |= graphics_actions::run(action, &st_rc);
                 }
                 UiAction::DeleteSelectedBox => {
                     st_rc.borrow_mut().delete_selected_box();
@@ -2622,7 +2637,7 @@ fn main() {
                         let st = st_p.borrow();
                         dialogs::render_box_preview_rgba(st.renderer(), d, w, h)
                     });
-                    if let Some(res) = dialogs::show_equation_dialog(render_cb) {
+                    if let Some(res) = dialogs::show_equation_dialog(render_cb, None) {
                         st_rc.borrow_mut().insert_equation_box(
                             &res.source,
                             res.def,
@@ -3696,6 +3711,7 @@ fn main() {
         ch_zoom.add_choice(lbl);
     }
     ch_zoom.set_value(2);
+    let graphics_bar = graphics_actions::GraphicsBar::new(0, prop_y, win_w, PROPBAR_H, Rc::clone(&dispatch));
     propbar.end();
     root_col.fixed(&propbar, PROPBAR_H);
 
@@ -4047,6 +4063,7 @@ fn main() {
         ch_spacing,
         ch_style,
         ch_zoom,
+        graphics_bar,
         bar_vis,
         syncing_chrome,
         last_styles_sig,

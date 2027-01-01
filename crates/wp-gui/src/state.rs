@@ -317,6 +317,8 @@ pub struct AppState {
     pub prefs_path: Option<PathBuf>,
     /// The graphics box with handles: document, its revision, and the token of the box.
     pub(crate) selected_box: Option<(u64, u64, usize)>,
+    /// The shape that is being drawn with the mouse.
+    pub(crate) drawing: Option<crate::graphics_actions::Drawing>,
     macro_recorder: MacroRecorder,
     pub(crate) quick_format: Option<crate::format_actions::QuickFormat>,
     last_find: String,
@@ -386,6 +388,7 @@ impl AppState {
             highlight_color: wp_core::DEFAULT_HIGHLIGHT,
             prefs_path: None,
             selected_box: None,
+            drawing: None,
             macro_recorder: MacroRecorder::new(),
             quick_format: None,
             last_find: String::new(),

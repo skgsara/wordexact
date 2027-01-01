@@ -740,3 +740,52 @@ impl Document {
         Some(self.cursor().saturating_sub(1))
     }
 }
+
+/// How a box changes its place among the boxes that lie over each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerMove {
+    Front,
+    Back,
+    Forward,
+    Backward,
+}
+
+impl Document {
+    /// Move the box at `at` among the layers. Returns whether a box changed its layer.
+    pub fn move_layer(&mut self, at: usize, to: LayerMove) -> bool {
+        let all = crate::native_graphics::graphics_codes(self.tokens().iter());
+        let mut order: Vec<(usize, u16)> =
+            all.into_iter().filter_map(|i| Some((i, self.box_at(i)?.layer.1))).collect();
+        // Boxes of one layer lie over each other in the order of the text.
+        order.sort_by_key(|b| b.1);
+        let Some(from) = order.iter().position(|b| b.0 == at) else { return false };
+        let to = match to {
+            LayerMove::Front => order.len() - 1,
+            LayerMove::Back => 0,
+            LayerMove::Forward => (from + 1).min(order.len() - 1),
+            LayerMove::Backward => from.saturating_sub(1),
+        };
+        if to == from {
+            return false;
+        }
+        let moved = order.remove(from);
+        order.insert(to, moved);
+        let mut least = 0;
+        for (i, old) in order {
+            // Only the numbers that have to change do.
+            let layer = if old > least && i != at { old } else { least + 1 };
+            least = layer;
+            if layer != old {
+                self.change_box(i, |b| {
+                    b.layer = (if b.layer.0 == 0 && b.wrap & 0x0F != 6 { LAYER_IN_FRONT } else { b.layer.0.max(LAYER_BEHIND) }, layer);
+                });
+            }
+        }
+        true
+    }
+
+    /// Mirror the content of the box at `at` from left to right, or upside down.
+    pub fn mirror_box(&mut self, at: usize, upside_down: bool) -> bool {
+        self.change_box(at, |b| b.image_flags ^= if upside_down { 0x40 } else { 0x80 })
+    }
+}

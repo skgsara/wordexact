@@ -4,6 +4,8 @@
 
 use crate::canvas::UiAction;
 use crate::format_actions::FormatAction as F;
+use crate::graphics_actions::GraphicsAction as G;
+use wp_core::draw_object::ShapeKind;
 use fltk::enums::{Key, Shortcut};
 use fltk::menu::MenuFlag;
 use wp_core::{
@@ -147,7 +149,8 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Edit/Se&lect/&Paragraph", none, normal, A::SelectParagraph);
     add("&Edit/Se&lect/Pa&ge", none, normal, A::SelectPage);
     add("&Edit/Se&lect/&All", none, div, A::SelectAll);
-    add("&Edit/Edit Graphic Bo&x...", shift | f(11), div, A::EditBox(None));
+    add("&Edit/Edit Graphic Bo&x...", shift | f(11), normal, A::EditBox(None));
+    add("&Edit/E&dit Graphic Line...", none, div, A::Graphics(G::EditLine));
     add("&Edit/&Find and Replace...", ctrl | f(2), normal, A::ShowFindReplaceDialog);
     add("&Edit/&Go To...", ctrl | 'g', normal, A::ShowGoToDialog);
 
@@ -189,8 +192,18 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Insert/&Graphics/&From File...", none, normal, A::ShowInsertImageBoxDialog);
     add("&Insert/&Graphics/&Draw Picture", none, normal, A::ShowVectorDrawDialog);
     add("&Insert/&Graphics/C&hart...", none, normal, A::ShowChartDialog);
+    add("&Insert/&Graphics/Custom &Box...", none, normal, A::Graphics(G::CustomBox));
+    add("&Insert/Sha&pe/&Draw Line", none, normal, A::Graphics(G::Draw(ShapeKind::Line)));
     add("&Insert/Sha&pe/&Horizontal Line", ctrl | f(11), normal, A::InsertGraphicsLine(false));
     add("&Insert/Sha&pe/&Vertical Line", none, normal, A::InsertGraphicsLine(true));
+    add("&Insert/Sha&pe/Cust&om Line...", none, normal, A::Graphics(G::CustomLine));
+    add("&Insert/Sha&pe/Pol&yline", none, div, A::Graphics(G::Draw(ShapeKind::Polyline)));
+    add("&Insert/Sha&pe/Poly&gon", none, normal, A::Graphics(G::Draw(ShapeKind::Polygon)));
+    add("&Insert/Sha&pe/&Rectangle", none, normal, A::Graphics(G::Draw(ShapeKind::Rectangle)));
+    add("&Insert/Sha&pe/Rou&nded Rectangle", none, div, A::Graphics(G::Draw(ShapeKind::RoundedRectangle)));
+    add("&Insert/Sha&pe/&Circle", none, normal, A::Graphics(G::Draw(ShapeKind::Circle)));
+    add("&Insert/Sha&pe/&Ellipse", none, div, A::Graphics(G::Draw(ShapeKind::Ellipse)));
+    add("&Insert/Sha&pe/Arro&w", none, normal, A::Graphics(G::Draw(ShapeKind::Arrow)));
     add("&Insert/Te&xt Box", none, div, A::ShowTextBoxDialog);
     add("&Insert/Co&mment/&Create", none, normal, A::ShowCommentDialog);
     add("&Insert/Co&mment/&Edit", none, normal, A::EditCommentNear);
@@ -199,6 +212,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Insert/&Other/&Filename", none, normal, A::InsertFilename(false));
     add("&Insert/&Other/&Path and Filename", none, normal, A::InsertFilename(true));
     add("&Insert/&Other/&Counter...", none, normal, A::ShowCounterDialog);
+    add("&Insert/&Other/&Bar Code...", none, normal, A::Graphics(G::BarCode));
     add("&Insert/F&ile...", none, div, A::InsertFile);
     add("&Insert/New P&age", none, normal, A::InsertHardPage);
 

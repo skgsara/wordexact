@@ -4094,10 +4094,6 @@ pub(crate) fn parse_rgb_hex(s: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
-pub(crate) fn border_choice(style: wp_core::BorderLineStyle) -> wp_core::BorderEdgeStyle {
-    wp_core::BorderEdgeStyle { style, thickness_wpu: 12, rgb: [0; 3] }
-}
-
 pub(crate) fn choice_to_border_style(idx: i32) -> wp_core::BorderLineStyle {
     match idx {
         0 => wp_core::BorderLineStyle::None,
@@ -4187,6 +4183,15 @@ fn make_preview_doc_with_wpu(w_wpu: i32, h_wpu: i32) -> wp_core::Document {
 }
 
 /// Insert Image Box (`0xDB 0x80`) from a WPG/BMP/PNG/JPEG/TIFF/EPS file.
+/// Ask for a picture file.
+pub(crate) fn choose_picture_file() -> Option<std::path::PathBuf> {
+    let mut fd = FileDialog::new(FileDialogType::BrowseFile);
+    fd.set_title("Select Graphic File");
+    fd.set_filter("Graphics\t*.{wpg,bmp,png,jpg,jpeg,tif,tiff,eps,wmf}");
+    fd.show();
+    Some(fd.filename()).filter(|p| !p.as_os_str().is_empty())
+}
+
 pub fn show_insert_image_box_dialog() -> Option<ImageBoxDialogResult> {
     let mut win = Window::default().with_size(430, 290).with_label("Insert Image Box");
     win.make_modal(true);
@@ -4769,12 +4774,13 @@ pub fn show_chart_dialog(
 /// Interactive WP Equation Editor dialog with command/symbol palette and live `wp-render` preview.
 pub fn show_equation_dialog(
     render_preview: Rc<dyn Fn(&wp_core::Document, u32, u32) -> Vec<u8>>,
+    source: Option<&str>,
 ) -> Option<EquationDialogResult> {
     let mut win = Window::default().with_size(520, 390).with_label("Equation Editor");
     win.make_modal(true);
 
     let mut src_in = MultilineInput::new(16, 16, 488, 72, "");
-    src_in.set_value("x = {-b +- SQRT {b^2 - 4ac}} OVER {2a}");
+    src_in.set_value(source.unwrap_or_default());
 
     let palette: [(&str, &str); 8] = [
         ("OVER", " {a} OVER {b} "),
@@ -4837,6 +4843,11 @@ pub fn show_equation_dialog(
 
     let inline_chk = CheckButton::new(16, 282, 160, 24, "Inline with text");
     let cap_in = Input::new(236, 282, 268, 24, "Caption:");
+    if source.is_some() {
+        // Both belong to the box, which has commands of its own.
+        inline_chk.clone().hide();
+        cap_in.clone().hide();
+    }
     let mut prev_btn = Button::new(16, 336, 96, 28, "Preview");
     {
         let rf = refresh.clone();
@@ -4846,7 +4857,7 @@ pub fn show_equation_dialog(
             pv.redraw();
         });
     }
-    let mut ok = ReturnButton::new(334, 336, 80, 28, "Insert");
+    let mut ok = ReturnButton::new(334, 336, 80, 28, if source.is_some() { "OK" } else { "Insert" });
     let mut cancel = Button::new(424, 336, 80, 28, "Cancel");
 
     let result: Rc<RefCell<Option<EquationDialogResult>>> = Rc::new(RefCell::new(None));

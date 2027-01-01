@@ -1492,18 +1492,24 @@ impl BoxSpec {
         code([2, 1, 0][usize::from((self.general & 7).min(2))], &pids, &nd)
     }
 
-    /// Anchor the box to the page (0), its paragraph (1) or the text line (2), at a place that this
-    /// anchor has: WP's dialogs do the same when the anchor is changed.
+    /// Anchor the box to the page (0), its paragraph (1) or the text line (2). As in WP's Box
+    /// Position dialog the place stays between page and paragraph; a box in the text line starts
+    /// with its top at that of the line.
     pub fn set_anchor(&mut self, kind: u8) {
-        if self.general & 7 == kind {
+        let old = self.general & 7;
+        if old == kind {
             return;
         }
         self.general = self.general & !7 | kind;
-        (self.h_offset, self.v_offset) = (0, 0);
-        match kind {
-            0 => (self.h_flags, self.v_flags) = (1, 1),
-            1 => (self.h_flags, self.v_flags) = (1, 1),
-            _ => (self.h_flags, self.v_flags) = (1, 0x0D),
+        if kind == 2 || old == 2 {
+            (self.h_offset, self.v_offset) = (0, 0);
+            (self.h_flags, self.v_flags) = (1, 1);
+        } else if kind == 1 {
+            // Counted from the top of the paragraph, and not across columns.
+            self.v_flags = 1;
+            if self.h_flags & 3 == 2 {
+                self.h_flags = self.h_flags & !3 | 1;
+            }
         }
     }
 
