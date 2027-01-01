@@ -789,10 +789,7 @@ pub(crate) fn caret_from_lines(
     if before.iter().any(|l| l.end_token > cur) || after.iter().any(|l| l.start_token <= cur) {
         return None;
     }
-    // The last line of text beside a box grows down to the foot of the box after the caret was
-    // placed (`boxes::Boxes::finish`), so its height is not the caret's. Finished lines no longer
-    // say which boxes stand at them; a page with any box is left to the layout.
-    if line.line_index != index || !page.graphics_boxes.is_empty() {
+    if line.line_index != index {
         return None;
     }
     let ordered = line
@@ -833,7 +830,9 @@ pub(crate) fn caret_from_lines(
         x_wpu,
         y_top_wpu: line.y_top_wpu,
         baseline_y_wpu: line.baseline_y_wpu,
-        line_height_wpu: line.line_height_wpu,
+        // The last line of text beside a box grows down to the foot of the box after the caret
+        // was placed (`boxes::Boxes::finish`); the caret keeps the height of the text.
+        line_height_wpu: line.line_height_wpu - line.grown_wpu,
     })
 }
 

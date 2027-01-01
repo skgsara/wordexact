@@ -296,6 +296,7 @@ impl RegionBoxes {
         let l = &mut lines[last];
         let more = (self.bottom - l.y_top_wpu - l.line_height_wpu).max(0);
         l.line_height_wpu += more;
+        l.grown_wpu += more;
         more
     }
 }

@@ -1772,6 +1772,7 @@ fn equation_as_layout_line(
         tab_ends: Vec::new(),
         boxes: Vec::new(),
         end_x_wpu: ox + eq.width_wpu,
+        grown_wpu: 0,
         line_index: 0,
         start_token: 0,
         end_token: 0,

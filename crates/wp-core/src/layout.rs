@@ -526,6 +526,10 @@ pub struct LayoutLine {
     /// Where the caret stands behind everything the line shows (`paged::caret_from_lines`).
     #[serde(skip)]
     pub(crate) end_x_wpu: i32,
+    /// Height added after the line was made, to reach the foot of a box beside it
+    /// (`boxes::Boxes::finish`). A caret on the line keeps the height without it.
+    #[serde(skip)]
+    pub(crate) grown_wpu: i32,
 }
 
 impl LayoutLine {
@@ -2667,6 +2671,7 @@ fn finalize_line_core(
         tab_ends,
         boxes: Vec::new(),
         end_x_wpu: ml + div_round_i64(run_sub, SUB_WPU_PER_WPU) as i32,
+        grown_wpu: 0,
     });
 
     *y_top_wpu += line_height_wpu;
