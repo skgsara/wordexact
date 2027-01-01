@@ -88,6 +88,11 @@ text (`1A 00 00 00 1A 00 00`, `1D 00 00 00 B8 8E AC`) and the place and spaces o
 wordexact writes zeros there. WP opened such a file, drew the frame and the fill as for its own
 file, and wrote its own numbers into the codes when it saved (the 7 bytes stayed zero).
 
+For the last paragraph of a document WP ends the paragraph itself: a file with the one paragraph
+"Only para." and a border for it alone holds `87 ...`, the text, a hard return (`CC`) and the `86`
+code. An `87` code that no `86` follows frames every paragraph behind it, in WP as in wordexact,
+so `set_paragraph_border` writes the hard return and the end code too.
+
 WP's own border styles are stored by a number, not by name. Read from files saved after choosing
 each style in the list:
 

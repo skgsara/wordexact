@@ -236,15 +236,24 @@ impl Document {
         if !this_paragraph_only {
             return self.insert_at_paragraph_start(vec![paragraph_border_code(border_pid, fill_pid, ParagraphBorderCode::On)]);
         }
-        // The end goes to the start of the next paragraph, if there is one.
+        // The end goes to the start of the next paragraph. WP ends the last paragraph of a
+        // document with a hard return for it; without the end code the border would go on
+        // over everything typed behind it later.
         let cursor = self.cursor();
         let len = self.tokens().len();
         let next = (cursor.min(len)..len).find(|&i| self.tokens()[i].is_paragraph_end()).map(|i| i + 1);
-        if let Some(next) = next {
-            self.set_cursor(next);
-            self.insert_tokens(&[Token::RawVariable(paragraph_border_code(0, 0, ParagraphBorderCode::EndOfOne))]);
-            self.set_cursor(cursor);
+        let end = Token::RawVariable(paragraph_border_code(0, 0, ParagraphBorderCode::EndOfOne));
+        match next {
+            Some(next) => {
+                self.set_cursor(next);
+                self.insert_tokens(&[end]);
+            }
+            None => {
+                self.set_cursor(len);
+                self.insert_tokens(&[Token::HardReturn, end]);
+            }
         }
+        self.set_cursor(cursor);
         self.insert_at_paragraph_start(vec![paragraph_border_code(border_pid, fill_pid, ParagraphBorderCode::OnForOne)]);
     }
 
@@ -383,6 +392,26 @@ mod tests {
         // Saved and read again, the codes and their packets are the same.
         let again = Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap();
         assert_eq!(again.reveal_codes_string().matches("[Para Border]").count(), 2);
+
+        // The last paragraph: WP 8.1 ends it with a hard return and puts the end code behind
+        // it (`87 ... CC 86` in a file saved by WP), so that text typed later is not framed.
+        let mut doc = Document::new();
+        doc.insert_str("only");
+        doc.set_paragraph_border(Some(-1), None, true);
+        assert_eq!(doc.reveal_codes_string().matches("[Para Border]").count(), 2, "{}", doc.reveal_codes_string());
+        assert!(doc.reveal_codes_string().ends_with("only[HRt][Para Border]"), "{}", doc.reveal_codes_string());
+        assert_eq!(doc.tokens()[doc.cursor() - 1], Token::Char('y'));
+        let n = doc.tokens().len();
+        doc.set_cursor(n);
+        doc.insert_str("next\nthird");
+        let layout = crate::layout::layout_document_pages(
+            &doc,
+            &crate::layout::FallbackMetrics,
+            &crate::layout::LayoutOptions::default(),
+        );
+        let page = &layout.pages[0];
+        let bottom = page.table_rules.iter().map(|r| r.y1_wpu).max().unwrap();
+        assert!(bottom <= page.lines[1].y_top_wpu + page.lines[1].line_height_wpu / 2, "the frame ends above the second line");
 
         // From a paragraph on, and Off in a later one.
         let mut doc = Document::new();
