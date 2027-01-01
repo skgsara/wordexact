@@ -458,7 +458,7 @@ impl Finder<'_> {
             true
         } else if n.low.starts_with('h') {
             // Both "a historic" and "an historic" are written.
-            if a.low == "an" && ["hi", "ho", "he", "ha"].iter().any(|b| n.low.starts_with(b)) && n.low.len() > 7 {
+            if a.low == "an" && ["hi", "ho", "he", "ha", "hy"].iter().any(|b| n.low.starts_with(b)) && n.low.len() > 7 {
                 return;
             }
             false
@@ -646,7 +646,10 @@ impl Finder<'_> {
                 self.report(p, s, C::Capitalization, i..i + 1, &[&big], &format!("\"{big}\" has a capital."));
             }
             if w[i].low == low(i + 1) && !after(i).is_empty() && w[i].low.chars().all(char::is_alphabetic) && w[i].low.chars().count() > 1
-                && !any(word, &["that", "had", "very", "many", "so", "much", "no", "yes", "ha", "bye", "blah", "really", "is", "in", "on", "do", "her", "there", "now"])
+                && !any(word, &["that", "had", "very", "many", "so", "much", "no", "yes", "ha", "bye", "blah", "really", "is", "in", "on", "do", "her", "there", "now", "with", "from", "for"])
+                // "As they need to to support it", "I tried this this morning".
+                && !(word == "to" && any(after(i + 1), PLAIN_VERBS))
+                && !(word == "this" && any(after(i + 1), &["morning", "afternoon", "evening", "week", "month", "year", "time"]))
                 // "Walla Walla", "Rattus rattus", "the program PROGRAM" and other names; "rumor has it it may".
                 && w[i + 1].text == w[i + 1].low && (w[i].text == w[i].low || (i == 0 && any(word, ENGLISH))) && !any(word, &["it", "one"])
             {
@@ -925,6 +928,7 @@ mod tests {
             ("This is the end. then it began again.", C::Capitalization, "then", "Then"),
             ("We meet on monday at the office.", C::Capitalization, "monday", "Monday"),
             ("It was big , and it was red.", C::Punctuation, " ,", ","),
+            ("It spoke to to the issue of the day.", C::DoubledWord, "to to", "to"),
             ("She is taller then me.", C::Homonym, "then", "than"),
             ("He did not went there.", C::IncorrectVerbForm, "went", "go"),
             ("How do you know that.", C::QuestionMark, ".", "?"),
@@ -956,6 +960,8 @@ mod tests {
             "What I do is my business. What does it have to do with you?",
             "Your going there was a mistake. \"Who did it?\" they have asked.",
             "He got better then and told me. They did not go.",
+            "They raise it as they need to to support them. I tried this this morning. We had an hypothesis.",
+            "That is something we have to work with with the others.",
         ] {
             let all = found(text, &GrammarOptions { off: C::ALL.into_iter().filter(|c| c.group() == RuleGroup::Style).collect(), ..Default::default() });
             assert!(all.is_empty(), "{text}: {all:?}");

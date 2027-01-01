@@ -128,15 +128,18 @@ shift, noun phrases and so on), number style, trademarks. The dialog lists only 
 **False alarms.** Measured with `wp-cli json` `check_grammar` on the 335 files of the corpus, 2.2 million words, with the
 style General. The corpus is mostly edited reports, letters and transcripts of meetings.
 
-- The grammar and mechanics classes marked 148 places: brackets 36, articles 30, doubled words 23,
+- The grammar and mechanics classes marked 142 places: brackets 36, articles 29, doubled words 18,
   subject and verb 17, punctuation 11, capitals 8, possessive forms 8, homonyms 4, verb forms 4,
-  double negatives 3, infinitives 3, question mark 1. Read one by one, three are wrong: `an hypothesis`,
-  a word a program wants twice, and `should of you have`, where the advice does not fit. The 17
+  double negatives 3, infinitives 3, question mark 1. Read one by one from extracts of 200 letters, two are wrong: a word a
+  program wants twice, and `should of you have`, where the advice does not fit. Of the 36 brackets, whose partner
+  may stand in the next paragraph, the extracts do not always tell. A second reading had found six more that were wrong
+  (`as they need to to support it`, `an hypothesis`); they are silent now. The 17
   about subject and verb are all from spoken English (`we was`).
 - The style classes marked 19,882 places, about 9 in 1000 words: 10,120 passives (only where more than 3 of the last 10
   sentences are passive), 7,266 sentences with more than 40 words, 1,374 wordy expressions and 1,122 others. They
   are advice, not mistakes, and were not read one by one. Grammar-As-You-Go does not show them.
-- How many mistakes stay unmarked was not measured. It is most of them.
+- How many mistakes stay unmarked was not measured. It is most of them. Of 25 common mistakes made up for a test, 18 were
+  found; not found were for instance `The dogs is here`, `There house is big` and `I seen him`.
 
 Text in another language, in capitals, or without writing tools is not read.
 
