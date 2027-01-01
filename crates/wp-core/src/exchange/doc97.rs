@@ -672,7 +672,7 @@ impl File {
         }
         let mut out = Vec::new();
         for page in pages.into_iter().take(self.main.len() / 512 + 1) {
-            let Some(start) = page.checked_mul(512).filter(|s| s + 512 <= self.main.len()) else { continue };
+            let Some(start) = page.checked_mul(512).filter(|s| s.checked_add(512).is_some_and(|end| end <= self.main.len())) else { continue };
             let p = &self.main[start..start + 512];
             let count = usize::from(p[511]);
             let entry = match (paragraphs, self.v8) {

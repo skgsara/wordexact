@@ -525,15 +525,15 @@ fn number_cell(v: f64, format: &str, from_1904: bool, align: Option<CellAlign>) 
 // --------------------------------------------------------- Lotus 1-2-3, WKS and WK1
 
 fn u16_at(b: &[u8], o: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?))
+    Some(u16::from_le_bytes(b.get(o..o.checked_add(2)?)?.try_into().ok()?))
 }
 
 fn u32_at(b: &[u8], o: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?))
+    Some(u32::from_le_bytes(b.get(o..o.checked_add(4)?)?.try_into().ok()?))
 }
 
 fn f64_at(b: &[u8], o: usize) -> Option<f64> {
-    Some(f64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?))
+    Some(f64::from_le_bytes(b.get(o..o.checked_add(8)?)?.try_into().ok()?))
 }
 
 /// A format byte of 1-2-3 as a format of Excel: bits 4-6 the kind, bits 0-3 the decimals.

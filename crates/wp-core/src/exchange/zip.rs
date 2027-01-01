@@ -26,11 +26,11 @@ pub struct Archive<'a> {
 }
 
 fn u16_at(b: &[u8], o: usize) -> Option<usize> {
-    Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?).into())
+    Some(u16::from_le_bytes(b.get(o..o.checked_add(2)?)?.try_into().ok()?).into())
 }
 
 fn u32_at(b: &[u8], o: usize) -> Option<usize> {
-    usize::try_from(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?)).ok()
+    usize::try_from(u32::from_le_bytes(b.get(o..o.checked_add(4)?)?.try_into().ok()?)).ok()
 }
 
 impl<'a> Archive<'a> {

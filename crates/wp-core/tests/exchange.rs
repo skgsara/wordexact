@@ -277,3 +277,24 @@ fn dates_of_wp42_are_read() {
     assert!(words.len() == 5 && words[1].starts_with(char::is_uppercase) && words[3].parse::<u32>().is_ok_and(|y| y > 2000), "{text:?}");
     assert!(codes(&doc).contains("[Date"), "{}", codes(&doc));
 }
+
+/// Page numbers in a Word file that are beyond the end of the memory of a 32-bit machine.
+#[test]
+fn places_at_the_end_of_32_bits_are_not_read() {
+    let good = fixture("doc");
+    let ole = wp_core::exchange::ole::Ole::open(&good).unwrap();
+    let main = ole.stream("WordDocument").unwrap();
+    let table = ole.stream("1Table").or_else(|| ole.stream("0Table")).unwrap();
+    let word = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
+    // The tables of pages with the properties of characters and paragraphs, whose last four bytes are a page.
+    for pair in [12, 13] {
+        let (at, len) = (word(&main, 154 + 8 * pair), word(&main, 158 + 8 * pair));
+        let entry = &table[at..at + len];
+        let place = good.windows(len).position(|w| w == entry).unwrap() + len - 4;
+        for page in [0x7F_FFFFu32, 0xFF_FFFF, u32::MAX] {
+            let mut bad = good.clone();
+            bad[place..place + 4].copy_from_slice(&page.to_le_bytes());
+            assert!(read(&bad, DocumentFormat::Doc).plain_text().contains("First Heading"));
+        }
+    }
+}
