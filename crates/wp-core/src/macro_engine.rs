@@ -2215,8 +2215,11 @@ impl Interpreter {
         let end = doc.tokens().len() - behind;
         doc.set_cursor(end);
         back(doc);
+        // The block stays, now with the two codes: what is typed next takes its place, as in WP.
+        let start = end - (hi - lo) - 1;
+        let end = doc.tokens().len() - behind;
         doc.set_cursor(end);
-        self.last_selection = Some((end - (hi - lo), end));
+        host.set_selection_anchor(Some(start));
     }
 
     /// The variables among the arguments, with the indices of arrays worked out.
@@ -3162,7 +3165,7 @@ impl Interpreter {
             "selectdelete" => self.delete_block(host),
             "linecenterend" | "endcenteroralignment" => {
                 self.delete_active_selection(host);
-                host.document_mut().insert_token(Token::RawSingleByte(crate::codes::END_CENTER_ALIGN));
+                host.document_mut().end_aligned_text();
             }
             "stylesystemon" | "styleon" => {
                 let sname = Self::arg(&args, &["style", "name"], 0).map(MacroValue::as_string).unwrap_or_default();
@@ -3401,10 +3404,19 @@ impl Interpreter {
                 }
             }
             "textcolor" => {
-                let r = Self::arg(&args, &["red", "r"], 0).map(|v| v.as_i64().clamp(0, 255) as u8).unwrap_or(0);
-                let g = Self::arg(&args, &["green", "g"], 1).map(|v| v.as_i64().clamp(0, 255) as u8).unwrap_or(0);
-                let b = Self::arg(&args, &["blue", "b"], 2).map(|v| v.as_i64().clamp(0, 255) as u8).unwrap_or(0);
-                host.document_mut().insert_text_color(r, g, b);
+                // WP's first parameter is the name of the color, which can be left empty; three numbers
+                // alone are the older form of this engine.
+                let first = usize::from(args.len() > 3 || matches!(args.first(), Some((None, v)) if !matches!(v, MacroValue::Int(_) | MacroValue::Float(_))));
+                let part = |names: &[&str], at: usize| Self::arg(&args, names, first + at).map_or(0, |v| v.as_i64().clamp(0, 255) as u8);
+                let [r, g, b] = [part(&["red", "r"], 0), part(&["green", "g"], 1), part(&["blue", "b"], 2)];
+                let doc = host.document();
+                let end = host.selection_anchor().map_or(doc.cursor(), |a| a.max(doc.cursor()));
+                let old = (0..end).rev().find_map(|i| match doc.tokens().get(i) {
+                    Some(Token::RawVariable(v)) => v.text_color_rgb(),
+                    _ => None,
+                });
+                let [or, og, ob] = old.unwrap_or_default();
+                self.format_block(host, |doc| doc.insert_text_color(r, g, b), |doc| doc.insert_text_color(or, og, ob));
             }
             "justification" => {
                 if let Some(v) = Self::arg(&args, &["justification", "mode"], 0) {
@@ -3950,7 +3962,9 @@ impl Interpreter {
             }
             "editpaste" => {
                 let text = host.clipboard_get();
-                if !text.is_empty() {
+                // A box alone has no text, but there is something to paste.
+                let codes = matches!(&self.copied, Some((of, copied, _)) if *of == text && !copied.is_plain());
+                if !text.is_empty() || codes {
                     self.delete_active_selection(host);
                     match &self.copied {
                         Some((of, copied, prefix)) if *of == text => {
@@ -4186,7 +4200,10 @@ impl Interpreter {
                 host.document_mut().set_cursor(e);
             }
             "selectparagraph" => {
-                let (s, e) = host.document().line_token_bounds(host.document().cursor());
+                // With its hard return.
+                let doc = host.document();
+                let (s, mut e) = doc.line_token_bounds(doc.cursor());
+                e += usize::from(doc.tokens().get(e).is_some_and(|t| t.is_paragraph_end()));
                 host.set_selection_anchor((s != e).then_some(s));
                 host.document_mut().set_cursor(e);
             }
@@ -4936,7 +4953,13 @@ impl Interpreter {
                 } else {
                     new.tools_off = true;
                 }
+                let behind = host.document().tokens().len() - selected.map_or(0, |s| s.1);
                 host.document_mut().set_writing(new, selected);
+                if let Some((lo, _)) = selected {
+                    host.set_selection_anchor(Some(lo));
+                    let end = host.document().tokens().len() - behind;
+                    host.document_mut().set_cursor(end);
+                }
             }
             "setdocumentmapping" => {
                 use crate::language::CharacterMap;
@@ -5895,7 +5918,8 @@ EndIf
         let mut shost = HeadlessMacroHost::new(&mut sdoc);
         execute_macro(sel_src, &mut shost, DEFAULT_MAX_MACRO_STEPS).expect("sel clear");
         assert_eq!(shost.selection_anchor(), None);
-        assert_eq!(sdoc.plain_text(), " qux baz foo");
+        // With a whole word at the start WP cuts the space behind it too.
+        assert_eq!(sdoc.plain_text(), "qux baz foo");
     }
 
     #[test]

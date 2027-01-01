@@ -270,6 +270,12 @@ impl Document {
         }
     }
 
+    /// End centred or aligned text at the cursor (WP's `LineCenterEnd`, `0x89`).
+    pub(crate) fn end_aligned_text(&mut self) {
+        self.insert_token(Token::RawSingleByte(crate::codes::END_CENTER_ALIGN));
+        self.settle_aligned_text(self.cursor, self.cursor, false);
+    }
+
     /// Put `0x88` where WP 8.1 has it in every paragraph that `[lo, hi]` touches, after an edit:
     ///
     /// - behind aligned text at the end of the paragraph, and in front of the next tab, indent or

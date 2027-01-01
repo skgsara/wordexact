@@ -219,3 +219,49 @@ fn the_outlines_of_wp_go_through_their_levels() {
     assert_eq!(text("HeadingsOutlnStyle"), "1|2|3|4|5|1.6|a.7|1)8|z");
     assert_eq!(text("NumbersOutlnStyle"), "1.1|a.2|i.3|(1)4|(a)5|(i)6|1)7|a)8|(2)z");
 }
+
+/// What the shipped macros REVERSE and PARABRK need, with the codes live WP 8.1 wrote for them: a
+/// color holds for the block, a box without text can be cut and pasted, and nothing stands behind
+/// the end of centred text.
+#[test]
+fn colors_hold_for_a_block_and_boxes_can_be_moved() {
+    use wp_core::Token;
+    let source = "Type (\"one two three\")\nPosDocTop ()\nPosWordNext ()\nSelectWordNext ()\nTextColor (; 255; 255; 127)\nSelectOff ()\nType (\"x\")";
+    let (doc, run) = play_with(source, "[]");
+    run.unwrap();
+    let colors: Vec<(usize, [u8; 3])> = doc.tokens().iter().enumerate()
+        .filter_map(|(i, t)| match t { Token::RawVariable(v) => Some((i, v.text_color_rgb()?)), _ => None }).collect();
+    assert_eq!(colors.iter().map(|c| c.1).collect::<Vec<_>>(), [[255, 255, 127], [0, 0, 0]]);
+    let inside: String = doc.tokens().iter_range(colors[0].0..colors[1].0).filter_map(|t| t.to_plain_text()).collect();
+    assert_eq!((&inside[..], &doc.plain_text()[..]), ("two ", "one two xthree"));
+
+    let source = "Type (\"ab\")\nTextBoxCreate ()\nBoxAttachTo (Character!)\nBoxEnd (Save!)\nSelectCharPrevious ()\nEditCut ()\nPosDocTop ()\nEditPaste ()";
+    let (doc, run) = play_with(source, "[]");
+    run.unwrap();
+    let kinds: Vec<bool> = (doc.min_cursor()..doc.tokens().len()).map(|i| matches!(doc.tokens().get(i), Some(Token::RawVariable(v)) if v.group == 0xDF)).collect();
+    assert_eq!(kinds, [true, false, false], "{doc:?}");
+
+    let (doc, _) = play_with("Type (\"b\")\nPosDocTop ()\nHardReturn ()\nPosDocTop ()\nLineCenter ()\nType (\"a\")\nLineCenterEnd ()", "[]");
+    let codes: Vec<u8> = doc.tokens().iter().filter_map(|t| if let Token::RawSingleByte(b) = t { Some(*b) } else { None }).collect();
+    assert_eq!(codes, [0x89]);
+}
+
+/// Fonts, colors, languages and borders leave the block as it was, with its hard return; text typed
+/// next takes the place of all of it. 12 cases of live WP 8.1.
+#[test]
+fn a_block_stays_after_a_change_of_its_looks() {
+    for command in ["FontSize (20p)", "Font (\"Courier\")", "TextColor (; 255; 0; 0)", "Language (\"DE\")", "AttributeAppearanceOn (Bold!)"] {
+        let source = format!("Type (\"one two three\")\nPosDocTop ()\nSelectWordNext ()\n{command}\nType (\"x\")");
+        assert_eq!(play(&source), "xtwo three", "{command}");
+    }
+    let lines = "Type (\"one\")\nHardReturn ()\nType (\"two\")\n";
+    let end = "TextColor (; 255; 0; 0)\nTextBorderCreate (SingleBorder!; NoFill!; ParagraphBorder!)\nTextBorderEnd (Save!)\nSelectOff ()\nType (\"x\")";
+    let codes = |doc: &Document| -> String {
+        (doc.min_cursor()..doc.tokens().len()).filter_map(|i| match doc.tokens().get(i) {
+            Some(wp_core::Token::RawVariable(v)) => Some(match (v.group, v.subgroup) { (0xD3, 0x0F) => '#', (0xD4, 0x18) => '*', _ => '?' }),
+            t => t.and_then(|t| t.to_plain_text()),
+        }).collect()
+    };
+    assert_eq!(codes(&play_with(&format!("{lines}PosDocTop ()\nSelectParagraph ()\n{end}"), "[]").0), "#*one\n*#xtwo");
+    assert_eq!(codes(&play_with(&format!("{lines}SelectParagraph ()\n{end}"), "[]").0), "one\n#*two*\n#x");
+}

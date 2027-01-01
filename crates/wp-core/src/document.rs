@@ -5339,11 +5339,18 @@ impl Document {
 
     /// Mark `[start, end)` as a Table of Contents entry (`0xD4 0x0A`..`0x0B`).
     pub fn mark_toc_range(&mut self, level: u8, start: usize, end: usize) {
+        let end = self.before_paragraph_end(start, end);
         self.wrap_range(start, end, |_| crate::refs::toc_mark(level).map(Some));
+    }
+
+    /// WP leaves the hard return at the end of a marked paragraph outside the mark.
+    fn before_paragraph_end(&self, start: usize, end: usize) -> usize {
+        (start..end.min(self.tokens.len())).rev().find(|&i| !self.tokens[i].is_paragraph_end()).map_or(start, |i| i + 1)
     }
 
     /// Mark `[start, end)` as an entry of the list `name` (`0xD4 0x0C`..`0x0D`).
     pub fn mark_list_range(&mut self, name: &str, start: usize, end: usize) {
+        let end = self.before_paragraph_end(start, end);
         self.wrap_range(start, end, |prefix| prefix.list_mark(name).map(Some));
     }
 

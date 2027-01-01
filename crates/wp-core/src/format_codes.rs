@@ -234,13 +234,46 @@ impl Document {
             let code = choice.code(self, 0xD3, ParagraphBorderCode::On);
             return self.insert_at_paragraph_start(vec![code]);
         }
+        let cursor = self.cursor();
+        let len = self.tokens().len();
+        let next = (cursor.min(len)..len).find(|&i| self.tokens()[i].is_paragraph_end()).map(|i| i + 1);
+        self.border_from_cursor(choice, next);
+    }
+
+    /// The same for the paragraphs of the block `[lo, hi)`. The cursor goes behind it. Returns where
+    /// the block begins now.
+    pub(crate) fn set_border_of_block(&mut self, choice: &BorderFill, lo: usize, hi: usize) -> usize {
+        // The first border of a document puts codes in front of the text.
+        let len = self.tokens().len();
+        choice.code(self, 0xD3, ParagraphBorderCode::OnForOne);
+        let new = self.tokens().len() - len;
+        let (lo, hi, len) = (lo + new, hi + new, len + new);
+        let shown = (lo..hi).rev().find(|&i| self.tokens()[i].is_paragraph_end() || self.tokens()[i].to_plain_text().is_some());
+        let next = match shown {
+            // A block of whole paragraphs ends behind the last one and its codes.
+            Some(i) if self.tokens()[i].is_paragraph_end() => Some(hi),
+            _ => (hi..len).find(|&i| self.tokens()[i].is_paragraph_end()).map(|i| i + 1),
+        };
+        let behind = len - hi;
+        self.set_cursor(lo);
+        self.border_from_cursor(choice, next);
+        // The end code stands at `hi`, or behind it.
+        let end = self.tokens().len() - behind;
+        self.set_cursor(end);
+        lo
+    }
+
+    /// Frame from the paragraph of the cursor to `next`, or to a new line at the end.
+    fn border_from_cursor(&mut self, choice: &BorderFill, next: Option<usize>) {
+        // Counted from the end: the first border of a document puts codes in front of the text.
+        let behind = next.map(|n| self.tokens().len() - n);
         let on = choice.code(self, 0xD3, ParagraphBorderCode::OnForOne);
         // The end goes to the start of the next paragraph. WP ends the last paragraph of a
         // document with a hard return for it; without the end code the border would go on
         // over everything typed behind it later.
         let cursor = self.cursor();
         let len = self.tokens().len();
-        let next = (cursor.min(len)..len).find(|&i| self.tokens()[i].is_paragraph_end()).map(|i| i + 1);
+        let next = behind.map(|n| len - n);
         let end = Token::RawVariable(paragraph_border_code(0, 0, ParagraphBorderCode::EndOfOne));
         match next {
             Some(next) => {

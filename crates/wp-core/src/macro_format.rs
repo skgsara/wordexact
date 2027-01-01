@@ -159,13 +159,17 @@ fn run_draft(
             }
             // With a selection WP frames the paragraphs in it alone, as its dialog does. A page
             // border goes on from this page also then.
-            let only = host.selection_anchor().is_some();
+            let anchor = host.selection_anchor();
             let doc = host.document_mut();
             if kind == 0 {
                 let start = doc.hard_page_start();
                 doc.set_page_border(&choice, start, false);
+            } else if let Some(anchor) = anchor.filter(|a| *a != doc.cursor() && (choice.border.is_some() || choice.fill.is_some())) {
+                let lo = anchor.min(doc.cursor());
+                let lo = doc.set_border_of_block(&choice, lo, anchor.max(doc.cursor()));
+                host.set_selection_anchor(Some(lo));
             } else {
-                doc.set_paragraph_border(&choice, only);
+                doc.set_paragraph_border(&choice, anchor.is_some());
             }
         }
         (Draft::DropCap(cap, font, looks), command) => match command {
