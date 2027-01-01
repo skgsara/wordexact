@@ -46,8 +46,16 @@ def pieces(s: bytes):
 
 
 def area(data: bytes) -> bytes:
+    """The text area, without bookmarks that WP has deleted: it marks their packet (09, flag 80) and
+    takes the code away when it lays the text out the next time."""
     start, end = C.u32(data, 4), C.u32(data, 20)
-    return data[start:end if start <= end <= len(data) else len(data)]
+    text = data[start:end if start <= end <= len(data) else len(data)]
+    marks = {k: body[2] for k, kind, body in packets(data) if kind == 9 and len(body) > 2}
+    # 88 with C8 is the start of a bookmark with an end.
+    dead = {k for k, flags in marks.items() if flags & 0x80}
+    if dead and not any(flags & 0xC0 == 0xC0 for flags in marks.values()):
+        text = b"".join(p for p in pieces(text) if not (p[:2] == b"\xd4\x25" and len(p) > 7 and C.u16(p, 6) in dead))
+    return text
 
 
 def show(s: bytes, full: bool = False, undo: bool = False) -> str:
@@ -78,12 +86,17 @@ def show(s: bytes, full: bool = False, undo: bool = False) -> str:
 
 
 def alike(a: str, b: str) -> bool:
-    """Equal but for what WP does by itself: a capital at the start of a sentence, line ends of its own (CF, D0 01)
-    and the long form of a line end (D0 04 for CC, both a Hard Return)."""
+    """Equal but for what WP does by itself: a capital at the start of a sentence, line ends of its own (CF, D0 01;
+    B9 behind a border; E2 00 and B0 for lines beside a box), the long form of a line end (D0 04 for CC, both a Hard Return;
+    05 and 06 where a column or page ends with it) and the marks of its spelling check (9B, 9C, A2, A3, BC). Its QuickCorrect also bends quotation marks, and it writes automatic
+    dates anew when it opens a file."""
     def plain(t: str) -> str:
         t = re.sub(r"<8C><88>(?=<D0 04)", "", t).replace("<8C>", "")
-        t = re.sub(r"<DD 08[^>]*><DD 09[^>]*>$", "", t)  # WP closes the last style only when it needs to
-        t = re.sub(r"<D0 04[^>]*>", "|", t)
+        t = re.sub(r"<(9B|9C|A2|A3|BC|B9|B0|E2 00[^>]*)>", "", t)
+        t = re.sub(r"<F0 1[CD] 04 F0>", "'", re.sub(r"<F0 (1F|20) 04 F0>", '"', t))
+        t = re.sub(r"(<D4 20[^>]*>).*?(?=<D4 21)", r"\1", t)
+        t = re.sub(r"<DD 08[^>]*>(<[^>]*>)*<DD 09[^>]*>$", "", t)  # WP closes the last style only when it needs to
+        t = re.sub(r"<D0 0[456][^>]*>", "|", t)
         t = re.sub(r"<CF>|<D0 01[^>]*>", "_", t)
         return re.sub(r"<[^>]*>|[^<]", lambda m: m[0] if m[0][0] == "<" else m[0].lower(), t)
     return plain(a) == plain(b)

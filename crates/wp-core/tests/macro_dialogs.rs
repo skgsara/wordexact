@@ -110,14 +110,14 @@ fn text_goes_into_notes_headers_and_styles_until_they_are_left() {
     run.unwrap();
     assert_eq!(doc.plain_text().replace('1', ""), "onetwothree");
     let notes: Vec<String> = (0..doc.tokens().len()).filter_map(|i| Some(doc.part_text(i)?.1)).collect();
-    assert_eq!(notes, ["noteX"]);
+    assert_eq!(notes, ["Xnote"], "in front of the text, as in live WP 8.1");
 
     let head = "Type (\"one\")\nHeaderA (Create!)\nType (\"head\")\nSubstructureExit ()\nType (\"two\")\nHeaderA (Edit!)\nType (\"Y\")";
     let (doc, run) = play_with(head, "[]");
     run.unwrap();
     assert_eq!(doc.plain_text(), "onetwo");
     let parts: Vec<String> = (0..doc.tokens().len()).filter_map(|i| Some(doc.part_text(i)?.1)).collect();
-    assert_eq!(parts, ["headY"], "a macro that ends inside keeps what it wrote");
+    assert_eq!(parts, ["Yhead"], "a macro that ends inside keeps what it wrote");
 
     let style = "StyleCreate (\"Mine\"; ParagraphStyle!)\nStyleEditBegin (\"Mine\"; CurrentDoc!)\nAttributeAppearanceOn (Bold!)\nStyleEditEnd (Save!)\nType (\"x\")";
     let (doc, run) = play_with(style, "[]");
@@ -288,7 +288,7 @@ fn styles_from_the_text_and_numbers_without_an_outline() {
     assert_eq!(doc.plain_text(), "oneX");
     assert!(!doc.tokens().iter().any(|t| matches!(t, Token::AttrOn(_) | Token::AttrOff(_))));
     // A font with its size is two codes: text typed over the block takes both away.
-    let (doc, _) = play_with("Type (\"one two\")\nPosDocTop ()\nSelectWordNext ()\nFont (\"Courier\"; 20)\nType (\"x\")", "[]");
+    let (doc, _) = play_with("Type (\"one two\")\nPosDocTop ()\nSelectWordNext ()\nFont (\"Courier\"; Size: 20)\nType (\"x\")", "[]");
     assert_eq!(doc.plain_text(), "xtwo");
     assert!(!doc.tokens().iter().any(|t| matches!(t, Token::RawVariable(v) if matches!((v.group, v.subgroup), (0xD4, 0x1A | 0x1B)))));
 }

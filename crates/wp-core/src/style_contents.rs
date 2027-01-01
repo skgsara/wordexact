@@ -112,6 +112,15 @@ impl Document {
     /// Put back what [`Self::style_document`] gave out. Packets that `edited` has gained come along.
     pub fn set_style_document(&mut self, style: EditedStyle, edited: &Document) -> bool {
         let mut tokens: Vec<Token> = edited.tokens().iter().cloned().collect();
+        // The codes around the document's own style, which every new document begins with, are no
+        // part of a style.
+        let is = |t: &Token, f: fn(&crate::codes::RawVariableFunction) -> bool| matches!(t, Token::RawVariable(v) if f(v));
+        if tokens.first().is_some_and(|t| is(t, |v| v.is_open_style_on() && v.open_style_system_number() == Some(0x21))) {
+            if let Some(end) = tokens.iter().position(|t| is(t, |v| v.is_open_style_off())) {
+                tokens.remove(end);
+                tokens.remove(0);
+            }
+        }
         let held = |p: &crate::wpd::prefix::WpdPrefix| edited.wpd_prefix().is_none_or(|e| p.holds_packets_of(e, &tokens));
         if !self.wpd_prefix().is_some_and(held) {
             if let Some(source) = edited.wpd_prefix() {

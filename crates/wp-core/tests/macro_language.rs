@@ -120,8 +120,9 @@ fn close_and_switch_doc_go_between_documents() {
     // WP has no document window after the last one is closed; the run says so.
     let (_, run) = play("Type (\"only\")\nClose (No!)\n");
     assert_eq!(run.messages.len(), 1, "{:?}", run.messages);
-    let (_, run) = play("SwitchDoc (4)\n");
-    assert_eq!(run.messages, ["SwitchDoc: there is no document 4"]);
+    // A document that is not there is Not Found, as in live WP.
+    let (doc, _) = play("NotFound (Off!)\nSwitchDoc (4)\nType (\"on\")\n");
+    assert_eq!(doc.plain_text(), "on");
 }
 
 /// `FileSave (name; WordPerfect_60!; Yes!)` is how WP's own macros save. The format used to be
@@ -244,8 +245,8 @@ fn plain_commands_of_the_shipped_macros() {
     let (doc, run) = play("Type (\"a\")\nInsertFilename ()\nType (\"b\")\nInsertFilenameWithPath ()\n");
     assert!(run.unknown_commands.is_empty());
     assert_eq!(doc.reveal_codes_string().matches("[Filename]").count(), 2, "{}", doc.reveal_codes_string());
-    let (_, run) = play("StyleSystemOn (BoxTextStyle!)\n");
-    assert_eq!(run.unknown_commands.len(), 1, "a system style that is not built is reported");
+    let (_, run) = play("StyleSystemOn (\"No Such Style\")\n");
+    assert_eq!(run.unknown_commands.len(), 1, "a style that is not there is reported");
 }
 
 /// The commands that the window records for Insert > Spreadsheet/Database, and FileSave with the

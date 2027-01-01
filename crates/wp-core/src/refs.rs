@@ -504,7 +504,7 @@ impl WpdPrefix {
     }
 
     /// WP's own system style `id`, with the contents WP 8.1 gives it.
-    fn ensure_ref_style(&mut self, id: u32) -> StyleDefinition {
+    pub(crate) fn ensure_ref_style(&mut self, id: u32) -> StyleDefinition {
         let find = |prefix: &Self| {
             prefix
                 .packets

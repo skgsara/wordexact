@@ -59,6 +59,7 @@ use note_area::{
 };
 use page_end::LineStart;
 pub use paged::{CaretFormat, PagedLayout};
+pub(crate) use paged::caret_from_lines;
 pub use printed::OutputDevice;
 use style_end::OpenStyle;
 use measure::{
@@ -1262,7 +1263,7 @@ impl PageLayout {
         (y_start, y_end)
     }
 
-    fn document_cursor(&self, cursor: LayoutCursor) -> DocumentCursor {
+    pub(crate) fn document_cursor(&self, cursor: LayoutCursor) -> DocumentCursor {
         DocumentCursor {
             page_index: self.page_index,
             displayed_page_number: self.displayed_page_number,
@@ -9615,6 +9616,19 @@ fn layout_single_page(
                                 last_break_f1 = f1_skip_depth;
                 last_break_footnotes_len = page_footnotes.len();
                                 y_top_wpu = lines.last().map_or(y_top_wpu, |l| l.y_top_wpu);
+                            }
+                            // In front of the code the caret stands where the line was (live WP 8.1).
+                            if cursor_pos.is_none() && cursor_tok.is_some_and(|c| (line_start_tok..=idx).contains(&c)) {
+                                let fb = default_metrics_for(&state, metrics);
+                                let (height, baseline, _) = compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
+                                cursor_pos = Some(LayoutCursor {
+                                    token_index: cursor_tok.unwrap_or(idx),
+                                    line_index: lines.len(),
+                                    x_wpu: line_margin_left,
+                                    y_top_wpu,
+                                    baseline_y_wpu: y_top_wpu + baseline,
+                                    line_height_wpu: height,
+                                });
                             }
                             let paper = (advance::edges_wpu()[2], page_height_wpu - advance::edges_wpu()[3]);
                             y_top_wpu = advance::vertical(adv_kind, amt_wpu, y_top_wpu, paper, chrome.body_bottom_wpu, 0);

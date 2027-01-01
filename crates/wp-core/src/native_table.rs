@@ -142,7 +142,9 @@ impl NumberType {
     fn shows(self, value: f64, shown: f64) -> bool {
         let half = 0.500_001;
         let tolerance = match self.decode() {
-            CellNumberFormat::General => value.abs() * 1e-11,
+            CellNumberFormat::General if value.abs() >= 1.0 => value.abs() * 1e-11,
+            // Fewer digits below 1, see `format_cell_number`.
+            CellNumberFormat::General => (value - crate::table_formula::format_cell_number(value, CellNumberFormat::General).parse().unwrap_or(value)).abs() * 1.01 + 1e-15,
             CellNumberFormat::Percent(d) => half / portable_math::pow(10.0, f64::from(d) + 2.0),
             CellNumberFormat::Scientific(d) => value.abs() / portable_math::pow(10.0, d.into()),
             _ => half / portable_math::pow(10.0, (self.0[0] & 0x0F).into()),
@@ -664,10 +666,12 @@ impl CellCode {
         self.gate(0x89)?.first_chunk().map(|b| f64::from_le_bytes(*b))
     }
 
-    /// Store the result of a calculation: a value, or one of WP's error numbers.
-    pub fn set_result(&mut self, result: Result<f64, u16>) {
+    /// Store the result of a calculation: a value, `None` for a text or nothing, or one of WP's error
+    /// numbers.
+    pub fn set_result(&mut self, result: Result<Option<f64>, u16>) {
         let (value, error) = match result {
-            Ok(v) => {
+            Ok(None) => (None, None),
+            Ok(Some(v)) => {
                 let mut p = v.to_le_bytes().to_vec();
                 p.push(0);
                 (Some(p), None)
@@ -699,7 +703,7 @@ impl CellCode {
         }
         self.set_content(shown.map(encode_literal));
         match shown {
-            Some(v) => self.set_result(Ok(v)),
+            Some(v) => self.set_result(Ok(Some(v))),
             None => {
                 self.set_gate(0x89, None);
                 self.set_gate(0x8C, None);
@@ -1625,9 +1629,9 @@ pub(crate) fn change_floating_cell(
 }
 
 /// Store the result of a calculation in a Floating Cell Begin code.
-pub fn set_floating_result(rv: &mut RawVariableFunction, result: Result<f64, u16>) {
+pub fn set_floating_result(rv: &mut RawVariableFunction, result: Result<Option<f64>, u16>) {
     if let Some(cell) = FloatingCell::parse(rv) {
-        write_floating_cell(rv, cell.number, &cell.tokens, Some(result));
+        write_floating_cell(rv, cell.number, &cell.tokens, result.transpose());
     }
 }
 

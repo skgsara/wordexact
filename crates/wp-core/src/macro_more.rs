@@ -40,13 +40,15 @@ pub(crate) fn define_columns(args: &[(Option<String>, MacroValue)], list: &[Macr
     let specs: Vec<ColumnWidthSpec> = list
         .chunks(2)
         .filter_map(|pair| {
-            let fixed = pair.get(1).is_none_or(|d| !d.as_string().to_ascii_lowercase().starts_with("prop"));
+            let fixed = pair.get(1).is_none_or(|d| !matches!(d.as_string().to_ascii_lowercase().get(..4), Some("prop" | "notf")) && *d != MacroValue::Int(0));
             let size = &pair[0];
             Some(match (fixed, size) {
                 // A measurement comes as WP units; a small number without a unit means inches.
                 (true, MacroValue::Int(n)) if *n > 11 => ColumnWidthSpec::FixedWpu((*n).min(60_000) as i32),
                 (true, v) => ColumnWidthSpec::FixedWpu((v.as_f64().clamp(0.0, 50.0) * 1200.0).round() as i32),
-                (false, _) => return None,
+                // WP shares what is left in equal parts; 1 is written just below itself.
+                (false, MacroValue::Float(part)) => ColumnWidthSpec::Proportional((part.clamp(0.01, 1.0) * 65_535.0) as u16),
+                (false, _) => ColumnWidthSpec::Proportional(u16::MAX),
             })
         })
         .collect();

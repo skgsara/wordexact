@@ -6,6 +6,7 @@
 //! live `xwp -macro` to auto-compile and execute them in place with zero proprietary bytecode.
 
 use crate::macro_layout::{LineMove, MacroLayout};
+use crate::macro_measure::{calculate, MeasureUnit, Sum};
 use crate::atomic_file::{atomic_write, backup_original};
 use crate::chart::{ChartSeries, ChartSpec, ChartType};
 use crate::codes::{
@@ -72,7 +73,7 @@ pub enum MacroError {
 /// Decode a `.wcm` binary container (or plain UTF-8 PerfectScript file) into normalized `LF` text.
 pub fn decode_wcm_source(bytes: &[u8]) -> Result<String, MacroError> {
     let raw = if bytes.starts_with(&WPD_MAGIC) {
-        Document::from_wpd_bytes(bytes)?.plain_text()
+        crate::find_codes::source_text(&Document::from_wpd_bytes(bytes)?)
     } else {
         String::from_utf8(bytes.to_vec()).map_err(|e| MacroError::InvalidUtf8(e.to_string()))?
     };
@@ -86,7 +87,11 @@ pub fn decode_wcm_source(bytes: &[u8]) -> Result<String, MacroError> {
 pub fn encode_wcm_bytes(source: &str) -> Vec<u8> {
     let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
     let mut doc = Document::new();
-    doc.insert_str(&normalized);
+    if crate::find_codes::has_codes(&normalized) {
+        doc.insert_tokens(&crate::find_codes::source_tokens(&normalized));
+    } else {
+        doc.insert_str(&normalized);
+    }
     doc.to_wpd_bytes()
 }
 
@@ -100,6 +105,40 @@ pub enum MacroValue {
     Enum(String),
     Label(String),
     Empty,
+    /// A number with its unit, see [`crate::macro_measure`].
+    Measure(f64, MeasureUnit),
+}
+
+/// A text and a number in one calculation (live WP 8.1): a text that is a number counts as one, `+` joins any
+/// other to the number, and the other signs end the macro, as they do with two texts.
+fn numbers_in_texts(op: BinOp, l: MacroValue, r: MacroValue) -> Result<(MacroValue, MacroValue), MacroError> {
+    let number = |v: &MacroValue| matches!(v, MacroValue::Int(_) | MacroValue::Float(_) | MacroValue::Measure(..));
+    let convert = |text: &str, other: &MacroValue| {
+        let value = crate::macro_measure::number_in_text(text)?;
+        Some(match value {
+            (v, Some(unit)) if matches!(other, MacroValue::Measure(..)) => MacroValue::Measure(v, unit),
+            (v, _) if v.fract() == 0.0 && v.abs() < 1e9 => MacroValue::Int(v as i64),
+            (v, _) => MacroValue::Float(v),
+        })
+    };
+    Ok(match (l, r) {
+        (MacroValue::Str(a), r) if number(&r) => match convert(&a, &r) {
+            Some(l) => (l, r),
+            None if op == BinOp::Add => (MacroValue::Str(a), r),
+            None => return Err(no_number(&a)),
+        },
+        (l, MacroValue::Str(b)) if number(&l) => match convert(&b, &l) {
+            Some(r) => (l, r),
+            None if op == BinOp::Add => (l, MacroValue::Str(b)),
+            None => return Err(no_number(&b)),
+        },
+        (MacroValue::Str(a), MacroValue::Str(_)) if op != BinOp::Add => return Err(no_number(&a)),
+        both => both,
+    })
+}
+
+fn no_number(text: &str) -> MacroError {
+    MacroError::RuntimeError(format!("\"{text}\" is not a number"))
 }
 
 impl MacroValue {
@@ -107,7 +146,7 @@ impl MacroValue {
         match self {
             MacroValue::Bool(b) => *b,
             MacroValue::Int(n) => *n != 0,
-            MacroValue::Float(f) => *f != 0.0,
+            MacroValue::Float(f) | MacroValue::Measure(f, _) => *f != 0.0,
             MacroValue::Str(s) => !s.is_empty() && !s.eq_ignore_ascii_case("false") && s != "0",
             MacroValue::Enum(e) => {
                 let low = e.to_ascii_lowercase();
@@ -122,6 +161,7 @@ impl MacroValue {
         match self {
             MacroValue::Int(n) => *n,
             MacroValue::Float(f) => f.round() as i64,
+            MacroValue::Measure(f, unit) => unit.to_wpu(*f).round() as i64,
             MacroValue::Bool(b) => i64::from(*b),
             MacroValue::Str(s) => s.trim().parse::<i64>().unwrap_or_else(|_| {
                 s.trim().parse::<f64>().map(|f| f.round() as i64).unwrap_or(0)
@@ -134,6 +174,7 @@ impl MacroValue {
         match self {
             MacroValue::Int(n) => *n as f64,
             MacroValue::Float(f) => *f,
+            MacroValue::Measure(f, unit) => unit.to_wpu(*f),
             MacroValue::Bool(b) => {
                 if *b {
                     1.0
@@ -149,14 +190,9 @@ impl MacroValue {
     pub fn as_string(&self) -> String {
         match self {
             MacroValue::Int(n) => n.to_string(),
-            MacroValue::Float(f) => {
-                if (f - f.round()).abs() < 1e-9 {
-                    format!("{:.0}", f.round())
-                } else {
-                    format!("{f}")
-                }
-            }
-            MacroValue::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+            MacroValue::Float(f) => crate::macro_measure::number_text(*f),
+            MacroValue::Measure(f, unit) => crate::macro_measure::measure_text(*f, *unit),
+            MacroValue::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
             MacroValue::Str(s) => s.clone(),
             MacroValue::Enum(e) => e.clone(),
             MacroValue::Label(l) => l.clone(),
@@ -164,8 +200,24 @@ impl MacroValue {
         }
     }
 
+    /// The number as it stands, without regard to its unit.
+    pub(crate) fn as_number(&self) -> f64 {
+        match self {
+            MacroValue::Measure(f, _) => *f,
+            v => v.as_f64(),
+        }
+    }
+
     fn is_numeric(&self) -> bool {
-        matches!(self, MacroValue::Int(_) | MacroValue::Float(_) | MacroValue::Bool(_))
+        matches!(self, MacroValue::Int(_) | MacroValue::Float(_) | MacroValue::Bool(_) | MacroValue::Measure(..))
+    }
+
+    /// Commands take a measurement in WP units.
+    fn in_wpu(self) -> Self {
+        match self {
+            MacroValue::Measure(..) => MacroValue::Int(self.as_i64()),
+            v => v,
+        }
     }
 
     fn compare_eq(&self, other: &MacroValue) -> bool {
@@ -317,6 +369,7 @@ pub struct MacroProgram {
 
 #[derive(Debug, Clone, PartialEq)]
 enum TokKind {
+    Measure(f64, MeasureUnit),
     Ident(String),
     SysVar(String),
     Label(String),
@@ -416,7 +469,7 @@ fn tokenize_macro(source: &str) -> Result<Vec<LexTok>, MacroError> {
                 });
             }
             out.push(LexTok {
-                kind: TokKind::Str(s),
+                kind: TokKind::Str(if crate::find_codes::has_codes(&s) { crate::find_codes::without_names(&s) } else { s }),
                 line: start_line,
             });
             continue;
@@ -472,24 +525,15 @@ fn tokenize_macro(source: &str) -> Result<Vec<LexTok>, MacroError> {
                     line,
                     message: format!("invalid numeric literal '{num_str}'"),
                 })?;
-                let wpu = match u {
-                    'i' => (v * 1200.0).round() as i64,
-                    'c' => ((v / 2.54) * 1200.0).round() as i64,
-                    'm' => ((v / 25.4) * 1200.0).round() as i64,
-                    'p' => ((v / 72.0) * 1200.0).round() as i64,
-                    _ => v.round() as i64,
-                };
-                TokKind::Int(wpu)
+                TokKind::Measure(v, MeasureUnit::from_letter(u).unwrap_or(MeasureUnit::WpUnits))
             } else if is_float {
                 TokKind::Float(num_str.parse::<f64>().map_err(|_| MacroError::SyntaxError {
                     line,
                     message: format!("invalid float literal '{num_str}'"),
                 })?)
             } else {
-                TokKind::Int(num_str.parse::<i64>().map_err(|_| MacroError::SyntaxError {
-                    line,
-                    message: format!("invalid integer literal '{num_str}'"),
-                })?)
+                // WP has whole numbers of 32 bits; a larger one in the source is the largest of them.
+                TokKind::Int(num_str.parse::<i64>().map_or(i64::from(i32::MAX), |n| n.min(i32::MAX.into())))
             };
             out.push(LexTok { kind, line });
             continue;
@@ -1381,6 +1425,7 @@ impl Parser {
         let tok = self.bump();
         match tok.kind {
             TokKind::Int(n) => Ok(Expr::Literal(MacroValue::Int(n))),
+            TokKind::Measure(v, unit) => Ok(Expr::Literal(MacroValue::Measure(v, unit))),
             TokKind::Float(f) => Ok(Expr::Literal(MacroValue::Float(f))),
             TokKind::Str(s) => Ok(Expr::Literal(MacroValue::Str(s))),
             TokKind::Enum(e) => Ok(Expr::Literal(MacroValue::Enum(e))),
@@ -1450,6 +1495,14 @@ pub trait MacroHost {
         None
     }
     fn log_message(&mut self, _msg: &str) {}
+    /// The number of the current document for `SwitchDoc`.
+    fn document_number(&self) -> i64 {
+        1
+    }
+    /// Whether the document differs from its file, or from an empty one.
+    fn document_changed(&self) -> bool {
+        self.document().tokens().len() > self.document().min_cursor()
+    }
     fn on_beep(&mut self) {}
     fn spell_dictionary_mut(&mut self) -> Option<&mut SpellDictionary> {
         None
@@ -1685,6 +1738,9 @@ impl MacroHost for HeadlessMacroHost<'_> {
             None => Some(false),
         }
     }
+    fn document_number(&self) -> i64 {
+        self.document_number as i64
+    }
     fn switch_document(&mut self, number: i64) -> Option<bool> {
         if number == self.document_number as i64 {
             return Some(true);
@@ -1737,10 +1793,16 @@ struct Interpreter {
     selection: crate::macro_select::Selection,
     /// `SelectMode (On!)`: cursor commands extend the block until it is switched off.
     select_mode: bool,
+    /// What the block was made of, as `?BlockActive` tells it: 1 for characters, 2 for words and so on.
+    select_unit: i64,
     /// `Typeover (On!)`: typed letters take the place of those behind the cursor.
     typeover: bool,
     /// Color and shading of `HighlightToggle`.
     highlight: ([u8; 3], u8),
+    /// The unit of numbers that have none (`DefaultUnits`).
+    usual_unit: MeasureUnit,
+    /// The arguments of a command that gives variables their first value are being read.
+    unset_allowed: bool,
     search_string: String,
     replace_string: String,
     search_matches: usize,
@@ -1763,6 +1825,7 @@ struct Interpreter {
     dialogs: Vec<crate::macro_dialogs::Draft>,
     /// Notes, headers and styles the macro is inside of.
     parts: Vec<crate::macro_parts::Part>,
+    box_text: Option<crate::macro_parts::BoxText>,
     search: SearchSettings,
     /// The label for a search that finds nothing, and whether it is called.
     on_not_found: Option<(String, bool)>,
@@ -1837,7 +1900,7 @@ fn uses_command(stmts: &[Stmt], wanted: &str) -> bool {
 impl Interpreter {
     fn new(program: &MacroProgram, max_steps: usize) -> Self {
         let mut labels = BTreeMap::new();
-        collect_labels(&program.statements, &mut labels);
+        collect_labels(&program.statements, &[], &mut labels);
         Self {
             vars: BTreeMap::new(),
             arrays: BTreeMap::new(),
@@ -1850,8 +1913,11 @@ impl Interpreter {
             last_selection: None,
             selection: Default::default(),
             select_mode: false,
+            select_unit: 1,
             typeover: false,
             highlight: crate::DEFAULT_HIGHLIGHT,
+            usual_unit: MeasureUnit::WpUnits,
+            unset_allowed: false,
             search_string: String::new(),
             replace_string: String::new(),
             search_matches: 0,
@@ -1870,6 +1936,7 @@ impl Interpreter {
             merge_joined: false,
             dialogs: Vec::new(),
             parts: Vec::new(),
+            box_text: None,
             search: SearchSettings::default(),
             on_not_found: None,
             not_found_off: false,
@@ -1889,7 +1956,7 @@ impl Interpreter {
     fn run_root(&mut self, stmts: &[Stmt], host: &mut dyn MacroHost) -> Result<bool, MacroError> {
         let done = self.run_statements(stmts, host);
         // A macro that ends inside a note leaves it, with what it has written there.
-        while crate::macro_parts::leave(&mut self.parts, host, true) {}
+        while crate::macro_parts::leave(&mut self.parts, host, true, &mut self.box_text) {}
         done
     }
 
@@ -1973,10 +2040,21 @@ impl Interpreter {
                     .cloned()
                     .ok_or_else(|| MacroError::UnknownLabel(label.clone()))?;
                 self.call_depth += 1;
-                let res = self.exec_block(&body, host);
+                let mut res = self.exec_block(&body, host);
+                // `Go` stays inside the routine: a `Return` behind the label goes back to the caller.
+                while let Ok(Flow::Jump(to)) = &res {
+                    let Some(body) = self.labels.get(&to.to_ascii_lowercase()).cloned() else { break };
+                    if let Err(over) = self.tick() {
+                        res = Err(over);
+                        break;
+                    }
+                    res = self.exec_block(&body, host);
+                }
                 self.call_depth -= 1;
                 match res? {
-                    Flow::Return | Flow::None => Ok(Flow::None),
+                    Flow::Return => Ok(Flow::None),
+                    // The end of the source is the end of the macro, in a routine too (live WP 8.1).
+                    Flow::None => Ok(Flow::Quit),
                     other => Ok(other),
                 }
             }
@@ -2139,7 +2217,14 @@ impl Interpreter {
                 self.commands_executed += 1;
                 let kept = self.undo.as_ref().map(|u| (u.states.len(), u.last, (host.document().doc_id(), host.document().revision())));
                 self.keep_for_undo(name, host);
+                let setting = crate::code_place::code_of_command(&name.to_ascii_lowercase());
+                let was = (host.document().doc_id(), host.document().revision());
+                let block = host.selection_anchor().is_some_and(|a| a != host.document().cursor());
                 self.exec_command(name, args, host)?;
+                if let Some((group, subgroup)) = setting.filter(|_| !block && was != (host.document().doc_id(), host.document().revision())) {
+                    let layout = host.laid_out();
+                    host.document_mut().settle_new_code(group, subgroup, layout.as_deref());
+                }
                 if let (Some((states, last, revision)), Some(undo)) = (kept, &mut self.undo) {
                     if undo.states.len() > states && (host.document().doc_id(), host.document().revision()) == revision {
                         // Nothing was changed: there is nothing to take back.
@@ -2376,7 +2461,7 @@ impl Interpreter {
             Some((lo, hi)) => if backward { hi } else { lo },
             None => cursor,
         };
-        let found = doc.find_text(&self.search_string, from, options);
+        let found = doc.find_with_codes(&self.search_string, from, options);
         let Some((lo, hi)) = found.filter(|f| block.is_none_or(|b| f.0 >= b.0 && f.1 <= b.1)) else {
             host.set_selection_anchor(None);
             return self.not_found("the search");
@@ -2439,38 +2524,48 @@ impl Interpreter {
     fn eval_expr(&mut self, expr: &Expr, host: &mut dyn MacroHost) -> Result<MacroValue, MacroError> {
         match expr {
             Expr::Literal(v) => Ok(v.clone()),
-            Expr::Var(name) => Ok(self
-                .vars
-                .get(&name.to_ascii_lowercase())
-                .cloned()
-                .unwrap_or(MacroValue::Empty)),
+            Expr::Var(name) => match self.vars.get(&name.to_ascii_lowercase()) {
+                Some(value) => Ok(value.clone()),
+                None if self.unset_allowed || self.arrays.contains_key(&name.to_ascii_lowercase()) => Ok(MacroValue::Empty),
+                // Live WP 8.1 ends the macro with a message.
+                None => Err(MacroError::RuntimeError(format!("the variable {name} has no value yet"))),
+            },
             Expr::SysVar(name) => Ok(self.eval_sysvar(name, host)),
             Expr::Index { name, indices } => {
                 let mut key_parts = Vec::with_capacity(indices.len());
                 for idx_e in indices {
                     key_parts.push(self.eval_expr(idx_e, host)?.as_string());
                 }
-                Ok(self
-                    .arrays
-                    .get(&name.to_ascii_lowercase())
-                    .and_then(|m| m.get(&key_parts.join(";")))
-                    .cloned()
-                    .unwrap_or(MacroValue::Empty))
+                let key = key_parts.join(";");
+                match self.arrays.get(&name.to_ascii_lowercase()).and_then(|m| m.get(&key)) {
+                    Some(value) => Ok(value.clone()),
+                    None if self.unset_allowed => Ok(MacroValue::Empty),
+                    None => Err(MacroError::RuntimeError(format!("the variable {name}[{key}] has no value yet"))),
+                }
             }
             Expr::Unary { op, expr } => {
                 let v = self.eval_expr(expr, host)?;
                 Ok(match op {
+                    UnOp::Not if matches!(v, MacroValue::Int(_) | MacroValue::Float(_)) => MacroValue::Int(i64::from(!v.as_bool())),
                     UnOp::Not => MacroValue::Bool(!v.as_bool()),
                     UnOp::Pos => v,
                     UnOp::Neg => match v {
                         MacroValue::Int(n) => MacroValue::Int(-n),
+                        MacroValue::Measure(f, unit) => MacroValue::Measure(-f, unit),
+                        MacroValue::Str(s) => return Err(no_number(&s)),
                         _ => MacroValue::Float(-v.as_f64()),
                     },
                 })
             }
             Expr::Binary { op, lhs, rhs } => {
-                let l = self.eval_expr(lhs, host)?;
-                let r = self.eval_expr(rhs, host)?;
+                let mut l = self.eval_expr(lhs, host)?;
+                let mut r = self.eval_expr(rhs, host)?;
+                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::IntDiv | BinOp::Mod) {
+                    (l, r) = numbers_in_texts(*op, l, r)?;
+                }
+                if let Some(value) = self.measured(*op, &l, &r)? {
+                    return Ok(value);
+                }
                 Ok(match op {
                     BinOp::Or => MacroValue::Bool(l.as_bool() || r.as_bool()),
                     BinOp::And => MacroValue::Bool(l.as_bool() && r.as_bool()),
@@ -2485,21 +2580,21 @@ impl Interpreter {
                             MacroValue::Str(format!("{}{}", l.as_string(), r.as_string()))
                         } else if matches!(l, MacroValue::Int(_)) && matches!(r, MacroValue::Int(_))
                         {
-                            MacroValue::Int(l.as_i64().saturating_add(r.as_i64()))
+                            whole(l.as_i64().wrapping_add(r.as_i64()))
                         } else {
                             MacroValue::Float(l.as_f64() + r.as_f64())
                         }
                     }
                     BinOp::Sub => {
                         if matches!(l, MacroValue::Int(_)) && matches!(r, MacroValue::Int(_)) {
-                            MacroValue::Int(l.as_i64().saturating_sub(r.as_i64()))
+                            whole(l.as_i64().wrapping_sub(r.as_i64()))
                         } else {
                             MacroValue::Float(l.as_f64() - r.as_f64())
                         }
                     }
                     BinOp::Mul => {
                         if matches!(l, MacroValue::Int(_)) && matches!(r, MacroValue::Int(_)) {
-                            MacroValue::Int(l.as_i64().saturating_mul(r.as_i64()))
+                            whole(l.as_i64().wrapping_mul(r.as_i64()))
                         } else {
                             MacroValue::Float(l.as_f64() * r.as_f64())
                         }
@@ -2551,6 +2646,25 @@ impl Interpreter {
         }
     }
 
+    /// The value of a calculation with a measurement in it, `None` for any other.
+    fn measured(&self, op: BinOp, l: &MacroValue, r: &MacroValue) -> Result<Option<MacroValue>, MacroError> {
+        let sum = match op {
+            BinOp::Add => Sum::Add,
+            BinOp::Sub => Sum::Sub,
+            BinOp::Mul => Sum::Mul,
+            BinOp::Div => Sum::Div,
+            _ => return Ok(None),
+        };
+        let measured = |v: &MacroValue| matches!(v, MacroValue::Measure(..));
+        if !(measured(l) || measured(r)) || matches!(l, MacroValue::Str(_)) || matches!(r, MacroValue::Str(_)) {
+            return Ok(None);
+        }
+        if sum == Sum::Div && r.as_f64() == 0.0 {
+            return Err(MacroError::RuntimeError("division by zero".to_string()));
+        }
+        Ok(Some(calculate(sum, l, r, self.usual_unit)))
+    }
+
     fn eval_builtin_fn(
         &self,
         name: &str,
@@ -2562,10 +2676,10 @@ impl Interpreter {
         Ok(match lower.as_str() {
             "toupper" => MacroValue::Str(get(0).map(|v| v.as_string().to_uppercase()).unwrap_or_default()),
             "tolower" => MacroValue::Str(get(0).map(|v| v.as_string().to_lowercase()).unwrap_or_default()),
-            "strlen" => MacroValue::Int(
+            "strlen" | "charlen" => MacroValue::Int(
                 get(0).map(|v| v.as_string().chars().count() as i64).unwrap_or(0),
             ),
-            "substr" => {
+            "substr" | "subchar" => {
                 let s = get(0).map(MacroValue::as_string).unwrap_or_default();
                 let start = get(1).map(|v| v.as_i64().max(1) as usize - 1).unwrap_or(0);
                 let len = get(2).map(|v| v.as_i64().max(0) as usize).unwrap_or(usize::MAX);
@@ -2597,7 +2711,7 @@ impl Interpreter {
                     MacroValue::Str(hay.replace(&needle, &repl))
                 }
             }
-            "strpos" => {
+            "strpos" | "charpos" => {
                 let hay = get(0).map(MacroValue::as_string).unwrap_or_default();
                 let needle = get(1).map(MacroValue::as_string).unwrap_or_default();
                 let idx = hay
@@ -2611,7 +2725,8 @@ impl Interpreter {
                 match (s.trim().parse::<i64>(), s.trim().parse::<f64>()) {
                     (Ok(n), _) => MacroValue::Int(n),
                     (_, Ok(f)) if f.is_finite() => MacroValue::Float(f),
-                    _ => MacroValue::Str(s),
+                    // WP stops with a message here.
+                    _ => return Err(MacroError::RuntimeError(format!("StrNum: \"{s}\" is not a number"))),
                 }
             }
             // As in live WP: a whole number is written as it is, any other with the number of
@@ -2623,6 +2738,15 @@ impl Interpreter {
                 }
                 v => v.map(MacroValue::as_string).unwrap_or_default(),
             }),
+            "integer" => MacroValue::Int(get(0).map(|v| v.as_number().floor() as i64).unwrap_or(0)),
+            "fraction" => MacroValue::Float(get(0).map(|v| v.as_number().fract()).unwrap_or(0.0)),
+            "strunit" => crate::macro_measure::str_unit(&get(0).map(MacroValue::as_string).unwrap_or_default(), self.usual_unit),
+            "unitstr" => {
+                let value = get(0).cloned().unwrap_or(MacroValue::Int(0));
+                let wpu = if matches!(value, MacroValue::Measure(..)) { value.as_f64() } else { self.usual_unit.to_wpu(value.as_f64()) };
+                let unit = get(1).and_then(|u| MeasureUnit::from_name(&u.as_string())).unwrap_or(MeasureUnit::WpUnits);
+                MacroValue::Str(crate::macro_measure::unit_str(wpu, unit))
+            }
             "int" => MacroValue::Int(get(0).map(|v| v.as_f64().trunc() as i64).unwrap_or(0)),
             "round" => MacroValue::Int(get(0).map(|v| v.as_f64().round() as i64).unwrap_or(0)),
             "min" => {
@@ -2700,129 +2824,53 @@ impl Interpreter {
         })
     }
 
-    fn eval_sysvar(&self, name: &str, host: &dyn MacroHost) -> MacroValue {
+    /// The value of a system variable. One that WP has and this program has not is named once in
+    /// `messages`, and counts as 0.
+    fn eval_sysvar(&mut self, name: &str, host: &dyn MacroHost) -> MacroValue {
+        let name = name.to_ascii_lowercase();
+        let around = crate::macro_variables::Around {
+            in_part: !self.parts.is_empty(),
+            note: self.parts.last().and_then(crate::macro_parts::Part::note),
+            typeover: self.typeover,
+            search: &self.search_string,
+            replace: &self.replace_string,
+            edited_box: crate::macro_graphics::edited_box(&self.graphics),
+        };
+        if let Some(value) = crate::macro_variables::value(&name, host, &around).or_else(|| self.own_variable(&name, host)) {
+            return value;
+        }
+        let what = format!("?{name}");
+        if !self.unknown_commands.contains(&what) {
+            self.messages.push(format!("unknown system variable {what}: counted as 0"));
+            self.unknown_commands.push(what);
+        }
+        MacroValue::Int(0)
+    }
+
+    fn own_variable(&self, name: &str, host: &dyn MacroHost) -> Option<MacroValue> {
         let doc = host.document();
         let cur = doc.cursor();
         let min = doc.min_cursor();
         let tokens = doc.tokens();
-        match name.to_ascii_lowercase().as_str() {
+        Some(match name {
             "version" => MacroValue::Str("8.1".to_string()),
             "blockactive" | "selectionactive" => {
                 let active = host.selection_anchor().is_some_and(|a| a != cur);
-                MacroValue::Int(i64::from(active))
+                MacroValue::Int(if active { self.select_unit } else { 0 })
             }
             "selectedtext" => {
                 if let Some(a) = host.selection_anchor() {
                     if a != cur {
-                        return MacroValue::Str(doc.plain_text_range(a, cur));
+                        return Some(MacroValue::Str(doc.plain_text_range(a, cur)));
                     }
                 }
                 MacroValue::Str(String::new())
             }
-            "leftchar" => {
-                let ch = tokens
-                    .iter_range(min..cur)
-                    .rev()
-                    .find_map(|t| match t {
-                        Token::Char(c) => Some(c.to_string()),
-                        Token::RawSingleByte(0x84) => Some("-".to_string()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                MacroValue::Str(ch)
-            }
-            "rightchar" => {
-                let ch = tokens
-                    .iter_range(cur..tokens.len())
-                    .find_map(|t| match t {
-                        Token::Char(c) => Some(c.to_string()),
-                        Token::RawSingleByte(0x84) => Some("-".to_string()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                MacroValue::Str(ch)
-            }
-            "leftcode" => {
-                if cur <= min {
-                    return MacroValue::Int(0);
-                }
-                match tokens.get(cur - 1).map(Token::typed).as_deref() {
-                    // Empirically matched against shipped transpos.wcm:
-                    // 0 = regular character, 132 = breakable hyphen (0x84).
-                    Some(Token::Char(' ')) => MacroValue::Int(128),
-                    Some(Token::Char(_)) => MacroValue::Int(0),
-                    Some(Token::RawSingleByte(0x84)) => MacroValue::Int(132),
-                    Some(Token::HardReturn) => MacroValue::Int(0xCC),
-                    Some(Token::Tab) => MacroValue::Int(0xE0),
-                    Some(Token::HardPage) => MacroValue::Int(0xC7),
-                    _ => MacroValue::Int(1),
-                }
-            }
-            "rightcode" => {
-                if cur >= tokens.len() {
-                    return MacroValue::Int(0);
-                }
-                match tokens.get(cur).map(Token::typed).as_deref() {
-                    Some(Token::Char(' ')) => MacroValue::Int(128),
-                    Some(Token::Char(_)) => MacroValue::Int(1),
-                    Some(Token::RawSingleByte(0x84)) => MacroValue::Int(132),
-                    Some(Token::HardReturn) => MacroValue::Int(0xCC),
-                    Some(Token::Tab) => MacroValue::Int(0xE0),
-                    Some(Token::HardPage) => MacroValue::Int(0xC7),
-                    _ => MacroValue::Int(1),
-                }
-            }
             "revealcodesactive" => MacroValue::Int(i64::from(host.show_reveal_codes())),
-            "fontsize" => {
-                // WP 8.1 PerfectScript reports ?FontSize in WPU (12pt = 200 WPU; * 0.06 = pt).
-                let sz_50pt = doc
-                    .tokens()
-                    .iter()
-                    .take(cur)
-                    .rev()
-                    .find_map(|t| match t {
-                        Token::RawVariable(v) => v.font_size_50pt(),
-                        _ => None,
-                    })
-                    .or_else(|| doc.wpd_prefix().and_then(|p| p.initial_font().map(|(_, s)| s)))
-                    .unwrap_or(600);
-                let wpu = (sz_50pt as f64 / 3.0).round() as i64;
-                MacroValue::Int(wpu)
-            }
-            "font" => {
-                let fam = doc
-                    .wpd_prefix()
-                    .and_then(|p| p.initial_font().map(|(f, _)| f))
-                    .unwrap_or_else(|| "Roman-WP".to_string());
-                MacroValue::Str(fam)
-            }
             "cursorpos" => MacroValue::Int(cur as i64),
             "tokencount" => MacroValue::Int(tokens.len() as i64),
             "wordcount" => MacroValue::Int(crate::proofing::scan_document_words(doc).len() as i64),
             "docsize" => MacroValue::Int(doc.plain_text().len() as i64),
-            "currentword" => {
-                let (s, e) = doc.word_bounds_at(cur);
-                MacroValue::Str(doc.plain_text_range(s, e))
-            }
-            "page" => {
-                let dl = layout_document_pages(doc, &FallbackMetrics, &LayoutOptions::default());
-                let pg = dl.cursor.map(|c| c.page_index + 1).unwrap_or(1);
-                MacroValue::Int(pg as i64)
-            }
-            "line" => {
-                let dl = layout_document_pages(doc, &FallbackMetrics, &LayoutOptions::default());
-                let ln = dl.cursor.map(|c| c.cursor.line_index + 1).unwrap_or(1);
-                MacroValue::Int(ln as i64)
-            }
-            "pos" => {
-                let dl = layout_document_pages(doc, &FallbackMetrics, &LayoutOptions::default());
-                let pos_wpu = dl
-                    .cursor
-                    .map(|c| c.cursor.x_wpu)
-                    .unwrap_or(doc.page().margin_left.0);
-                MacroValue::Int(pos_wpu as i64)
-            }
-            "intable" => MacroValue::Int(i64::from(doc.table_context_at_cursor().is_some())),
             "tablecell" => {
                 let s = doc
                     .table_context_at_cursor()
@@ -2880,24 +2928,6 @@ impl Interpreter {
                     .count();
                 MacroValue::Int(n as i64)
             }
-            "docblank" => MacroValue::Int(i64::from(doc.plain_text().is_empty())),
-            "substructure" if !self.parts.is_empty() => MacroValue::Int(1),
-            "substructure" | "tableintable" => MacroValue::Int(i64::from(doc.table_context_at_cursor().is_some())),
-            "justification" => {
-                let j = tokens
-                    .iter_range(min..cur)
-                    .rev()
-                    .find_map(|t| match t {
-                        Token::RawVariable(v) => v.justification_code(),
-                        _ => None,
-                    })
-                    .unwrap_or(0);
-                MacroValue::Int(j as i64)
-            }
-            "marginleft" => MacroValue::Int(doc.page().margin_left.0 as i64),
-            "marginright" => MacroValue::Int(doc.page().margin_right.0 as i64),
-            "margintop" => MacroValue::Int(doc.page().margin_top.0 as i64),
-            "marginbottom" => MacroValue::Int(doc.page().margin_bottom.0 as i64),
             "path" => {
                 let p = host
                     .doc_path()
@@ -2912,13 +2942,8 @@ impl Interpreter {
                     .unwrap_or_default();
                 MacroValue::Str(n)
             }
-            "pathdocument" => MacroValue::Str(host.preferences().files.default_dir.clone()),
-            "pathmacros" => MacroValue::Str(host.preferences().files.macros_dir.clone()),
-            "pathmacrossupplemental" => {
-                MacroValue::Str(host.preferences().files.supplemental_macros_dir.clone())
-            }
-            _ => MacroValue::Int(0),
-        }
+            _ => return None,
+        })
     }
 
     fn delete_active_selection(&mut self, host: &mut dyn MacroHost) {
@@ -3119,7 +3144,28 @@ impl Interpreter {
         host: &mut dyn MacroHost,
     ) -> Result<(), MacroError> {
         let lower = name.to_ascii_lowercase();
-        let args = self.eval_args(raw_args, host)?;
+        // These have the variable of a control or an answer among their arguments, and `Application` has
+        // words that are no variables.
+        self.unset_allowed = lower.starts_with("xdialog") || matches!(&lower[..], "getstring" | "fileexists" | "discard" | "numstr" | "application");
+        let args = self.eval_args(raw_args, host);
+        self.unset_allowed = false;
+        let mut args = crate::macro_params::in_order(&lower, args?);
+        // Where a measurement becomes text it is written with its unit.
+        if !matches!(&lower[..], "type" | "typechar" | "macrostatusprompt" | "searchstring" | "replacestring" | "fontsize") && !lower.starts_with("xdialog") {
+            args = args.into_iter().map(|(name, value)| (name, value.in_wpu())).collect();
+        }
+        if let Some(unit) = lower.strip_prefix("select") {
+            self.select_unit = match unit {
+                "word" => 2,
+                "sentence" => 4,
+                "paragraph" => 8,
+                "page" => 16,
+                "rectangle" => 32,
+                "tabularcolumn" => 64,
+                "all" => 128,
+                _ => 1,
+            };
+        }
         if self.run_with_variables(&lower, raw_args, &args, host)? {
             return Ok(());
         }
@@ -3130,11 +3176,34 @@ impl Interpreter {
             return Ok(());
         }
         // `FootnoteCreate ()` and the like, unless a box or a border is being made.
-        if self.graphics.is_none() || lower != "substructureexit" {
-            match crate::macro_parts::run(&mut self.parts, &lower, &args, host) {
-                Some(true) => return Ok(()),
-                Some(false) => return self.not_found(name),
-                None => {}
+        let leaves_box = matches!(&lower[..], "boxend" | "boxtexteditend" | "boxcaptioneditend" | "boxcontenteditend" | "boxcaptionedit" | "boxtextedit" | "boxcontentedit");
+        if leaves_box && crate::macro_parts::in_box(&self.parts) {
+            crate::macro_parts::leave(&mut self.parts, host, true, &mut self.box_text);
+            crate::macro_graphics::take_text(&mut self.graphics, self.box_text.take());
+        }
+        let done = crate::macro_parts::run(&mut self.parts, &lower, &args, host, &mut self.box_text);
+        crate::macro_graphics::take_text(&mut self.graphics, self.box_text.take());
+        match done {
+            Some(true) => return Ok(()),
+            Some(false) => return self.not_found(name),
+            None if lower == "substructureexit" && self.graphics.is_none() => return self.not_found(name),
+            None => {}
+        }
+        if let Some((caption, text)) = crate::macro_graphics::text_to_edit(&mut self.graphics, &lower, host.document_mut()) {
+            crate::macro_parts::enter_box(&mut self.parts, host, caption, text);
+            return Ok(());
+        }
+        // While a box is edited, the clipboard commands mean the box.
+        if matches!(&lower[..], "editcut" | "editcopy" | "selectdelete" | "deletecharnext" | "deletecharprevious") {
+            if let Some(at) = crate::macro_graphics::edited_box(&self.graphics) {
+                if lower.starts_with("edit") {
+                    self.copy(host, at, at + 1);
+                }
+                if lower != "editcopy" {
+                    self.graphics = None;
+                    host.document_mut().remove_code(at);
+                }
+                return Ok(());
             }
         }
         if lower == "columnsdefinition" {
@@ -3142,7 +3211,7 @@ impl Interpreter {
                 Expr::List(items) => Some(items),
                 _ => None,
             });
-            let values = list.into_iter().flatten().map(|e| self.eval_expr(e, host)).collect::<Result<Vec<_>, _>>()?;
+            let values = list.into_iter().flatten().map(|e| Ok(self.eval_expr(e, host)?.in_wpu())).collect::<Result<Vec<_>, MacroError>>()?;
             crate::macro_more::define_columns(&args, &values, host);
             return Ok(());
         }
@@ -3178,10 +3247,12 @@ impl Interpreter {
             return Ok(());
         }
 
-        if !creates_box_from_file(&args)
-            && crate::macro_graphics::run(&mut self.graphics, &lower, &args, host.document_mut())
-        {
-            return Ok(());
+        if !creates_box_from_file(&args) {
+            let mut args = args.clone();
+            crate::macro_params::in_words(&lower, &mut args);
+            if crate::macro_graphics::run(&mut self.graphics, &lower, &args, host.document_mut()) {
+                return Ok(());
+            }
         }
         match lower.as_str() {
             "application" | "comment" | "macrocommandinserter" | "local" | "global" => {}
@@ -3209,6 +3280,10 @@ impl Interpreter {
                     }
                 }
             }
+            "defaultunits" => {
+                let unit = Self::arg(&args, &["units"], 0).and_then(|u| MeasureUnit::from_name(&u.as_string()));
+                self.usual_unit = unit.unwrap_or(MeasureUnit::WpUnits);
+            }
             "typeover" => {
                 self.typeover = Self::arg(&args, &["state"], 0).map(MacroValue::as_bool).unwrap_or(!self.typeover);
             }
@@ -3219,26 +3294,20 @@ impl Interpreter {
             }
             "stylesystemon" | "styleon" => {
                 let sname = Self::arg(&args, &["style", "name"], 0).map(MacroValue::as_string).unwrap_or_default();
+                let cursor = host.document().cursor();
+                let block = host.selection_anchor().map(|a| (a.min(cursor), a.max(cursor))).filter(|b| b.0 < b.1);
                 let named = host.document().styles().into_iter().find(|s| s.name.eq_ignore_ascii_case(&sname));
-                // The headings; WP's other system styles are not built.
-                let name = sname.to_ascii_lowercase();
-                let level = name.strip_prefix("heading").and_then(|rest| rest.trim_end_matches("style").parse::<u8>().ok());
-                let pid = match (named.filter(|_| lower == "styleon" || level.is_none()), level.filter(|l| (1..=5).contains(l))) {
-                    (Some(def), _) => Some(def.pid),
-                    (None, Some(level)) => Some(host.document_mut().ensure_builtin_heading_style(level)),
-                    (None, None) => None,
+                let doc = host.document_mut();
+                let done = match (named, crate::system_styles::number_of(&sname)) {
+                    (Some(def), _) => doc.turn_style_on(def.pid, block),
+                    (None, Some(number)) => doc.turn_system_style_on(number, block),
+                    (None, None) => false,
                 };
-                match pid {
-                    Some(pid) => {
-                        let (lo, hi) = host.document().line_token_bounds(host.document().cursor());
-                        host.document_mut().apply_style_to_range(pid, lo, hi);
-                    }
-                    None => {
-                        let what = format!("{} ({name})", if lower == "styleon" { "StyleOn" } else { "StyleSystemOn" });
-                        if !self.unknown_commands.contains(&what) {
-                            self.messages.push(format!("unknown command {what}: skipped"));
-                            self.unknown_commands.push(what);
-                        }
+                if !done {
+                    let what = format!("{} ({sname})", if lower == "styleon" { "StyleOn" } else { "StyleSystemOn" });
+                    if !self.unknown_commands.contains(&what) {
+                        self.messages.push(format!("unknown command {what}: skipped"));
+                        self.unknown_commands.push(what);
                     }
                 }
             }
@@ -3406,18 +3475,18 @@ impl Interpreter {
             }
             "font" => {
                 if let Some(fam) = Self::arg(&args, &["name", "fontname", "family"], 0) {
-                    let sz = Self::arg(&args, &["size"], 1).map(|v| (v.as_f64() * 50.0).round() as u32);
+                    // WP's command has no size; ours takes one by its name, in points.
+                    let sz = args.iter().find(|a| a.0.as_deref() == Some("size")).map(|a| (a.1.as_f64() * 50.0).round() as u32);
                     let old = (self.eval_sysvar("font", host).as_string(), self.font_size_here(host));
                     self.format_block(host, |doc| { doc.insert_font_face(&fam.as_string(), sz); }, |doc| { doc.insert_font_face(&old.0, sz.map(|_| old.1)); });
                 }
             }
             "fontsize" => {
                 if let Some(v) = Self::arg(&args, &["fontsize", "size"], 0) {
-                    let val = v.as_f64();
-                    // Values > 72 are likely WPU (matching WP 8.1 ?FontSize); else points.
-                    let sz_50pt = if val > 72.0 { val * 3.0 } else { val * 50.0 };
-                    // Live WP 8.1 has tenths of a point: `20p` comes as 333 units and is 20 points.
-                    let sz_50pt = (sz_50pt / 5.0).round() as u32 * 5;
+                    // WP 8.1 cuts a measurement to whole WP units and then takes the next tenth of a point:
+                    // `14p` is 14 points, `334w` is 20.1. A number without a unit is in WP units.
+                    let units = v.as_f64().trunc().clamp(0.0, 1e6) as u32;
+                    let sz_50pt = (units * 3).div_ceil(5) * 5;
                     let old = self.font_size_here(host);
                     if sz_50pt == old && host.selection_anchor().is_none() {
                         return Ok(()); // WP writes no code for the size that is there
@@ -3679,11 +3748,11 @@ impl Interpreter {
                     .map(|v| match v.as_string().to_ascii_lowercase().as_str() {
                         "0" | "advanceleft" | "left" => crate::codes::AdvanceKind::Left,
                         "1" | "advanceright" | "right" => crate::codes::AdvanceKind::Right,
-                        "2" | "advancefromleftedge" | "fromleftedge" => {
+                        "2" | "advancefromleftedge" | "fromleftedge" | "advancetoposition" => {
                             crate::codes::AdvanceKind::FromLeftEdge
                         }
                         "3" | "advanceup" | "up" => crate::codes::AdvanceKind::Up,
-                        "5" | "advancefromtop" | "advancefromtopedge" | "fromtop" => {
+                        "5" | "advancefromtop" | "advancefromtopedge" | "fromtop" | "advancetoline" => {
                             crate::codes::AdvanceKind::FromTopEdge
                         }
                         _ => crate::codes::AdvanceKind::Down,
@@ -3819,7 +3888,11 @@ impl Interpreter {
             }
             "pagenumberformat" => {
                 if let Some(v) = Self::arg(&args, &["format"], 0) {
-                    host.document_mut().insert_page_number_format(&v.as_string());
+                    // The code for the page number in a macro's text, and its place in the format.
+                    let text = (0xF920..=0xF926).fold(v.as_string(), |text, n| {
+                        text.replace(crate::find_codes::code_char(n), &char::from_u32(n.into()).map(String::from).unwrap_or_default())
+                    });
+                    host.document_mut().insert_page_number_format(&text);
                 }
             }
             "suppress" => {
@@ -4052,12 +4125,12 @@ impl Interpreter {
                 }
             }
             "searchstring" => {
-                if let Some(v) = Self::arg(&args, &["strgtofind", "find", "text"], 0) {
+                if let Some(v) = Self::arg(&args, &["strgtolookfor", "strgtofind", "find", "text"], 0) {
                     self.search_string = v.as_string();
                 }
             }
             "replacestring" => {
-                if let Some(v) = Self::arg(&args, &["strgtoreplace", "replace", "text"], 0) {
+                if let Some(v) = Self::arg(&args, &["rplcstrg", "strgtoreplace", "replace", "text"], 0) {
                     self.replace_string = v.as_string();
                 }
             }
@@ -5243,7 +5316,7 @@ impl Interpreter {
                 host.set_selection_anchor(None);
                 match host.switch_document(wanted) {
                     Some(true) => {}
-                    Some(false) => self.messages.push(format!("SwitchDoc: there is no document {wanted}")),
+                    Some(false) => return self.not_found(&format!("SwitchDoc ({wanted})")),
                     None => self.messages.push("SwitchDoc: switching documents is not possible here; skipped".to_string()),
                 }
             }
@@ -5390,6 +5463,11 @@ fn printed_by(host: &dyn MacroHost) -> crate::layout::DocumentLayout {
     })
 }
 
+/// What a calculation with whole numbers leaves in WP's 32 bits.
+fn whole(n: i64) -> MacroValue {
+    MacroValue::Int(i64::from(n as i32))
+}
+
 fn file_error(command: &str, path: &str, err: impl std::fmt::Display) -> MacroError {
     MacroError::RuntimeError(format!("{command}: {path}: {err}"))
 }
@@ -5446,7 +5524,7 @@ fn macro_save_format(
     }
 }
 
-fn col_idx_to_letters(mut col: usize) -> String {
+pub(crate) fn col_idx_to_letters(mut col: usize) -> String {
     let mut chars = Vec::new();
     loop {
         chars.push((b'A' + (col % 26) as u8) as char);
@@ -5481,37 +5559,34 @@ fn val_to_wpu(v: &MacroValue) -> Wpu {
     }
 }
 
-fn collect_labels(stmts: &[Stmt], out: &mut BTreeMap<String, Vec<Stmt>>) {
+fn holds_label(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Label(_) => true,
+        Stmt::If { branches, else_body } => branches.iter().any(|b| holds_label(&b.1)) || holds_label(else_body),
+        Stmt::While { body, .. } | Stmt::Repeat { body, .. } | Stmt::ForNext { body, .. } | Stmt::ForEach { body, .. } => holds_label(body),
+        Stmt::Switch { cases, default_body, .. } => cases.iter().any(|c| holds_label(&c.1)) || holds_label(default_body),
+        _ => false,
+    })
+}
+
+/// What follows each label up to the end of the macro. `after`: what follows `stmts`.
+fn collect_labels(stmts: &[Stmt], after: &[Stmt], out: &mut BTreeMap<String, Vec<Stmt>>) {
     for (i, stmt) in stmts.iter().enumerate() {
-        if let Stmt::Label(name) = stmt {
-            out.entry(name.to_ascii_lowercase())
-                .or_insert_with(|| stmts[i + 1..].to_vec());
-        }
-        match stmt {
-            Stmt::If {
-                branches,
-                else_body,
-            } => {
-                for (_, b) in branches {
-                    collect_labels(b, out);
-                }
-                collect_labels(else_body, out);
+        let (blocks, again): (Vec<&[Stmt]>, bool) = match stmt {
+            Stmt::Label(name) => {
+                out.entry(name.to_ascii_lowercase()).or_insert_with(|| [&stmts[i + 1..], after].concat());
+                continue;
             }
-            Stmt::While { body, .. }
-            | Stmt::Repeat { body, .. }
-            | Stmt::ForNext { body, .. }
-            | Stmt::ForEach { body, .. } => collect_labels(body, out),
-            Stmt::Switch {
-                cases,
-                default_body,
-                ..
-            } => {
-                for (_, b) in cases {
-                    collect_labels(b, out);
-                }
-                collect_labels(default_body, out);
-            }
-            _ => {}
+            Stmt::If { branches, else_body } => (branches.iter().map(|b| &b.1[..]).chain([&else_body[..]]).collect(), false),
+            // A loop goes on from its condition.
+            Stmt::While { body, .. } | Stmt::Repeat { body, .. } => (vec![&body[..]], true),
+            Stmt::ForNext { body, .. } | Stmt::ForEach { body, .. } => (vec![&body[..]], false),
+            Stmt::Switch { cases, default_body, .. } => (cases.iter().map(|c| &c.1[..]).chain([&default_body[..]]).collect(), false),
+            _ => continue,
+        };
+        for block in blocks.into_iter().filter(|b| holds_label(b)) {
+            let behind = [&stmts[if again { i } else { i + 1 }..], after].concat();
+            collect_labels(block, &behind, out);
         }
     }
 }
@@ -5718,7 +5793,7 @@ impl MacroRecorder {
                     }
                 }
                 RecordedAction::FontSize(sz) => {
-                    out.push_str(&format!("FontSize (FontSize: {sz:.1})\n"));
+                    out.push_str(&format!("FontSize (FontSize: {sz:.1}p)\n"));
                 }
                 RecordedAction::Highlight { rgb: [r, g, b], shade } => {
                     out.push_str(&format!(
@@ -5939,11 +6014,11 @@ EndIf
         let cap = "\
 PosDocTop ()
 RC := ToUpper(?RightChar)
-While (((RC < \"A\") Or (RC > \"Z\")) And (?RightCode <> 0))
+While (((RC < \"A\") Or (RC > \"Z\")) And (?RightChar <> \"\"))
     PosCharNext ()
     RC := ToUpper(?RightChar)
 EndWhile
-If (?RightCode <> 0)
+If (?RightChar <> \"\")
     SelectCharNext ()
     CaseToUpper ()
     SelectOff ()
@@ -5988,7 +6063,7 @@ EndIf
 Type (\"foo bar baz\")
 PosDocTop ()
 SelectWord ()
-If (?BlockActive <> 1)
+If (?BlockActive <> 2)
     Type (\"ERR1\")
 EndIf
 SelectOff ()
@@ -6064,7 +6139,7 @@ MergeField (Field: \"Name\")
 HardReturn ()
 Type (\"v=\" + ?Version + \" fn=\" + NumStr(?FootnoteCount) + \" bm=\" + NumStr(?BookmarkCount) + \" gb=\" + NumStr(?GraphicsBoxCount) + \" t=\" + NumStr(InT) + \" c=\" + Cell)
 Type (\" wc=\" + NumStr(?WordCount) + \" tr=\" + Trim(\" ok \") + \" sr=\" + StrReplace(\"ab\",\"b\",\"c\") + \" d=\" + DateString())
-Type (\" sp=\" + StrNum(SpellCheckWord(\"hello\")) + \" th=\" + ThesaurusFirst(\"quick\"))
+Type (\" sp=\" + SpellCheckWord(\"hello\") + \" th=\" + ThesaurusFirst(\"quick\"))
 Type (\" l=\" + StrLeft(\"abcd\"; 2) + \" r=\" + StrRight(\"abcd\"; 2) + \" mn=\" + NumStr(Min(7; 3)) + \" mx=\" + NumStr(Max(7; 3)) + \" md=\" + NumStr(Mod(7; 4)))
 ";
         let mut doc = Document::new();

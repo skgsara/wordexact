@@ -384,7 +384,7 @@ impl Default for Document {
 }
 
 /// Text of a token run, without what WP keeps only for Undo (`0xF1 0x00` .. `0xF1 0x01`).
-fn visible_text<'a>(tokens: impl Iterator<Item = &'a Token>) -> String {
+pub(crate) fn visible_text<'a>(tokens: impl Iterator<Item = &'a Token>) -> String {
     let mut out = String::new();
     let mut undone = 0u32;
     for tok in tokens {
@@ -1951,6 +1951,7 @@ impl Document {
         }
         if pos > min {
             pos = self.due_delay_run_ending_at(pos - 1).map_or(pos - 1, |run| run.start.max(min));
+            pos = self.shown_number_around(pos).map_or(pos, |unit| unit.start.max(min));
         }
         let moved = pos != self.cursor;
         self.cursor = pos;
@@ -1975,11 +1976,18 @@ impl Document {
             return false;
         }
         let mut pos = self.due_delay_run_at(from).map_or(from + 1, |run| run.end);
+        pos = self.shown_number_around(pos).map_or(pos, |unit| unit.end);
         while pos < len && self.tokens[pos].is_unseen_mark() {
             pos += 1;
         }
         self.cursor = pos;
         true
+    }
+
+    /// The note reference, date or number that `pos` lies inside of: one place for the cursor.
+    fn shown_number_around(&self, pos: usize) -> Option<std::ops::Range<usize>> {
+        let unit = self.expansion_containing(pos).filter(|unit| unit.start < pos)?;
+        matches!(self.tokens.get(unit.start), Some(Token::RawVariable(v)) if matches!(v.group, 0xD4 | 0xD5 | 0xD7 | 0xDA)).then_some(unit)
     }
 
     /// The run of delayed codes that have come due (`D1 16` .. `D1 17`) which begins at `pos`.
@@ -4101,16 +4109,15 @@ impl Document {
         else {
             return false;
         };
-        let sys_num = def
-            .system_id
-            .map(|id| (id.saturating_sub(0x80)) as u8)
-            .unwrap_or(0xFF);
+        // WP writes no system number where a style is switched on in the text.
+        let sys_num = 0xFF;
         let mut seq = Vec::new();
         seq.push(Token::RawVariable(RawVariableFunction::style_open_on(
             pid, def.hash, sys_num,
         )));
-        seq.extend(def.on_part1);
-        seq.extend(def.on_part2);
+        // WP's styles of notes and boxes begin with that of the document; in the text it is left out.
+        let nested = |t: &Token| matches!(t, Token::RawVariable(v) if v.is_open_style_on() || v.is_open_style_off());
+        seq.extend(def.on_part1.into_iter().chain(def.on_part2).filter(|t| !nested(t)));
         seq.push(Token::RawVariable(RawVariableFunction::style_open_off()));
         self.insert_tokens(&seq);
         true
@@ -6363,8 +6370,13 @@ impl Document {
     ///
     /// A formula that uses something wordexact cannot calculate keeps the result it has.
     pub fn recalculate_tables(&mut self) -> crate::table_formula::RecalcReport {
+        self.recalculate_tables_at(None)
+    }
+
+    /// [`Self::recalculate_tables`] with `now` as the time for `TIME()`, `DATE()` and the like.
+    pub fn recalculate_tables_at(&mut self, now: Option<crate::dates::DateTime>) -> crate::table_formula::RecalcReport {
         use crate::table_formula::{
-            eval_formula, needs_another_pass, CalcTable, FormulaEnv,
+            eval_formula_value, needs_another_pass, wp_error_number, CalcTable, FormulaClock, FormulaEnv, FormulaValue,
             RecalcReport, NOT_CALCULATED,
         };
         use std::collections::{BTreeMap, BTreeSet};
@@ -6381,11 +6393,14 @@ impl Document {
         // Formula cells: table, row, scanned cell and number type.
         let mut cells = Vec::new();
         let mut calc_tables = Vec::with_capacity(scanned.len());
+        let mut clock = FormulaClock { now: now.or_else(|| Some(crate::dates::DateTime::now())), ..FormulaClock::default() };
         for (ti, t) in scanned.iter().enumerate() {
             let cols = t.col_widths.len().max(1);
             let rows = if t.rows.len() * cols > MAX_CELLS { 0 } else { t.rows.len() };
             let mut values = vec![vec![None; cols]; rows];
             let mut formulas = vec![vec![None; cols]; rows];
+            let mut texts = vec![vec![String::new(); cols]; rows];
+            clock.date_formats.push(self.date_format_at(t.table_start));
             let columns = &t.number_types;
             for (r, row) in t.rows.iter().enumerate().take(rows) {
                 for cell in &row.cells {
@@ -6393,6 +6408,7 @@ impl Document {
                     let Some(code) = CellCode::parse(rv).filter(|_| cell.col_idx < cols) else { continue };
                     let c = cell.col_idx;
                     if !code.text_format().ignore_calc {
+                        texts[r][c] = tokens_plain_text_slice(&self.tokens, cell.body_start, cell.end_tok).trim().to_string();
                         values[r][c] = code.value().or_else(|| {
                             let txt = tokens_plain_text_slice(&self.tokens, cell.body_start, cell.end_tok);
                             marks_at(cell.end_tok).read(&txt)
@@ -6406,7 +6422,7 @@ impl Document {
                     }
                 }
             }
-            calc_tables.push(CalcTable { name: self.table_name_at(t.table_start, ti), rows, cols, values, formulas });
+            calc_tables.push(CalcTable { name: self.table_name_at(t.table_start, ti), rows, cols, values, formulas, texts });
         }
 
         let mut floating_map: BTreeMap<String, (Option<String>, Option<f64>)> = BTreeMap::new();
@@ -6436,9 +6452,10 @@ impl Document {
             cur_col: 0,
             visiting: BTreeSet::new(),
             results: BTreeMap::new(),
+            clock: &clock,
             cells_read: 0,
         };
-        let mut results: Vec<Option<Result<f64, String>>> = vec![None; cells.len()];
+        let mut results: Vec<Option<Result<FormulaValue, String>>> = vec![None; cells.len()];
         // Long chains of cells that refer to cells further down need several passes.
         for _ in 0..64 {
             let mut progress = false;
@@ -6453,10 +6470,10 @@ impl Document {
                 env.cur_col = cell.col_idx;
                 env.visiting = BTreeSet::from([key]);
                 let formula = env.tables[*ti].formulas[*r][cell.col_idx].clone().unwrap_or_default();
-                let res = eval_formula(&formula, &mut env);
+                let res = eval_formula_value(&formula, &mut env);
                 env.remember(key, &res);
-                if let Ok(v) = res {
-                    env.tables[*ti].values[*r][cell.col_idx] = Some(v);
+                if let Ok(v) = &res {
+                    env.tables[*ti].values[*r][cell.col_idx] = if let FormulaValue::Number(n) = v { Some(*n) } else { None };
                 }
                 progress |= !needs_another_pass(&res);
                 waiting |= needs_another_pass(&res);
@@ -6486,7 +6503,7 @@ impl Document {
         env.cur_table = None;
         for (begin, end, name, formula, number) in floating {
             env.visiting = BTreeSet::new();
-            let res = eval_formula(&formula, &mut env);
+            let res = eval_formula_value(&formula, &mut env);
             if let Err(e) = &res {
                 report.errors.push(format!("Floating {name}: {e}"));
             }
@@ -6497,15 +6514,13 @@ impl Document {
         changes.sort_by_key(|c| std::cmp::Reverse(c.0));
         for (code_tok, start, end, res, number) in changes {
             let (stored, text) = match res {
-                Ok(v) => (Ok(v), number.format(v)),
-                // WP's error numbers; the names are those of other spreadsheets.
-                Err(e) => match e.as_str() {
-                    "#DIV/0!" => (Err(0x01), Some("??".to_string())),
-                    "#CYCLE!" => (Err(0x19), Some("ERR".to_string())),
-                    "#VALUE!" => (Err(0x16), Some("??".to_string())),
-                    "#ERR!" => (Err(0x1D), Some("??".to_string())),
-                    "#REF!" => (Err(0x0D), Some("??".to_string())),
-                    _ => continue,
+                Ok(FormulaValue::Number(v)) => (Ok(Some(v)), number.format(v)),
+                Ok(FormulaValue::Text(text)) => (Ok(None), Some(text)),
+                Ok(FormulaValue::Nothing) => (Ok(None), Some(String::new())),
+                Err(e) => match wp_error_number(&e) {
+                    Some(0x19) => (Err(0x19), Some("ERR".to_string())),
+                    Some(n) => (Err(n), Some("??".to_string())),
+                    None => continue,
                 },
             };
             // A date or another currency: the text would be wrong, so the cell stays as it is.
@@ -6624,7 +6639,11 @@ impl Document {
 
     /// The date format in force at the cursor.
     pub fn date_format_at_cursor(&self) -> Vec<u16> {
-        let before = (0..self.cursor.min(self.tokens.len())).rev();
+        self.date_format_at(self.cursor)
+    }
+
+    fn date_format_at(&self, pos: usize) -> Vec<u16> {
+        let before = (0..pos.min(self.tokens.len())).rev();
         before
             .filter_map(|i| match &self.tokens[i] {
                 Token::RawVariable(rv) => crate::dates::date_format(rv),
