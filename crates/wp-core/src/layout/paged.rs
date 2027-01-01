@@ -764,8 +764,9 @@ impl PagedLayout {
         self.ensure_page(usize::MAX, doc, metrics);
         let mut out = SaveLayout::default();
         out.pages = self.head.len();
+        // Codes, not characters.
         let mut codes: Vec<usize> = Vec::new();
-        doc.tokens().iter().enumerate().for_each(|(i, t)| {
+        doc.tokens().non_chars().for_each(|(i, t)| {
             if needs_place(t) {
                 codes.push(i);
             }

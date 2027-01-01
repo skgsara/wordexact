@@ -185,6 +185,35 @@ impl TokenBuffer {
         TokenIter { cells: self.cells.iter_range(range), tokens: self }
     }
 
+    /// The tokens that are not characters, with their places, in reading order. Faster than
+    /// `iter` with a test of every token: a character is told by its number alone. (A character
+    /// that is not a plain one is given as well.)
+    pub fn non_chars(&self) -> impl Iterator<Item = (usize, &Token)> + Clone + '_ {
+        let cells = self.cells.iter().enumerate().filter(|(_, cell)| **cell >= PLAIN_CHARS);
+        cells.map(|(i, cell)| (i, self.token_of(*cell)))
+    }
+
+    /// The tokens that are neither plain characters nor one of the five plain codes (hard and
+    /// soft return, tab, hard space, hard page), in no order: a short list in any document.
+    pub fn kept_codes(&self) -> impl Iterator<Item = &Token> + '_ {
+        self.kept.iter()
+    }
+
+    /// Call `text` with the bytes of runs of printable ASCII characters, spaces and hard returns
+    /// as WP stores them in a document (`0x80` for a space, `0xCC` for a hard return), and
+    /// `other` with every other token, all in reading order.
+    pub(crate) fn encode_text(&self, out: &mut Vec<u8>, mut other: impl FnMut(&Token, &mut Vec<u8>)) {
+        const SPACE: u32 = ' ' as u32;
+        const FIRST: u32 = '!' as u32;
+        const LAST: u32 = '~' as u32;
+        self.cells.iter().for_each(|&cell| match cell {
+            FIRST..=LAST => out.push(cell as u8),
+            SPACE => out.push(0x80),
+            PLAIN_CHARS => out.push(0xCC),
+            _ => other(self.token_of(cell), out),
+        });
+    }
+
     pub fn contains(&self, needle: &Token) -> bool {
         self.iter().any(|item| item == needle)
     }
@@ -539,6 +568,38 @@ mod tests {
         }
         buf.discard_range(0, buf.len());
         assert!(buf.is_empty() && buf.kept.is_empty() && buf.free.is_empty());
+    }
+
+    /// The short cuts for saving give what reading every token gives.
+    #[test]
+    fn the_lists_of_codes_are_those_found_by_reading_every_token() {
+        let mut all = samples();
+        all.extend("Plain text, and more of it.".chars().map(Token::Char));
+        all.extend(samples());
+        let mut buf = TokenBuffer::from_vec(all.clone());
+        // A place that was given up is not a code any more.
+        let gone = buf.remove(16);
+        all.remove(16);
+        assert_eq!(gone, code(1));
+        let non_chars: Vec<(usize, &Token)> = buf.non_chars().collect();
+        let wanted: Vec<(usize, &Token)> =
+            all.iter().enumerate().filter(|(_, t)| !matches!(t, Token::Char(c) if (*c as u32) < PLAIN_CHARS)).collect();
+        assert_eq!(non_chars, wanted);
+        let is_code = |t: &&Token| matches!(t, Token::RawVariable(_));
+        assert_eq!(buf.kept_codes().filter(is_code).count(), all.iter().filter(is_code).count());
+        assert!(buf.kept_codes().all(|t| plain(t).is_none() || *t == Token::default()));
+        let (mut fast, mut slow) = (Vec::new(), Vec::new());
+        let other = |t: &Token, out: &mut Vec<u8>| out.extend_from_slice(format!("<{t:?}>").as_bytes());
+        buf.encode_text(&mut fast, other);
+        for t in &all {
+            match t {
+                Token::Char(c @ '!'..='~') => slow.push(*c as u8),
+                Token::Char(' ') => slow.push(0x80),
+                Token::HardReturn => slow.push(0xCC),
+                t => other(t, &mut slow),
+            }
+        }
+        assert_eq!(fast, slow);
     }
 
     #[test]

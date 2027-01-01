@@ -482,9 +482,9 @@ impl Document {
     /// count) or when codes were added since the document was loaded.
     pub fn save_needs_layout(&self) -> bool {
         self.wpd_prefix.as_ref().is_none_or(|p| p.new_document)
-            // `fold` reads the two halves of the text in plain loops; `any` asks for each token.
+            // Short codes are not characters.
             || (!self.keep_short_codes
-                && self.tokens.iter().fold(false, |found, tok| found || crate::wpd::complete::is_short_code(tok)))
+                && self.tokens.non_chars().fold(false, |found, (_, tok)| found || crate::wpd::complete::is_short_code(tok)))
     }
 
     pub(crate) fn encode_wpd(&self, layout: Option<&SaveLayout>) -> Vec<u8> {
@@ -510,11 +510,7 @@ impl Document {
         // Where the tokens are that are not characters: the passes for codes read only these.
         let mut codes: Vec<usize> = Vec::new();
         if !every_pass {
-            self.tokens.iter().enumerate().for_each(|(i, tok)| {
-                if !matches!(tok, Token::Char(_)) {
-                    codes.push(i);
-                }
-            });
+            self.tokens.non_chars().for_each(|(i, _)| codes.push(i));
         }
         let codes_at = || codes.iter().map(|&i| (i, &self.tokens[i]));
         let kinds = if every_pass { CodeKinds::EVERY } else { CodeKinds::of(codes_at().map(|(_, tok)| tok)) };
@@ -554,15 +550,18 @@ impl Document {
         let mut doc_area = if completed.is_empty() && second_codes.is_empty() && characters.is_none() && !every_pass {
             // Nothing to replace or to add: the tokens as they stand, in two plain loops.
             let body = open_style.iter().chain(self.tokens.iter());
-            if !all.pairs {
-                crate::wpd::stream::encode_document_area_iter(body)
-            } else if all.links {
-                crate::wpd::stream::encode_paired_document_area_of(body, all)
+            // Without a link the search for codes that lack their partner reads no character.
+            let first = open_style.len();
+            let sparse = open_style.iter().enumerate().chain(codes_at().map(|(i, tok)| (first + i, tok)));
+            let unpaired = match (all.pairs, all.links) {
+                (false, _) => Vec::new(),
+                (true, false) => crate::wpd::stream::unpaired_expansion_codes_at(sparse),
+                (true, true) => crate::wpd::stream::unpaired_expansion_codes(body.clone()),
+            };
+            if unpaired.is_empty() && !all.paragraph_styles {
+                // Every token as it stands: text goes in as bytes, without a look at each token.
+                crate::wpd::stream::encode_document_area_of(open_style, &self.tokens)
             } else {
-                // Without a link the search for codes that lack their partner reads no character.
-                let first = open_style.len();
-                let codes = open_style.iter().enumerate().chain(codes_at().map(|(i, tok)| (first + i, tok)));
-                let unpaired = crate::wpd::stream::unpaired_expansion_codes_at(codes);
                 crate::wpd::stream::encode_without_unpaired(body, unpaired, all.paragraph_styles)
             }
         } else {
@@ -6152,7 +6151,7 @@ impl Document {
         let mut changed = 0;
         // A file name code has group `0xD4`; a text without one is not read a second time.
         let is_name = |tok: &Token| matches!(tok, Token::RawVariable(rv) if rv.group == 0xD4);
-        let names = if self.tokens.iter().fold(false, |found, tok| found || is_name(tok)) {
+        let names = if self.tokens.kept_codes().any(is_name) {
             outdated_filenames(self.tokens.iter(), path)
         } else {
             Vec::new()

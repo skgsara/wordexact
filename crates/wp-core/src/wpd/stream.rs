@@ -474,6 +474,15 @@ pub fn encode_document_area_iter<'a>(tokens: impl IntoIterator<Item = &'a Token>
     out
 }
 
+/// `encode_document_area_iter` for `first` followed by the tokens of a document.
+pub(crate) fn encode_document_area_of(first: &[Token], tokens: &crate::token_buffer::TokenBuffer) -> Vec<u8> {
+    let mut out = Vec::with_capacity(first.len() + tokens.len());
+    first.iter().for_each(|token| encode_token(token, &mut out));
+    tokens.encode_text(&mut out, encode_token);
+    crate::merge_codes::complete_merge_codes(&mut out);
+    out
+}
+
 #[inline(always)]
 fn encode_token(token: &Token, out: &mut Vec<u8>) {
     match token {
