@@ -1637,6 +1637,8 @@ struct LayoutState {
     center_current_page: bool,
     center_pages: bool,
     delayed_codes: Vec<(u16, u16)>,
+    /// Delayed codes took effect with this page. WP writes them at its top, in front of the text.
+    codes_came_due: bool,
     /// Paragraph format codes read last. They take effect where the next paragraph starts.
     para_format: ParagraphFormat,
     border: Option<Arc<para_border::ParagraphBorder>>,
@@ -1840,6 +1842,7 @@ impl LayoutState {
             center_current_page: false,
             center_pages: false,
             delayed_codes: Vec::new(),
+            codes_came_due: false,
             para_format: ParagraphFormat::default(),
             border: None,
             open_border: None,
@@ -4079,6 +4082,7 @@ fn layout_subdocument(
         center_current_page: false,
         center_pages: false,
         delayed_codes: Vec::new(),
+        codes_came_due: false,
         para_format: ParagraphFormat::default(),
         border: None,
         open_border: None,
@@ -4818,6 +4822,7 @@ fn build_page_number_line(
         center_current_page: false,
         center_pages: false,
         delayed_codes: Vec::new(),
+        codes_came_due: false,
         para_format: ParagraphFormat::default(),
         border: None,
         open_border: None,
@@ -8120,7 +8125,9 @@ fn layout_single_page(
         // Pre-scan leading non-visible formatting tokens before the first content token or break
         // so page chrome (headers, footers, page numbers, top/bottom margins, paper size) takes
         // effect immediately on this page without requiring a hoist retry.
-        let mut pre_idx = page_end::text_start(tokens, page_start_tok);
+        // Behind delayed codes that came due a return at the top of the page does not go dormant.
+        let mut pre_idx =
+            if state.codes_came_due { page_start_tok } else { page_end::text_start(tokens, page_start_tok) };
         let mut pre_f1 = f1_skip_depth;
         // Footnotes continued from the previous page stand at the foot of this one. When they
         // leave no room for text, the page holds only notes and the text goes on after it.
@@ -11131,6 +11138,7 @@ fn next_page_entry(doc: &Document, out: &SinglePageOutcome) -> (LayoutState, Opt
 
 /// Count delayed codes down by one page and apply those that are due.
 fn apply_due_delayed_codes(doc: &Document, next_state: &mut LayoutState) {
+    next_state.codes_came_due = false;
     if !next_state.delayed_codes.is_empty() {
         let mut due_pids = Vec::new();
         let mut still_waiting = Vec::new();
@@ -11150,6 +11158,7 @@ fn apply_due_delayed_codes(doc: &Document, next_state: &mut LayoutState) {
         }
         due_pids.reverse();
         still_waiting.reverse();
+        next_state.codes_came_due = !due_pids.is_empty();
         next_state.delayed_codes = still_waiting;
         let mut dummy_sup = 0u8;
         for pid in due_pids {
