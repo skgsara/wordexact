@@ -134,8 +134,9 @@ its own faces as bitmaps at 300 dpi ("soft fonts") and uses the fonts of the pri
 - **Advance up or down at the end of a row**: what is left of the row has no height; the next row begins that much lower
   (`resume1`, `resume3`). Behind a place from the top edge (`brochur1`, `brochur2`) a row of full height follows.
 - A **last page with nothing on it** is not printed. One with only a header or a footer is.
-- Exports and printing of wordexact use the rules for soft fonts. `wp-cli export-ps --postscript-printer` also uses the
-  fonts and widths of a PostScript printer, as WP does here; the comparison is made that way.
+- Exports and printing of wordexact use the fonts and widths of a PostScript printer, as WP does here (the default
+  since 2027-01-01). `--window-fonts` of `wp-cli export-ps` and `export-pdf` keeps the widths of the window.
+  The Print dialog counts pages as they are printed.
 
 Open (reviewer, 2027-01-01): 25% of WP's lines in the 48 WP 6-8 files and 21% in the shipped ones still have another baseline
 here or other text. Nearly half of the lines without a partner are in the Russian file `2495467f5690`: its text is now nearly as long as

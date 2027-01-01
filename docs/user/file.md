@@ -63,6 +63,7 @@ All three open the same dialog.
 
 - **Print...** prints all pages, this page, or the pages you type, such as 1,3-5 (F5). **Output Options...** in that dialog has reverse order, both sides, and printing into a file.
 - **Export PDF...** writes a PDF file that looks like the printed pages.
+- Text in a font of the printer (Times, Helvetica, Courier) has other widths on paper than in the window, as in WordPerfect. Its lines and pages can then end at other places.
 - **Export PostScript...** writes the same as PostScript.
 
 ## Preferences

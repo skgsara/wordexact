@@ -1620,11 +1620,15 @@ impl AppState {
     pub fn toggle_attribute(&mut self, attr: Attribute) {
         let maybe_sel = self.normalized_selection();
         self.edit_with_undo(|doc, sel| {
-            if let Some((lo, hi)) = maybe_sel {
+            *sel = None;
+            // In a heading whose style is automatic WP changes the style, block or not.
+            let (lo, hi) = maybe_sel.unwrap_or((doc.cursor(), doc.cursor()));
+            if doc.switch_in_automatic_style(attr, lo, hi) {
+                return;
+            }
+            if maybe_sel.is_some() {
                 doc.toggle_attribute_over(attr, lo, hi);
-                *sel = None;
             } else {
-                *sel = None;
                 doc.toggle_attribute(attr);
             }
         });
@@ -3897,7 +3901,7 @@ impl AppState {
             &LayoutOptions {
                 enable_kerning: self.config.enable_kerning,
                 size_ratios: self.config.size_ratios,
-                device: wp_core::OutputDevice::Printer,
+                device: wp_core::OutputDevice::PostScriptPrinter,
                 hide_highlight: !self.config.show_highlight,
                 ..LayoutOptions::default()
             },
@@ -3927,7 +3931,7 @@ impl AppState {
             &LayoutOptions {
                 enable_kerning: self.config.enable_kerning,
                 size_ratios: self.config.size_ratios,
-                device: wp_core::OutputDevice::Printer,
+                device: wp_core::OutputDevice::PostScriptPrinter,
                 hide_highlight: !self.config.show_highlight,
                 ..LayoutOptions::default()
             },
@@ -4614,6 +4618,22 @@ impl AppState {
         Ok(count)
     }
 
+    /// Page of the cursor in the print, from 1, and the number of printed pages. Text in fonts of a
+    /// printer can end its pages elsewhere than in the window.
+    pub fn printed_page(&self) -> (usize, usize) {
+        let doc = &self.active().document;
+        let layout = self.renderer.layout_document_with_options(
+            doc,
+            &LayoutOptions {
+                enable_kerning: self.config.enable_kerning,
+                size_ratios: self.config.size_ratios,
+                device: wp_core::OutputDevice::PostScriptPrinter,
+                ..LayoutOptions::default()
+            },
+        );
+        (layout.page_and_line_for_cursor(doc.cursor()).0 + 1, layout.page_count())
+    }
+
     /// Warning to show after an export or print whose text runs off the paper.
     pub fn off_page_warning(&self) -> Option<String> {
         self.renderer
@@ -4622,7 +4642,7 @@ impl AppState {
                 &LayoutOptions {
                     enable_kerning: self.config.enable_kerning,
                     size_ratios: self.config.size_ratios,
-                    device: wp_core::OutputDevice::Printer,
+                    device: wp_core::OutputDevice::PostScriptPrinter,
                     ..LayoutOptions::default()
                 },
             )
@@ -4638,7 +4658,7 @@ impl AppState {
             &LayoutOptions {
                 enable_kerning: self.config.enable_kerning,
                 size_ratios: self.config.size_ratios,
-                device: wp_core::OutputDevice::Printer,
+                device: wp_core::OutputDevice::PostScriptPrinter,
                 ..LayoutOptions::default()
             },
         );
@@ -6036,6 +6056,60 @@ mod tests {
         assert!(!now.0 && later.0);
         assert_eq!((now.1, now.2), (later.1, later.2));
         assert!(now.3 == later.3, "another picture");
+    }
+
+    /// As in WP 8.1: in a heading whose style is automatic the window changes the style, with or
+    /// without a block, and puts no pair of codes into the text.
+    #[test]
+    fn an_attribute_in_an_automatic_heading_changes_the_style() {
+        for block in [false, true] {
+            let mut state = AppState::new(Document::new(), RenderConfig::default());
+            let bold = ([Token::AttrOn(Attribute::Bold)], [Token::AttrOff(Attribute::Bold)]);
+            let doc = state.active_document_mut();
+            *doc = Document::new();
+            let prefix = doc.ensure_wpd_prefix_mut();
+            let (pid, _) = prefix.add_style_data_packet("Heading 1", wp_core::StyleKind::Paragraph, &bold.0, &[], &[], &bold.1);
+            prefix.packets.iter_mut().find(|p| p.id == pid).unwrap().data[27] |= 0x40;
+            doc.insert_str("One\nTwo\nplain");
+            let (start, end) = (doc.min_cursor(), doc.tokens().len());
+            doc.apply_style_to_range(pid, start, end - 6);
+            let o = doc.tokens().iter().position(|t| *t == Token::Char('O')).unwrap();
+            doc.set_cursor(o + 2);
+            state.active_mut().selection_anchor = block.then_some(o);
+            let on = |s: &AppState, c: char| {
+                let mut doc = s.document().clone();
+                doc.set_cursor(doc.tokens().iter().position(|t| *t == Token::Char(c)).unwrap() + 1);
+                doc.is_attribute_active(Attribute::Italic)
+            };
+            let file = |s: &AppState| {
+                let doc = s.document();
+                let style = doc.wpd_prefix().unwrap().packet_by_id(pid).unwrap().data.clone();
+                (doc.tokens().iter().cloned().collect::<Vec<_>>(), style)
+            };
+            let before = file(&state);
+            state.toggle_attribute(Attribute::Italic);
+            assert!(on(&state, 'O') && on(&state, 'e') && on(&state, 'T') && !on(&state, 'p'), "block {block}");
+            let pairs = state.document().tokens().iter().filter(|t| **t == Token::AttrOn(Attribute::Italic)).count();
+            // One in the begin codes of each heading, none in the text.
+            assert_eq!(pairs, 2, "block {block}");
+            state.undo();
+            assert!(!on(&state, 'O') && !on(&state, 'T'));
+            assert_eq!(file(&state), before, "undo, block {block}");
+        }
+    }
+
+    /// The Print dialog counts pages as they are printed: Courier of the printer comes in every size
+    /// there, in the window in two only.
+    #[test]
+    fn the_print_dialog_has_the_pages_of_the_print() {
+        let mut state = AppState::new(Document::new(), RenderConfig::default());
+        let doc = state.active_document_mut();
+        *doc = Document::new();
+        doc.insert_font_face(wp_core::font_choice::PRINTER_COURIER, Some(1200));
+        doc.insert_str(&"line\n".repeat(50));
+        state.re_render();
+        assert_eq!(state.page_count(), 1);
+        assert_eq!(state.printed_page(), (2, 2));
     }
 
     #[test]

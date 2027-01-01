@@ -157,3 +157,22 @@ python3 scripts/fetch_wpd_corpus.py --govdocs-shards 1000 --clean-only --package
 
 - **100% (49/49)** of WP 6.0–8.1 bare documents passed round-trip (`reparsed_tokens_match: true`, `reparsed_text_match: true`).
 - **100% (286/286)** of legacy WP 4.2/Mac/5.0/5.1 documents exited cleanly with zero panics.
+
+## 6. Files with another copyright
+
+Searching the text of all 335 files of `corpus-v1` found five circulars of the International Maritime
+Organization (IMO). They came with `govdocs1`, which collected files from `.gov` sites, but they are
+no works of the US government and not in the public domain. **Copyright: International Maritime Organization**
+(`COMSAR/Circ.15` holds a joint manual of IMO, IHO and WMO). The files themselves have no copyright line.
+This project has no licence for them; they serve only to test reading and are not in Git.
+
+| File | Source | Circular | SHA-256 begins |
+|---|---|---|---|
+| `318893.wp` | `govdocs1:318` | MSC/Circ.816, MEPC/Circ.331 (25 June 1997) | `0458d2895108` |
+| `044846.wp` | `govdocs1:044` | COMSAR/Circ.15 (9 March 1998) | `0a24993c7583` |
+| `318904.wp` | `govdocs1:318` | COMSAR/Circ.16 (4 March 1998) | `44de2ab144ad` |
+| `321055.wp` | `govdocs1:321` | MSC/Circ.803 (9 June 1997) | `ddf13b4022bc` |
+| `466804.wp` | `govdocs1:466` | MSC/Circ.772, MEPC/Circ.319 (19 December 1996) | `e9392ea61d15` |
+
+The search looked for the names of IMO only. Other files of `govdocs1` may have authors outside the
+US government too; that was not checked.

@@ -349,9 +349,9 @@ one or two records `12` (a zero word, then the data). The data is WPG 2.0 record
 metafile, with or without the placeable header. When both are there, the WPG version is used.
 
 Five metafiles are in the native files of the corpus, four of them without a WPG version. WP 8.1 for
-Linux leaves the box of these four empty, on the screen and in PostScript. wordexact draws them
-(`wmf.rs`): the picture is in the file (presumably the Windows versions of WP show it). Clipping, raster
-operations and turned text are not followed. Metafiles can also be inserted from disk.
+Linux leaves the box of these four empty, on the screen and in PostScript, and so does wordexact since
+2027-01-01 (decision of the owner). The metafile stays in the file when it is saved. Metafiles can be
+inserted from disk (`wmf.rs`); clipping, raster operations and turned text are not followed.
 
 ## Sizes in equations
 

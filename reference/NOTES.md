@@ -74,7 +74,7 @@ Record clean-room findings in `docs/re/`.
 
 ## 4. Real-World WP `<= 8.1` Test Corpus (Local Only)
 
-Fast path — download and SHA-256-verify the pinned public-domain / permissive [`corpus-v1` GitHub Release](https://github.com/skgsara/wordexact/releases/tag/corpus-v1) into gitignored `reference/corpus/`:
+Fast path — download and SHA-256-verify the pinned public-domain / permissive [`corpus-v1` GitHub Release](https://github.com/skgsara/wordexact/releases/tag/corpus-v1) into gitignored `reference/corpus/` (five files are circulars, copyright International Maritime Organization, and not public domain; see `docs/re/03-corpus-testing.md`, section 6):
 
 ```bash
 python3 scripts/fetch_wpd_corpus.py --from-release

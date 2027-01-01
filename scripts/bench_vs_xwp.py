@@ -397,6 +397,11 @@ def median_of(rows: list[dict], step: str, field: str) -> float | None:
     return round(statistics.median(v), 1) if v and len(v) == len(rows) else None
 
 
+def allowed(step: str, xwp_ms: float, a) -> float:
+    """How many ms slower than WP a step may be: a share of WP's time, but at least what runs differ by."""
+    return max(xwp_ms * a.tolerance, a.key_slack_ms if step == "key_ms" else a.slack_ms)
+
+
 def report(rows: list[dict], a) -> tuple[str, list[str]]:
     out, bad = [], []
     for pages in a.pages:
@@ -414,7 +419,7 @@ def report(rows: list[dict], a) -> tuple[str, list[str]]:
                     if v["wordexact"] is None:
                         bad.append(f"{pages}p {step}: wordexact did not finish")
                         break
-                    if v["xwp"] is not None and v["wordexact"] > v["xwp"] * (1 + a.tolerance) + a.slack_ms:
+                    if v["xwp"] is not None and v["wordexact"] > v["xwp"] + allowed(step, v["xwp"], a):
                         bad.append(f"{pages}p {step} {what}: {v['wordexact']} ms against {v['xwp']} ms")
         for what, step in (("after opening", "background_open"), ("after the edits", "background"),
                            ("before saving", "background_before_save")):
@@ -449,7 +454,9 @@ def main() -> int:
     ap.add_argument("--out", type=Path)
     ap.add_argument("--gate", action="store_true", help="exit 1 if wordexact is slower, is killed or loses text")
     ap.add_argument("--tolerance", type=float, default=0.10)
-    ap.add_argument("--slack-ms", type=float, default=5.0)
+    ap.add_argument("--slack-ms", type=float, default=100.0,
+                    help="ms a step may always be slower; runs at 0.10 CPU differ by about 100")
+    ap.add_argument("--key-slack-ms", type=float, default=5.0, help="the same for one typed character")
     a = ap.parse_args()
     a.repo = a.repo.resolve()
     a.gui = (a.gui or a.repo / "target-nopango/release/wp-gui").resolve()

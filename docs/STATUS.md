@@ -149,7 +149,7 @@ Window:
    converters including MS Word; macro commands.
 2. Phase 12: run the speed gate several times on a quiet machine; memory.
 3. Phase 13: boxes and tables on the canvas, rules and baselines in print, rows at other zooms.
-4. Phase 15: the owner's decisions below; macOS.
+4. Phase 15: the two open questions below; macOS.
 
 ## Decisions
 
@@ -158,22 +158,28 @@ Settled by the owner:
 - Bitmaps that WP makes from the free bundled fonts may be committed as test data; nothing made from Corel's fonts (2027-01-01).
 - "486/Pentium-class" is an emulated limit: 0.10 of a modern processor. The 32-bit build stays `i686` with SSE2 (2027-01-01).
 - The 24 MiB limit is the container's count, as on a machine of 1999 that could drop program pages. Resident memory is still reported (2027-01-01).
+- Where WP and wordexact differ, WP decides (2027-01-01). In detail:
+  - Print and exports use a PostScript printer's fonts, as WP's print does. Courier of the printer is then
+    scaled to every size. The window keeps WP's window, which has Courier in 10 and 12 pt only, so pages
+    can end elsewhere on paper than in the window. `--window-fonts` exports with the window's widths.
+  - Text at an aligned tab that is too wide runs off the paper in print, with a warning.
+  - A box whose OLE object has only a Windows metafile stays empty. The picture stays in the file.
+  - Attributes switched in an automatic heading change the style, and WP's opening undoes that.
+- The widths of 14 display faces measured from live WP are wanted (2027-01-01).
+- Packages: the `no-pango` build, no code signing, the id `io.github.skgsara.wordexact` and the maintainer
+  line "The wordexact contributors" are right (2027-01-01).
+- Five files of `corpus-v1` are circulars of the International Maritime Organization; its copyright is
+  stated ([note 03](re/03-corpus-testing.md), section 6) (2027-01-01).
+
+Chosen without the owner, who left it open (2027-01-01):
+- The Phase 12 gate fails when the median of a step is slower than WP's by more than 10%, or by more than
+  100 ms if that is more (5 ms for one typed character). Runs differ by about 100 ms.
 
 Open:
-- For the fixed-pitch printer faces wordexact follows WP's window (Courier in 10 and 12 pt only), not
-  WP's print, which scales them. Three files therefore have the window's page counts. Keep that?
-- The widths of 14 display faces were measured from live WP by the approved method. Confirm that this extension is wanted.
-- How much slower than WP may a step be before the Phase 12 gate fails? Runs at 0.10 CPU differ by about 100 ms.
-- The check for a file changed by someone else now uses a 128-bit non-cryptographic mark instead of SHA-256 (faster save). Keep that?
-- WP leaves boxes with OLE objects empty; wordexact draws their pictures. Keep that?
-- Attributes switched in an automatic heading: the window writes an Off/On pair, which stays; WP changes
-  the style and loses that on the next opening. Keep the pair?
-- Should exports use a PostScript printer's fonts by default, as WP does (`--postscript-printer`)? Pages can
-  then end elsewhere than in the window.
-- Text at an aligned tab that is too wide runs off the paper in print, as in WP, with a warning. Keep that?
-- Packages: the `no-pango` build, no code signing, the id `io.github.skgsara.wordexact` and the maintainer
-  line "The wordexact contributors". Are these right?
-- Some files of `corpus-v1` are IMO circulars, not public domain as labelled. Postponed by the owner; to be settled before a release.
+- A file changed by another program while it is open: WP 8.1 saves over it and says nothing (live, three
+  cases, [note 28](re/28-performance.md)). wordexact asks first. Keep the question, or follow WP?
+- The text of the public release page `corpus-v1` still calls all its files public domain or permissively
+  licensed. Stating the copyright is not a permission to publish the five IMO files; a new release could leave them out.
 
 ## How to check
 
@@ -187,7 +193,7 @@ cargo build --workspace && cargo build --workspace --release
 
 | Check | Command | Needs |
 |---|---|---|
-| All tests and offline suites | `python3 scripts/run_checks.py` (847 tests, 9 suites, about 2 minutes) | nothing |
+| All tests and offline suites | `python3 scripts/run_checks.py` (850 tests, 9 suites, about 2 minutes) | nothing |
 | Unedited save | `python3 scripts/test_lossless_roundtrip.py` | corpus |
 | Comparison with WP | `python3 scripts/compare_real_files.py oracle`, then `printed`, then `compare` | corpus, Docker, WP |
 | WP accepts our files | `python3 scripts/gate_phase10_live.py`, `python3 scripts/gate_phase11_unknown.py` | Docker, WP |

@@ -855,7 +855,9 @@ This release bundle contains real-world WordPerfect documents filtered to **WP <
 ## Upstream Sources & License Basis
 
 1. **DigitalCorpora `govdocs1`** (`https://digitalcorpora.org/corpora/file-corpora/files/`, shards `000..999`):
-   U.S. federal government `.gov` documents (public domain, 17 U.S.C. § 105).
+   U.S. federal government `.gov` documents (public domain, 17 U.S.C. § 105), except five circulars of the
+   International Maritime Organization: `318893.wp`, `044846.wp`, `318904.wp`, `321055.wp` and `466804.wp`.
+   These are copyright International Maritime Organization and not in the public domain.
 2. **`openpreserve/format-corpus`** (OPF):
    CC0 1.0 Universal (`https://github.com/openpreserve/format-corpus`).
 3. **`apache/tika`**:

@@ -1,5 +1,4 @@
-//! Reader for Windows metafiles (WMF), alone or inside a WPG 2.0 capsule, where WP keeps the
-//! pictures of OLE objects. Covers what such pictures use: lines, polygons, rectangles, ellipses,
+//! Reader for Windows metafiles (WMF) that are inserted from disk. Covers what such pictures use: lines, polygons, rectangles, ellipses,
 //! text and bitmaps. Clipping, raster operations and turned text are not followed.
 
 use crate::graphics::{decode_bmp, integer_sin_cos_1024, VectorGraphic, VectorPrimitive};

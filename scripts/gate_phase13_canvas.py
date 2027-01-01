@@ -215,8 +215,7 @@ def gate(a: argparse.Namespace) -> int:
         def job(x):
             f, z = x
             g = measure(f, z, min(MAX_PAGES, len(printed[f])), pics, cli, env, tmp, a.diff)
-            r = subprocess.run([str(cli), "export-ps", "--wpd", str(f), "--out", str(tmp / f"{f.stem}{z}.ps"),
-                                "--postscript-printer"], env=env, cwd=tmp, capture_output=True, text=True)
+            r = subprocess.run([str(cli), "export-ps", "--wpd", str(f), "--out", str(tmp / f"{f.stem}{z}.ps")], env=env, cwd=tmp, capture_output=True, text=True)
             if r.returncode:
                 sys.exit(r.stderr)
             n, _ = CP.compare_pages(printed[f], CP.read_ours(tmp / f"{f.stem}{z}.ps"))

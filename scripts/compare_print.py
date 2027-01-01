@@ -25,8 +25,8 @@ to any one letter, or to none (wordexact draws some as shapes). `symbols` counts
 
 WP prints with its driver "Passthru PostScript". Text in printer fonts then has the
 widths of Times, Helvetica and Courier, and lines and pages end by these; the window
-without a printer uses other widths. So wordexact exports with `--postscript-printer`,
-the same choice (`--no-printer` leaves it out).
+without a printer uses other widths. wordexact exports with the
+printer's widths too (`--no-printer` exports with those of the window).
 
   python3 scripts/compare_print.py print   [--sets fixtures native shipped]
   python3 scripts/compare_print.py compare [--sets ...] [--out report.json] [--show NAME]
@@ -722,7 +722,7 @@ def compare(files: list[dict], args) -> int:
         env["WORDEXACT_METRICS"] = "/nonexistent"
         cwd = tempfile.gettempdir()
     cli = args.wp_cli.resolve()
-    extra = [] if args.no_printer else ["--postscript-printer"]
+    extra = ["--window-fonts"] if args.no_printer else []
     jobs = [(f, cli, env, cwd, bool(args.show), extra) for f in files if not args.show or args.show in f["name"]]
     with ProcessPoolExecutor(args.jobs) as pool:
         rows = list(pool.map(one, jobs))
@@ -769,7 +769,7 @@ def main() -> int:
     ap.add_argument("--show", metavar="NAME", help="only files whose name contains NAME, with every difference")
     ap.add_argument("--as-users", action="store_true", help="without Corel's fonts and metrics, as users have it")
     ap.add_argument("--no-printer", action="store_true",
-                    help="export without `--postscript-printer`: printer fonts as WP's window has them "
+                    help="export with `--window-fonts`: printer fonts as WP's window has them "
                          "when no printer is chosen")
     ap.add_argument("--shard", default="1/1", help="K/N: with `print`, the K-th of N equal parts, to run N side by side")
     ap.add_argument("--container", default=f"wx3_canvas_print_{os.getpid()}", help="name of the print container")

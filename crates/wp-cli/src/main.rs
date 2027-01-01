@@ -148,9 +148,13 @@ enum Subcommands {
         /// Kerning is off anyway; accepted for older scripts.
         #[arg(long, conflicts_with = "kerning")]
         no_kerning: bool,
-        /// Use the fonts of a PostScript printer, as WordPerfect does when one is chosen: text in
-        /// printer fonts then has other widths, and its lines and pages can end elsewhere.
+        /// Lay out text in printer fonts as the window does. Without this option such text has the
+        /// widths of a PostScript printer's fonts, as in WordPerfect's own print, and its lines and
+        /// pages can end elsewhere than in the window.
         #[arg(long)]
+        window_fonts: bool,
+        /// This is the default; accepted for older scripts.
+        #[arg(long, hide = true, conflicts_with = "window_fonts")]
         postscript_printer: bool,
         #[arg(long)]
         embed_fonts: bool,
@@ -177,9 +181,13 @@ enum Subcommands {
         /// Kerning is off anyway; accepted for older scripts.
         #[arg(long, conflicts_with = "kerning")]
         no_kerning: bool,
-        /// Use the fonts of a PostScript printer, as WordPerfect does when one is chosen: text in
-        /// printer fonts then has other widths, and its lines and pages can end elsewhere.
+        /// Lay out text in printer fonts as the window does. Without this option such text has the
+        /// widths of a PostScript printer's fonts, as in WordPerfect's own print, and its lines and
+        /// pages can end elsewhere than in the window.
         #[arg(long)]
+        window_fonts: bool,
+        /// This is the default; accepted for older scripts.
+        #[arg(long, hide = true, conflicts_with = "window_fonts")]
         postscript_printer: bool,
         #[arg(long)]
         embed_fonts: bool,
@@ -512,9 +520,9 @@ fn warn_off_page(layout: &wp_core::DocumentLayout) {
     }
 }
 
-fn print_options(enable_kerning: bool, postscript_printer: bool) -> LayoutOptions {
+fn print_options(enable_kerning: bool, window_fonts: bool) -> LayoutOptions {
     use wp_core::OutputDevice::{PostScriptPrinter, Printer};
-    let device = if postscript_printer { PostScriptPrinter } else { Printer };
+    let device = if window_fonts { Printer } else { PostScriptPrinter };
     LayoutOptions { enable_kerning, device, ..LayoutOptions::default() }
 }
 
@@ -883,7 +891,8 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             font_dirs,
             kerning,
             no_kerning: _,
-            postscript_printer,
+            window_fonts,
+            postscript_printer: _,
             embed_fonts,
             pages,
             reverse,
@@ -893,7 +902,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             let bytes = fs::read(&wpd)?;
             let doc = Document::from_wpd_bytes(&bytes)?;
             let renderer = build_renderer(&font_dirs);
-            let doc_layout = renderer.layout_document_with_options(&doc, &print_options(kerning, postscript_printer));
+            let doc_layout = renderer.layout_document_with_options(&doc, &print_options(kerning, window_fonts));
             let page_subset = match pages.as_deref() {
                 Some(spec) => PageSubset::parse(spec)?,
                 None => PageSubset::All,
@@ -942,7 +951,8 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             font_dirs,
             kerning,
             no_kerning: _,
-            postscript_printer,
+            window_fonts,
+            postscript_printer: _,
             embed_fonts,
             pages,
             reverse,
@@ -952,7 +962,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             let bytes = fs::read(&wpd)?;
             let doc = Document::from_wpd_bytes(&bytes)?;
             let renderer = build_renderer(&font_dirs);
-            let doc_layout = renderer.layout_document_with_options(&doc, &print_options(kerning, postscript_printer));
+            let doc_layout = renderer.layout_document_with_options(&doc, &print_options(kerning, window_fonts));
             let page_subset = match pages.as_deref() {
                 Some(spec) => PageSubset::parse(spec)?,
                 None => PageSubset::All,

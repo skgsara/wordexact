@@ -1828,13 +1828,7 @@ fn main() {
                     st_rc.borrow_mut().finish_layout();
                     let (cur_pg, total_pg, base_name) = {
                         let st = st_rc.borrow();
-                        let total = st.rendered().document_layout.page_count();
-                        let cur = st
-                            .rendered()
-                            .document_layout
-                            .cursor
-                            .map(|c| c.page_index + 1)
-                            .unwrap_or(1);
+                        let (cur, total) = st.printed_page();
                         let stem = st
                             .file_path()
                             .and_then(|p| p.file_stem())

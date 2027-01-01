@@ -297,6 +297,9 @@ No step, in the run above. What is left:
   read and its 128-bit mark (MurmurHash3) compared with the mark of what we read or wrote. The
   mark is no protection against a file made on purpose to have the same mark; SHA-256 is still
   used where files are compared for tests.
+  **WP 8.1 has no such check** (live, 2027-01-01): a file was opened, `ZZQ` typed, and the file on disk
+  left alone, given a later time, or replaced by another document. Ctrl+S wrote WP's document over it
+  each time, without a question.
 
 `layout_single_page` must stay a function of its arguments. A new field in `LayoutState` that holds
 a token number must be moved in `LayoutState::shift_tokens`, as `table_resume.table_start_tok` and
@@ -388,7 +391,7 @@ after typing a sentence equal those of the version before this work.
 
 `scripts/bench_vs_xwp.py` sends keys with xdotool and waits until both the program and the X server
 have been quiet for 0.6 s; the last burst of CPU ends the step. X server CPU is reported apart. It
-reads the saved file back. `--gate` exits with 1 if a step is slower by more than 10 % plus 5 ms,
+reads the saved file back. `--gate` exits with 1 if a step is slower by more than 10 % or 100 ms, whichever is more (5 ms for one character),
 text is lost or the program is killed. It needs the reference files and Docker, so it does not
 run in CI.
 

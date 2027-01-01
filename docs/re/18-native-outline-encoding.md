@@ -410,12 +410,12 @@ What wordexact does:
   was not found. WP does not check it: a file with another number in all places is opened
   in the same way. wordexact writes the same kind of sum, and WP's own number for a form that is
   in the file already.
-- **The window of wordexact still writes the Off/On pair of case 1** when an attribute is switched
-  in such a heading, because WP loses its own form on the next opening, and the pair stays.
-  Taking the `D4 54` codes out of the file does not help: WP 8.1 goes back to the old form all
-  the same. Whether the window should follow WP here is for the owner to decide.
+- **The window does the same** since the owner decided it on 2027-01-01 (before, it wrote the Off/On
+  pair of case 1). So the change is lost on the next opening, as in WP. Taking the `D4 54` codes out
+  of the file does not help: WP 8.1 goes back to the old form all the same. QuickFormat and the Font
+  dialog still write codes into the text; what WP does there was not tried.
 
-Rules that keep such pairs whole in wordexact (tests `style_edits.rs`, `attr_fuzz.rs`):
+Rules that keep Off/On pairs whole, which files can hold (tests `style_edits.rs`, `attr_fuzz.rs`):
 
 - The codes inside a style's begin and end codes are never taken as the partner of a code in the
   text, nor are codes in WP's undo text.

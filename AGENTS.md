@@ -28,7 +28,7 @@
 - **Live WP tools:** `scripts/gate_phase10_live.py` and `gate_phase11_unknown.py` (WP accepts our files), `compare_real_files.py` (text, pages, line ends), `wp_print_reference.py` (WP's own PostScript; native printing works, see `docs/re/09`), `glyph_reference.py` (letters against WP's), `wp_line_probe.py` and `measure_wp_widths.py` (line positions and widths), `bench_vs_xwp.py` (speed).
 - **Keys:** the default keyboard is WP 8.1 for Linux's, each key pressed in the live program (`docs/re/30-menu-inventory.md`). F6 is Bold and F8 is Select there. Exit is Shift+Ctrl+F4.
 - **Rasterizer:** WP's own is in `crates/wp-render/src/t1` (integers only) and is the default; `WORDEXACT_RASTERIZER=freetype` brings FreeType back. WP-made bitmaps of the bundled fonts are in `crates/wp-render/tests/data/` and compared in `cargo test`.
-- **Owner decisions (2027-01-01):** the CPU limit is emulated (0.10 of a processor, 32-bit build stays `i686`); the 24 MiB limit is the container's count; bitmaps WP makes from the free bundled fonts may be committed, nothing made from Corel's fonts.
+- **Owner decisions (2027-01-01):** the CPU limit is emulated (0.10 of a processor, 32-bit build stays `i686`); the 24 MiB limit is the container's count; bitmaps WP makes from the free bundled fonts may be committed, nothing made from Corel's fonts. Where WP and wordexact differ, WP decides; details under "Decisions" in `docs/STATUS.md`.
 - **Widths:** numbers measured from WP's own output may be committed (`crates/wp-render/assets/metrics/`). Numbers taken from Corel or Bitstream metrics files may not.
 
 ## Reference Oracle & Phase Handoff

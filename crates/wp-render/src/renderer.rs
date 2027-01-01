@@ -833,11 +833,12 @@ impl PageRenderer {
         )
     }
 
-    /// The document as WP prints it: lines and pages end as in the window, and letters advance by
-    /// whole dots of 1/300 inch. For export and printing.
+    /// The document as WP prints it on a PostScript printer: text in fonts of a printer has the widths of
+    /// Times, Helvetica and Courier in every size, so its lines and pages can end elsewhere than in the
+    /// window, and letters advance by whole dots of 1/300 inch. For export and printing.
     pub fn layout_for_print(&self, doc: &Document, enable_kerning: bool) -> DocumentLayout {
         let options =
-            LayoutOptions { enable_kerning, device: OutputDevice::Printer, ..LayoutOptions::default() };
+            LayoutOptions { enable_kerning, device: OutputDevice::PostScriptPrinter, ..LayoutOptions::default() };
         self.layout_document_with_options(doc, &options)
     }
 

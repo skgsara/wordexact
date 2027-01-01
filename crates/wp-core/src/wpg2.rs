@@ -109,9 +109,6 @@ struct Decoder {
     palette: Vec<[u8; 4]>,
     bitmap: Option<([i64; 4], Matrix)>,
     text_at: Option<(i64, i64, Matrix)>,
-    /// Area of the last capsule in WPU, and its metafile until a WPG 2.0 version of it turns up.
-    capsule: Option<[i32; 4]>,
-    metafile: Option<(Vec<u8>, [i32; 4])>,
     /// Open groups: records left and transform.
     groups: Vec<(usize, Matrix)>,
     /// Open compound polygon: records left, object, collected subpaths.
@@ -144,8 +141,6 @@ pub(crate) fn decode(bytes: &[u8], start: usize) -> VectorGraphic {
         palette: Vec::new(),
         bitmap: None,
         text_at: None,
-        capsule: None,
-        metafile: None,
         groups: Vec::new(),
         compound: None,
         raster_bytes: 0,
@@ -178,9 +173,6 @@ impl Decoder {
             let Some((parts, len)) = r.var().zip(r.var()) else { return };
             let Some(rec) = r.at.checked_add(len).and_then(|end| b.get(r.at..end)) else { return };
             r.at += len;
-            if kind != 0x12 {
-                self.play_metafile();
-            }
             if kind == 0x02 || self.out.primitives.len() >= MAX_PRIMITIVES {
                 break;
             }
@@ -189,15 +181,7 @@ impl Decoder {
                 self.record(kind, parts, rec, depth);
             }
         }
-        self.play_metafile();
         self.finish_compound();
-    }
-
-    /// Draw the metafile of a capsule that has no WPG 2.0 version of the same picture.
-    fn play_metafile(&mut self) {
-        if let Some((bytes, area)) = self.metafile.take() {
-            self.out.primitives.extend(crate::wmf::play(&bytes, area));
-        }
     }
 
     fn record(&mut self, kind: u8, parts: usize, rec: &[u8], depth: usize) {
@@ -233,14 +217,10 @@ impl Decoder {
                     self.text(rec, x, y, &m);
                 }
             }
-            // Object image inside a capsule: a WMF, or WPG 2.0 records after a zero word.
+            // Object image inside a capsule: WPG 2.0 records after a zero word, or a WMF. WP 8.1 for
+            // Linux leaves the box empty when there is only the WMF, on the screen and in print.
             0x12 if depth < MAX_NESTING && rec.get(2) == Some(&4) && rec.get(3) != Some(&0) => {
-                self.metafile = None;
                 self.records(&rec[2..], depth + 1);
-            }
-            0x12 => {
-                let data = rec.get(2..).filter(|d| crate::wmf::is_wmf(d));
-                self.metafile = data.map(<[u8]>::to_vec).zip(self.capsule);
             }
             0x25 => {
                 if let Some(c) = rec.first_chunk::<3>() {
@@ -455,12 +435,6 @@ impl Decoder {
                 let (a, b) = (self.point(r)?, self.point(r)?);
                 // A block starts at its top edge; the first baseline is about one line lower.
                 self.text_at = Some((a.0.min(b.0), a.1.max(b.1) - 160 * ONE, o.m));
-            }
-            0x21 => {
-                let (a, b) = (self.point(r)?, self.point(r)?);
-                let (a, b) = (self.place(&o.m, a), self.place(&o.m, b));
-                let size = |i: usize| (a[i] - b[i]).abs();
-                self.capsule = Some([a[0].min(b[0]), a[1].min(b[1]), size(0), size(1)]);
             }
             0x20 if parts > 0 && self.groups.len() < 64 => self.groups.push((parts, o.m)),
             _ => {}
@@ -1023,6 +997,24 @@ mod tests {
         let row: Vec<u8> = (0u8..90).map(|i| if i % 30 < 12 { 9 } else { i }).collect();
         let data = [row.repeat(300), vec![1; 90]].concat();
         assert_eq!(unpack_rle(&pack_rle(&data, 90, 3), 90, 301), data);
+    }
+
+    /// WP 8.1 for Linux leaves the box of an OLE object empty when its picture is a metafile only.
+    #[test]
+    fn a_capsule_with_a_metafile_only_is_empty() {
+        // A metafile with one rectangle, in a capsule over the whole picture.
+        let words = [1, 9, 0x300, 24, 0, 0, 7, 0, 0, 7, 0, 0x41B, 50, 50, 0, 0, 3, 0, 0];
+        let wmf: Vec<u8> = words.iter().flat_map(|w: &u16| w.to_le_bytes()).chain([0]).collect();
+        assert!(crate::wmf::decode(&wmf).is_some_and(|g| !g.primitives.is_empty()));
+        let empty = VectorGraphic { width_wpu: 1000, height_wpu: 800, bg_rgb: None, primitives: vec![], meta_json: None };
+        let mut w = Writer { out: encode(&empty), height: 800 };
+        w.out.truncate(w.out.len() - 4);
+        let mut corners = vec![0, 0];
+        push_words(&mut corners, &[0, 0, 1000, 800]);
+        w.record(4, 0x21, 1, &corners);
+        w.record(4, 0x12, 0, &[&[0, 0], &wmf[..]].concat());
+        w.record(4, 0x02, 0, &[]);
+        assert!(crate::graphics::decode_wpg2(&w.out).unwrap().primitives.is_empty());
     }
 
     /// WP fills with the brush of class 4 records; the class 3 ones are defaults of the program
