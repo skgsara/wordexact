@@ -49,6 +49,10 @@ pub fn layout_face(data: &[u8], name: Option<&str>) -> Option<String> {
     let sans = matches!(kind & 0x0F, 1 | 4 | 7) || kind & 0x0F == 0x0C && data[10..12] == [0x16, 0x41];
     let bold = data[15] >= 0x90;
     let italic = data[16] & 1 != 0;
+    if data[10..12] == [0x07, 0x99] && data[20..22] == [0x00, 0x10] {
+        // Pictures (`Wingdings`). WP has no such font and takes the nearest of its own by the measures.
+        return Some("Aachen".to_owned());
+    }
     if data[20..22] == [0x00, 0x10] {
         // One group of fonts 0.39 em wide on average is called bold but has the regular widths.
         let bold = bold && !(data[0] == 0x27 && data[10] != 0);

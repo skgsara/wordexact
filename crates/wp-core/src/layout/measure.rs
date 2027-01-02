@@ -320,13 +320,40 @@ pub(super) fn spaced(height_wpu: i32, fp16: u32) -> i32 {
     ((i64::from(height_wpu) * i64::from(fp16)) >> 16).max(1) as i32
 }
 
-/// Whether a space ends its line. Two spaces that go beyond the margin stay on the line, others
-/// begin the next one.
-pub(super) fn spaces_end_line(item: &PendingItem, line: &mut PendingLine, avail_sub: i64) -> bool {
+/// Whether a space in front of the tokens `rest` ends its line, which is `too_wide` with it. Two spaces that go beyond the margin stay on the line,
+/// others begin the next one. One is enough if an attribute or a style ends between it and the return
+/// (live probes): the return then stands on a line of its own.
+pub(super) fn spaces_end_line<'a>(
+    item: &PendingItem,
+    line: &mut PendingLine,
+    avail_sub: i64,
+    too_wide: bool,
+    rest: impl Iterator<Item = &'a Token>,
+) -> bool {
     let is_space = |it: &PendingItem| it.kind == PendingKind::Space && it.suppress_at_wrap;
-    is_space(item)
-        && line.last().is_some_and(is_space)
-        && line.end_sub(None, avail_sub) > avail_sub
+    if !is_space(item) {
+        return false;
+    }
+    if line.last().is_some_and(is_space) {
+        return line.end_sub(None, avail_sub) > avail_sub;
+    }
+    too_wide && !line.is_empty() && ends_something_before_return(rest)
+}
+
+fn ends_something_before_return<'a>(rest: impl Iterator<Item = &'a Token>) -> bool {
+    let mut ends = false;
+    for tok in rest {
+        match tok {
+            Token::AttrOff(_) => ends = true,
+            Token::RawVariable(rv) if (rv.group, rv.subgroup) == (0xDD, 0x08) => ends = true,
+            Token::HardReturn => return ends,
+            Token::RawVariable(rv) if rv.is_hard_eol() => return ends,
+            Token::RawVariable(rv) if rv.group != 0xE0 && rv.group != 0xD0 => {}
+            Token::AttrOn(_) | Token::RawSingleByte(0x8C) => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Whether a line would be too long with one more item, so that the item starts a new line.

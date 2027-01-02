@@ -59,7 +59,7 @@ import wp_print_reference as wpr  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE = REPO_ROOT / "reference" / "canvas_work" / "print"
 SETS = ("fixtures", "native", "shipped")
-PARSER_VERSION = 10
+PARSER_VERSION = 11
 
 # ------------------------------------------------------------ reading PostScript
 
@@ -219,7 +219,7 @@ class WpPage:
         bold, italic, symbol = face_of(self.font)
         x, y = self.cur
         for c in wpr.ps_string(raw):
-            if c == 32:
+            if c == 32 and (self.core or not symbol):  # in WP's symbol fonts 32 is a letter
                 self.word = True
             else:
                 px, py = self.at(x, y)
@@ -509,6 +509,19 @@ def read_ours(path: Path) -> list[dict]:
             elif op in (b"colorimage", b"image"):
                 p.shapes.append((0, 0, 0, 0))
             prev = f
+        # A letter with a shadow is set three times, its shadow a twentieth of the size away. WP's own
+        # operator for it counts as one letter.
+        kept: list[tuple] = []
+        for g in p.glyphs:
+            if kept and g[2] == kept[-1][2]:
+                dx, dy, off = g[0] - kept[-1][0], g[1] - kept[-1][1], g[3] / 20
+                if abs(dx + off) < 1 and abs(dy + off) < 1:
+                    kept[-1] = g
+                    continue
+                if abs(dx) < 0.1 and abs(dy) < 0.1:
+                    continue
+            kept.append(g)
+        p.glyphs = kept
         pages.append(p.as_dict())
     return pages
 

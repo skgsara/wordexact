@@ -1113,6 +1113,11 @@ fn superior_digit_overrides(afm: &AfmMetrics) -> Vec<(u8, &'static str)> {
     .collect()
 }
 
+/// How far the shadow of a letter stands from it.
+fn shadow_offset_centipt(g: &PositionedGlyph) -> i64 {
+    i64::from(g.style.size_50pt) / 10
+}
+
 /// Text matrix that slants letters as WP 8.1 does for a font without italics: 15 to 64.
 const SLANTED_TEXT: &str = "1 0 0.234375 1";
 
@@ -2663,16 +2668,16 @@ fn render_ps_lines<'a>(
                 *cur_font = Some((ps_font_id, size_c));
             }
             if g.shadow {
-                emit_ps_rgb(ps, cur_rgb, (128, 128, 128));
-                let _ = writeln!(
-                    ps,
-                    "{lit} {} {} T",
-                    fmt_centipt(x_c + 60),
-                    fmt_centipt(y_c - 60)
-                );
+                // As WP prints it: the letter a twentieth of the size lower and further right, and over it an
+                // outlined white one.
+                let off = shadow_offset_centipt(g);
+                emit_ps_rgb(ps, cur_rgb, fg_rgb);
+                let _ = writeln!(ps, "{lit} {} {} T", fmt_centipt(x_c + off), fmt_centipt(y_c - off));
+                emit_ps_rgb(ps, cur_rgb, (255, 255, 255));
+                let _ = writeln!(ps, "{lit} {} {} T", fmt_centipt(x_c), fmt_centipt(y_c));
             }
             emit_ps_rgb(ps, cur_rgb, fg_rgb);
-            if g.outline {
+            if g.outline || g.shadow {
                 let _ = writeln!(ps, "{lit} {} {} TO", fmt_centipt(x_c), fmt_centipt(y_c));
             } else {
                 let _ = writeln!(ps, "{lit} {} {} T", fmt_centipt(x_c), fmt_centipt(y_c));
@@ -3630,16 +3635,14 @@ fn render_pdf_lines<'a>(
                     content.push_str("0 Tr\n");
                     *cur_tr = 0;
                 }
-                emit_pdf_rgb(content, cur_rgb, (128, 128, 128));
-                let _ = writeln!(
-                    content,
-                    "{matrix} {} {} Tm {lit} Tj",
-                    fmt_centipt(x_c + 60),
-                    fmt_centipt(y_c - 60)
-                );
+                let off = shadow_offset_centipt(g);
+                emit_pdf_rgb(content, cur_rgb, fg_rgb);
+                let _ = writeln!(content, "{matrix} {} {} Tm {lit} Tj", fmt_centipt(x_c + off), fmt_centipt(y_c - off));
+                emit_pdf_rgb(content, cur_rgb, (255, 255, 255));
+                let _ = writeln!(content, "{matrix} {} {} Tm {lit} Tj", fmt_centipt(x_c), fmt_centipt(y_c));
             }
             // The letter under drawn strokes is not painted.
-            let want_tr = if matches!(missing, Some(Missing::Strokes(_))) { 3 } else { u8::from(g.outline) };
+            let want_tr = if matches!(missing, Some(Missing::Strokes(_))) { 3 } else { u8::from(g.outline || g.shadow) };
             if *cur_tr != want_tr {
                 if want_tr == 1 {
                     content.push_str("0.30 w\n");

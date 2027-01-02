@@ -99,7 +99,7 @@ fn rounded_off(em: i64, style: &FontStyle) -> i64 {
 
 /// The same for the letter `ch` of a style, in 1/3000 WPU; 0 for one that was not set yet.
 pub(super) fn lost_by_letter(style: &FontStyle, ch: char) -> i64 {
-    if !OutputDevice::postscript_fonts() || !is_printer_face(&style.family) {
+    if !OutputDevice::postscript_fonts() || !is_printer_face(&style.family) || is_from_symbol_font(ch) {
         return 0;
     }
     EXACT.with_borrow(|m| m.get(&(*style, ch)).copied()).map_or(0, |em| rounded_off(i64::from(em), style))
@@ -195,9 +195,16 @@ fn dots(wpu: i64) -> i64 {
 
 fn unit(item: &PendingItem) -> i64 {
     match &item.glyph {
-        Some((_, style, _)) if is_printer_face(&style.family) => 1,
+        Some((ch, style, _)) if is_printer_face(&style.family) && !is_from_symbol_font(*ch) => 1,
         _ => DOT,
     }
+}
+
+/// Whether a character is in no font of the printer. WP prints it from its own symbol fonts, as bitmaps.
+fn is_from_symbol_font(ch: char) -> bool {
+    !ch.is_ascii()
+        && crate::export::unicode_to_winansi_opt(ch).is_none()
+        && crate::export::unicode_to_adobe_symbol(ch).is_none()
 }
 
 /// Lower edge of an underline below the baseline and its thickness, and lower edge of a strikeout above
@@ -257,8 +264,11 @@ pub(super) fn place(
         last = i + 1;
     }
     let spare = room - printed;
+    // A space at the end of the line needs no room.
+    let space_behind: i64 = items.iter().zip(&steps).rev().take_while(|(it, _)| it.kind == PendingKind::Space).map(|(_, w)| w).sum();
     let mut offset = 0;
-    if spare < 0 && !margin_align && just != Justification::Left {
+    if spare < 0 && spare + space_behind >= 0 && !margin_align {
+    } else if spare < 0 && !margin_align && just != Justification::Left {
         // Text that came out wider than the line is pushed together from its start. With left
         // justification it runs over the margin.
         take_away(items, &mut steps, last, -spare);
