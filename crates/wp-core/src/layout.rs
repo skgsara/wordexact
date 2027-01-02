@@ -5506,7 +5506,7 @@ fn slice_region(out: &RegionLayoutOutput, from: i32, avail: i32, force: bool) ->
     }
 }
 
-/// `true` if the text of a column ends with a return, so that one empty line follows its `lines`.
+/// `true` if the text of a column, cell or box ends with a return, so that one empty line follows its `lines`.
 fn ends_in_empty_line(tokens: &TokenBuffer, lines: &[LayoutLine]) -> bool {
     lines.last().is_some_and(|l| {
         l.ended_by == LineBreakKind::HardReturn
@@ -6283,7 +6283,7 @@ fn layout_region_lines(
     if stopped_reason == RegionStopReason::EndOfSlice
         && (!current.is_empty()
             || lines.is_empty()
-            || ((break_on_hcol || table_cell.is_some()) && ends_in_empty_line(tokens, &lines)))
+            || ends_in_empty_line(tokens, &lines))
     {
         if current.is_empty() {
             state.enter_frame(&mut y_top_wpu, &mut frames);
@@ -9083,7 +9083,16 @@ fn layout_single_page(
                         } else {
                             !lines.is_empty()
                         };
-                    if !in_paragraph && text_before && late_boxes.contains(&idx) && !on_columns && placed.exclusion.is_some() {
+                    // The line of the code itself can stand over the box if it is empty.
+                    let text_under = |e: &BoxExclusion| {
+                        lines.iter().any(|l| l.y_top_wpu < e.y1_wpu && l.y_top_wpu + l.line_height_wpu > e.y0_wpu)
+                            || !current.is_empty() && y_top_wpu < e.y1_wpu
+                    };
+                    if !in_paragraph
+                        && late_boxes.contains(&idx)
+                        && !on_columns
+                        && placed.exclusion.as_ref().is_some_and(text_under)
+                    {
                         // The text before the code has no room beside a page box: the page ends at the code,
                         // also inside a line, and the box begins the next one.
                         if !current.is_empty() {

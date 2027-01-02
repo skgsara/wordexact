@@ -390,6 +390,9 @@ fn subdocument(doc: &Document, pid: u16) -> Vec<Token> {
 }
 
 /// Lay out the text of a box or a caption in the document's initial font.
+/// What rounding can take from the width of a line.
+const ROUNDED_OFF_WPU: i32 = 2;
+
 fn box_text(at: &Place, tokens: Vec<Token>, width: i32) -> RegionLayoutOutput {
     let mut state = LayoutState::from_document(at.doc, at.options);
     state.page_width_wpu = at.state.page_width_wpu;
@@ -672,13 +675,18 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
             (true, _, true) => page_h - pad_h,
         };
         let mut out = box_text(at, tokens, along);
-        let used_w = out.lines.iter().map(line_right).max().unwrap_or(0).max(120);
+        let used_w = match out.lines.iter().filter(|l| !l.glyphs.is_empty()).map(line_right).max() {
+            Some(right) => right.max(120),
+            // A box without text does not become narrower (WP's print of a header with such a box).
+            None => along,
+        };
         let (tw, th) = if sideways { (out.end_y_wpu, used_w) } else { (used_w, out.end_y_wpu) };
         w = if auto_w { tw + pad_w } else { w };
         h = if auto_h { th + pad_h } else { h };
         let along = if sideways { h - pad_h } else { w - pad_w };
         if (auto_w && !sideways) || (auto_h && sideways) {
-            out = box_text(at, subdocument(at.doc, s.text_pid), along);
+            // Widths in print are rounded, so a line that just fits needs a little more.
+            out = box_text(at, subdocument(at.doc, s.text_pid), along + ROUNDED_OFF_WPU);
         }
         let deep = if sideways { w - pad_w } else { h - pad_h };
         if !(if sideways { auto_w } else { auto_h }) {

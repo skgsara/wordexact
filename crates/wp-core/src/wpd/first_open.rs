@@ -107,7 +107,8 @@ fn with_returns(tokens: Vec<Token>) -> Vec<Token> {
         } else if tok.is_tab() || matches!(tok, Token::RawVariable(v) if v.group == 0xE0) {
             // Centered and right-aligned text passes over tabs.
             in_line |= !matches!(now[0], 2 | 3);
-        } else if tok.to_plain_text().is_some() {
+        } else if tok.to_plain_text().is_some() || matches!(tok, Token::RawVariable(v) if (v.group, v.subgroup) == (0xDF, 0)) {
+            // A letter or a character box.
             in_line = true;
         }
     }
@@ -164,8 +165,10 @@ pub(crate) fn complete_system_styles(prefix: &mut WpdPrefix, tokens: Vec<Token>)
     }
     let parts: Vec<u16> = prefix.packets.iter().filter(|p| p.packet_type == PACKET_SUBDOCUMENT).map(|p| p.id).collect();
     for pid in parts {
-        if let Some(codes) = prefix.subdocument_tokens(pid).and_then(|t| completed(prefix, &t)) {
-            prefix.update_subdocument_packet(pid, &codes);
+        let Some(codes) = prefix.subdocument_tokens(pid) else { continue };
+        let opened = with_returns(completed(prefix, &codes).unwrap_or_else(|| codes.clone()));
+        if opened != codes {
+            prefix.update_subdocument_packet(pid, &opened);
         }
     }
     with_returns(without_empty_attributes(without_old_page_ends(completed(prefix, &tokens).unwrap_or(tokens))))
