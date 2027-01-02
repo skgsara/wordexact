@@ -841,7 +841,7 @@ class Phase14(Suite):
         self.menu(g, "r", "t", sub=4)
         self.answer(g, "Manual Kerning", (48, 37, "-0.05"))
         self.menu(g, "r", "t", sub=3)
-        self.answer(g, "Word Spacing", (225, 133, "50"), (330, 208, "0.1"), clicks=((24, 208), (18, 243), (18, 267)),
+        self.answer(g, "Word Spacing", (225, 161, "50"), (330, 236, "0.1"), clicks=((24, 236), (18, 271), (18, 295)),
                     shot="word_letter_spacing")
         codes, data = self.saved(g, doc)
         want = "[Leading Adj][Ovrstk][Ptr Cmnd][Adv Left:60][Just Lim][Kern]Words to space."

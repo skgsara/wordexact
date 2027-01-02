@@ -493,30 +493,67 @@ pub struct Typesetting {
     pub baseline: bool,
 }
 
-/// WP's Word Spacing and Letterspacing dialog, without the Set Pitch choices.
-pub fn word_letter_spacing(now: &Typesetting) -> Option<Typesetting> {
-    let form = Form::new("Word Spacing and Letterspacing", 430, 330);
-    let side = |x: i32, title: &str, value: u16| {
-        form.frame(x, 18, 200, 80, title);
+/// Letters to the inch where a character `width` WPU wide gets `percent` of that, as WP shows it.
+fn pitch_of(width: i32, percent: i64) -> String {
+    let wide = (i64::from(width) * percent / 100).max(1);
+    let pitch = format!("{:.2}", 1200.0 / wide as f64);
+    pitch.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// The percentage for `pitch` letters to the inch. WP 8.1 works it out from a whole number of WPU, rounded down.
+fn percent_of(width: i32, pitch: f64) -> i64 {
+    (1200.0 / pitch).round() as i64 * 100 / i64::from(width.max(1))
+}
+
+/// WP's Word Spacing and Letterspacing dialog. `widths`: the average letter and the space of the font, in WPU.
+pub fn word_letter_spacing(now: &Typesetting, widths: (i32, i32)) -> Option<Typesetting> {
+    let form = Form::new("Word Spacing and Letterspacing", 430, 360);
+    let side = |x: i32, title: &str, value: u16, width: i32| {
+        form.frame(x, 18, 200, 108, title);
         let chosen = match value {
             0 => 0,
             100 => 1,
             _ => 2,
         };
         let rows = [(x + 6, 22, "Normal"), (x + 6, 46, "WordPerfect Optimal"), (x + 6, 70, "Percent of Optimal:")];
-        (form.radios(&rows, chosen), form.number(x + 146, 70, 46, "", if value == 0 { 100 } else { value.into() }))
+        let radios = form.radios(&rows, chosen);
+        let percent: i64 = if value == 0 { 100 } else { value.into() };
+        let mut percent_field = form.number(x + 146, 70, 46, "", percent);
+        let mut pitch_field = form.text(x + 146, 98, 46, "Set Pitch:", &pitch_of(width, percent));
+        // Each of the two fields follows the other, and typing in one chooses it.
+        percent_field.set_trigger(fltk::enums::CallbackTrigger::Changed);
+        pitch_field.set_trigger(fltk::enums::CallbackTrigger::Changed);
+        percent_field.set_callback({
+            let (mut pitch_field, radios) = (pitch_field.clone(), radios.clone());
+            move |f| {
+                radios.choose(2);
+                if let Some(p) = f.value().trim().parse::<i64>().ok().filter(|p| (1..=9999).contains(p)) {
+                    pitch_field.set_value(&pitch_of(width, p));
+                }
+            }
+        });
+        pitch_field.set_callback({
+            let (mut percent_field, radios) = (percent_field.clone(), radios.clone());
+            move |f| {
+                radios.choose(2);
+                if let Some(p) = f.value().trim().replace(',', ".").parse::<f64>().ok().filter(|p| (0.01..=1200.0).contains(p)) {
+                    percent_field.set_value(&percent_of(width, p).to_string());
+                }
+            }
+        });
+        (radios, percent_field)
     };
-    let word = side(8, "Word Spacing", now.spacing.1);
-    let letter = side(222, "Letterspacing", now.spacing.0);
-    form.frame(8, 118, 414, 54, "Word Spacing Justification Limits");
-    let least = form.number(200, 122, 50, "Compressed to (0% - 100%):", now.limits.0.into());
-    let most = form.number(200, 146, 50, "Expanded to (100% - 9999%):", now.limits.1.into());
-    form.frame(8, 192, 414, 32, "Line Height [Leading] Adjustment");
-    let adjust = form.check(14, 197, "Adjust Leading", now.leading_wpu != 0);
-    let leading = form.length(300, 197, 60, "Between Lines:", now.leading_wpu.into());
-    let kerning = form.check(8, 232, "Automatic Kerning", now.kerning);
-    let baseline = form.check(8, 256, "Baseline Placement for Typesetting", now.baseline);
-    if !form.run(284) {
+    let word = side(8, "Word Spacing", now.spacing.1, widths.1);
+    let letter = side(222, "Letterspacing", now.spacing.0, widths.0);
+    form.frame(8, 146, 414, 54, "Word Spacing Justification Limits");
+    let least = form.number(200, 150, 50, "Compressed to (0% - 100%):", now.limits.0.into());
+    let most = form.number(200, 174, 50, "Expanded to (100% - 9999%):", now.limits.1.into());
+    form.frame(8, 220, 414, 32, "Line Height [Leading] Adjustment");
+    let adjust = form.check(14, 225, "Adjust Leading", now.leading_wpu != 0);
+    let leading = form.length(300, 225, 60, "Between Lines:", now.leading_wpu.into());
+    let kerning = form.check(8, 260, "Automatic Kerning", now.kerning);
+    let baseline = form.check(8, 284, "Baseline Placement for Typesetting", now.baseline);
+    if !form.run(312) {
         return None;
     }
     let value = |(kind, field): &(Radios, IntInput)| match kind.chosen() {
@@ -625,4 +662,15 @@ pub fn count_pages(pages: usize) {
     // There is nothing to cancel: this one only takes the Escape key.
     let hidden = Button::new(256, 76, 1, 1, None);
     run_modal(win, close, hidden);
+}
+
+#[cfg(test)]
+mod tests {
+    /// The fields of live WP 8.1 for 12 point ITC Galliard (letter 82 WPU, space 67 WPU).
+    #[test]
+    fn pitch_and_percentage_are_two_ways_to_say_the_same() {
+        assert_eq!((super::pitch_of(67, 100), super::pitch_of(82, 100)), ("17.91".into(), "14.63".into()));
+        assert_eq!(super::pitch_of(67, 130), "13.79");
+        assert_eq!(super::percent_of(82, 12.0), 121);
+    }
 }

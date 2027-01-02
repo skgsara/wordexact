@@ -241,6 +241,12 @@ pub struct FontStyle {
     pub size_50pt: u32,
 }
 
+/// Width in WPU of the average letter and of the space of a font, which WP's Letterspacing and Word Spacing count
+/// from: their Set Pitch is 1200 divided by the width.
+pub fn optimal_widths(metrics: &dyn FontMetricsProvider, style: &FontStyle) -> (i32, i32) {
+    (measure::average_advance_wpu(metrics, style), (measure::space_sub(metrics, style) / SUB_WPU_PER_WPU) as i32)
+}
+
 impl Default for FontStyle {
     fn default() -> Self {
         Self {
