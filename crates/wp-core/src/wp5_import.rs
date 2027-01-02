@@ -248,6 +248,8 @@ struct TableMargins {
     bottom: u16,
     /// Where the left margin of every column was written, and the thickest lines so far.
     columns: Vec<(usize, [u16; 2])>,
+    /// Header rows, which every page repeats, that have not begun yet.
+    header_rows: u16,
 }
 
 impl TableMargins {
@@ -843,6 +845,7 @@ impl Translator<'_> {
 
     fn stream(&mut self, s: &[u8], st: &mut Stream, out: &mut Vec<u8>) {
         let mut rest = s;
+        let mut late: Option<Code> = None;
         while let Some((code, len)) = read_code(rest) {
             rest = &rest[len..];
             // The first cell of a row belongs to the row code; anything else closes the row. WP puts the code of a
@@ -877,7 +880,13 @@ impl Translator<'_> {
                 Code::Byte(b) => single_byte(b, st, out),
                 Code::Fixed(b, body) => fixed(b, body, st, out),
                 Code::Var(0xD7, 0x02, body) => self.list_definition(body, rest, out),
+                // Conditional End of Page in front of a return with which WP 5.x ended the page goes behind it.
+                Code::Var(0xD9, 0x01, _) if returns_at_page_end(rest) => late = Some(code),
                 Code::Var(group, sub, body) => self.variable(group, sub, body, st, out),
+            }
+            if let (Code::Byte(0x8C), Some(Code::Var(group, sub, body))) = (code, late) {
+                self.variable(group, sub, body, st, out);
+                late = None;
             }
         }
         if st.row.as_ref().is_some_and(|r| r.open) {
@@ -1211,7 +1220,12 @@ impl Translator<'_> {
                 } else {
                     0x0B
                 };
-                st.row = Some(table_row(sub, body));
+                let mut row = table_row(sub, body);
+                if st.table.header_rows > 0 {
+                    st.table.header_rows -= 1;
+                    row.height.0 |= 4;
+                }
+                st.row = Some(row);
             }
             (0xDC, 0x00) => self.table_cell(st, body, out),
             (0xDC, 0x02) => {
@@ -1420,6 +1434,7 @@ impl Translator<'_> {
             put_nd(out, 0xD4, 0x2C, &nd);
         }
         put_var(out, 0xD4, 0x2B, &[3, 0, 0]);
+        margins.header_rows = word(def, 16).unwrap_or(0);
         (margins.top, margins.bottom) = (word(def, 12).unwrap_or(0), word(def, 14).unwrap_or(0));
         margins
     }
@@ -1479,6 +1494,17 @@ impl Translator<'_> {
         f.extend_from_slice(&nd);
         put_var(out, 0xD0, if first { subgroup } else { 0x0A }, &f);
     }
+}
+
+/// Whether only notes of the formatter (`D4`) stand before a return at the end of a page (`8C`).
+fn returns_at_page_end(mut rest: &[u8]) -> bool {
+    while let Some((code, len)) = read_code(rest) {
+        match code {
+            Code::Var(0xD4, ..) => rest = &rest[len..],
+            code => return matches!(code, Code::Byte(0x8C)),
+        }
+    }
+    false
 }
 
 /// `[Superscript On] number [Superscript Off]` as WP displays a note number.
