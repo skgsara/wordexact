@@ -372,7 +372,39 @@ enum GraphicSource {
     Fill(crate::fill::FillPattern, (i32, i32)),
 }
 
+/// A file read before: its name, time and size, and its bytes.
+type FileRead = (String, Option<std::time::SystemTime>, u64, Arc<[u8]>);
+
+static FILES: Mutex<Vec<FileRead>> = Mutex::new(Vec::new());
+
+/// The largest picture read from disk.
+const LARGEST_FILE: u64 = 64 << 20;
+
 impl SharedGraphic {
+    /// A picture that is a file. Read again only when the file has changed. Files of the system that claim to be
+    /// empty, some of which make a reader wait, are not opened: a document names the file.
+    pub fn on_disk(name: &str) -> Option<Self> {
+        // A document must not make Windows sign in at another computer.
+        if cfg!(windows) && name.starts_with(['\\', '/']) && name[1..].starts_with(['\\', '/']) {
+            return None;
+        }
+        let about = std::fs::metadata(name).ok().filter(|m| m.is_file() && (1..=LARGEST_FILE).contains(&m.len()))?;
+        let key = (about.modified().ok(), about.len());
+        let mut files = FILES.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(f) = files.iter().find(|f| f.0 == name && (f.1, f.2) == key) {
+            return Self::from_encoded(&f.3);
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(name).ok()?, LARGEST_FILE), &mut bytes).ok()?;
+        let bytes: Arc<[u8]> = bytes.into();
+        files.retain(|f| f.0 != name);
+        if files.len() >= 8 {
+            files.remove(0);
+        }
+        files.push((name.to_string(), key.0, key.1, bytes.clone()));
+        Self::from_encoded(&bytes)
+    }
+
     /// `None` if `bytes` cannot be decoded.
     pub fn from_encoded(bytes: &[u8]) -> Option<Self> {
         let encoded = match cached_graphic(bytes, None) {

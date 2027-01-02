@@ -36,7 +36,7 @@ pub fn choose_macro(title: &str, action: &str, folder: &Path) -> Option<PathBuf>
     let form = Form::new(title, 340, 110);
     form.note(8, 6, 200, 18, "Macro Name:");
     let mut name = form.text(8, 28, 256, "", "");
-    let mut browse = push(270, 28, 60, "Find...");
+    let mut browse = form.file_button(270, 28);
     {
         let (mut field, folder) = (name.clone(), folder.to_path_buf());
         browse.set_callback(move |_| {
@@ -54,7 +54,7 @@ pub fn record_macro(folder: &Path) -> Option<(PathBuf, bool)> {
     let form = Form::new("Record Macro", 340, 130);
     form.note(8, 6, 200, 18, "Macro Name:");
     let mut name = form.text(8, 28, 256, "", "");
-    let mut browse = push(270, 28, 60, "Find...");
+    let mut browse = form.file_button(270, 28);
     {
         let (mut field, folder) = (name.clone(), folder.to_path_buf());
         browse.set_callback(move |_| {
@@ -296,7 +296,7 @@ pub fn show_dialog(dialog: &mut MacroDialog) -> Option<String> {
         }
     }
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         fltk::app::wait();
     }

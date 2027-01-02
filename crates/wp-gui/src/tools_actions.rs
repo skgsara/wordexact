@@ -21,6 +21,9 @@ pub enum ToolsAction {
     /// Show the bar of a tool.
     Bar(BarKind),
     CloseBar,
+    /// The buttons of the comment window.
+    StepComment { back: bool },
+    StampComment(crate::tool_bar::CommentStamp),
     /// A message on the status bar.
     Say(String),
     MarkList(String),
@@ -38,7 +41,7 @@ pub enum ToolsAction {
     DefineAuthorities,
     CloseFullForm { short_form: String, section: String },
     /// Close the window of a style, keeping the changes or not.
-    CloseStyle(bool),
+    CloseStyle { keep: bool, names: Option<(String, String)>, default: bool },
     EditStyle(EditedStyle),
     Generate,
     IncludeSubdocument,
@@ -176,13 +179,13 @@ impl AppState {
         Some((kind, names))
     }
 
-    fn mark(&mut self, title: &str, command: String, change: impl FnOnce(&mut Document, usize, usize)) -> bool {
-        let Some((lo, hi)) = self.selection_pair() else {
+    fn mark(&mut self, title: &str, command: String, change: impl Fn(&mut Document, usize, usize)) -> bool {
+        let Some(pieces) = self.selected_pieces() else {
             self.set_status_message("Select the text to mark first.");
             return false;
         };
         self.apply_m1_edit(title, |doc, sel| {
-            change(doc, lo.min(hi), lo.max(hi));
+            pieces.iter().for_each(|(lo, hi)| change(doc, *lo, *hi));
             *sel = None;
         });
         self.record_command(command);
@@ -449,11 +452,13 @@ fn define_outline(state: &Rc<RefCell<AppState>>) -> bool {
 }
 
 fn condense(state: &Rc<RefCell<AppState>>) -> bool {
-    let names = wp_core::generate::subdocument_paths(state.borrow().document())[1].clone();
-    if names.is_empty() {
-        dialogs::show_error_dialog("No subdocument is expanded here.");
+    // WP lists those that are not expanded too; nothing happens to them.
+    let [closed, mut names] = wp_core::generate::subdocument_paths(state.borrow().document());
+    if names.is_empty() && closed.is_empty() {
+        dialogs::show_error_dialog("There is no subdocument in this document.");
         return false;
     }
+    names.extend(closed);
     let Some(answer) = forms::condense_master(&names) else { return false };
     let mut done = false;
     let mut problems = Vec::new();
@@ -503,6 +508,19 @@ pub fn run(action: ToolsAction, state: &Rc<RefCell<AppState>>) -> bool {
     state.borrow_mut().next_bar_epoch();
     match action {
         T::Bar(kind) => state.borrow_mut().set_tool_bar(Some(kind)),
+        T::StepComment { back } => {
+            if !state.borrow_mut().step_comment(back) {
+                state.borrow_mut().set_status_message("There is no other comment that way.");
+                return false;
+            }
+        }
+        T::StampComment(stamp) => {
+            let problem = state.borrow_mut().stamp_comment(stamp);
+            if let Some(problem) = problem {
+                dialogs::show_error_dialog(problem);
+                return false;
+            }
+        }
         T::CloseBar => state.borrow_mut().set_tool_bar(None),
         T::Say(message) => state.borrow_mut().set_status_message(message),
         T::MarkList(name) => {
@@ -610,8 +628,8 @@ pub fn run(action: ToolsAction, state: &Rc<RefCell<AppState>>) -> bool {
                 dialogs::show_error_dialog("This style cannot be edited here.");
             }
         }
-        T::CloseStyle(keep) => {
-            let problem = state.borrow_mut().close_style_view(keep);
+        T::CloseStyle { keep, names, default } => {
+            let problem = state.borrow_mut().close_style_view_as(keep, names, default);
             if let Some(problem) = problem {
                 dialogs::show_error_dialog(&problem);
             }

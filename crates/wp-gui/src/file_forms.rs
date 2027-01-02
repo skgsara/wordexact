@@ -29,7 +29,7 @@ fn window(title: &str, w: i32, h: i32) -> Window {
 
 fn wait(mut win: Window) {
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -71,9 +71,17 @@ fn closing(x: i32, y: i32, w: i32, text: &str, win: &Window) -> (Button, Rc<Cell
 }
 
 /// The small button with a folder beside a file name: WP's file dialog.
-fn browse_button(x: i32, y: i32, field: &Input) -> Button {
-    let mut b = Button::new(x, y, 26, 22, "@fileopen");
-    b.set_tooltip("Choose a file");
+/// WP's button with a folder, behind a field for a file or directory.
+pub(crate) fn folder_button(x: i32, y: i32) -> Button {
+    let mut b = Button::new(x, y, 26, 22, None);
+    crate::icons::apply_icon(&mut b, crate::icons::IconId::Open);
+    b.set_tooltip("Browse");
+    b
+}
+
+/// A button that puts a file chosen in the file dialog into `field`.
+pub(crate) fn browse_button(x: i32, y: i32, field: &Input) -> Button {
+    let mut b = folder_button(x, y);
     let mut field = field.clone();
     b.set_callback(move |_| {
         if let Some(p) = file_dialog::choose_file(None) {
@@ -265,7 +273,16 @@ pub fn version_preferences(most: u16, single: bool, path: &str, usual: &Path) ->
     f.frame(6, 20, 344, 110, "Versions");
     let most_field = f.number(230, 28, 50, "Default number of temporary versions:", most.into());
     let single_box = f.check(12, 54, "Default versioning at single location", single);
-    let path_field = f.text(52, 80, 290, "Path:", path);
+    let path_field = f.text(52, 80, 262, "Path:", path);
+    {
+        let mut field = path_field.clone();
+        folder_button(318, 80).set_callback(move |_| {
+            let now = PathBuf::from(field.value());
+            if let Some(p) = file_dialog::choose_directory(Some(&now)) {
+                field.set_value(&p.display().to_string());
+            }
+        });
+    }
     f.note(52, 104, 290, 18, &format!("Empty: {}", usual.display()));
     f.run(140).then(|| (whole(&most_field, 1, 999, most.into()) as u16, single_box.value(), path_field.value().trim().to_string()))
 }
@@ -389,8 +406,9 @@ pub fn internet_publisher() -> Option<Publisher> {
 pub fn publish_to_html(page: &str) -> Option<(String, String)> {
     let f = Form::new("Publish to HTML", 360, 150);
     f.note(8, 4, 340, 18, "Publish to:");
-    let mut to = f.text(8, 24, 344, "", page);
-    f.note(8, 50, 340, 18, "Save images in (a directory beside the page):");
+    let mut to = f.text(8, 24, 312, "", page);
+    let _browse = browse_button(326, 24, &to);
+    f.note(8, 50, 340, 18, "Save images and sound clips in:");
     let folder = |p: &str| Path::new(p).file_name().map(|n| format!("{}.htg", n.to_string_lossy())).unwrap_or_default();
     let mut images = f.text(8, 70, 344, "", &folder(page));
     {
@@ -446,10 +464,52 @@ pub struct RemoteFile {
     pub insert: bool,
 }
 
+/// The hosts of the user's `~/.ssh/config` and of `/etc/hosts`, without this machine's own names.
+fn known_hosts() -> Vec<String> {
+    let read = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
+    hosts_in(&read(home.join(".ssh").join("config")), &read(PathBuf::from("/etc/hosts")))
+}
+
+fn hosts_in(ssh: &str, hosts: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in ssh.lines() {
+        let mut words = line.split(|c: char| c.is_whitespace() || c == '=').filter(|w| !w.is_empty());
+        if words.next().is_some_and(|w| w.eq_ignore_ascii_case("host")) {
+            out.extend(words.filter(|w| !w.contains(['*', '?', '!'])).map(String::from));
+        }
+    }
+    for line in hosts.lines() {
+        let mut words = line.split('#').next().unwrap_or("").split_whitespace();
+        let here = words.next().is_none_or(|a| a.starts_with("127.") || a.contains(':'));
+        out.extend(words.next().filter(|_| !here).map(String::from));
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|h| seen.insert(h.clone()));
+    out
+}
+
 /// "Remote Open" (292 x 176) and "Remote Save" (292 x 104).
 pub fn remote(save: bool, now: (&str, &str)) -> Option<RemoteFile> {
     let f = Form::new(if save { "Remote Save" } else { "Remote Open" }, 320, 190);
-    let host = f.text(120, 8, 190, "Hostname:", now.0);
+    let host = f.text(120, 8, 160, "Hostname:", now.0);
+    // WP lists the hosts the system knows.
+    let mut hosts = fltk::menu::MenuButton::new(284, 8, 26, 22, "");
+    hosts.set_tooltip("Hosts");
+    hosts.set_text_size(PX);
+    let known = known_hosts();
+    if known.is_empty() {
+        hosts.deactivate();
+    }
+    known.iter().for_each(|h| _ = hosts.add_choice(&h.replace('/', "\\/")));
+    {
+        let mut host = host.clone();
+        hosts.set_callback(move |m| {
+            if let Some(h) = m.choice() {
+                host.set_value(&h);
+            }
+        });
+    }
     let path = f.text(120, 34, 190, "Path and filename:", now.1);
     let options = (!save).then(|| {
         f.frame(8, 76, 304, 54, "Options");
@@ -465,7 +525,7 @@ pub fn remote(save: bool, now: (&str, &str)) -> Option<RemoteFile> {
 /// "Remote Display" (193 x 152): the X display for another window.
 pub fn remote_display() -> Option<String> {
     let f = Form::new("Remote Display", 300, 120);
-    f.note(8, 6, 284, 18, "Display for a new window (host:number):");
+    f.note(8, 6, 284, 18, "Enter Remote Display (host:number):");
     let field = f.text(8, 30, 284, "", "");
     f.run(66).then(|| field.value().trim().to_string()).filter(|d| !d.is_empty())
 }

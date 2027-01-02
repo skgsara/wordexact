@@ -217,7 +217,7 @@ impl Document {
     }
 
     /// The first place of the paragraph that `at` is in.
-    pub(crate) fn paragraph_start_at(&self, at: usize) -> usize {
+    pub fn paragraph_start_at(&self, at: usize) -> usize {
         let mut start = at.min(self.tokens().len());
         while start > self.min_cursor() && !self.tokens()[start - 1].is_paragraph_end() {
             start -= 1;

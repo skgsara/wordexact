@@ -178,7 +178,7 @@ impl Document {
 
     /// Other characters for the Overstrike code at `at`.
     pub fn replace_overstrike(&mut self, at: usize, chars: &str) {
-        let chars: Vec<char> = chars.chars().filter(|c| !c.is_control()).take(32).collect();
+        let chars = crate::overstrike::overstrike_parts(chars);
         if !chars.is_empty() && at < self.tokens().len() {
             self.replace_code(at, Token::RawVariable(RawVariableFunction::overstrike(&chars)));
         }

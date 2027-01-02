@@ -56,13 +56,57 @@ impl AppState {
         let Some(part) = session.part.as_ref() else { return self.merge_bar() };
         let parent = self.sessions.iter().find(|s| s.document.doc_id() == part.parent)?;
         if let Some(style) = part.style {
-            return Some(BarKind::Style { name: parent.document.edited_style_name(style) });
+            let doc = &parent.document;
+            let name = doc.edited_style_name(style);
+            let (about, own) = match style {
+                EditedStyle::Style(pid) => {
+                    let known = doc.styles().into_iter().find(|s| s.pid == pid);
+                    let heading = name.strip_prefix("Heading ").is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5"));
+                    (doc.style_description(pid), known.is_some_and(|s| s.system_id.is_none()) && !heading)
+                }
+                EditedStyle::Document => ("Document Initial Style".into(), false),
+                _ => (String::new(), false),
+            };
+            return Some(BarKind::Style { name, about, own, document: style == EditedStyle::Document });
+        }
+        if matches!(parent.document.part_at(part.at, false), Some((wp_core::part_text::PartKind::Comment, _))) {
+            return Some(BarKind::Comment);
         }
         let Some(Token::RawVariable(rv)) = parent.document.tokens().get(part.at).map(|t| t.clone()) else { return None };
         match parent.document.ref_code(&rv)? {
             RefCode::ToaFull { section, short_form, .. } => Some(BarKind::FullForm { short_form, section }),
             _ => None,
         }
+    }
+
+    /// From the window of a comment to that of the next one. `false` if there is none.
+    pub(crate) fn step_comment(&mut self, back: bool) -> bool {
+        let index = self.active_session;
+        let Some((parent, at)) = self.part_parent_index(index).zip(self.sessions[index].part.as_ref().map(|p| p.at)) else { return false };
+        let all = self.sessions[parent].document.comments();
+        let next = if back { all.iter().rev().find(|c| c.0 < at) } else { all.iter().find(|c| c.0 > at) };
+        let Some(next) = next.map(|c| c.0) else { return false };
+        // The comment that closes goes into a packet of its own: its code stays where it is.
+        self.close_document_at(index);
+        self.open_part_view(next, false)
+    }
+
+    /// The initials or the name of the user, or the date or time, as WP writes them into a comment.
+    pub(crate) fn stamp_comment(&mut self, stamp: crate::tool_bar::CommentStamp) -> Option<&'static str> {
+        use crate::tool_bar::CommentStamp as S;
+        let who = &self.preferences().environment;
+        let text = match stamp {
+            S::Initials if who.user_initials.is_empty() => return Some("No initials have been defined in Environment Preferences."),
+            S::Initials => who.user_initials.clone(),
+            S::Name if who.user_name.is_empty() => {
+                std::env::var("USER").or_else(|_| std::env::var("USERNAME")).ok().filter(|n| !n.is_empty())?
+            }
+            S::Name => who.user_name.clone(),
+            S::Date => DateTime::now().format(&wp_core::dates::date_format_from_text("[Month] [Day(#)], [Year(4#)]")),
+            S::Time => DateTime::now().format(&wp_core::dates::date_format_from_text("[Hour(12)]:[Minute(0#)] [AM]")),
+        };
+        self.insert_text(&text);
+        None
     }
 
     /// Select the tokens from `start` to `end` and bring them into view.
@@ -274,6 +318,60 @@ impl AppState {
         }
         self.note_activity();
         self.re_render();
+    }
+
+    /// Close the window of a style with what its bar says: another name and description, or `default`, which
+    /// makes the initial style that of new documents.
+    pub fn close_style_view_as(&mut self, keep: bool, names: Option<(String, String)>, default: bool) -> Option<String> {
+        let part = self.active().part.as_ref()?;
+        let (style, parent) = (part.style?, part.parent);
+        let problem = self.close_style_view(keep);
+        if problem.is_some() || !keep {
+            return problem;
+        }
+        let Some(at) = self.sessions.iter().position(|s| s.document.doc_id() == parent) else { return None };
+        self.switch_document(at);
+        if let (EditedStyle::Style(pid), Some((name, about))) = (style, names) {
+            let doc = self.document();
+            if doc.style_name_by_pid(pid).as_deref() != Some(name.trim()) || doc.style_description(pid) != about {
+                let mut done = false;
+                self.apply_m1_edit("Style", |doc, _| done = doc.set_style_names(pid, &name, &about));
+                if !done {
+                    return Some("The style keeps its name: another style has the new one, or it is empty.".into());
+                }
+            }
+        }
+        if default {
+            let mut plain = Document::new();
+            if let Some(from) = self.document().style_document(EditedStyle::Document) {
+                plain.set_style_document(EditedStyle::Document, &from);
+            }
+            let path = self.default_style_path()?;
+            if let Err(e) = wp_core::atomic_write(&path, &plain.to_wpd_bytes()) {
+                return Some(format!("{}: {e}", path.display()));
+            }
+        }
+        None
+    }
+
+    /// The document with the initial style of new documents.
+    fn default_style_path(&self) -> Option<PathBuf> {
+        Some(self.prefs_path.as_ref()?.with_file_name("initial.wpd"))
+    }
+
+    /// A new document, with the initial style that was made the default one.
+    pub(crate) fn blank_document(&self) -> Document {
+        let kept = self.default_style_path().and_then(|p| fs::read(p).ok());
+        kept.and_then(|b| Document::from_wpd_bytes(&b).ok()).unwrap_or_default()
+    }
+
+    /// At the start of the program: the empty document that is open gets that style too.
+    pub fn use_default_style(&mut self) {
+        let s = &self.sessions[0];
+        if s.file_path.is_none() && s.document.tokens().len() <= s.document.min_cursor() && self.default_style_path().is_some_and(|p| p.exists()) {
+            self.sessions[0].document = self.blank_document();
+            self.re_render();
+        }
     }
 
     /// Close the window of a style; `keep` puts its codes into the style first. Returns what went wrong.

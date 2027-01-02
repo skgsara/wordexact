@@ -470,6 +470,29 @@ impl PrefixPacket {
         data
     }
 
+    /// The description of a style, which is empty for WP's own.
+    pub fn style_description(&self) -> String {
+        let end = |i: usize| self.data.get(i..i + 2).map_or(0, |b| usize::from(u16::from_le_bytes([b[0], b[1]])));
+        if self.packet_type != PACKET_STYLE_DATA || self.data.get(32..36) == self.data.get(36..40) {
+            return String::new();
+        }
+        let bytes = self.data.get(end(30)..end(6)).unwrap_or_default();
+        decode_utf16le_nul_terminated(bytes)
+    }
+
+    fn set_style_description(&mut self, text: &str) {
+        let end = |i: usize| self.data.get(i..i + 2).map_or(0, |b| usize::from(u16::from_le_bytes([b[0], b[1]])));
+        let (from, to) = (end(30), end(6));
+        if self.packet_type != PACKET_STYLE_DATA || self.data.get(32..36) == self.data.get(36..40) || from > to || to > self.data.len() {
+            return;
+        }
+        let mut bytes: Vec<u8> = text.encode_utf16().take(120).flat_map(u16::to_le_bytes).collect();
+        bytes.extend([0, 0]);
+        let codes = (from + bytes.len()) as u32;
+        self.data.splice(from..to, bytes);
+        self.data[6..10].copy_from_slice(&codes.to_le_bytes());
+    }
+
     /// Decode a type-`0x30` Style Data packet. Returns `None` for empty/deleted slots (`02 00 ff ff`).
     pub fn parse_style_data(&self) -> Option<StyleDefinition> {
         if self.packet_type != PACKET_STYLE_DATA || self.data.len() < 40 {
@@ -496,7 +519,10 @@ impl PrefixPacket {
         let kind = StyleKind::from_u8(self.data[26])?;
         let hash = u16::from_le_bytes([self.data[28], self.data[29]]);
         let name_end = u16::from_le_bytes([self.data[30], self.data[31]]) as usize;
-        let (name, system_id) = if name_end == 0x24 && self.data.len() >= 36 {
+        // The number of a style of WP's own stands in the place of its name and again in that of its
+        // description. A name of one letter is as long.
+        let numbered = name_end == 0x24 && self.data[32..36] == self.data[36..40];
+        let (name, system_id) = if numbered {
             let sys_id = u32::from_le_bytes(self.data[32..36].try_into().ok()?);
             let nm = system_style_name(sys_id)
                 .map(str::to_string)
@@ -1650,6 +1676,14 @@ impl WpdPrefix {
             .find(|&cid| self.graphics_data_bytes(cid).is_some())
     }
 
+    /// The file name of a picture that stays on disk (`Image on Disk`): the packet has only the name.
+    pub fn picture_on_disk(&self, pid: u16) -> Option<String> {
+        let p = self.packet_by_id(pid).filter(|p| p.packet_type == PACKET_GRAPHICS_BOX_STYLE && p.flags & 1 == 0)?;
+        let units = p.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|u| *u != 0);
+        let name: String = char::decode_utf16(units).map(|c| c.unwrap_or('?')).collect();
+        (!name.is_empty()).then_some(name)
+    }
+
     /// Return the decoded Extended Document Summary (`0x12`) packet, if present.
     pub fn document_summary(&self) -> Option<DocumentSummary> {
         self.packets
@@ -1776,51 +1810,22 @@ impl PrefixPacket {
         out
     }
 
-    /// Decode a WP 6/7/8 Bookmark (`0x09`) packet (live-verified `p_bmk.wpd` & corpus).
-    ///
-    /// Byte 2 flags: `0x48` = QuickMark, `0x08` = Point Bookmark, `0x88` = Paired Start, `0xC8` = Paired End.
+    /// Decode a WP 6/7/8 Bookmark (`0x09`) packet. In byte 2 bit `40` is a QuickMark and bit `10` a bookmark around
+    /// text (counted in 4,500 bookmarks of real files; `docs/re/42-menu-gate.md`). Byte 3 differs from file to file.
+    /// Which end of the text a code stands at is said by the code: [`WpdPrefix::bookmark_of`].
     pub fn parse_bookmark_data(&self) -> Option<BookmarkPacketData> {
         if self.packet_type != PACKET_BOOKMARK_DATA || self.data.len() < 4 {
             return None;
         }
         let flag = self.data[2];
-        let is_quickmark = (flag & 0x40) != 0 && (flag & 0x80) == 0;
-        let is_selected = (flag & 0x80) != 0;
-        let is_selected_end = (flag & 0xC0) == 0xC0;
-        if is_quickmark {
-            return Some(BookmarkPacketData {
-                name: String::new(),
-                is_quickmark: true,
-                is_selected: false,
-                is_selected_end: false,
-            });
+        if flag & 0x40 != 0 {
+            return Some(BookmarkPacketData { is_quickmark: true, ..Default::default() });
         }
-        if is_selected_end {
-            return Some(BookmarkPacketData {
-                name: String::new(),
-                is_quickmark: false,
-                is_selected: true,
-                is_selected_end: true,
-            });
-        }
-        let units = self.data[3] as usize;
-        let byte_len = units.checked_mul(2)?;
-        let avail = &self.data[4..];
-        let slice = if byte_len <= avail.len() {
-            &avail[..byte_len]
-        } else {
-            avail
-        };
-        let name = crate::refs::take_name(&mut &*slice);
-        if name.is_empty() && flag != 0x08 && !is_selected {
+        let name = crate::refs::take_name(&mut &self.data[4..]);
+        if name.is_empty() && flag & 0x18 == 0 {
             return None;
         }
-        Some(BookmarkPacketData {
-            name,
-            is_quickmark: false,
-            is_selected,
-            is_selected_end: false,
-        })
+        Some(BookmarkPacketData { name, is_quickmark: false, is_selected: flag & 0x10 != 0, is_selected_end: false })
     }
 
     /// Encode a Bookmark (`0x09`) packet matching live WP 8.1 `p_bmk.wpd`.
@@ -1828,13 +1833,10 @@ impl PrefixPacket {
         if data.is_quickmark {
             return vec![0x00, 0x00, 0x48, 0x00, 0x00, 0x00];
         }
-        if data.is_selected_end {
-            return vec![0x00, 0x00, 0xC8, 0x00, 0x00, 0x00];
-        }
         let mut out = Vec::new();
         out.push(0x00);
         out.push(0x00);
-        out.push(if data.is_selected { 0x88 } else { 0x08 });
+        out.push(if data.is_selected { 0x18 } else { 0x08 });
         let mut name = crate::refs::name_bytes(&data.name);
         name.truncate(2 * (usize::from(u8::MAX) - 1));
         if !name.ends_with(&[0, 0]) || name.len() % 2 == 1 {
@@ -2028,6 +2030,13 @@ impl WpdPrefix {
             .and_then(PrefixPacket::parse_bookmark_data)
     }
 
+    /// What a Bookmark code (`0xD4 0x25`) says: its packet, and the end of the text it stands at.
+    pub fn bookmark_of(&self, code: &crate::codes::RawVariableFunction) -> Option<BookmarkPacketData> {
+        let data = self.bookmark_by_pid(code.bookmark_pid()?)?;
+        let end = code.bookmark_end();
+        Some(BookmarkPacketData { is_selected: end.is_some(), is_selected_end: end == Some(true), ..data })
+    }
+
     /// Append a Comment Reference (`0x1B`) packet wrapping a `0x08` subdocument PID.
     pub fn add_comment_ref_packet(&mut self, subdoc_pid: u16) -> u16 {
         let payload = PrefixPacket::make_comment_ref_data(subdoc_pid);
@@ -2097,6 +2106,19 @@ impl WpdPrefix {
         let (pid, _) = self.add_style_data_packet(name, StyleKind::Paragraph, &[], on, &[], off);
         self.go_on_after_enter(pid);
         pid
+    }
+
+    pub fn set_style_description(&mut self, pid: u16, text: &str) {
+        if let Some(p) = self.packets.iter_mut().find(|p| p.id == pid) {
+            p.set_style_description(text);
+        }
+    }
+
+    /// Whether Enter in a paragraph of the list style `pid` begins the next one with it.
+    pub(crate) fn set_goes_on_after_enter(&mut self, pid: u16, on: bool) {
+        if let Some(flags) = self.packets.iter_mut().find(|p| p.id == pid).and_then(|p| p.data.get_mut(27)) {
+            *flags = if on { 0x1C } else { 0x14 };
+        }
     }
 
     /// WP's choice New Bullet or Number on ENTER, which is on at first: the flags of the style `pid`.

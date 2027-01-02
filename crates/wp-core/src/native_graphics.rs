@@ -2086,6 +2086,26 @@ impl crate::document::Document {
         self.change_box(at, |b| *b = new)
     }
 
+    /// Show a file in the box at `at` without taking it into the document (`Image on Disk`).
+    pub fn set_box_picture_on_disk(&mut self, at: usize, file: &str) -> bool {
+        let Some(old) = self.box_at(at) else { return false };
+        let Some(picture) = crate::graphics::SharedGraphic::on_disk(file) else { return false };
+        let (w, h) = picture.decoded().natural_size_wpu();
+        let word = |v: i32| v.clamp(1, 0xFFFF) as u16;
+        let name: Vec<u8> = file.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+        let pid = ensure_packet(self.wpd_prefix_for_edit(), PACKET_GRAPHICS_BOX_STYLE, 0, name);
+        let new = BoxSpec {
+            shape: None,
+            text_pid: 0,
+            equation_pid: 0,
+            image_pid: pid,
+            content: CONTENT_IMAGE,
+            native_size: (word(w), word(h)),
+            ..old
+        };
+        self.change_box(at, |b| *b = new)
+    }
+
     /// Turn the content of the box at `at` into text or an equation.
     pub fn set_box_source(&mut self, at: usize, text: &[Token], equation: bool) -> bool {
         let Some(old) = self.box_at(at) else { return false };

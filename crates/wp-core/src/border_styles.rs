@@ -5,6 +5,7 @@
 //! Numbers, widths, gaps and colours below were read from a file saved by live WP 8.1 with each
 //! style in turn (docs/re/37-format-commands.md).
 
+use crate::native_graphics::Border;
 use crate::native_graphics::{
     ensure_packet, line_style_packet, name_field, style_name, style_packet, LineStyle, StyleLine, PACKET_BORDER,
     PACKET_FILL,
@@ -127,6 +128,30 @@ impl BorderStyle {
             _ => return None,
         };
         BORDER_STYLES.iter().find(|s| s.id == Some(id))
+    }
+
+    fn edge_lines(&self, edge: usize) -> LineStyle {
+        match self.lines[usize::from(matches!(edge, 1 | 3))] {
+            EdgeLines::System(id) => LineStyle::system(id),
+            EdgeLines::Named(_, lines) => {
+                LineStyle { lines: lines.iter().map(|&(width, gap, rgb)| StyleLine { width, gap, rgb, dash: 0 }).collect() }
+            }
+        }
+    }
+
+    /// The lines and shadow of the style, for a picture of it.
+    pub fn look(&self) -> Border {
+        let edges = std::array::from_fn(|edge| {
+            (self.edges >> edge & 1 == 1).then(|| {
+                let mut lines = self.edge_lines(edge);
+                if let Some(rgb) = self.color {
+                    lines.lines.iter_mut().for_each(|l| l.rgb = rgb);
+                }
+                lines
+            })
+        });
+        let shadow = self.shadow.map_or((0, 0, BLACK), |rgb| (3, SHADOW_WPU, rgb));
+        Border { edges, shadow, ..Border::default() }
     }
 
     /// The prefix packet of the style, added if the document does not have it.
@@ -362,7 +387,7 @@ const BEFORE_CHANGES: usize = 14;
 
 /// Read the colours a border code has itself. `None` for other codes.
 pub(crate) fn own_colors(rv: &RawVariableFunction) -> Option<OwnColors> {
-    if !matches!((rv.group, rv.subgroup), (0xD3, 0x0F) | (0xD1, 0x10)) {
+    if !matches!((rv.group, rv.subgroup), (0xD3, 0x0F) | (0xD1, 0x10) | (0xD2, 0x03)) {
         return None;
     }
     let data = rv.non_deletable_and_deletable()?.0.get(BEFORE_CHANGES + 2..)?;
@@ -459,7 +484,7 @@ impl BorderFill {
     }
 }
 
-/// A Paragraph Border (`group` `0xD3`) or Page Border (`0xD1`) code. `changes` are the size and
+/// A Paragraph Border (`group` `0xD3`), Column Border (`0xD2`) or Page Border (`0xD1`) code. `changes` are the size and
 /// bytes of the changes to the styles.
 ///
 /// In front of `changes` WP keeps 14 zero bytes, and behind them what its formatter notes for
@@ -485,7 +510,12 @@ pub(crate) fn border_code(
     body.extend([0; BEFORE_CHANGES]);
     body.extend(changes);
     body.extend(std::iter::repeat_n(0, usize::from(own) + noted));
-    RawVariableFunction::new(group, if group == 0xD3 { 0x0F } else { 0x10 }, body)
+    let subgroup = match group {
+        0xD3 => 0x0F,
+        0xD2 => 0x03,
+        _ => 0x10,
+    };
+    RawVariableFunction::new(group, subgroup, body)
 }
 
 impl Document {
@@ -507,6 +537,37 @@ impl Document {
 
     pub fn page_border_at_cursor(&self) -> BorderFill {
         self.border_at_cursor(0xD1)
+    }
+
+    pub fn column_border_at_cursor(&self) -> BorderFill {
+        self.border_at_cursor(0xD2)
+    }
+
+    /// Border/Fill of the Define Columns dialog: in front of the code of the columns that the cursor is
+    /// in, where WP puts it. `this_group_only` ends it where these columns end.
+    pub fn set_column_border(&mut self, choice: &BorderFill, this_group_only: bool) {
+        use ParagraphBorderCode::{Off, On};
+        let code = choice.code(self, 0xD2, if choice.is_none() { Off } else { On });
+        let defines = |t: &Token| matches!(t, Token::RawVariable(rv) if rv.column_def_info().is_some());
+        let border = |t: &Token| matches!(t, Token::RawVariable(rv) if (rv.group, rv.subgroup) == (0xD2, 0x03));
+        let Some(mut at) = (0..self.cursor()).rev().find(|&i| defines(&self.tokens()[i])) else { return };
+        let mut cursor = self.cursor();
+        if this_group_only && !choice.is_none() {
+            let next = (at + 1..self.tokens().len()).find(|&i| defines(&self.tokens()[i]));
+            if let Some(end) = next.filter(|&i| !border(&self.tokens()[i - 1])) {
+                self.set_cursor(end);
+                self.insert_token(Token::RawVariable(border_code(0xD2, [0, 0], &[], Off)));
+                cursor += usize::from(cursor >= end);
+            }
+        }
+        if at > 0 && border(&self.tokens()[at - 1]) {
+            self.delete_range_quietly(at - 1, at);
+            at -= 1;
+            cursor -= 1;
+        }
+        self.set_cursor(at);
+        self.insert_token(Token::RawVariable(code));
+        self.set_cursor(cursor + 1);
     }
 
     /// Format > Page > Border/Fill, for the page that starts at token `page_start` alone or from

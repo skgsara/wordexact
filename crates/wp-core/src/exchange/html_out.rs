@@ -34,6 +34,8 @@ struct Out<'a> {
     text: String,
     folder: Option<&'a str>,
     page: Page,
+    /// The document is a page of the Web, whose Custom HTML goes out as it is.
+    web: bool,
     /// Text of footnotes and endnotes, for the end of the page.
     notes: [Vec<&'a [Block]>; 2],
     methods: [PageNumberMethod; 2],
@@ -48,7 +50,7 @@ pub fn write_flow(flow: &Flow, folder: Option<&str>) -> Page {
         _ => None,
     });
     let page = page.unwrap_or_default();
-    let mut o = Out { text: String::new(), folder, page: Page::default(), notes: Default::default(), methods: flow.note_methods.map(Option::unwrap_or_default) };
+    let mut o = Out { text: String::new(), folder, page: Page::default(), web: flow.web.is_some(), notes: Default::default(), methods: flow.note_methods.map(Option::unwrap_or_default) };
     let mut head = String::from("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     let _ = writeln!(head, "<title>{}</title>", escape(title));
     for (name, text) in [("author", &s.author), ("description", &s.abstract_text), ("keywords", &s.keywords), ("subject", &s.subject)] {
@@ -56,13 +58,26 @@ pub fn write_flow(flow: &Flow, folder: Option<&str>) -> Page {
             let _ = writeln!(head, "<meta name=\"{name}\" content=\"{}\">", escape(text));
         }
     }
+    if let Some((_, base)) = flow.web.as_ref().filter(|w| !w.1.is_empty()) {
+        let _ = writeln!(head, "<base href=\"{}\">", escape(base));
+    }
+    let colors = flow.web.as_ref().map_or(String::new(), |(c, _)| {
+        format!(
+            "body {{ color: {}; background: {} }}\na:link {{ color: {} }}\na:visited {{ color: {} }}\na:active {{ color: {} }}\n",
+            color(c.text),
+            color(c.background),
+            color(c.link),
+            color(c.visited),
+            color(c.active)
+        )
+    });
     let _ = write!(
         head,
         "<style>\n@page {{ size: {} {}; margin: {} {} {} {} }}\n\
          body {{ font-family: {}; font-size: {}; max-width: {}; margin: 1em auto; padding: 0 1em }}\n\
          p, h1, h2, h3, h4, h5, h6 {{ margin: 0; font-size: 1em; font-weight: normal; min-height: 1em }}\n\
          table {{ border-collapse: collapse; margin: 0.2em 0 }}\ntd {{ border: 1px solid #000; padding: 0.05in 0.08in; vertical-align: top }}\n\
-         .notes {{ border-top: 1px solid #000; margin-top: 2em; padding-top: 0.5em; font-size: 0.9em }}\n</style>\n</head>\n<body>\n",
+         .notes {{ border-top: 1px solid #000; margin-top: 2em; padding-top: 0.5em; font-size: 0.9em }}\n{colors}</style>\n</head>\n<body>\n",
         inches(page.width),
         inches(page.height),
         inches(page.top),
@@ -249,6 +264,10 @@ impl<'a> Out<'a> {
 
     fn run(&mut self, text: &str, f: &CharFormat) {
         if f.has(attr::HIDDEN) {
+            return;
+        }
+        if self.web && f.has(attr::REDLINE) && f.has(attr::DOUBLE_UNDERLINE) {
+            self.text.push_str(text);
             return;
         }
         let mut style = String::new();

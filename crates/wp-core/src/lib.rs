@@ -9,7 +9,9 @@ pub mod afm;
 pub mod atomic_file;
 pub mod bar_code;
 pub mod border_styles;
+pub mod bullets;
 pub mod chart;
+pub mod chart_look;
 pub mod codes;
 pub mod compare;
 pub mod convert;
@@ -17,6 +19,7 @@ pub mod dates;
 pub mod document;
 pub mod document_settings;
 pub mod draw_object;
+pub mod drawing;
 pub mod drop_cap;
 pub mod equation;
 pub mod exchange;
@@ -61,16 +64,19 @@ pub mod native_graphics;
 pub mod native_table;
 pub mod note_options;
 pub mod outline;
+pub mod overstrike;
+pub mod paper;
 pub mod picture_change;
 mod portable_math;
 pub mod part_text;
 pub mod prefs;
 pub mod print;
+pub mod print_range;
 pub mod proofing;
 pub mod reference_tools;
 pub mod refs;
 pub mod selection;
-mod web_page;
+pub mod web_page;
 mod table_edit;
 pub mod stroke_signs;
 pub mod style_contents;
@@ -98,6 +104,7 @@ pub use afm::{
     WP81_AUTO_LEADING_WPU,
 };
 pub use atomic_file::{atomic_write, atomic_write_private, backup_original};
+pub use chart_look::{ChartLegend, ChartLook, SeriesPlaces};
 pub use chart::{
     ChartSeries, ChartSpec, ChartType, VectorScene, VectorShape, DEFAULT_CHART_PALETTE,
 };
@@ -152,6 +159,7 @@ pub use wp_charsets::{
     unicode_to_wp_extended_char, wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode,
     WpCharsetInfo, WP_CHARSET_COUNT,
 };
+pub use document::table_styles as table_looks;
 pub use document::{
     CaseMode, CellBlock, CellCopy, CopiedCells, DeleteTable, CopiedText, DirtyRange, Document, FindOptions, PageGeometry, TableCursorContext,
     TabKeyPlace, DEFAULT_HIGHLIGHT,
@@ -162,6 +170,7 @@ pub use macro_layout::{move_by_character, step_to_letter, MacroLayout};
 pub use token_buffer::TokenBuffer;
 pub use undo::{PrefixDelta, TokenPatch, UndoEntry, UndoLog};
 pub use export::{
+    Booklet,
     base14_font_name, char_to_winansi, export_pdf, export_pdf_document, export_pdf_with_options,
     export_postscript, export_postscript_document, export_postscript_with_options, fmt_centipt,
     parse_pfb_segments, pfb_to_pfa, winansi_to_unicode, EmbeddedType1Font, ExportError,
@@ -196,10 +205,11 @@ pub use prefs::{
     MeasureUnit, Preferences, PrefsError, PrintPrefs, ProofingPrefs, RedlineMethod,
     SaveWorkspacePref, SizeAttributeRatios, SummaryPrefs,
 };
+pub use print_range::PrintRange;
 pub use print::{
     list_printers, parse_lpstat_output, parse_windows_printer_csv, plan_print_command,
     print_document_layout, DuplexMode, PrintCommandPlan, PrintError, PrintJobOptions,
-    PrintJobReport, PrintPayloadFormat, PrintTargetOs, PrinterInfo,
+    PrintJobReport, PrintPayloadFormat, PrintQuality, PrintTargetOs, PrinterInfo,
 };
 pub use proofing::{
     scan_document_words, QuickCorrectEngine, QuickCorrectEvent, QuickCorrectOptions, SentenceSpaces,

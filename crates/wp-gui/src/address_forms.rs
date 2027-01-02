@@ -351,24 +351,3 @@ pub fn address_book(path: PathBuf, action: &str) -> Option<Vec<Entry>> {
     Some(v.entries(&ids).into_iter().cloned().collect()).filter(|e: &Vec<Entry>| !e.is_empty())
 }
 
-/// A button that fills a field of addresses from the book. `many`: all that are chosen, with a blank
-/// line between them, else the first.
-pub fn address_button(x: i32, y: i32, w: i32, field: &MultilineInput, many: bool) {
-    let mut field = field.clone();
-    push(x, y, w, "Address Book...").set_callback(move |_| {
-        // The dialogs of envelopes and labels know no state; the book has one place.
-        let Some(path) = BOOK.with(|b| b.borrow().clone()) else { return };
-        let Some(entries) = address_book(path, "Choose") else { return };
-        let all: Vec<String> = entries.iter().map(Entry::address).collect();
-        field.set_value(&if many { all.join("\n\n") } else { all[0].clone() });
-    });
-}
-
-thread_local! {
-    static BOOK: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-}
-
-/// Say where the book is, before dialogs with an [`address_button`] open.
-pub fn use_book(path: PathBuf) {
-    BOOK.with(|b| *b.borrow_mut() = Some(path));
-}

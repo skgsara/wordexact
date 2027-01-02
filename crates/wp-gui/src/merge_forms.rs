@@ -565,6 +565,7 @@ pub fn select_records(now: &mut RecordSelection, data: &MergeDataSource) {
     let marks = fltk::group::Group::new(0, 28, 520, 300, "");
     form.note(8, 34, 200, 18, "Record List:");
     let mut list = fltk::browser::CheckBrowser::new(8, 54, 380, 260, None);
+    crate::reference_forms::use_keys(&mut list);
     list.set_text_size(PX);
     for (i, record) in data.records.iter().enumerate() {
         let text: Vec<String> = (0..3.min(record.fields.len())).map(|f| record.field_text(f).replace('\n', " ")).collect();
@@ -650,7 +651,7 @@ pub fn envelope(now: Option<&EnvelopeSpec>, names: &[String]) -> Option<Envelope
         return_address: from.value(),
         mailing_address: to.value(),
         include_postnet: bar.value(),
-        postnet_zip: None,
+        ..EnvelopeSpec::default()
     }).filter(|e| !e.mailing_address.trim().is_empty())
 }
 

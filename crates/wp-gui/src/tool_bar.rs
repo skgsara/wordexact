@@ -34,14 +34,26 @@ pub enum BarKind {
     Authorities,
     /// The window of a full form: its short form and section.
     FullForm { short_form: String, section: String },
-    /// The window of a style: its name.
-    Style { name: String },
+    /// The window of a style: its name and description. `own`: these can be changed. `document`: it is the
+    /// initial style, which can become that of new documents.
+    Style { name: String, about: String, own: bool, document: bool },
+    /// The window of a comment.
+    Comment,
     /// WP's Macro Toolbar: the text of the window is the source of a macro.
     Macro,
     /// A form file of a merge.
     Form,
     /// A data file of a merge.
     Data { table: bool },
+}
+
+/// What the buttons of the comment window write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentStamp {
+    Initials,
+    Name,
+    Date,
+    Time,
 }
 
 /// The lists the fields of a bar offer.
@@ -224,6 +236,7 @@ impl ToolBar {
             let topic = match kind {
                 BarKind::Style { .. } => "format.md",
                 BarKind::Macro => "macros.md",
+                BarKind::Comment => "insert.md#comments",
                 BarKind::Form | BarKind::Data { .. } => "tools.md#merge",
                 _ => "tools.md#reference",
             };
@@ -356,10 +369,32 @@ impl ToolBar {
                     Some(T::CloseFullForm { short_form: short.value(), section: section.value().unwrap_or_default() })
                 });
             }
-            BarKind::Style { name } => {
-                row.label(&format!("Style: {name}"));
-                row.button("OK", "Keep the codes as the contents of the style", || Some(T::CloseStyle(true)));
-                row.button("Cancel", "Leave the style as it was", || Some(T::CloseStyle(false)));
+            BarKind::Style { name, about, own, document } => {
+                row.label("Style Name:");
+                let mut name = row.input(120, name, "Name of the style");
+                row.label("Description:");
+                let mut about = row.input(150, about, "What the style is for");
+                if !own {
+                    name.deactivate();
+                    about.deactivate();
+                }
+                let default = document.then(|| {
+                    let w = Row::width("Use as Default") + 26;
+                    let mut c = fltk::button::CheckButton::new(row.x, row.y, w, 24, "Use as Default");
+                    c.set_label_size(PX);
+                    c.set_tooltip("New documents start with this style too");
+                    row.x += w + 4;
+                    c
+                });
+                let own = *own;
+                row.button("OK", "Keep the codes as the contents of the style", move || {
+                    Some(T::CloseStyle {
+                        keep: true,
+                        names: own.then(|| (name.value(), about.value())),
+                        default: default.as_ref().is_some_and(|d| d.value()),
+                    })
+                });
+                row.button("Cancel", "Leave the style as it was", || Some(T::CloseStyle { keep: false, names: None, default: false }));
             }
             BarKind::Form => {
                 let m = |action: M| move || Some(T::Merge(action.clone()));
@@ -382,6 +417,24 @@ impl ToolBar {
                 row.button("Merge...", "Join a form with these records", m(M::Perform));
                 row.button("Go to Form", "Show the form file of these records", m(M::OtherFile));
                 self.merge_options(&mut row, true);
+            }
+            BarKind::Comment => {
+                row.button("@<<", "Previous Comment", || Some(T::StepComment { back: true }));
+                row.button("@>>", "Next Comment", || Some(T::StepComment { back: false }));
+                for (stamp, tip) in [
+                    (CommentStamp::Initials, "Put your initials into the comment"),
+                    (CommentStamp::Name, "Put your name into the comment"),
+                    (CommentStamp::Date, "Put today's date into the comment"),
+                    (CommentStamp::Time, "Put the time into the comment"),
+                ] {
+                    row.button(&format!("{stamp:?}"), tip, move || Some(T::StampComment(stamp)));
+                }
+                let dispatch = Rc::clone(&self.dispatch);
+                let mut b = Button::new(row.x, row.y, Row::width("Close"), 24, "Close");
+                b.set_label_size(PX);
+                b.visible_focus(false);
+                b.set_tooltip("Keep the comment and go back to the document");
+                b.set_callback(move |_| dispatch(UiAction::CloseDoc));
             }
             BarKind::Macro => {
                 row.button("Play", "Play the macro in this window", || Some(T::PlayWindow));

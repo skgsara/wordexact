@@ -195,6 +195,41 @@ values (also -5 and 40.5), titles and colors. A drawing made here (rectangle, el
 text) was opened in WP Draw, a shape moved and another drawn, and saved from WP; read back here it has the
 five old shapes with their numbers and the new one.
 
+### The looks of a chart (2027-01-02)
+
+Read from WP's own new chart with one setting of its Options menu changed at a time. The settings (`10`) have these places:
+
+| Part | Meaning |
+|---|---|
+| `07`, byte 0 | bit 1 with depth, bit 2 always, bit 4 lying bars |
+| `05`, byte 1 | 0 overlapping, 1 beside each other, 2 on each other, 3 parts of a hundred |
+| `02` of axis 0 | number, then f64: label factor, highest, lowest, distance of the marks; `02`, flags. Bits 1, 2 and 8 of the flags: highest, lowest and distance are automatic |
+| `04` | axis (0 values, 2 names), kind of grid line (0 none, 1 solid) |
+| `0F` number 6 | legend: 0-2 from left to right, 0-2 from top to bottom; bit 1 shown, bit 2 names under each other, bit 4 within the chart |
+| `0F` number 7, 8, 11 | bit 1: names of the columns hidden, values of the axis hidden, values at the series shown |
+| `06` | width, depth, height and overlap in percent; kept, not changed here |
+
+All 20 variations are read as what was set in WP, and WP's chart editor opens ours with the same settings. It draws the
+chart anew there. Our drawing follows the measures of WP's: the depth runs up by 19 % and to the right by 16 % of the
+plot, a bar takes half of its place, overlapping rows stand behind each other, sides have half of the color, a pie
+starts at the right and runs against the clock. Not done: pen, hatching and fonts of single parts, high-low charts,
+charts with numbers on both axes, a second value axis, logarithmic axes.
+
+### What WP Draw writes
+
+| Tool | Record |
+|---|---|
+| Line, Polygon | `15` with all points |
+| Curve, Closed Curve, Freehand | `17`: for each point the control point before it, the point, the one behind it. At a point the curve runs along the way between its neighbours (a sixth of it on each side); at an end by `(4 p1 - 3 p0 - p2) / 6`. A closed curve goes back to its first point by the control points of both ends; freehand lines have control points at the points |
+| Elliptical Arc | `19` with the angles of both ends: level at the first point, upright at the last |
+| pattern of lines | `29` with the number 0-15 |
+| Rotate | flag `10` and a matrix in front of the object |
+| Group | `20` with the number of records in it (pens included) and the area |
+
+Ours: a turned rectangle becomes a polygon, a turned ellipse a closed curve. WP Draw opened a drawing of ours with all of
+these, and took the group as one. To draw curves in the lab, the private copy of `xwpdraw` also must not grab the X server,
+or `xdotool` waits for ever.
+
 Values below zero go down from a zero line between the marks; WP prints this picture as it is shown here. Values
 are kept in thousandths. A sheet can have 999 rows and columns; the editor shows 60 and keeps the rest.
 

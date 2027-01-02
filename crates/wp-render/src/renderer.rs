@@ -156,7 +156,12 @@ impl ViewMode {
 }
 
 fn workspace_color(config: &RenderConfig) -> [u8; 4] {
-    if config.view_mode == ViewMode::WebPage { WEB_GROUND } else { [211, 211, 211, 255] }
+    match config.view_mode {
+        ViewMode::WebPage => config.web_ground,
+        // Draft has no paper: the window is white, as in WP.
+        ViewMode::Draft => [255, 255, 255, 255],
+        _ => [211, 211, 211, 255],
+    }
 }
 
 /// The ground of a page of the Web.
@@ -318,6 +323,10 @@ pub struct RenderConfig {
     /// Height share of the Reveal Codes pane in basis points (`2800` = `28.00%`).
     pub reveal_codes_ratio_bps: u16,
     pub view_mode: ViewMode,
+    /// Background of a page of the Web.
+    pub web_ground: [u8; 4],
+    /// Its color for text without one of its own.
+    pub web_ink: [u8; 3],
     pub raster_mode: RasterMode,
     pub show_margin_guides: bool,
     pub show_cursor: bool,
@@ -372,6 +381,8 @@ impl Default for RenderConfig {
             show_reveal_codes: false,
             reveal_codes_ratio_bps: 2800,
             view_mode: ViewMode::PageDirect,
+            web_ground: WEB_GROUND,
+            web_ink: [0; 3],
             raster_mode: RasterMode::Monochrome,
             show_margin_guides: true,
             show_cursor: false,
@@ -1540,7 +1551,8 @@ impl PageRenderer {
         let render_dpi = scale.text_dpi(config.dpi);
         let is_draft = config.view_mode.is_continuous();
         let is_web = config.view_mode == ViewMode::WebPage;
-        let (paper, paper_border) = if is_web { (WEB_GROUND, WEB_GROUND) } else { (paper, paper_border) };
+        let ink = if is_web { [config.web_ink[0], config.web_ink[1], config.web_ink[2], 255] } else { ink };
+        let (paper, paper_border) = if is_web { (config.web_ground, config.web_ground) } else { (paper, paper_border) };
         let is_multipage_direct = config.view_mode == ViewMode::PageDirect && page_count > 1;
         let is_multipage_draft = is_draft && page_count > 1;
 
@@ -1601,7 +1613,7 @@ impl PageRenderer {
                         doc_clip,
                     );
                 }
-                if !draw_gap_after && !draw_draft_break {
+                if !draw_gap_after && !draw_draft_break && !is_draft {
                     buf.fill_rect_clipped(
                         sheet_x - 1,
                         sheet_y + sheet_h,
@@ -2816,6 +2828,15 @@ impl PageRenderer {
                     let drawn = self
                         .catalog
                         .with_cached_glyph(&drawn_style(&g.style, g.ch), render_dpi, raster_mode, g.ch, |bmp| {
+                            // The characters of an Overstrike code are all to be seen.
+                            let over = gi.checked_sub(1).map(|i| &line.glyphs[i]).is_some_and(|before| {
+                                before.token_index == g.token_index && g.x_wpu < before.x_wpu.saturating_add(before.advance_wpu / 2)
+                            });
+                            if over {
+                                let (x, y) = (gx + i32::from(bmp.bitmap_left), gy - i32::from(bmp.bitmap_top));
+                                buf.blit_cached_glyph(x, y, bmp, fg, Some(text_clip));
+                                return;
+                            }
                             buf.blit_glyph_over_neighbor(
                                 gx + bmp.bitmap_left as i32,
                                 gy - bmp.bitmap_top as i32,
@@ -3120,9 +3141,9 @@ impl PageRenderer {
                         let label = v.merge_reveal_label().unwrap_or_default();
                         let off = matches!(v.merge_code(), Some(MergeCode::Off(_)));
                         Some((label, off, !off))
-                    } else if let Some(pid) = v.bookmark_pid() {
+                    } else if v.bookmark_pid().is_some() {
                         doc.wpd_prefix()
-                            .and_then(|p| p.bookmark_by_pid(pid))
+                            .and_then(|p| p.bookmark_of(v))
                             .and_then(|bm| {
                                 if bm.is_selected {
                                     Some((

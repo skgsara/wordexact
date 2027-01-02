@@ -239,6 +239,25 @@ impl Document {
         true
     }
 
+    /// Take the style of its paragraph away: that of a bullet or a number in a list, or a heading.
+    pub fn end_list_style(&mut self) {
+        if self.outline_item_to_text() {
+            return;
+        }
+        if let Some(para) = self.paragraphs_in(self.cursor, self.cursor).into_iter().next() {
+            self.set_paragraph_style(para, &[], &[]);
+        }
+    }
+
+    /// The packet of the paragraph style at the cursor.
+    pub fn list_style_at_cursor(&self) -> Option<u16> {
+        let range = self.paragraph_around(self.cursor);
+        self.tokens.iter_range(range).find_map(|t| match t {
+            Token::RawVariable(v) => v.style_marker().and_then(|m| m.1),
+            _ => None,
+        })
+    }
+
     /// Write the numbers of all items as they are now.
     pub(super) fn renumber_outline_items(&mut self) {
         let Some(prefix) = self.wpd_prefix() else { return };

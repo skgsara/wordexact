@@ -13,15 +13,14 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 import json
+import shutil
 import subprocess
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_phase14_gui_xvfb as P  # noqa: E402
 
-# The places of the shapes in the Shape menu.
-SHAPES = {"Draw Line": 0, "Polyline": 4, "Polygon": 5, "Rectangle": 6, "Rounded Rectangle": 7, "Circle": 8,
-          "Ellipse": 9, "Arrow": 10}
+SHAPES = ("Draw Line", "Polyline", "Polygon", "Rectangle", "Rounded Rectangle", "Circle", "Ellipse", "Arrow")
 
 
 class Graphics(P.Phase14):
@@ -62,9 +61,9 @@ class Graphics(P.Phase14):
         time.sleep(0.4)
 
     def shape(self, g: P.Gui, name: str) -> None:
+        g.choose(f"Insert/Shape/{name}")
         # A menu that opens under the mouse chooses what is there; keys go to the window under it.
         g.run("mousemove", 800, 640)
-        self.submenu(g, "i", "p", at=[SHAPES[name]])
         time.sleep(0.3)
 
     def box_menu(self, g: P.Gui, x: int, y: int, *keys: str) -> None:
@@ -218,24 +217,22 @@ class Graphics(P.Phase14):
         doc = self.make("lines.wpd", {"cmd": "insert_text", "text": "Lines\n"}, own)
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         g.key("ctrl+End")
-        self.submenu(g, "i", "p", at=[3])
+        g.choose("Insert/Shape/Custom Line...")
         wid = g.dialog("Create Graphics Line")
-        self.click_in(g, wid, 180, 21)
-        g.key("Down", "Down", "Return")
+        g.pick("Line Style:", "Extra Thick Single")
         g.shot("custom_line")
         g.key("Return")
         g.no_dialog()
         line = self.saved_graphics(g, doc)[0]
         assert (line["style"], line["thickness_wpu"]) == ("Extra Thick Single", 80), line
-        self.menu(g, "e", "d")
-        self.answer(g, "Edit Graphics Line", (396, 225, "0.1"))
+        g.choose("Edit/Edit Graphic Line...")
+        self.answer(g, "Edit Graphics Line", ("Thickness:", "0.1"))
         line = self.saved_graphics(g, doc)[0]
         assert line["thickness_wpu"] == 120, line
         # A style of the document stands at the end of the list.
-        self.menu(g, "e", "d")
+        g.choose("Edit/Edit Graphic Line...")
         wid = g.dialog("Edit Graphics Line")
-        self.click_in(g, wid, 180, 21)
-        g.key(*["Down"] * 40, "Return")
+        g.pick("Line Style:", "Mine")
         g.key("Return")
         g.no_dialog()
         line = self.saved_graphics(g, doc)[0]
@@ -279,25 +276,25 @@ class Graphics(P.Phase14):
         doc = self.make("styles.wpd", {"cmd": "insert_text", "text": "Styles\n"})
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         g.key("ctrl+End")
-        self.menu(g, "r", "g")
+        g.choose("Format/Graphics Styles...")
         wid = g.dialog("Graphics Styles")
         g.shot("graphics_styles")
-        self.click_in(g, wid, 16, 59)  # Border
-        self.click_in(g, wid, 200, 33)  # Create
+        g.press("Border")
+        g.press("Create...")
         wid = g.dialog("Create Graphics Style")
-        self.fill(g, wid, 160, 23, "My Round")
+        g.put("Style Name:", "My Round")
         g.key("Return")
         wid = g.dialog("Edit Border Style")
         self.fill(g, wid, 150, 207, "0.2")
         g.shot("edit_border_style")
         g.key("Return")
         wid = g.dialog("Graphics Styles")
-        self.click_in(g, wid, 16, 33)  # Box
+        g.press("Box")
         self.row(g, wid, 60, 125, 3)  # Figure
-        self.click_in(g, wid, 200, 62)  # Edit
+        g.press("Edit...")
         wid = g.dialog("Edit Box Style")
         g.shot("edit_box_style")
-        self.click_in(g, wid, 290, 94)  # Size
+        g.press("Size...")
         wid = g.dialog("Box Size")
         self.fill(g, wid, 150, 35, "2")
         g.key("Return")
@@ -306,7 +303,7 @@ class Graphics(P.Phase14):
         g.dialog("Graphics Styles")
         g.key("Return")
         g.no_dialog()
-        self.submenu(g, "i", "g", at=[3])
+        g.choose("Insert/Graphics/Custom Box...")
         wid = g.dialog("Custom Box")
         self.row(g, wid, 50, 60, 3)  # Figure
         g.key("Return")
@@ -322,10 +319,10 @@ class Graphics(P.Phase14):
         doc = self.make("equation.wpd", {"cmd": "insert_text", "text": "Equation "})
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         g.key("ctrl+End")
-        self.menu(g, "i", "q")
+        g.choose("Insert/Equation...")
         wid = g.dialog("Equation Editor")
         g.type("x^2 ")
-        self.click_in(g, wid, 40, 280)  # Keyword: OVER
+        g.press("Keyword")  # OVER
         g.type("2 + ")
         self.click_in(g, wid, 80, 46)  # Commands
         g.key("Down")
@@ -335,14 +332,14 @@ class Graphics(P.Phase14):
         time.sleep(0.5)
         g.shot("equation_greek")
         self.click_in(g, wid, 17, 76)  # alpha
-        self.click_in(g, wid, 40, 280)
+        g.press("Keyword")
         self.menu(g, "o", "e")
         wid = g.dialog("Equation Font")
         self.fill(g, wid, 130, 53, "18")
         g.key("Return")
         g.dialog("Equation Editor")
         g.shot("equation_editor")
-        self.click_in(g, wid := g.dialog("Equation Editor"), 40, 408)  # OK
+        g.press("OK")
         g.no_dialog()
         g.shot("equation_page")
         box = self.saved_graphics(g, doc)[0]
@@ -353,7 +350,7 @@ class Graphics(P.Phase14):
         wid = g.dialog("Equation Editor")
         g.key("ctrl+End")
         g.type("+ 1")
-        self.click_in(g, wid, 40, 408)
+        g.press("OK")
         g.no_dialog()
         self.saved_graphics(g, doc)
         text = self.part_text(doc, box["token_index"])
@@ -366,25 +363,25 @@ class Graphics(P.Phase14):
         doc = self.make("draw.wpd", {"cmd": "insert_text", "text": "Drawing "})
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         g.key("ctrl+End")
-        self.submenu(g, "i", "g", at=[1])
+        g.choose("Insert/Graphics/Draw Picture")
         wid = g.dialog("WP Draw")
         x0, y0 = self.corner(g, wid)
         canvas = (x0 + 130, y0 + 36)
         place = lambda x, y: (canvas[0] + x, canvas[1] + y)
-        self.click_in(g, wid, 60, 34 + 25 * 5 + 12)  # Rectangle
+        g.press("Rectangle")
         self.drag(g, place(50, 50), place(100, 80), place(200, 150))
-        self.click_in(g, wid, 60, 34 + 25 * 7 + 12)  # Ellipse
+        g.press("Ellipse")
         self.drag(g, place(250, 50), place(300, 80), place(400, 150))
-        self.click_in(g, wid, 60, 34 + 25 * 1 + 12)  # Text
+        g.press("Text")
         self.click(g, *place(100, 250))
         g.dialog("Text")
         g.type("Label")
         g.key("Return")
         g.dialog("WP Draw")
-        self.click_in(g, wid, 60, 34 + 12)  # Select
+        g.press("Select")
         self.drag(g, place(100, 100), place(120, 120), place(150, 200))
         g.shot("draw")
-        self.click_in(g, wid, 40, 524)  # OK
+        g.press("OK")
         g.no_dialog()
         g.shot("draw_page")
         shapes = self.drawing(g, doc)
@@ -397,11 +394,60 @@ class Graphics(P.Phase14):
         self.click(g, *place(325, 100))
         g.key("Delete")
         time.sleep(0.3)
-        self.click_in(g, wid, 40, 524)
+        g.press("OK")
         g.no_dialog()
         shapes = self.drawing(g, doc)
         assert [s["type"] for s in shapes] == ["rect", "text"], shapes
         return "OK (rectangle, ellipse, text, moved, deleted)"
+
+    def curves(self) -> str:
+        """WP Draw: curve, arc, freehand, a dashed line; all in a group, which is turned."""
+        doc = self.make("curves.wpd", {"cmd": "insert_text", "text": "Curves "})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+End")
+        g.choose("Insert/Graphics/Draw Picture")
+        wid = g.dialog("WP Draw")
+        x0, y0 = self.corner(g, wid)
+        place = lambda x, y: (x0 + 130 + x, y0 + 36 + y)
+        for tool, points in (("Curve", ((60, 100), (110, 60), (160, 120), (210, 70))), ("Closed Curve", ((300, 60), (360, 90), (320, 140)))):
+            g.press(tool)
+            for p in points:
+                self.click(g, *place(*p))
+                time.sleep(0.6)
+            self.click(g, *place(*points[-1]))
+            time.sleep(0.3)
+        g.press("Elliptical Arc")
+        self.drag(g, place(60, 250), place(90, 230), place(140, 200))
+        g.press("Freehand")
+        self.drag(g, place(200, 250), place(230, 210), place(260, 250))
+        g.press("Line")
+        g.pick("Style:", "Dash 2")
+        self.drag(g, place(300, 200), place(340, 220), place(400, 260))
+        g.shot("curves")
+        g.press("Select")
+        # An area around the arc and the freehand line, then both are one.
+        self.drag(g, place(40, 180), place(100, 200), place(280, 270))
+        g.key("alt+a")
+        g.run("key", "g")
+        time.sleep(0.3)
+        g.key("alt+e")
+        g.run("key", "o")
+        time.sleep(0.3)
+        self.drag(g, place(260, 250), place(262, 200), place(180, 130))
+        g.shot("curves_turned")
+        g.press("OK")
+        g.no_dialog()
+        g.shot("curves_page")
+        shapes = self.drawing(g, doc)
+        assert [s["type"] for s in shapes] == ["curve", "curve", "group", "line"], shapes
+        assert (shapes[0]["closed"], shapes[1]["closed"], len(shapes[0]["segments"])) == (False, True, 3), shapes
+        assert shapes[3]["dash"] == 2 and shapes[1]["fill_rgb"] == [0, 0, 255], shapes
+        inside = shapes[2]["shapes"]
+        assert [s["type"] for s in inside] == ["polyline", "polyline"], inside
+        ends = inside[0]["points"]
+        assert abs(ends[0][0] - ends[-1][0]) != 80, ends
+        shutil.copy(doc, self.shots / "curves.wpd")
+        return "OK (curves, arc, freehand, dashes, group, turned)"
 
     def corner(self, g: P.Gui, wid: str) -> tuple[int, int]:
         """Upper left corner of a window on the screen."""
@@ -425,33 +471,45 @@ class Graphics(P.Phase14):
         doc = self.make("chart.wpd", {"cmd": "insert_text", "text": "Chart\n"})
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         g.key("ctrl+End")
-        self.submenu(g, "i", "g", at=[2])
+        g.choose("Insert/Graphics/Chart...")
         wid = g.dialog("Chart Editor")
-        self.fill(g, wid, 260, 20, "Rain")
+        g.put("Title:", "Rain")
         self.fill(g, wid, 110, 75, "12.5")  # first value of North
-        self.click_in(g, wid, 100, 20)
-        g.key("Down", "Down", "Return")  # Line
+        g.pick("Chart:", "Line")
         time.sleep(0.5)
         g.shot("chart")
-        self.click_in(g, wid, 40, 498)
+        # WP's looks: a chart without depth, its legend under it, values at the lines, the axis up to 200.
+        g.press("Options...")
+        g.dialog("Chart Options")
+        g.press("3-D")
+        g.pick("Position:", "Bottom Center")
+        g.press("Data Labels")
+        g.put("Maximum Value:", "200")
+        g.shot("chart_options")
+        g.press("OK")
+        g.dialog("Chart Editor")
+        g.press("OK")
         g.no_dialog()
         g.shot("chart_page")
         box = self.saved_graphics(g, doc)[0]
         chart = self.json(doc, {"cmd": "get_chart", "token_index": box["token_index"]})["chart"]
         assert (chart["chart_type"], chart["title"]) == ("line", "Rain"), chart
         assert chart["series"][0]["values_milli"] == [12500, 50000, 65000, 85000], chart
+        look = chart["look"]
+        assert not look["three_d"] and look["data_labels"] and look["highest_milli"] == 200000, look
+        assert look["legend"]["place"] == [1, 2] and look["legend"]["show"], look
         g.key("shift+F11")
         wid = g.dialog("Chart Editor")
-        self.fill(g, wid, 260, 20, "Snow")
-        self.click_in(g, wid, 40, 498)
+        g.put("Title:", "Snow")
+        g.press("OK")
         g.no_dialog()
         box = self.saved_graphics(g, doc)[0]
         chart = self.json(doc, {"cmd": "get_chart", "token_index": box["token_index"]})["chart"]
-        assert chart["title"] == "Snow" and len(chart["series"]) == 3, chart
-        return "OK (values, kind, title, changed afterwards)"
+        assert chart["title"] == "Snow" and len(chart["series"]) == 4 and chart["look"] == look, chart
+        return "OK (values, kind, title, looks, changed afterwards)"
 
 
-CHECKS = ("draw", "chart", "equation", "styles", "shapes", "boxes", "order", "lines", "custombox", "barcode")
+CHECKS = ("draw", "curves", "chart", "equation", "styles", "shapes", "boxes", "order", "lines", "custombox", "barcode")
 
 if __name__ == "__main__":
     sys.exit(P.main(Graphics, CHECKS, __doc__, "graphics_gui"))

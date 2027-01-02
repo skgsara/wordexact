@@ -24,15 +24,17 @@ const SIDE: usize = 13;
 const LONGEST: usize = 61;
 const CELL: (i32, i32) = (74, 22);
 
-/// What a new chart starts with.
+/// What a new chart starts with: the numbers, colors and looks of WP's.
 fn example() -> ChartSpec {
     let names = |all: &[&str]| all.iter().map(|s| s.to_string()).collect();
-    let rows = [("North", [90, 50, 65, 85]), ("South", [50, 40, 45, 70]), ("East", [25, 30, 40, 20])];
+    let rows = [("North", [90, 50, 65, 85]), ("South", [50, 40, 45, 70]), ("East", [25, 30, 40, 20]), ("West", [10, 20, 30, 45])];
+    let colors = [[255, 255, 0], [0, 255, 0], [255, 0, 0], [0, 0, 255]];
     let series = rows.iter().enumerate().map(|(i, (name, values))| ChartSeries {
         name: name.to_string(),
         values_milli: values.iter().map(|v| v * 1000).collect(),
-        rgb: wp_core::DEFAULT_CHART_PALETTE[i],
+        rgb: colors[i],
     });
+    let legend = wp_core::ChartLegend { vertical: false, place: [0, 1], title: "Legend".to_string(), ..Default::default() };
     ChartSpec {
         chart_type: ChartType::Bar,
         title: "Title of Chart".to_string(),
@@ -42,6 +44,7 @@ fn example() -> ChartSpec {
         series: series.collect(),
         width_wpu: 4200,
         height_wpu: 2600,
+        look: wp_core::ChartLook { three_d: true, places: Some(wp_core::SeriesPlaces::Overlap), legend, ..Default::default() },
         wp_settings: Vec::new(),
     }
 }
@@ -114,6 +117,9 @@ fn edit(st: &Rc<RefCell<AppState>>, start: &ChartSpec, table: Option<Vec<Vec<Str
         field.set_value(value);
         field
     });
+    let mut options = Button::new(162, H - 36, 90, 28, "Options...");
+    options.set_tooltip("3-D, lying and stacked bars, legend, labels, axis and grid");
+    let base = Rc::new(RefCell::new(start.clone()));
     let mut load = Button::new(W - 34, 8, 28, 24, "@>");
     load.set_tooltip("Take the values of the table the cursor is in");
     let mut scroll = Scroll::new(6, 40, W - 12, 166, None);
@@ -156,8 +162,9 @@ fn edit(st: &Rc<RefCell<AppState>>, start: &ChartSpec, table: Option<Vec<Vec<Str
     win.end();
 
     let read: Rc<dyn Fn() -> ChartSpec> = {
-        let (kind, titles, cells, start) = (kind.clone(), titles.clone(), cells.clone(), start.clone());
+        let (kind, titles, cells, base) = (kind.clone(), titles.clone(), cells.clone(), base.clone());
         Rc::new(move || {
+            let start = base.borrow().clone();
             let text: Vec<Vec<String>> = cells.iter().map(|r| r.iter().map(InputExt::value).collect()).collect();
             let (categories, series) = read_cells(&text, &start);
             let chart_type = usize::try_from(kind.value()).ok().and_then(|i| KINDS.get(i)).copied();
@@ -165,7 +172,12 @@ fn edit(st: &Rc<RefCell<AppState>>, start: &ChartSpec, table: Option<Vec<Vec<Str
             let chart_type = chart_type.unwrap_or(start.chart_type);
             // A pie shows one row: the first.
             let series = if chart_type == ChartType::Pie { series.into_iter().take(1).collect() } else { series };
-            ChartSpec { chart_type, title, y_label, x_label, categories, series, ..start.clone() }
+            // The ways of stacked bars belong to that kind.
+            let mut look = start.look.clone();
+            if chart_type != start.chart_type {
+                look.places = look.places.filter(|p| matches!(p, wp_core::SeriesPlaces::Overlap) && chart_type == ChartType::Bar);
+            }
+            ChartSpec { chart_type, title, y_label, x_label, categories, series, look, ..start }
         })
     };
     let redraw: Rc<dyn Fn()> = {
@@ -199,6 +211,15 @@ fn edit(st: &Rc<RefCell<AppState>>, start: &ChartSpec, table: Option<Vec<Vec<Str
         })
     };
     redraw();
+    {
+        let (read, redraw, base, mut kind) = (read.clone(), redraw.clone(), base.clone(), kind.clone());
+        options.set_callback(move |_| {
+            let Some(new) = crate::chart_options::chart_options(&read()) else { return };
+            kind.set_value(KINDS.iter().position(|k| *k == new.chart_type).unwrap_or(0) as i32);
+            *base.borrow_mut() = new;
+            redraw();
+        });
+    }
     {
         let redraw = redraw.clone();
         kind.set_callback(move |_| redraw());
@@ -237,7 +258,7 @@ fn edit(st: &Rc<RefCell<AppState>>, start: &ChartSpec, table: Option<Vec<Vec<Str
         let win = win.clone();
         cancel.set_callback(move |_| win.clone().hide());
     }
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }
@@ -283,6 +304,8 @@ mod tests {
         // A row taken away, and a new one with its own color.
         let mut cells = cells_of(&chart, (SIDE, SIDE));
         cells[3] = vec![String::new(); SIDE];
+        assert_eq!(read_cells(&cells, &chart).1.len(), 4);
+        cells[4] = vec![String::new(); SIDE];
         assert_eq!(read_cells(&cells, &chart).1.len(), 2);
         cells[4][0] = "West".into();
         cells[4][1] = "-1.5".into();

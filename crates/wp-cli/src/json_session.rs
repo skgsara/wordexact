@@ -59,6 +59,18 @@ impl Default for TableSpanArg {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutlineFamilyAction {
+    Hide,
+    Show,
+    Up,
+    Down,
+    BodyText,
+    Levels,
+}
+
+
 /// JSON command protocol accepted by `wp-cli json` (one JSON object per line).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -321,6 +333,12 @@ pub enum Command {
         pages: Option<String>,
         #[serde(default)]
         reverse: bool,
+        /// Two pages beside each other on a sheet, in the order for folding.
+        #[serde(default)]
+        booklet: bool,
+        /// Pages by the numbers they carry, as in Print > Multiple Pages.
+        #[serde(default)]
+        range: Option<wp_core::PrintRange>,
         #[serde(default)]
         title: Option<String>,
         #[serde(default)]
@@ -334,6 +352,12 @@ pub enum Command {
         pages: Option<String>,
         #[serde(default)]
         reverse: bool,
+        /// Two pages beside each other on a sheet, in the order for folding.
+        #[serde(default)]
+        booklet: bool,
+        /// Pages by the numbers they carry, as in Print > Multiple Pages.
+        #[serde(default)]
+        range: Option<wp_core::PrintRange>,
         #[serde(default)]
         title: Option<String>,
         #[serde(default)]
@@ -511,6 +535,34 @@ pub enum Command {
     SetChart {
         token_index: usize,
         chart: wp_core::ChartSpec,
+    },
+    /// Format > Monospaced or Custom HTML in a page of the Web, for what is typed next.
+    SetWebStyle {
+        #[serde(default)]
+        custom_html: bool,
+    },
+    /// Title, base address and background of a page of the Web.
+    SetWebPageProperties {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        base: String,
+        #[serde(default)]
+        background: Option<[u8; 3]>,
+    },
+    /// Table > SpeedFormat: one of WP's 40 looks by its place in the list.
+    SpeedFormat {
+        look: usize,
+        #[serde(default)]
+        clear: bool,
+    },
+    /// QuickSum: the sum of the numbers above the cell, or to its left.
+    QuickSum,
+    /// Hide, show or move the family of the outline item at the cursor. `levels` is for `action` `levels`.
+    OutlineFamily {
+        action: OutlineFamilyAction,
+        #[serde(default)]
+        levels: u8,
     },
     /// The drawing in a box as shapes.
     GetDrawing {
@@ -2792,6 +2844,8 @@ impl JsonSession {
                 embed_fonts,
                 pages,
                 reverse,
+                booklet,
+                range,
                 title,
                 author,
             } => {
@@ -2804,9 +2858,10 @@ impl JsonSession {
                         ..LayoutOptions::default()
                     },
                 );
-                let page_subset = match pages.as_deref() {
-                    Some(spec) => PageSubset::parse(spec)?,
-                    None => PageSubset::All,
+                let page_subset = match (pages.as_deref(), range) {
+                    (_, Some(range)) => PageSubset::Pages(range.choose(&self.doc, &doc_layout)?),
+                    (Some(spec), _) => PageSubset::parse(spec)?,
+                    _ => PageSubset::All,
                 };
                 let opts = ExportOptions {
                     font_embed_mode: if embed_fonts {
@@ -2816,6 +2871,7 @@ impl JsonSession {
                     },
                     page_subset,
                     reverse_order: reverse,
+                    booklet: booklet.then_some(wp_core::Booklet::FrontsFirst),
                     emit_page_labels: true,
                     metadata: ExportMetadata {
                         title,
@@ -2852,6 +2908,8 @@ impl JsonSession {
                 embed_fonts,
                 pages,
                 reverse,
+                booklet,
+                range,
                 title,
                 author,
             } => {
@@ -2864,9 +2922,10 @@ impl JsonSession {
                         ..LayoutOptions::default()
                     },
                 );
-                let page_subset = match pages.as_deref() {
-                    Some(spec) => PageSubset::parse(spec)?,
-                    None => PageSubset::All,
+                let page_subset = match (pages.as_deref(), range) {
+                    (_, Some(range)) => PageSubset::Pages(range.choose(&self.doc, &doc_layout)?),
+                    (Some(spec), _) => PageSubset::parse(spec)?,
+                    _ => PageSubset::All,
                 };
                 let opts = ExportOptions {
                     font_embed_mode: if embed_fonts {
@@ -2876,6 +2935,7 @@ impl JsonSession {
                     },
                     page_subset,
                     reverse_order: reverse,
+                    booklet: booklet.then_some(wp_core::Booklet::FrontsFirst),
                     emit_page_labels: true,
                     metadata: ExportMetadata {
                         title,
@@ -3442,6 +3502,39 @@ impl JsonSession {
                 let ok = self.doc.set_box_picture(token_index, Some(&chart.to_wpg2_bytes()));
                 Ok(serde_json::json!({ "ok": ok }))
             }
+            Command::SetWebStyle { custom_html } => {
+                let at = self.doc.cursor();
+                let ok = self.doc.set_web_style(custom_html, at, at);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::SetWebPageProperties { title, base, background } => {
+                let now = self.doc.web_colors().filter(|_| self.doc.is_web_page()).ok_or("no page of the Web")?;
+                self.doc.set_web_title(title.as_deref(), &base);
+                self.doc.set_web_colors(&wp_core::web_page::WebColors { background: background.unwrap_or(now.background), ..now });
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::SpeedFormat { look, clear } => {
+                let look = wp_core::document::table_styles::TABLE_LOOKS.get(look).ok_or("no such look")?;
+                let ok = self.doc.set_table_look(look, clear);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::QuickSum => {
+                let formula = self.doc.quick_sum_formula().ok_or("no numbers above or to the left")?;
+                let ok = self.doc.set_table_cell_formula(None, None, &formula, wp_core::CellNumberFormat::General);
+                Ok(serde_json::json!({ "ok": ok, "formula": formula }))
+            }
+            Command::OutlineFamily { action, levels } => {
+                use OutlineFamilyAction as A;
+                let ok = match action {
+                    A::Hide => self.doc.hide_outline_family(),
+                    A::Show => self.doc.show_outline_family(),
+                    A::Up => self.doc.move_outline_family(true),
+                    A::Down => self.doc.move_outline_family(false),
+                    A::BodyText => self.doc.toggle_outline_body_text(),
+                    A::Levels => self.doc.show_outline_levels(levels),
+                };
+                Ok(serde_json::json!({ "ok": ok }))
+            }
             Command::GetDrawing { token_index } => {
                 let drawing = self.doc.box_drawing(token_index).ok_or("no drawing at that token")?;
                 Ok(serde_json::json!({ "ok": true, "drawing": drawing }))
@@ -3539,11 +3632,10 @@ impl JsonSession {
                 Ok(serde_json::json!({ "ok": true, "pid": pid, "name": name }))
             }
             Command::InsertSelectedBookmark { name, start, end } => {
-                let (p_start, p_end) = self.doc.insert_selected_bookmark(&name, start, end);
+                let pid = self.doc.insert_selected_bookmark(&name, start, end);
                 Ok(serde_json::json!({
                     "ok": true,
-                    "start_pid": p_start,
-                    "end_pid": p_end,
+                    "pid": pid,
                     "name": name,
                 }))
             }
@@ -4209,7 +4301,7 @@ impl JsonSession {
                     return_address,
                     mailing_address,
                     include_postnet,
-                    postnet_zip: None,
+                    ..wp_core::EnvelopeSpec::default()
                 };
                 if append {
                     wp_core::append_envelope_to_document(&mut self.doc, &spec);

@@ -367,6 +367,7 @@ pub fn show_font_dialog_with(
 /// What the Output Options of the Print dialog hold between two visits.
 #[derive(Debug, Clone, Default)]
 struct OutputOptions {
+    booklet: bool,
     reverse: bool,
     collate: bool,
     duplex: i32,
@@ -376,42 +377,85 @@ struct OutputOptions {
     odd_even: i32,
 }
 
+/// WP's Multiple Pages dialog, which comes after the OK of the Print dialog.
+fn ask_pages(now: &wp_core::PrintRange) -> Option<wp_core::PrintRange> {
+    let form = crate::format_forms::Form::new("Multiple Pages", 315, 199);
+    form.frame(6, 18, 303, 126, "Print Range");
+    let pages = form.text(120, 28, 180, "Page(s):", if now.pages.is_empty() { "all" } else { &now.pages });
+    _ = pages.clone().set_position(0);
+    _ = pages.clone().set_mark(3);
+    let second = form.text(120, 56, 180, "Secondary Page(s):", &now.secondary_pages);
+    let chapters = form.text(120, 84, 180, "Chapter(s):", &now.chapters);
+    let volumes = form.text(120, 112, 180, "Volume(s):", &now.volumes);
+    for f in [&pages, &second, &chapters, &volumes] {
+        f.clone().set_tooltip("Numbers and ranges in their order, as 1-3,7 or 5-");
+    }
+    form.run(152).then(|| wp_core::PrintRange {
+        pages: pages.value(),
+        secondary_pages: second.value(),
+        chapters: chapters.value(),
+        volumes: volumes.value(),
+    })
+}
+
 fn show_output_options(current: &OutputOptions, has_summary: bool) -> Option<OutputOptions> {
-    let mut win = Window::default().with_size(330, 246).with_label("Output Options");
+    let mut win = Window::default().with_size(330, 272).with_label("Output Options");
     win.make_modal(true);
     let mut summary = CheckButton::new(12, 10, 300, 22, "Print Document Summary");
     summary.set_value(current.summary);
     if !has_summary {
         grey(&mut summary, "This document has no summary (File > Properties > Document Summary)");
     }
-    let mut odd_even = Choice::new(130, 92, 186, 22, "Print Odd/Even Pages:");
+    let mut booklet = CheckButton::new(12, 36, 300, 22, "Booklet Printing");
+    booklet.set_value(current.booklet);
+    booklet.set_tooltip("Two pages beside each other on a sheet, in the order for folding. Divide the pages first: Format > Page > Page Setup > Subdivide Page");
+    let mut odd_even = Choice::new(130, 118, 186, 22, "Print Odd/Even Pages:");
     odd_even.set_text_size(DIALOG_PX);
     odd_even.add_choice("Both|Odd|Even");
     odd_even.set_value(current.odd_even);
-    let mut reverse = CheckButton::new(12, 36, 300, 22, "Print in Reverse Order (Back to Front)");
+    let mut reverse = CheckButton::new(12, 62, 300, 22, "Print in Reverse Order (Back to Front)");
     reverse.set_value(current.reverse);
-    let mut collate = CheckButton::new(12, 62, 300, 22, "Collate Copies");
+    let mut collate = CheckButton::new(12, 88, 300, 22, "Collate Copies");
     collate.set_value(current.collate);
-    let mut duplex = Choice::new(130, 120, 186, 22, "Two-Sided Printing:");
+    let mut duplex = Choice::new(130, 146, 186, 22, "Two-Sided Printing:");
     duplex.set_text_size(DIALOG_PX);
     duplex.add_choice("Off|Long Edge|Short Edge");
     duplex.set_value(current.duplex);
-    let mut spool = Input::new(130, 148, 186, 22, "Print to File:");
+    let mut spool = Input::new(130, 174, 186, 22, "Print to File:");
     spool.set_text_size(DIALOG_PX);
     spool.set_value(&current.spool);
     spool.set_tooltip("A file name sends the print data there instead of to the printer");
-    separator(190, 330);
-    let ok = ReturnButton::new(12, 204, 56, 28, "OK");
-    let cancel = Button::new(140, 206, 52, 26, "Cancel");
-    let _help = help_button(268, 206, 48, 26);
+    {
+        // As in WP: a booklet has an order of its own.
+        let others: [fltk::widget::Widget; 3] = unsafe {
+            [
+                fltk::widget::Widget::from_widget_ptr(summary.as_widget_ptr()),
+                fltk::widget::Widget::from_widget_ptr(reverse.as_widget_ptr()),
+                fltk::widget::Widget::from_widget_ptr(odd_even.as_widget_ptr()),
+            ]
+        };
+        let follow = move |on: bool| {
+            for (i, w) in others.iter().enumerate() {
+                let mut w = w.clone();
+                if on || (i == 0 && !has_summary) { w.deactivate() } else { w.activate() }
+            }
+        };
+        follow(current.booklet);
+        booklet.set_callback(move |b| follow(b.value()));
+    }
+    separator(216, 330);
+    let ok = ReturnButton::new(12, 230, 56, 28, "OK");
+    let cancel = Button::new(140, 232, 52, 26, "Cancel");
+    let _help = help_button(268, 232, 48, 26);
     small_labels(&win);
     crate::dialogs::run_modal(win, ok, cancel).then(|| OutputOptions {
-        reverse: reverse.value(),
+        booklet: booklet.value(),
+        reverse: reverse.value() && !booklet.value(),
         collate: collate.value(),
         duplex: duplex.value(),
         spool: spool.value(),
-        summary: summary.value(),
-        odd_even: odd_even.value(),
+        summary: summary.value() && !booklet.value(),
+        odd_even: if booklet.value() { 0 } else { odd_even.value() },
     })
 }
 
@@ -434,7 +478,6 @@ fn ask_document_on_disk() -> Option<PathBuf> {
 /// Settings, Initialize..., Output Options..., OK, Cancel, Help.
 pub fn show_print_dialog(
     current_page: usize,
-    total_pages: usize,
     has_summary: bool,
     has_selection: bool,
 ) -> Option<PrintExportDialogResult> {
@@ -503,27 +546,32 @@ pub fn show_print_dialog(
     copies_group.end();
 
     let settings = group(136, 156, 191, 86, "Document Settings");
-    let mut quality = Choice::new(240, 162, 64, 22, "Print Quality:");
+    let mut quality = Choice::new(232, 162, 88, 22, "Print Quality:");
     quality.set_text_size(DIALOG_PX);
     quality.add_choice("High|Medium|Draft");
     quality.set_value(0);
-    grey(&mut quality, "Not available: wordexact sends PostScript at one quality");
-    let mut print_color = Choice::new(240, 188, 64, 22, "Print Color:");
+    if cfg!(windows) {
+        grey(&mut quality, "Not available: choose the quality in the settings of the printer");
+    } else {
+        quality.set_tooltip("High: as the printer is set. Medium and Draft ask the printer for less");
+    }
+    let mut print_color = Choice::new(232, 188, 88, 22, "Print Color:");
     print_color.set_text_size(DIALOG_PX);
-    print_color.add_choice("Black");
+    print_color.add_choice("Full Color|Black");
     print_color.set_value(0);
-    grey(&mut print_color, "Not available, as in WP for a printer without colour");
+    if cfg!(windows) {
+        grey(&mut print_color, "Not available: choose the colour in the settings of the printer");
+    } else {
+        print_color.set_tooltip("Black asks a printer with colours for shades of grey");
+    }
     let mut no_graphics = CheckButton::new(144, 214, 170, 22, "Do Not Print Graphics");
     no_graphics.set_tooltip("Pictures and charts are left out; their places stay empty");
     settings.end();
 
-    let mut pages = Input::new(70, 250, 58, 22, "Pages:");
-    pages.set_text_size(DIALOG_PX);
-    pages.set_value(&format!("1-{}", total_pages.max(1)));
-    pages.set_tooltip("For Multiple Pages: pages and ranges, as 1-3,7 (WP asks in a dialog after OK)");
     let mut initialize = Button::new(64, 276, 60, 22, "Initialize...");
     grey(&mut initialize, "Not available: no fonts are downloaded to the printer beforehand");
     let mut output = Button::new(186, 276, 88, 22, "Output Options...");
+    let range: Rc<RefCell<wp_core::PrintRange>> = Rc::default();
     let options = Rc::new(RefCell::new(OutputOptions { collate: true, ..OutputOptions::default() }));
     {
         let options = Rc::clone(&options);
@@ -558,21 +606,27 @@ pub fn show_print_dialog(
             };
             let page_subset = match selection {
                 Some(1) => wp_core::PageSubset::Pages(vec![current_page.max(1)]),
-                Some(2) => match wp_core::PageSubset::parse(&pages.value()) {
-                    Ok(s) => s,
-                    Err(e) => return crate::dialogs::show_error_dialog(&e.to_string()),
-                },
+                Some(2) => {
+                    let Some(asked) = ask_pages(&range.borrow()) else { return };
+                    *range.borrow_mut() = asked;
+                    wp_core::PageSubset::All
+                }
                 _ => match o.odd_even {
                     1 => wp_core::PageSubset::OddOnly,
                     2 => wp_core::PageSubset::EvenOnly,
                     _ => wp_core::PageSubset::All,
                 },
             };
+            let booklet = o.booklet.then_some(if o.duplex == 0 { wp_core::Booklet::FrontsFirst } else { wp_core::Booklet::TwoSided });
             *result.borrow_mut() = Some(PrintExportDialogResult {
+                range: (selection == Some(2)).then(|| range.borrow().clone()),
+                quality: [wp_core::PrintQuality::High, wp_core::PrintQuality::Medium, wp_core::PrintQuality::Draft][quality.value().clamp(0, 2) as usize],
+                black_only: print_color.value() == 1,
                 options: wp_core::ExportOptions {
                     font_embed_mode: wp_core::FontEmbedMode::EmbedType1,
                     page_subset,
                     reverse_order: o.reverse,
+                    booklet,
                     ..wp_core::ExportOptions::default()
                 },
                 printer_name: chosen.borrow().clone(),
@@ -596,7 +650,7 @@ pub fn show_print_dialog(
         cancel.set_callback(move |_| w.hide());
     }
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }

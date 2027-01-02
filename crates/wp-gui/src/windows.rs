@@ -12,6 +12,8 @@ use wp_core::{CopiedText, Document, WpdPrefix};
 
 /// Tells a window where the shared directory is.
 const DIR_VARIABLE: &str = "WORDEXACT_WINDOWS";
+/// The last File > Exit: who asked, and when.
+const EXIT: &str = "exit";
 const CODES: &str = "clipboard.wpd";
 const TEXT: &str = "clipboard.txt";
 
@@ -70,13 +72,64 @@ pub fn open(state: &AppState, path: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
+/// File > Exit ends the other windows too: each asks for its own documents.
+pub fn ask_to_exit() {
+    if let Some(dir) = DIR.get() {
+        let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        _ = fs::write(dir.join(EXIT), format!("{} {time}", process::id()));
+    }
+}
+
+/// What this window knows of the others.
+pub struct Seen {
+    settings: Option<std::time::SystemTime>,
+    exit: Option<String>,
+}
+
+/// What has happened in other windows.
+#[derive(Default)]
+pub struct News {
+    pub preferences: bool,
+    pub exit: bool,
+}
+
+fn changed_at(state: &AppState) -> Option<std::time::SystemTime> {
+    fs::metadata(state.prefs_path.as_ref()?).ok()?.modified().ok()
+}
+
+fn last_exit() -> Option<String> {
+    fs::read_to_string(DIR.get()?.join(EXIT)).ok()
+}
+
+impl Seen {
+    pub fn new(state: &AppState) -> Self {
+        Self { settings: changed_at(state), exit: last_exit() }
+    }
+
+    /// Takes over preferences another window has kept.
+    pub fn look(&mut self, state: &mut AppState) -> News {
+        let mut news = News::default();
+        let settings = changed_at(state);
+        if settings != self.settings {
+            self.settings = settings;
+            news.preferences = state.take_kept_preferences();
+        }
+        let exit = last_exit();
+        if exit != self.exit {
+            self.exit = exit;
+            news.exit = self.exit.is_some();
+        }
+        news
+    }
+}
+
 /// This window ends. Without other windows nothing stays behind.
 pub fn leave() {
     let Some(dir) = DIR.get() else { return };
     _ = fs::remove_file(dir.join(process::id().to_string()));
     let others = fs::read_dir(dir).into_iter().flatten().flatten();
     if !others.into_iter().any(|e| e.file_name().to_str().is_some_and(|n| n.parse::<u32>().is_ok())) {
-        for name in [CODES, TEXT] {
+        for name in [CODES, TEXT, EXIT] {
             _ = fs::remove_file(dir.join(name));
         }
         _ = fs::remove_dir(dir);
@@ -94,6 +147,10 @@ fn write_to(dir: &Path, text: &str, codes: &CopiedText, prefix: Option<&WpdPrefi
     doc.insert_copied_from(prefix, codes);
     // First the codes: a window that reads in between finds the old text and leaves them alone.
     _ = fs::remove_file(dir.join(TEXT));
+    // The file has no place for some letters. The text alone, which other windows get from the system, has them.
+    if doc.letters_without_a_place().0 > 0 {
+        return;
+    }
     if fs::write(dir.join(CODES), doc.to_wpd_bytes()).is_ok() {
         _ = fs::write(dir.join(TEXT), text);
     }
@@ -135,6 +192,9 @@ mod tests {
         assert!(read_from(&dir, "other").is_none(), "what another program copied since");
         let (codes, _) = read_from(&dir, "ab").unwrap();
         assert!(codes.tokens().contains(&Token::AttrOn(Attribute::Bold)));
+        doc.insert_str("\u{6F22}");
+        write_to(&dir, "ab\u{6F22}", &doc.copied_range(doc.min_cursor(), doc.tokens().len()), doc.wpd_prefix());
+        assert!(read_from(&dir, "ab\u{6F22}").is_none(), "the letter would come as a question mark");
         fs::remove_dir_all(dir).unwrap();
     }
 }

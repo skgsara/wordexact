@@ -11,7 +11,7 @@ A setting from this menu holds from the cursor on, to the next setting of its ki
 **QuickFormat...** copies the look of the text at the cursor: choose it, then select the text that is to look the same. Esc ends it.
 
 ## Line
-<!-- index: Line Numbering; Tab Set; tab stops; dot leaders; Line Height; Line Spacing; double spacing; center a line; flush right; Other Codes; hard space; soft hyphen; end of centering -->
+<!-- index: Line Numbering; Tab Set; tab stops; dot leaders; Line Height; Line Spacing; double spacing; center a line; flush right; Other Codes; hard space; soft hyphen; end of centering; Tabs -->
 
 - **Line > Tab Set...** sets tab stops: left, center, right or decimal, with dots before them if you like. They can be counted from the margin or from the edge of the paper.
 - **Line > Height...** sets the distance between lines: as the font needs it, or fixed.
@@ -33,12 +33,12 @@ A setting from this menu holds from the cursor on, to the next setting of its ki
 - **Paragraph > Back Tab** moves the first line one tab stop to the left.
 
 ## Columns
-<!-- index: Columns; newspaper columns; parallel columns -->
+<!-- index: Columns; newspaper columns; parallel columns; Define Columns -->
 
 **Columns...** has four kinds. Newspaper columns run from the foot of one to the head of the next. Balanced ones end at the same height. Parallel columns keep what belongs together side by side, as in a script; with block protect they never divide a row between two pages.
 
 ## Page
-<!-- index: Page Size; Page Border; Margins; Subdivide Page; Center Page(s); Suppress; Delay Codes; Force Page; Page Numbering; Number Values; Insert Page Number; chapter number; total pages -->
+<!-- index: Page Size; Page Border; Margins; Subdivide Page; Center Page(s); Suppress; Delay Codes; Force Page; Page Numbering; Number Values; Insert Page Number; chapter number; total pages; Count Pages -->
 
 - **Page > Page Setup > Page Size...**, **Page > Page Setup > Subdivide Page...** and **Page > Page Setup > Margins...** are the commands of [File > Page Setup](file.md#page-setup).
 - **Page > Page Setup > Two-Sided Printing...** is there as well.
@@ -82,8 +82,18 @@ A setting from this menu holds from the cursor on, to the next setting of its ki
 - **Envelope...** makes an envelope from the address in the letter, with a US postal bar code if you like.
 - **Labels...** lays out sheets of labels.
 
+## Pages of the Web
+<!-- index: Monospaced; Custom HTML; HTML Document Properties; Text/Background Colors; title of a web page; web page colors -->
+
+These commands are in the Format menu while **View > Web Page** is on.
+
+- **Monospaced** shows the selected text, or what you type next, in letters of one width.
+- **Custom HTML** marks text that goes into the published page as it is, for HTML of your own. It is red and underlined twice.
+- **Title...** gives the page a title of its own; otherwise the first heading is the title. Base URL is the address from which the links of the page start.
+- **Text/Background Colors...** sets the colors of the page and of its links. The window shows the background.
+
 ## Styles
-<!-- index: Styles; Create Style; styles; headings -->
+<!-- index: Styles; Create Style; styles; headings; Style List -->
 
 **Styles...** keeps formatting under a name (Alt+F8). **Edit...** opens the codes of a style in a window of their own; OK on the bar keeps them, and all text that uses the style changes. Five heading levels are there from the start, and they are in the property bar too.
 
@@ -101,6 +111,7 @@ These commands work on the table, or the cell, the cursor is in.
 - **Table > Join Cells** joins the cell with the one beside it, **Table > Split Cell** divides it.
 - **Table > Header Row** repeats the row at the top of every page the table runs onto.
 - **Table > Format...** has the alignment, margins, number format and size of cells, columns and the table.
+- **Table > SpeedFormat...** gives the whole table one of 40 ready looks: lines, fills and a joined first row. **Insert > Table...** has the same list for a new table.
 - **Table > Borders/Fill...** has its lines and shades.
 - **Table > Formula...** puts a formula into the cell, such as `A1+B1` or `SUM(A1:A5)`.
 - **Table > Calculate** works out all formulas again.

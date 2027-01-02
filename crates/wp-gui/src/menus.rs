@@ -14,7 +14,7 @@ use fltk::enums::{Key, Shortcut};
 use fltk::menu::MenuFlag;
 use wp_core::style_contents::EditedStyle;
 use wp_core::{
-    CaseMode, InlineNumberKind, Justification, NoteKind, PartNumber, RemoveMarkingsMode,
+    CaseMode, InlineNumberKind, Justification, NoteKind, PartNumber,
     TabAction,
 };
 
@@ -55,10 +55,47 @@ pub fn real_path(path: &str) -> String {
     thread_local! {
         static PATHS: std::collections::HashMap<String, &'static str> = menu_entries()
             .iter()
+            .chain(web_menu_entries().iter())
             .map(|e| (plain_path(e.path), e.path))
             .collect();
     }
     PATHS.with(|m| m.get(path).map(|p| (*p).to_string()).unwrap_or_else(|| path.to_string()))
+}
+
+/// The menus while the document is a page of the Web: what such a page cannot have is gone, and WP's commands for
+/// it are there.
+pub fn web_menu_entries() -> Vec<MenuEntry> {
+    use UiAction as A;
+    use crate::web_forms::WebAction as W;
+    const GONE: [&str; 20] = [
+        "File/Page Setup/", "View/Two Pages", "View/Ruler", "View/Guidelines...", "View/Shadow Cursor", "View/Hidden Text",
+        "View/Show Comments", "Insert/Floating Cell...", "Insert/Header", "Insert/Watermark...", "Insert/Shape/", "Insert/New Page",
+        "Format/Line/", "Format/Paragraph/", "Format/Page/", "Format/Margins...", "Format/Make It Fit...", "Format/Keep Text",
+        "Format/Typesetting/", "Format/Envelope...",
+    ];
+    const ALSO_GONE: [&str; 3] = ["Format/Labels...", "Format/QuickFormat...", "Format/Graphics Styles..."];
+    let (none, normal) = (Shortcut::None, MenuFlag::Normal);
+    let gone = |path: &str| GONE.iter().chain(&ALSO_GONE).any(|g| path.starts_with(g));
+    let mut out = Vec::new();
+    for entry in menu_entries().into_iter().filter(|e| !gone(&plain_path(e.path))) {
+        let path = plain_path(entry.path);
+        out.push(entry);
+        let mut add = |path, key, flags, action| out.push(MenuEntry { path, key, flags, action });
+        match &*path {
+            "Format/Font..." => add("Fo&rmat/&Monospaced", none, MenuFlag::MenuDivider, A::Web(W::Monospaced)),
+            "Format/Justification/All" => {
+                add("Fo&rmat/Custom &HTML", none, normal, A::Web(W::CustomHtml));
+                add("Fo&rmat/&Title...", none, normal, A::Web(W::Title));
+                add("Fo&rmat/T&ext\\/Background Colors...", none, MenuFlag::MenuDivider, A::Web(W::Colors));
+            }
+            "View/Zoom..." => add("&View/View in Web &Browser", none, normal, A::Web(W::Browser)),
+            "Insert/Graphics/Custom Box..." => {
+                add("&Insert/&Horizontal Line", Shortcut::Ctrl | f(11), normal, A::InsertGraphicsLine(false));
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Every command of the menu bar, top to bottom. Help comes last and goes into its own bar at
@@ -85,7 +122,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
 
     // File
     add("&File/&New", none, div, A::NewDoc);
-    add("&File/ExpressDocs...", none, normal, A::File(X::ExpressDocs));
+    add("&File/E&xpressDocs...", none, normal, A::File(X::ExpressDocs));
     add("&File/&Open...", none, normal, A::OpenDoc);
     add("&File/&Close", ctrl | f(4), normal, A::CloseDoc);
     add("&File/&Save", ctrl | 's', normal, A::SaveDoc);
@@ -93,10 +130,10 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     // ours: WP asks for the password in its Save As dialog.
     add("&File/Save Password-Protected...", none, normal, A::SaveDocEncrypted);
     add("&File/Save A&ll", sc | 's', div, A::SaveAll);
-    add("&File/Remote Open...", none, normal, A::File(X::RemoteOpen));
-    add("&File/&Remote Save...", none, div, A::File(X::RemoteSave));
-    add("&File/Propert&ies/Document &Summary...", none, normal, A::ShowDocumentSummaryDialog);
-    add("&File/Propert&ies/Document &Info...", none, normal, A::ShowDocumentInfo);
+    add("&File/Re&mote Open...", none, normal, A::File(X::RemoteOpen));
+    add("&File/Remo&te Save...", none, div, A::File(X::RemoteSave));
+    add("&File/P&roperties/Document Summar&y...", none, normal, A::ShowDocumentSummaryDialog);
+    add("&File/P&roperties/Document &Info...", none, normal, A::ShowDocumentInfo);
     add("&File/&Version Control/&Save Current...", none, normal, A::File(X::VersionSave));
     add("&File/&Version Control/&Retrieve Current...", none, div, A::File(X::VersionRetrieve));
     add("&File/&Version Control/Retrieve &Document...", none, normal, A::File(X::VersionRetrieveDocument));
@@ -105,37 +142,19 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&File/&Document/&Expand Master...", none, normal, A::Tools(T::ExpandMaster));
     add("&File/&Document/&Condense Master...", none, div, A::Tools(T::CondenseMaster));
     add("&File/&Document/&Add Compare Markings...", none, normal, A::ShowCompareDialog);
-    add(
-        "&File/&Document/&Remove Compare Markings",
-        none,
-        normal,
-        A::RemoveCompareMarkings(RemoveMarkingsMode::RemoveRedlineAndStrikeout),
-    );
-    // ours: WP offers these two as choices of its Remove Compare Markings dialog.
-    add(
-        "&File/&Document/Remove Strikeout Only",
-        none,
-        normal,
-        A::RemoveCompareMarkings(RemoveMarkingsMode::RemoveStrikeoutOnly),
-    );
-    add(
-        "&File/&Document/Reject Compare Changes",
-        none,
-        normal,
-        A::RemoveCompareMarkings(RemoveMarkingsMode::RejectChanges),
-    );
+    add("&File/&Document/&Remove Compare Markings...", none, normal, A::ShowRemoveCompareDialog);
     add("&File/&Document/Default &Font...", none, normal, A::Format(F::DefaultFont));
-    add("&File/&Document/Current Document St&yle...", none, normal, A::Tools(T::EditStyle(EditedStyle::Document)));
+    add("&File/&Document/Current &Document Style...", none, normal, A::Tools(T::EditStyle(EditedStyle::Document)));
     add("&File/&Document/Redline &Method...", none, normal, A::Format(F::RedlineMethod));
     add("&File/Pa&ge Setup/Page &Size...", none, normal, A::ShowPageSizeDialog);
-    add("&File/Pa&ge Setup/Sub&divide Page...", none, normal, A::ShowSubdivideDialog);
+    add("&File/Pa&ge Setup/Subdi&vide Page...", none, normal, A::ShowSubdivideDialog);
     add("&File/Pa&ge Setup/&Margins...", ctrl | f(8), normal, A::ShowMarginsDialog);
     add("&File/Pa&ge Setup/&Two-Sided Printing...", none, normal, A::Format(F::TwoSided));
     add("&File/&Print...", f(5), normal, A::ShowPrintExportDialog);
-    add("&File/Print Document", none, div, A::File(X::PrintDocument));
-    add("&File/Internet Publisher...", none, normal, A::File(X::InternetPublisher));
-    add("&File/Send &to/&Mail...", none, normal, A::File(X::SendMail));
-    add("&File/Send &to/&HTML...", none, normal, A::File(X::SendHtml));
+    add("&File/Print Doc&ument", none, div, A::File(X::PrintDocument));
+    add("&File/&Internet Publisher...", none, normal, A::File(X::InternetPublisher));
+    add("&File/S&end to/&Mail...", none, normal, A::File(X::SendMail));
+    add("&File/S&end to/&HTML...", none, normal, A::File(X::SendHtml));
     // ours: WP 8.1 for Linux has no PDF export, and its PostScript goes through Print.
     add("&File/Export PDF...", none, normal, A::ExportPdf);
     add("&File/Export PostScript...", none, div, A::ExportPostScript);
@@ -155,8 +174,8 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Edit/&Copy", ctrl | 'c', normal, A::Copy);
     add("&Edit/&Paste", ctrl | 'v', normal, A::RequestPaste);
     add("&Edit/Paste &Special...", none, div, A::ShowPasteSpecialDialog);
-    add("&Edit/Appe&nd", none, normal, A::AppendToClipboard);
-    add("&Edit/Repeat Next Acti&on...", none, normal, A::ShowRepeatDialog);
+    add("&Edit/&Append", none, normal, A::AppendToClipboard);
+    add("&Edit/Repeat Ne&xt Action...", none, normal, A::ShowRepeatDialog);
     add("&Edit/Con&vert Case/&lowercase", none, normal, A::ConvertCase(CaseMode::Lower));
     add("&Edit/Con&vert Case/&UPPERCASE", none, normal, A::ConvertCase(CaseMode::Upper));
     add(
@@ -166,13 +185,13 @@ pub fn menu_entries() -> Vec<MenuEntry> {
         A::ConvertCase(CaseMode::InitialCap),
     );
     add("&Edit/Se&lect/&Sentence", none, normal, A::SelectSentence);
-    add("&Edit/Se&lect/&Paragraph", none, normal, A::SelectParagraph);
-    add("&Edit/Se&lect/Pa&ge", none, normal, A::SelectPage);
-    add("&Edit/Se&lect/&All", none, div, A::SelectAll);
+    add("&Edit/Se&lect/P&aragraph", none, normal, A::SelectParagraph);
+    add("&Edit/Se&lect/&Page", none, normal, A::SelectPage);
+    add("&Edit/Se&lect/A&ll", none, div, A::SelectAll);
     add("&Edit/Se&lect/Tabular &Column", none, normal, A::Edit(E::SelectTabularColumn));
     add("&Edit/Se&lect/&Rectangle", none, normal, A::Edit(E::SelectRectangle));
     add("&Edit/Se&lect/&Table", none, normal, A::Edit(E::SelectTable));
-    add("&Edit/Edit Graphic Bo&x...", shift | f(11), normal, A::EditBox(None));
+    add("&Edit/&Edit Graphic Box...", shift | f(11), normal, A::EditBox(None));
     add("&Edit/E&dit Graphic Line...", none, div, A::Graphics(G::EditLine));
     add("&Edit/&Find and Replace...", ctrl | f(2), normal, A::ShowFindReplaceDialog);
     add("&Edit/&Go To...", ctrl | 'g', normal, A::ShowGoToDialog);
@@ -186,7 +205,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&View/&Toolbars...", none, normal, A::ShowToolbarsDialog);
     add("&View/&Ruler", none, toggle | div, A::ToggleRulerBar);
     add("&View/G&uidelines...", none, normal, A::Format(F::Guidelines));
-    add("&View/Shado&w Cursor", none, toggle | div, A::Edit(E::ToggleShadowCursor));
+    add("&View/Shad&ow Cursor", none, toggle | div, A::Edit(E::ToggleShadowCursor));
     add("&View/&Graphics", none, toggle, A::Format(F::ToggleGraphics));
     add("&View/Tab&le Gridlines", none, toggle, A::Format(F::ToggleTableGridlines));
     add("&View/Hidden Te&xt", none, toggle, A::Format(F::ToggleHiddenText));
@@ -197,7 +216,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&View/&Zoom...", none, normal, A::ShowZoomDialog);
 
     // Insert
-    add("&Insert/&Symbol...", ctrl | 'w', normal, A::ShowWpCharsDialog);
+    add("&Insert/S&ymbol...", ctrl | 'w', normal, A::ShowWpCharsDialog);
     add("&Insert/&Date\\/Time...", none, normal, A::ShowDateDialog);
     add("&Insert/Bullets && &Numbering...", none, normal, A::ShowOutlineBulletsDialog);
     add("&Insert/&Table...", f(12), normal, A::ShowCreateTableDialog);
@@ -218,33 +237,33 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Insert/&Graphics/&Draw Picture", none, normal, A::ShowVectorDrawDialog);
     add("&Insert/&Graphics/C&hart...", none, normal, A::ShowChartDialog);
     add("&Insert/&Graphics/Custom &Box...", none, normal, A::Graphics(G::CustomBox));
-    add("&Insert/Sha&pe/&Draw Line", none, normal, A::Graphics(G::Draw(ShapeKind::Line)));
-    add("&Insert/Sha&pe/&Horizontal Line", ctrl | f(11), normal, A::InsertGraphicsLine(false));
-    add("&Insert/Sha&pe/&Vertical Line", none, normal, A::InsertGraphicsLine(true));
-    add("&Insert/Sha&pe/Cust&om Line...", none, normal, A::Graphics(G::CustomLine));
-    add("&Insert/Sha&pe/Pol&yline", none, div, A::Graphics(G::Draw(ShapeKind::Polyline)));
-    add("&Insert/Sha&pe/Poly&gon", none, normal, A::Graphics(G::Draw(ShapeKind::Polygon)));
-    add("&Insert/Sha&pe/&Rectangle", none, normal, A::Graphics(G::Draw(ShapeKind::Rectangle)));
-    add("&Insert/Sha&pe/Rou&nded Rectangle", none, div, A::Graphics(G::Draw(ShapeKind::RoundedRectangle)));
-    add("&Insert/Sha&pe/&Circle", none, normal, A::Graphics(G::Draw(ShapeKind::Circle)));
-    add("&Insert/Sha&pe/&Ellipse", none, div, A::Graphics(G::Draw(ShapeKind::Ellipse)));
-    add("&Insert/Sha&pe/Arro&w", none, normal, A::Graphics(G::Draw(ShapeKind::Arrow)));
+    add("&Insert/Sh&ape/&Draw Line", none, normal, A::Graphics(G::Draw(ShapeKind::Line)));
+    add("&Insert/Sh&ape/&Horizontal Line", ctrl | f(11), normal, A::InsertGraphicsLine(false));
+    add("&Insert/Sh&ape/&Vertical Line", none, normal, A::InsertGraphicsLine(true));
+    add("&Insert/Sh&ape/Custom &Line...", none, normal, A::Graphics(G::CustomLine));
+    add("&Insert/Sh&ape/&Polyline", none, div, A::Graphics(G::Draw(ShapeKind::Polyline)));
+    add("&Insert/Sh&ape/Pol&ygon", none, normal, A::Graphics(G::Draw(ShapeKind::Polygon)));
+    add("&Insert/Sh&ape/&Rectangle", none, normal, A::Graphics(G::Draw(ShapeKind::Rectangle)));
+    add("&Insert/Sh&ape/Rou&nded Rectangle", none, div, A::Graphics(G::Draw(ShapeKind::RoundedRectangle)));
+    add("&Insert/Sh&ape/&Circle", none, normal, A::Graphics(G::Draw(ShapeKind::Circle)));
+    add("&Insert/Sh&ape/&Ellipse", none, div, A::Graphics(G::Draw(ShapeKind::Ellipse)));
+    add("&Insert/Sh&ape/Arro&w", none, normal, A::Graphics(G::Draw(ShapeKind::Arrow)));
     add("&Insert/Te&xt Box", none, div, A::ShowTextBoxDialog);
     add("&Insert/Co&mment/&Create", none, normal, A::ShowCommentDialog);
     add("&Insert/Co&mment/&Edit", none, normal, A::EditCommentNear);
-    add("&Insert/Co&mment/Convert &to Text", none, normal, A::ConvertCommentNear);
-    add("&Insert/E&quation...", none, div, A::ShowEquationDialog);
-    add("&Insert/&Spreadsheet\\/Database/&Import...", none, normal, A::File(X::SheetImport));
-    add("&Insert/&Spreadsheet\\/Database/&Create Link...", none, normal, A::File(X::SheetLink));
-    add("&Insert/&Spreadsheet\\/Database/&Edit Link...", none, normal, A::File(X::SheetEdit));
-    add("&Insert/&Spreadsheet\\/Database/&Update...", none, normal, A::File(X::SheetUpdate));
-    add("&Insert/&Spreadsheet\\/Database/&Options...", none, normal, A::File(X::SheetOptions));
+    add("&Insert/Co&mment/Convert to &Text", none, normal, A::ConvertCommentNear);
+    add("&Insert/Eq&uation...", none, div, A::ShowEquationDialog);
+    add("&Insert/Sp&readsheet\\/Database/&Import...", none, normal, A::File(X::SheetImport));
+    add("&Insert/Sp&readsheet\\/Database/&Create Link...", none, normal, A::File(X::SheetLink));
+    add("&Insert/Sp&readsheet\\/Database/&Edit Link...", none, normal, A::File(X::SheetEdit));
+    add("&Insert/Sp&readsheet\\/Database/&Update...", none, normal, A::File(X::SheetUpdate));
+    add("&Insert/Sp&readsheet\\/Database/&Options...", none, normal, A::File(X::SheetOptions));
     add("&Insert/&Other/&Filename", none, normal, A::InsertFilename(false));
     add("&Insert/&Other/&Path and Filename", none, normal, A::InsertFilename(true));
     add("&Insert/&Other/&Counter...", none, normal, A::ShowCounterDialog);
     add("&Insert/&Other/&Bar Code...", none, normal, A::Graphics(G::BarCode));
     add("&Insert/F&ile...", none, div, A::InsertFile);
-    add("&Insert/New P&age", none, normal, A::InsertHardPage);
+    add("&Insert/New &Page", none, normal, A::InsertHardPage);
 
     // Format
     add("Fo&rmat/&Font...", f(9), normal, A::ShowFontDialog);
@@ -265,14 +284,14 @@ pub fn menu_entries() -> Vec<MenuEntry> {
         A::InsertTabAction(TabAction::FlushRight { dot_leader: false }),
     );
     add(
-        "Fo&rmat/&Line/Flush &Right with Dot Leaders",
+        "Fo&rmat/&Line/F&lush Right with Dot Leaders",
         none,
         normal,
         A::InsertTabAction(TabAction::FlushRight { dot_leader: true }),
     );
     add("Fo&rmat/&Line/&Other Codes...", ctrl | f(6), normal, A::ShowOtherCodesDialog);
     add("Fo&rmat/P&aragraph/&Format...", none, normal, A::ShowParagraphFormatDialog);
-    add("Fo&rmat/P&aragraph/Dro&p Cap", none, normal, A::Format(F::DropCap));
+    add("Fo&rmat/P&aragraph/D&rop Cap", none, normal, A::Format(F::DropCap));
     add("Fo&rmat/P&aragraph/&Border\\/Fill...", none, div, A::Format(F::Border { page: false }));
     add(
         "Fo&rmat/P&aragraph/&Indent",
@@ -288,16 +307,16 @@ pub fn menu_entries() -> Vec<MenuEntry> {
         A::InsertTabAction(TabAction::DoubleIndent),
     );
     add(
-        "Fo&rmat/P&aragraph/&Back Tab",
+        "Fo&rmat/P&aragraph/Back &Tab",
         none,
         normal,
         A::InsertTabAction(TabAction::BackTab),
     );
     add("Fo&rmat/&Columns...", none, normal, A::ShowColumnsDialog);
-    add("Fo&rmat/&Page/Page Set&up/Page &Size...", none, normal, A::ShowPageSizeDialog);
-    add("Fo&rmat/&Page/Page Set&up/Sub&divide Page...", none, normal, A::ShowSubdivideDialog);
-    add("Fo&rmat/&Page/Page Set&up/&Margins...", ctrl | f(8), normal, A::ShowMarginsDialog);
-    add("Fo&rmat/&Page/Page Set&up/&Two-Sided Printing...", none, normal, A::Format(F::TwoSided));
+    add("Fo&rmat/&Page/Pa&ge Setup/Page &Size...", none, normal, A::ShowPageSizeDialog);
+    add("Fo&rmat/&Page/Pa&ge Setup/Subdi&vide Page...", none, normal, A::ShowSubdivideDialog);
+    add("Fo&rmat/&Page/Pa&ge Setup/&Margins...", ctrl | f(8), normal, A::ShowMarginsDialog);
+    add("Fo&rmat/&Page/Pa&ge Setup/&Two-Sided Printing...", none, normal, A::Format(F::TwoSided));
     add("Fo&rmat/&Page/&Center...", none, normal, A::ShowCenterPageDialog);
     add("Fo&rmat/&Page/S&uppress...", none, normal, A::ShowSuppressDialog);
     add("Fo&rmat/&Page/&Delay Codes...", none, normal, A::ShowDelayCodesDialog);
@@ -350,7 +369,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
         A::InsertJustification(Justification::Right),
     );
     add(
-        "Fo&rmat/&Justification/&Center",
+        "Fo&rmat/&Justification/C&enter",
         ctrl | 'e',
         normal,
         A::InsertJustification(Justification::Center),
@@ -389,31 +408,32 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("Fo&rmat/Table/Split Cell", none, normal, A::TableSplitCell);
     add("Fo&rmat/Table/Header Row", none, div, A::TableToggleHeaderRow);
     add("Fo&rmat/Table/Format...", none, normal, A::ShowTableFormatDialog);
+    add("Fo&rmat/Table/SpeedFormat...", none, normal, A::ShowSpeedFormat);
     add("Fo&rmat/Table/Borders\\/Fill...", none, normal, A::ShowTableBordersShadingDialog);
     add("Fo&rmat/Table/Formula...", none, normal, A::ShowTableFormulaDialog);
     add("Fo&rmat/Table/Calculate", none, normal, A::RecalculateTables);
 
     // Tools
     add("&Tools/&Spell Check...", ctrl | f(1), normal, A::ShowSpellCheckerDialog);
-    add("&Tools/&Thesaurus...", sc | f(1), normal, A::ShowThesaurusDialog);
-    add("&Tools/&Grammatik...", Shortcut::Alt | Shortcut::Shift | f(1), div, A::Tools(T::Grammatik));
+    add("&Tools/T&hesaurus...", sc | f(1), normal, A::ShowThesaurusDialog);
+    add("&Tools/Grammati&k...", Shortcut::Alt | Shortcut::Shift | f(1), div, A::Tools(T::Grammatik));
     add("&Tools/&QuickCorrect...", none, normal, A::ShowQuickCorrectDialog);
-    add("&Tools/Proof&read/&Off", none, radio, A::Tools(T::Proofread(0)));
-    add("&Tools/Proof&read/&Spell-As-You-Go", none, radio, A::Tools(T::Proofread(1)));
-    add("&Tools/Proof&read/&Grammar-As-You-Go", none, radio | MenuFlag::MenuDivider, A::Tools(T::Proofread(2)));
-    add("&Tools/Proof&read/&Prompt-As-You-Go", none, MenuFlag::Toggle, A::Tools(T::TogglePrompt));
-    add("&Tools/&Language/&Settings...", none, normal, A::Tools(T::Language));
-    add("&Tools/&Language/&Hyphenation...", none, normal, A::ShowHyphenationDialog);
-    add("&Tools/&Language/&Character Mapping...", none, div, A::Tools(T::CharacterMap));
+    add("&Tools/Proo&fread/&Off", none, radio, A::Tools(T::Proofread(0)));
+    add("&Tools/Proo&fread/Spell-&As-You-Go", none, radio, A::Tools(T::Proofread(1)));
+    add("&Tools/Proo&fread/&Grammar-As-You-Go", none, radio | MenuFlag::MenuDivider, A::Tools(T::Proofread(2)));
+    add("&Tools/Proo&fread/&Prompt-As-You-Go", none, MenuFlag::Toggle, A::Tools(T::TogglePrompt));
+    add("&Tools/Lang&uage/&Settings...", none, normal, A::Tools(T::Language));
+    add("&Tools/Lang&uage/&Hyphenation...", none, normal, A::ShowHyphenationDialog);
+    add("&Tools/Lang&uage/&Character Mapping...", none, div, A::Tools(T::CharacterMap));
     add("&Tools/&Macro/&Play...", sc | f(10), normal, A::ShowMacroPlayDialog);
     add("&Tools/&Macro/&Record...", ctrl | f(10), normal, A::ShowMacroRecordDialog);
     add("&Tools/&Macro/Pa&use", none, MenuFlag::Inactive, A::ToggleMacroPause);
     add("&Tools/&Macro/&Edit...", none, div, A::Tools(T::EditMacro));
-    add("&Tools/&Macro/Macro &Toolbar", none, normal, A::Tools(T::Bar(BarKind::Macro)));
+    add("&Tools/&Macro/&Macro Toolbar", none, normal, A::Tools(T::Bar(BarKind::Macro)));
     add("&Tools/&Address Book...", none, normal, A::Tools(T::AddressBook));
     add("&Tools/M&erge...", shift | f(9), normal, A::Tools(crate::tools_actions::ToolsAction::Merge(crate::merge_actions::MergeAction::Start)));
     add("&Tools/So&rt...", sc | f(9), normal, A::ShowSortDialog);
-    add("&Tools/Define &Outline...", none, normal, A::Tools(T::DefineOutline));
+    add("&Tools/&Define Outline...", none, normal, A::Tools(T::DefineOutline));
     // ours: in WP these two are on the outline property bar.
     add("&Tools/Outline Promote", none, normal, A::PromoteOutline);
     add("&Tools/Outline Demote", none, normal, A::DemoteOutline);
@@ -426,12 +446,12 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     // ours: in WP the QuickMark is set and found from the Bookmark dialog and with these keys.
     add("&Tools/Set QuickMark", sc | 'q', normal, A::SetQuickMark);
     add("&Tools/Find QuickMark", ctrl | 'q', normal, A::FindQuickMark);
-    add("&Tools/Re&ference/&List", none, normal, A::Tools(T::Bar(BarKind::List)));
-    add("&Tools/Re&ference/&Index", none, normal, A::Tools(T::Bar(BarKind::Index)));
-    add("&Tools/Re&ference/&Cross-Reference", none, normal, A::Tools(T::Bar(BarKind::CrossReference)));
-    add("&Tools/Re&ference/&Table of Contents", none, normal, A::Tools(T::Bar(BarKind::Contents)));
-    add("&Tools/Re&ference/Table of &Authorities", none, div, A::Tools(T::Bar(BarKind::Authorities)));
-    add("&Tools/Re&ference/&Generate...", ctrl | f(9), normal, A::Tools(T::Generate));
+    add("&Tools/Referen&ce/&List", none, normal, A::Tools(T::Bar(BarKind::List)));
+    add("&Tools/Referen&ce/&Index", none, normal, A::Tools(T::Bar(BarKind::Index)));
+    add("&Tools/Referen&ce/&Cross-Reference", none, normal, A::Tools(T::Bar(BarKind::CrossReference)));
+    add("&Tools/Referen&ce/&Table of Contents", none, normal, A::Tools(T::Bar(BarKind::Contents)));
+    add("&Tools/Referen&ce/Table of &Authorities", none, div, A::Tools(T::Bar(BarKind::Authorities)));
+    add("&Tools/Referen&ce/Ge&nerate...", ctrl | f(9), normal, A::Tools(T::Generate));
 
     // Window
     add("&Window/&New Window", none, normal, A::Edit(E::NewWindow));
@@ -440,7 +460,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("&Window/&Tile Top to Bottom", none, normal, A::TileWindows(false));
     add("&Window/Tile &Side by Side", none, div, A::TileWindows(true));
     add("&Window/&Minimize All", none, normal, A::MinimizeAll);
-    add("&Window/Close &All", none, div, A::CloseAll);
+    add("&Window/C&lose All", none, div, A::CloseAll);
     // ours: one frame holds all documents, so these four have no counterpart in WP.
     add("&Window/Maximize", none, radio, A::SetMdiMaximized);
     add("&Window/Document Tabs", none, toggle, A::ToggleDocTabs);
@@ -560,7 +580,7 @@ mod tests {
     #[test]
     fn a_plain_path_finds_the_path_with_its_marks() {
         assert_eq!(real_path("View/Reveal Codes"), "&View/Reveal &Codes");
-        assert_eq!(real_path("Tools/Proofread/Off"), "&Tools/Proof&read/&Off");
+        assert_eq!(real_path("Tools/Proofread/Off"), "&Tools/Proo&fread/&Off");
         assert_eq!(real_path("&Window/1 Document1"), "&Window/1 Document1");
     }
 

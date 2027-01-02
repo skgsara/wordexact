@@ -35,6 +35,13 @@ mod aligned_text;
 mod automatic_style;
 use automatic_style::STYLE_HISTORY;
 pub use aligned_text::TabKeyPlace;
+mod named_styles;
+mod places;
+pub use places::{TablePlace, TextCounts};
+mod search;
+mod settings_at;
+mod outline_families;
+pub mod table_styles;
 mod copied_text;
 pub use copied_text::CopiedText;
 
@@ -959,7 +966,7 @@ impl Document {
         removed
     }
 
-    fn splice_tokens_raw(
+    pub(crate) fn splice_tokens_raw(
         &mut self,
         start: usize,
         end: usize,
@@ -1936,6 +1943,44 @@ impl Document {
         self.cursor = self.cursor.clamp(self.min_cursor(), self.tokens.len());
     }
 
+    /// The place at or behind `pos` whose next token is seen: not a mark, and no text WP keeps for its Undo.
+    fn seen_forward(&mut self, mut pos: usize) -> usize {
+        loop {
+            let from = pos;
+            pos = self.skip_undo_text_forward(pos);
+            while self.tokens.get(pos).is_some_and(Token::is_unseen_mark) {
+                pos += 1;
+            }
+            if pos == from {
+                return pos;
+            }
+        }
+    }
+
+    /// The place at or in front of `pos` whose last token is seen.
+    fn seen_backward(&mut self, mut pos: usize) -> usize {
+        let min = self.min_cursor();
+        loop {
+            let from = pos;
+            pos = self.skip_undo_text_backward(pos);
+            while pos > min && self.tokens[pos - 1].is_unseen_mark() {
+                pos -= 1;
+            }
+            if pos == from {
+                return pos;
+            }
+        }
+    }
+
+    /// A code that can stand within a word.
+    fn is_code_in_word(tok: &Token) -> bool {
+        match &*tok.typed() {
+            Token::AttrOn(_) | Token::AttrOff(_) => true,
+            Token::RawVariable(v) => matches!(v.group, 0xD4 | 0xDD),
+            _ => false,
+        }
+    }
+
     /// Move the cursor one place left (never crossing before `min_cursor()`). The marks WP keeps
     /// for itself are no places, and a run of due delayed codes is one.
     pub fn move_cursor_left(&mut self) -> bool {
@@ -1945,10 +1990,7 @@ impl Document {
             self.cursor = min;
             return false;
         }
-        let mut pos = self.cursor;
-        while pos > min && self.tokens[pos - 1].is_unseen_mark() {
-            pos -= 1;
-        }
+        let mut pos = self.seen_backward(self.cursor);
         if pos > min {
             pos = self.due_delay_run_ending_at(pos - 1).map_or(pos - 1, |run| run.start.max(min));
         }
@@ -1966,10 +2008,7 @@ impl Document {
         }
         // The cursor can stand in front of a mark, behind text typed at the end of centred
         // text; that is the same place as behind the mark.
-        let mut from = self.cursor;
-        while from < len && self.tokens[from].is_unseen_mark() {
-            from += 1;
-        }
+        let from = self.seen_forward(self.cursor);
         if from >= len {
             self.cursor = len;
             return false;
@@ -2061,12 +2100,19 @@ impl Document {
             self.cursor = min;
             return false;
         }
-        while self.cursor > min && !Self::is_word_token(&self.tokens[self.cursor - 1]) {
-            self.cursor -= 1;
+        let mut pos = self.seen_backward(self.cursor);
+        while pos > min && !Self::is_word_token(&self.tokens[pos - 1]) {
+            pos = self.seen_backward(pos - 1);
         }
-        while self.cursor > min && Self::is_word_token(&self.tokens[self.cursor - 1]) {
-            self.cursor -= 1;
+        let mut word = pos;
+        while pos > min && (Self::is_word_token(&self.tokens[pos - 1]) || Self::is_code_in_word(&self.tokens[pos - 1])) {
+            pos -= 1;
+            if Self::is_word_token(&self.tokens[pos]) {
+                word = pos;
+            }
+            pos = self.seen_backward(pos);
         }
+        self.cursor = word;
         self.cursor != old
     }
 
@@ -2078,12 +2124,14 @@ impl Document {
         if self.cursor >= len {
             return false;
         }
-        while self.cursor < len && Self::is_word_token(&self.tokens[self.cursor]) {
-            self.cursor += 1;
+        let mut pos = self.seen_forward(self.cursor);
+        while pos < len && (Self::is_word_token(&self.tokens[pos]) || Self::is_code_in_word(&self.tokens[pos])) {
+            pos = self.seen_forward(pos + 1);
         }
-        while self.cursor < len && !Self::is_word_token(&self.tokens[self.cursor]) {
-            self.cursor += 1;
+        while pos < len && !Self::is_word_token(&self.tokens[pos]) {
+            pos = self.seen_forward(pos + 1);
         }
+        self.cursor = pos;
         self.cursor != old
     }
 
@@ -3338,7 +3386,7 @@ impl Document {
     /// Insert an Overstrike code (`0xD4 0x29`, Format > Typesetting > Overstrike): `chars` are
     /// printed over each other, centered, in the room of the widest.
     pub fn insert_overstrike(&mut self, chars: &str) {
-        let chars: Vec<char> = chars.chars().filter(|c| !c.is_control()).take(32).collect();
+        let chars = crate::overstrike::overstrike_parts(chars);
         if !chars.is_empty() {
             self.insert_token(Token::RawVariable(RawVariableFunction::overstrike(&chars)));
         }
@@ -3586,8 +3634,8 @@ impl Document {
         let Token::RawVariable(v) = &*typed else {
             return None;
         };
-        if let Some(pid) = v.bookmark_pid() {
-            if let Some(bm) = self.wpd_prefix.as_ref().and_then(|p| p.bookmark_by_pid(pid)) {
+        if v.bookmark_pid().is_some() {
+            if let Some(bm) = self.wpd_prefix.as_ref().and_then(|p| p.bookmark_of(v)) {
                 return Some(if bm.is_quickmark {
                     "[QuickMark]".to_string()
                 } else if bm.is_selected && bm.is_selected_end {
@@ -4229,6 +4277,11 @@ impl Document {
     pub fn set_document_summary(&mut self, summary: &crate::wpd::DocumentSummary) -> u16 {
         self.snapshot_prefix_replace_if_capturing();
         self.ensure_wpd_prefix_mut().set_document_summary(summary)
+    }
+
+    pub fn delete_document_summary(&mut self) {
+        self.snapshot_prefix_replace_if_capturing();
+        self.ensure_wpd_prefix_mut().clear_packets(&[crate::wpd::PACKET_EXTENDED_DOC_SUMMARY]);
     }
 
     /// Insert a Justification (`0xD3 0x05`) token at the cursor.
@@ -4963,34 +5016,28 @@ impl Document {
         pid
     }
 
-    /// Wrap `[start, end)` in paired Selected Bookmark start/end tokens (`0x88`/`0xC8`).
-    pub fn insert_selected_bookmark(&mut self, name: &str, start: usize, end: usize) -> (u16, u16) {
+    /// Put a bookmark around `[start, end)`, as WP does with text selected.
+    pub fn insert_selected_bookmark(&mut self, name: &str, start: usize, end: usize) -> u16 {
         let shift = self.ensure_initial_codes();
         let min = self.min_cursor();
         let len = self.tokens.len();
         let lo = start.min(end).saturating_add(shift).clamp(min, len);
         let hi = start.max(end).saturating_add(shift).clamp(min, len);
         let prefix = self.ensure_wpd_prefix_mut();
-        let start_pid = prefix.add_bookmark_packet(&crate::wpd::BookmarkPacketData {
+        let pid = prefix.add_bookmark_packet(&crate::wpd::BookmarkPacketData {
             name: name.to_string(),
             is_quickmark: false,
             is_selected: true,
             is_selected_end: false,
         });
-        let end_pid = prefix.add_bookmark_packet(&crate::wpd::BookmarkPacketData {
-            name: name.to_string(),
-            is_quickmark: false,
-            is_selected: true,
-            is_selected_end: true,
-        });
-        self.insert_token_raw(hi, Token::RawVariable(RawVariableFunction::bookmark_ref(end_pid)));
-        self.insert_token_raw(lo, Token::RawVariable(RawVariableFunction::bookmark_ref(start_pid)));
+        self.insert_token_raw(hi, Token::RawVariable(RawVariableFunction::bookmark_around(pid, true)));
+        self.insert_token_raw(lo, Token::RawVariable(RawVariableFunction::bookmark_around(pid, false)));
         if self.cursor >= hi {
             self.cursor += 2;
         } else if self.cursor >= lo {
             self.cursor += 1;
         }
-        (start_pid, end_pid)
+        pid
     }
 
     /// Set or move the unique QuickMark (`0x09` flag `0x48`) to the current cursor position.
@@ -5028,7 +5075,7 @@ impl Document {
         for (idx, tok) in self.tokens.iter().enumerate() {
             if let Token::RawVariable(rv) = tok {
                 if let Some(pid) = rv.bookmark_pid() {
-                    if let Some(data) = prefix.bookmark_by_pid(pid) {
+                    if let Some(data) = prefix.bookmark_of(rv) {
                         out.push((idx, pid, data));
                     }
                 }
@@ -5057,10 +5104,11 @@ impl Document {
 
     /// Delete all tokens belonging to the named Bookmark (both ends for selected bookmarks).
     pub fn delete_bookmark(&mut self, name: &str) -> bool {
+        let end = self.bookmark_range(name).map(|r| r.1);
         let targets: Vec<usize> = self
             .bookmarks()
             .into_iter()
-            .filter(|(_, _, d)| !d.is_quickmark && d.name.eq_ignore_ascii_case(name))
+            .filter(|(idx, _, d)| !d.is_quickmark && (d.name.eq_ignore_ascii_case(name) || Some(*idx) == end))
             .map(|(idx, _, _)| idx)
             .collect();
         if targets.is_empty() {
@@ -5517,9 +5565,10 @@ impl Document {
     /// if it cannot be decoded.
     pub fn graphics_packet(&self, pid: u16) -> Option<crate::graphics::SharedGraphic> {
         let prefix = self.wpd_prefix.as_ref()?;
-        let data_pid = prefix.graphics_ref_data_pid(pid)?;
-        let bytes = prefix.graphics_data_bytes(data_pid)?;
-        crate::graphics::SharedGraphic::from_encoded(bytes)
+        match prefix.graphics_ref_data_pid(pid) {
+            Some(data_pid) => crate::graphics::SharedGraphic::from_encoded(prefix.graphics_data_bytes(data_pid)?),
+            None => crate::graphics::SharedGraphic::on_disk(&prefix.picture_on_disk(pid)?),
+        }
     }
 
     /// The chart in the box at `at`, WP's or ours.

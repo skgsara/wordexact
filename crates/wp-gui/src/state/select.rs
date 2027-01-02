@@ -138,6 +138,18 @@ impl AppState {
         Some(SelectedArea { kind, block, spans })
     }
 
+    /// The pieces of text a command on the selection works on, from the last to the first, so that a change does not
+    /// move those that are still to come: each cell of a block with text in it, each line of a rectangle.
+    pub fn selected_pieces(&self) -> Option<Vec<(usize, usize)>> {
+        let area = self.selected_area()?;
+        let mut spans = area.spans;
+        if area.block.is_some() || spans.len() > 1 {
+            spans.retain(|(lo, hi)| (*lo..*hi).any(|i| self.document().tokens()[i].to_plain_text().is_some()));
+        }
+        spans.reverse();
+        Some(spans)
+    }
+
     /// The selected cells of a table.
     pub fn selected_cells(&self) -> Option<CellBlock> {
         self.selected_area()?.block

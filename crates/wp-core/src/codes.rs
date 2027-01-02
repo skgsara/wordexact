@@ -446,6 +446,17 @@ impl RawVariableFunction {
         RawVariableFunction::new(0xD1, 0x03, body)
     }
 
+    /// [`Self::page_number_pos`] in the font of a Desired Font packet, as WP writes it.
+    pub fn page_number_pos_in(pos: PageNumberPosition, font_pid: u16, size_50pt: u32) -> Self {
+        let mut code = Self::page_number_pos(pos, size_50pt);
+        let [lo, hi] = font_pid.to_le_bytes();
+        // Prefix number, then in the data: number again at 3, and 1 behind the position.
+        code.body[2..4].copy_from_slice(&[lo, hi]);
+        code.body[6 + 3..6 + 5].copy_from_slice(&[lo, hi]);
+        code.body[6 + 8] = 1;
+        code
+    }
+
     /// Decode Page Number Format packet PID (`0xD1 0x18`, referencing packet type `0x62`).
     pub fn page_number_format_pid(&self) -> Option<u16> {
         if self.group != 0xD1 || self.subgroup != 0x18 {
@@ -792,35 +803,15 @@ impl RawVariableFunction {
     /// other, two bytes each (character, character set), ended by two zero bytes. The data that
     /// follows holds what WP measured (the width twice, 1, the height above and below the
     /// baseline); WP fills it in again when it lays the text out.
-    pub fn overstrike(chars: &[char]) -> Self {
+    pub fn overstrike(parts: &[crate::overstrike::OverstrikePart]) -> Self {
         let mut body = vec![0x00];
-        let mut nd = Vec::with_capacity(chars.len() * 2 + 2);
-        for &ch in chars {
-            match crate::wp_charsets::unicode_to_wp_extended_char(ch) {
-                _ if (' '..='~').contains(&ch) => nd.extend([ch as u8, 0]),
-                Some((set, num)) => nd.extend([num, set]),
-                None => nd.extend([b'?', 0]),
-            }
-        }
+        let mut nd = Vec::with_capacity(parts.len() * 2 + 2);
+        parts.iter().for_each(|&p| nd.extend(crate::overstrike::stored(p)));
         nd.extend([0, 0]);
         body.extend((nd.len() as u16).to_le_bytes());
         body.extend(nd);
         body.extend([0u8; 10]);
         RawVariableFunction::new(0xD4, 0x29, body)
-    }
-
-    /// The characters of an Overstrike code (`0xD4 0x29`).
-    pub fn overstrike_chars(&self) -> Option<Vec<char>> {
-        if self.group != 0xD4 || self.subgroup != 0x29 {
-            return None;
-        }
-        let (nd, _) = self.non_deletable_and_deletable()?;
-        let pairs = nd.chunks_exact(2).take_while(|p| p[0] != 0 || p[1] != 0);
-        let chars = pairs.map(|p| match p[1] {
-            0 => char::from(p[0]),
-            set => crate::wp_charsets::wp_extended_char_to_unicode(set, p[0]).unwrap_or('?'),
-        });
-        Some(chars.collect())
     }
 
     /// Build a Font Size (`0xD4 0x1B`, 31 bytes matching live WP 8.1) variable function.
@@ -889,6 +880,9 @@ impl RawVariableFunction {
 
     /// Human-readable Reveal Codes label for formatting and pagination variable functions.
     pub fn formatting_reveal_label(&self) -> Option<String> {
+        if (self.group, self.subgroup) == (0xD4, 0x46) {
+            return Some("Hidden Txt".into());
+        }
         if let Some(code) = self.justification_code() {
             let name = match code {
                 0 => "Left",
@@ -2502,6 +2496,27 @@ impl RawVariableFunction {
         RawVariableFunction::new(0xD4, 0x25, vec![0x80, 0x01, p0, p1, 0x00, 0x00])
     }
 
+    /// The code at the start or the end of a bookmark around text. Both name the same packet. Live WP 8.1 writes
+    /// four more bytes at the end, which differ from document to document; it takes zeros.
+    pub fn bookmark_around(pid: u16, end: bool) -> Self {
+        let [p0, p1] = pid.to_le_bytes();
+        let mut body = vec![if end { 0x86 } else { 0x87 }, 0x01, p0, p1, 0x00, 0x00];
+        if end {
+            body.extend([0; 4]);
+        }
+        RawVariableFunction::new(0xD4, 0x25, body)
+    }
+
+    /// For a bookmark around text, whether this is the code at its end.
+    pub fn bookmark_end(&self) -> Option<bool> {
+        self.bookmark_pid()?;
+        match self.body.first()? & 7 {
+            7 => Some(false),
+            6 => Some(true),
+            _ => None,
+        }
+    }
+
     /// Build Outline Define (`0xD3 0x0E`), referencing a `0x31` Outline Style packet.
     ///
     /// WP repeats the flag byte of the packet; its paragraph styles too.
@@ -4059,6 +4074,11 @@ impl PartNumbers {
             PartNumberOp::Method(method) => self.methods[part as usize] = method,
         }
         true
+    }
+
+    /// Secondary page, chapter and volume.
+    pub fn values(&self) -> [u32; 3] {
+        self.values
     }
 
     /// Go on to the next pages.

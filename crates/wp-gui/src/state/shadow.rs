@@ -19,6 +19,8 @@ pub struct ShadowPlace {
     at: usize,
     behind_text: bool,
     tabs: usize,
+    /// The place is below columns, which end here.
+    columns_end: bool,
     /// Justification at the end of the document.
     justification: Justification,
 }
@@ -29,6 +31,8 @@ pub enum ShadowAlign {
     Right,
     Both,
     Left,
+    /// In a cell of a table: the end of its text, without an arrow. Nothing is written.
+    Mark,
 }
 
 /// Empty space this near behind the text of a line belongs to the text: a click there goes to its end.
@@ -55,7 +59,7 @@ impl AppState {
     /// outside of the text area.
     pub fn shadow_at_px(&self, px_x: i32, px_y: i32) -> Option<ShadowPlace> {
         let s = self.active();
-        if !self.shadow_cursor() || self.suppress_cursor || self.pending || s.part.is_some() || s.view() != ViewMode::PageDirect {
+        if !self.shadow_cursor() || self.suppress_cursor || self.pending || s.part.is_some() || !matches!(s.view(), ViewMode::PageDirect | ViewMode::Draft) {
             return None;
         }
         let rv = self.rendered();
@@ -65,7 +69,9 @@ impl AppState {
         let inside = |r: &&wp_render::PageScreenRect| {
             (r.x..r.x + r.w).contains(&px_x) && (r.y..r.y + r.h).contains(&px_y)
         };
-        let rect = rv.page_rects.iter().find(inside)?;
+        // Draft view has no paper below the text, and yet a place there.
+        let under = |r: &&wp_render::PageScreenRect| s.view() == ViewMode::Draft && (r.x..r.x + r.w).contains(&px_x) && px_y >= r.y;
+        let rect = rv.page_rects.iter().find(inside).or_else(|| rv.page_rects.last().filter(under))?;
         let layout = &rv.document_layout;
         let page = layout.pages.get(rect.page_index)?;
         let dpi = self.config.dpi.max(1);
@@ -82,19 +88,52 @@ impl AppState {
                 (y0..y1).contains(&l.y_top_wpu) && (x0..x1).contains(&l.margin_left_wpu)
             })
         };
-        let (left, right) = (last.margin_left_wpu, page.page_width_wpu - last.margin_right_wpu);
-        if !page.column_frames.is_empty() || !(left - 24..right + 24).contains(&x) {
+        let to_px = |wpu: i32| rv.scale.wpu_to_px(wpu, dpi);
+        // In a cell the cursor goes to the text that is there.
+        if let Some((_, [x0, y0, x1, y1])) = page.cells().find(|(_, [x0, y0, x1, y1])| (*x0..*x1).contains(&x) && (*y0..*y1).contains(&y)) {
+            let inside = |l: &&LayoutLine| (y0..y1).contains(&l.y_top_wpu) && (x0..x1).contains(&l.margin_left_wpu);
+            let line = page.lines.iter().filter(inside).rfind(|l| l.y_top_wpu <= y).or_else(|| page.lines.iter().find(inside))?;
+            let end = line.x_start_wpu + line.width_wpu;
+            if y < line.y_top_wpu + line.line_height_wpu && (line.x_start_wpu - 24..end).contains(&x) {
+                return None;
+            }
+            return Some(ShadowPlace {
+                x: rect.x + to_px(end),
+                y: rect.y + to_px(line.y_top_wpu - rect.content_y_offset_wpu),
+                height: to_px(line.line_height_wpu).max(8),
+                align: ShadowAlign::Mark,
+                returns: 0,
+                at: line.end_token,
+                behind_text: true,
+                tabs: 0,
+                columns_end: false,
+                justification: line.justification,
+            });
+        }
+        let in_columns = !page.column_frames.is_empty();
+        let bottom = page.lines.iter().map(|l| l.y_top_wpu + l.line_height_wpu).max()?;
+        let below = y >= if in_columns { bottom } else { last.y_top_wpu + last.line_height_wpu };
+        let sides = |l: &LayoutLine| (l.margin_left_wpu, page.page_width_wpu - l.margin_right_wpu);
+        let (left, right) = if in_columns && below {
+            (page.margin_left_wpu, page.page_width_wpu - page.margin_right_wpu)
+        } else if in_columns {
+            // Each column has its own edges and its own middle.
+            page.lines.iter().map(sides).find(|(l, r)| (l - 24..r + 24).contains(&x))?
+        } else {
+            sides(last)
+        };
+        if !(left - 24..right + 24).contains(&x) {
             return None;
         }
-        let below = y >= last.y_top_wpu + last.line_height_wpu;
         let (line, returns) = if below {
             let is_end = last.ended_by == LineBreakKind::EndOfDocument && page.page_index + 1 == layout.pages.len();
             if !is_end || in_cell(last) || y >= page.body_bottom_wpu {
                 return None;
             }
-            (last, ((y - last.y_top_wpu) / last.line_height_wpu.max(1)) as usize)
+            let from = if in_columns { bottom } else { last.y_top_wpu };
+            (last, ((y - from) / last.line_height_wpu.max(1)) as usize)
         } else {
-            let on = |l: &&LayoutLine| (l.y_top_wpu..l.y_top_wpu + l.line_height_wpu).contains(&y);
+            let on = |l: &&LayoutLine| (l.y_top_wpu..l.y_top_wpu + l.line_height_wpu).contains(&y) && (!in_columns || sides(l).0 == left);
             let mut lines = page.lines.iter().filter(on);
             let line = lines.next()?;
             let ends = matches!(line.ended_by, LineBreakKind::HardReturn | LineBreakKind::EndOfDocument);
@@ -103,7 +142,8 @@ impl AppState {
             }
             (line, 0)
         };
-        let behind_text = returns == 0 && !line.glyphs.is_empty();
+        let columns_end = in_columns && below;
+        let behind_text = returns == 0 && !columns_end && !line.glyphs.is_empty();
         let text_end = if behind_text { line.x_start_wpu + line.width_wpu } else { left };
         if behind_text && x < text_end + NEAR_TEXT_WPU {
             return None;
@@ -116,16 +156,15 @@ impl AppState {
         let middle = (left + right) / 2;
         let mut best = stop.map(|(p, tabs)| (p, ShadowAlign::Right, tabs));
         for (p, align) in [(middle, ShadowAlign::Both), (right, ShadowAlign::Left)] {
-            if best.is_none_or(|b| (p - x).abs() < (b.0 - x).abs()) && p > text_end {
+            if best.is_none_or(|b| (p - x).abs() <= (b.0 - x).abs()) && p > text_end {
                 best = Some((p, align, 0));
             }
         }
         let (at_x, align, tabs) = best?;
-        if returns == 0 && !behind_text && tabs == 0 && align == ShadowAlign::Right {
+        if returns == 0 && !behind_text && !columns_end && tabs == 0 && align == ShadowAlign::Right {
             return None;
         }
-        let y_top = line.y_top_wpu + returns as i32 * line.line_height_wpu;
-        let to_px = |wpu: i32| rv.scale.wpu_to_px(wpu, dpi);
+        let y_top = if columns_end { bottom } else { line.y_top_wpu } + returns as i32 * line.line_height_wpu;
         Some(ShadowPlace {
             x: rect.x + to_px(at_x),
             y: rect.y + to_px(y_top - rect.content_y_offset_wpu),
@@ -135,6 +174,7 @@ impl AppState {
             at: line.end_token,
             behind_text,
             tabs,
+            columns_end,
             justification: line.justification,
         })
     }
@@ -158,6 +198,12 @@ impl AppState {
         self.apply_m1_edit("", |doc, sel| {
             *sel = None;
             doc.set_cursor(place.at);
+            if place.align == ShadowAlign::Mark {
+                return;
+            }
+            if place.columns_end {
+                doc.insert_columns_off();
+            }
             // Below centred or right-aligned text that alignment is taken back behind the first return, unless
             // the click is where it puts the cursor anyway.
             let same = match place.justification {
@@ -173,6 +219,7 @@ impl AppState {
             }
             match place.align {
                 _ if same == Some(true) => {}
+                ShadowAlign::Mark => {}
                 ShadowAlign::Right => {
                     for _ in 0..place.tabs {
                         if place.behind_text {
@@ -228,6 +275,41 @@ mod tests {
         assert_eq!(below(Center, 7.47), "[HRt][Just:Left][HRt][Hd Flush Right]Q");
         assert_eq!(below(Right, 7.47), "[HRt][HRt]Q");
         assert_eq!(below(Right, 4.25), "[HRt][Just:Left][HRt][Hd Center on Marg]Q");
+    }
+
+    /// Live WP 8.1: in a cell the end of its text is shown, in a column its own edges and middle count, and a place
+    /// below the columns ends them.
+    #[test]
+    fn cells_columns_and_draft_have_places_too() {
+        let cfg = RenderConfig { width_px: 900, height_px: 900, show_cursor: true, ..RenderConfig::default() };
+        let mut doc = Document::new();
+        doc.insert_str("Before\nlast line");
+        let mut draft = AppState::new(doc, cfg);
+        draft.set_view_mode(ViewMode::Draft);
+        let rect = draft.rendered().page_rects[0];
+        let place = draft.shadow_at_px(rect.x + 425, rect.y + 200).unwrap();
+        assert!(place.align == ShadowAlign::Both && place.returns > 3, "{place:?}");
+
+        let mut doc = Document::new();
+        doc.insert_table(3, 2, None, &[], None);
+        let s = AppState::new(doc, cfg);
+        let rect = s.rendered().page_rects[0];
+        let place = s.shadow_at_px(rect.x + 500, rect.y + 115).unwrap();
+        assert_eq!((place.align, place.returns), (ShadowAlign::Mark, 0));
+
+        let mut doc = Document::new();
+        doc.insert_columns_define(wp_core::ColumnType::Newspaper, 2, 600, None, 65_536);
+        doc.insert_str("One\nTwo words\n");
+        let mut s = AppState::new(doc, cfg);
+        let rect = s.rendered().page_rects[0];
+        // Columns of 3.25 and a half inch between them: the middle of the first is at 2.5 inches.
+        let place = s.shadow_at_px(rect.x + 250, rect.y + 108).unwrap();
+        assert_eq!((place.align, place.x - rect.x), (ShadowAlign::Both, 250));
+        let place = s.shadow_at_px(rect.x + 250, rect.y + 250).unwrap();
+        s.go_to_shadow(place);
+        s.insert_text("Q");
+        let codes = s.document().reveal_codes_string();
+        assert_eq!(codes.split_once("words").unwrap().1, format!("[HRt][HCol][Col Def]{}{}Q", "[HRt]".repeat(5), "[Tab]".repeat(3)));
     }
 
     /// Seen in live WP 8.1 with margins of an inch, on a line behind text and below the text.

@@ -18,15 +18,17 @@ use wp_core::DefToc;
 use wp_core::{
     compare_documents, decode_wcm_source, encode_wcm_bytes,
     execute_macro, remove_compare_markings, AdvanceKind,
-    Attribute, CaseMode, CenterPageMode, ColumnType, CompareOptions, CompareSummary, CounterAction,
-    CopiedText, CounterPacketDef, CrossRefKind, Document, DocumentSummary, ExportOptions,
+    Attribute, CaseMode, CenterPageMode, CompareOptions, CompareSummary, CounterAction,
+    CopiedText, CrossRefKind, Document, DocumentSummary, ExportOptions,
     FindOptions, FontEmbedMode, GenerateReport, HeaderFooterKind,
     HeaderFooterOccurrence, HyperlinkDef, PagedLayout, InlineNumberKind, Justification,
     LayoutOptions, MacroHost, MacroRecorder, MacroRunResult,
-    OutlinePreset, PageNumberMethod, PageNumberPosition, Preferences,
+    Preferences,
     RawVariableFunction, RecordedAction, RemoveMarkingsMode, StyleKind, TabAction, TabSetDef,
     Token, UndoLog, WatermarkKind, WpdPrefix, Wpu, DEFAULT_MAX_MACRO_STEPS,
 };
+#[cfg(test)]
+use wp_core::{ColumnType, OutlinePreset, PageNumberMethod, PageNumberPosition};
 use wp_render::{
     CanvasHit, DirtyRect, PageRenderer, PixelBuffer, RenderConfig, RenderedView, ViewMode,
 };
@@ -50,6 +52,8 @@ pub enum SaveNeed {
 
 /// A file's path in full, as a file name code shows it.
 mod on_page;
+mod page;
+mod places;
 mod select;
 mod shadow;
 pub use shadow::{ShadowAlign, ShadowPlace};
@@ -124,6 +128,8 @@ pub struct DocumentSession {
     disk_format: wp_core::DocumentFormat,
     /// Lock on the file at `file_path`.
     file_lock: FileLock,
+    /// So many letters without a place in the format may become question marks: that was asked.
+    lost_letters: usize,
     /// Password of an encrypted file, so that saving it again keeps it encrypted.
     password: Option<String>,
     /// Name (and original location) of a document reopened from a Timed Backup.
@@ -166,6 +172,7 @@ impl DocumentSession {
             backup_slot: None,
             backed_up_rev: None,
             dirty: false,
+            lost_letters: 0,
             selection_anchor: None,
             select_kind: Default::default(),
             preferred_x_wpu: None,
@@ -234,6 +241,10 @@ impl DocumentSession {
 
     fn apply_view_to_config(&self, cfg: &mut RenderConfig) {
         cfg.view_mode = self.view();
+        if let Some(c) = self.document.web_colors().filter(|_| cfg.view_mode == ViewMode::WebPage) {
+            cfg.web_ground = [c.background[0], c.background[1], c.background[2], 255];
+            cfg.web_ink = c.text;
+        }
         cfg.zoom_percent = self.zoom_percent;
         cfg.show_reveal_codes = self.show_reveal_codes;
         cfg.reveal_codes_ratio_bps = self.reveal_codes_ratio_bps;
@@ -368,6 +379,8 @@ pub struct AppState {
     pub(crate) drawing: Option<crate::graphics_actions::Drawing>,
     macro_recorder: MacroRecorder,
     pub(crate) quick_format: Option<crate::format_actions::QuickFormat>,
+    /// Document and place of the cursor before the last jump.
+    last_place: Option<(u64, usize)>,
     last_find: String,
     last_replace: String,
     last_macro_path: Option<PathBuf>,
@@ -388,10 +401,25 @@ pub struct AppState {
     backup: Option<BackupStore>,
     last_timed_backup: Instant,
     save_warning: Option<String>,
+    /// Letters that a note, header or box lost when its window was left.
+    part_warning: Option<String>,
     /// Typing only marks the view stale; the window draws it once per frame.
     pub defer: bool,
     pending: bool,
     tools: tools::ToolsState,
+    recent_fonts: Vec<(String, f64)>,
+}
+
+/// The lines of a word list with some words added and others taken out. All other lines stay as they are.
+fn changed_words(now: &str, added: &[String], gone: &[String]) -> String {
+    let key = |w: &str| w.trim().to_lowercase().replace('\u{2019}', "'");
+    let mut lines: Vec<&str> = now.lines().filter(|l| !gone.iter().any(|w| key(l) == key(w))).collect();
+    for w in added {
+        if !w.trim().is_empty() && !lines.iter().any(|l| key(l) == key(w)) {
+            lines.push(w.trim());
+        }
+    }
+    lines.iter().map(|l| format!("{l}\n")).collect()
 }
 
 impl AppState {
@@ -444,6 +472,7 @@ impl AppState {
             drawing: None,
             macro_recorder: MacroRecorder::new(),
             quick_format: None,
+            last_place: None,
             last_find: String::new(),
             last_replace: String::new(),
             last_macro_path: None,
@@ -458,9 +487,11 @@ impl AppState {
             backup: None,
             last_timed_backup: Instant::now(),
             save_warning: None,
+            part_warning: None,
             defer: false,
             pending: false,
             tools: tools::ToolsState::default(),
+            recent_fonts: Vec::new(),
         }
     }
 
@@ -521,6 +552,7 @@ impl AppState {
         &mut self,
         f: impl FnOnce(&mut Document, &mut Option<usize>) -> R,
     ) -> (R, bool) {
+        let most = self.preferences.file_menu.undo_items as usize;
         let s = &mut self.sessions[self.active_session];
         if self.undo_group {
             return (f(&mut s.document, &mut s.selection_anchor), true);
@@ -530,6 +562,7 @@ impl AppState {
         let ret = f(&mut s.document, &mut s.selection_anchor);
         let sel_after = s.selection_anchor;
         if let Some(entry) = s.document.finish_undo_capture(sel_before, sel_after) {
+            s.undo_log.set_max_entries(most);
             s.undo_log.push(entry);
             (ret, true)
         } else {
@@ -636,7 +669,7 @@ impl AppState {
 
         let untitled_num = self.next_untitled_num;
         self.next_untitled_num += 1;
-        let session = DocumentSession::new(untitled_num, Document::new(), &base_cfg);
+        let session = DocumentSession::new(untitled_num, self.blank_document(), &base_cfg);
         self.sessions.push(session);
         self.active_session = self.sessions.len() - 1;
         if let Some(ref mut rv) = self.rendered_opt {
@@ -672,6 +705,7 @@ impl AppState {
         }
         self.note_activity();
         self.re_render();
+        self.find_quickmark_on_open();
         Ok(self.active_session)
     }
 
@@ -739,6 +773,7 @@ impl AppState {
             K::BoxText => "Text Box Editor".to_string(),
             K::Caption => "Caption".to_string(),
             K::FullForm => "Table of Authorities".to_string(),
+            K::DelayCodes => "Delay Codes".to_string(),
         };
         let title = format!("{} - {what}", self.sessions[parent_index].display_name());
         doc.refresh_dates(&DateTime::now());
@@ -801,6 +836,7 @@ impl AppState {
                 continue;
             };
             let edited = self.sessions[i].document.clone();
+            self.tell_lost_letters(i);
             self.active_session = parent;
             let mut kept = true;
             self.apply_m1_edit("Changed text", |doc, sel| {
@@ -920,7 +956,7 @@ impl AppState {
             base_cfg.scroll_x_px = 0;
             base_cfg.scroll_y_px = 0;
             base_cfg.page_index = None;
-            self.sessions[0] = DocumentSession::new(1, Document::new(), &base_cfg);
+            self.sessions[0] = DocumentSession::new(1, self.blank_document(), &base_cfg);
             self.active_session = 0;
             self.next_untitled_num = 2;
         } else {
@@ -987,6 +1023,7 @@ impl AppState {
         s.lock_file(&path);
         s.file_path = Some(path);
         s.disk_format = format;
+        self.find_quickmark_on_open();
         release_freed_memory();
     }
 
@@ -1198,6 +1235,20 @@ impl AppState {
             .freetype_version()
             .map(|(ma, mi, pa)| format!("{ma}.{mi}.{pa}"))
             .unwrap_or_default()
+    }
+
+    /// Spaces and letters in an inch at WP's optimal spacing, for Set Pitch. Measured in live WP 8.1: a
+    /// space is a third of the size of the font (Galliard, Charter), a letter of a fixed width is itself
+    /// (Courier). What WP takes for the letters of other fonts is not known: 0.410 of the size in Galliard,
+    /// 0.4155 in Charter. Here it is 0.413, which can be one percent off.
+    pub fn pitch_at_cursor(&self) -> [f64; 2] {
+        use wp_core::layout::FontMetricsProvider;
+        let (family, size_50pt, _, _) = self.font_and_layout_at_cursor();
+        let style = wp_core::FontStyle { family: family.as_str().into(), bold: false, italic: false, size_50pt };
+        let catalog = self.renderer.catalog();
+        let [i, m] = ['i', 'M'].map(|c| catalog.char_width_em(&style, c));
+        let em = if i == m { [f64::from(m) / 1000.0; 2] } else { [1.0 / 3.0, 0.413] };
+        em.map(|w| 72.0 * 50.0 / (w * f64::from(size_50pt.max(1))))
     }
 
     pub fn active_font_info(&self) -> (String, u32, Option<String>) {
@@ -1713,7 +1764,12 @@ impl AppState {
             return;
         }
         let area = self.selected_area();
+        let in_style = area.is_none() && self.active().part.as_ref().is_some_and(|p| p.style.is_some());
         self.edit_with_undo(|doc, sel| {
+            if in_style {
+                doc.switch_in_style(attr);
+                return;
+            }
             // In a heading whose style is automatic WP changes the style, block or not.
             let whole = match &area {
                 None => Some((doc.cursor(), doc.cursor())),
@@ -1855,6 +1911,7 @@ impl AppState {
         self.re_render_at_caret();
     }
 
+    #[cfg(test)]
     pub fn set_page_numbering(
         &mut self,
         pos: PageNumberPosition,
@@ -1909,9 +1966,17 @@ impl AppState {
         self.re_render_at_caret();
     }
 
+    /// SpeedFormat for the table of the cursor.
+    pub fn set_table_look(&mut self, look: &wp_core::table_looks::TableLook, clear: bool) {
+        self.apply_m1_edit("SpeedFormat", |doc, sel| {
+            *sel = None;
+            doc.set_table_look(look, clear);
+        });
+    }
+
     pub fn insert_table(&mut self, cols: usize, rows: usize) {
-        let c = cols.clamp(1, 32);
-        let r = rows.clamp(1, 100);
+        let c = cols.clamp(1, 64);
+        let r = rows.clamp(1, 32_766);
         let area = self.selected_area();
         let (inserted, changed) = self.edit_with_undo(|doc, sel| {
             select::take_out(&area, doc, sel);
@@ -1929,35 +1994,6 @@ impl AppState {
         self.note_activity();
         self.set_status_message(format!("Inserted {c}x{r} table"));
         self.re_render_at_caret();
-    }
-
-    pub fn insert_image_box(
-        &mut self,
-        image_bytes: &[u8],
-        def: wp_core::GraphicsBoxDef,
-        caption: Option<&str>,
-    ) -> Result<(), String> {
-        let cap_toks: Option<Vec<Token>> = caption
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().map(Token::Char).collect());
-        let mut err_out = None;
-        let area = self.selected_area();
-        self.edit_with_undo(|doc, sel| {
-            select::take_out(&area, doc, sel);
-            if let Err(e) = doc.insert_image_box(image_bytes, def, cap_toks.as_deref()) {
-                err_out = Some(e.to_string());
-            }
-        });
-        if let Some(e) = err_out {
-            self.set_status_message(format!("Image error: {e}"));
-            return Err(e);
-        }
-        self.active_mut().dirty = true;
-        self.active_mut().preferred_x_wpu = None;
-        self.note_activity();
-        self.set_status_message("Inserted image box");
-        self.re_render_at_caret();
-        Ok(())
     }
 
     pub fn insert_graphics_line(&mut self, vertical: bool) {
@@ -2190,6 +2226,7 @@ impl AppState {
         self.re_render_at_caret();
     }
 
+    #[cfg(test)]
     pub fn set_columns(&mut self, col_type: ColumnType, num_cols: u8, gutter_in: f64) {
         let n = num_cols.clamp(2, 16);
         let gutter_wpu = Wpu::from_inches(gutter_in.clamp(0.0, 2.0)).0;
@@ -2562,12 +2599,14 @@ impl AppState {
     }
 
     pub fn insert_or_apply_hyperlink(&mut self, def: &HyperlinkDef, label: &str) {
-        let sel_range = self.normalized_selection();
+        let pieces = self.selected_pieces();
         let def = def.clone();
         let label = label.to_string();
         self.apply_m1_edit("Inserted Hyperlink", move |doc, sel| {
-            if let Some((lo, hi)) = sel_range {
-                doc.apply_hyperlink_to_range(&def, lo, hi);
+            if let Some(pieces) = pieces {
+                for (lo, hi) in pieces {
+                    doc.apply_hyperlink_to_range(&def, lo, hi);
+                }
             } else {
                 let text = if label.is_empty() {
                     if !def.target.is_empty() {
@@ -2597,17 +2636,6 @@ impl AppState {
             self.re_render();
         }
         ok
-    }
-
-    pub fn insert_outline_define(&mut self, preset: OutlinePreset, style_name: Option<&str>) {
-        let name = style_name.map(|s| s.to_string());
-        self.apply_m1_edit(
-            format!("Outline: {}", preset.display_name()),
-            move |doc, sel| {
-                *sel = None;
-                doc.insert_outline_define(preset, name.as_deref());
-            },
-        );
     }
 
     pub fn insert_outline_item(&mut self, level: u8, is_bullet: bool, marker: &str) {
@@ -2649,14 +2677,6 @@ impl AppState {
             self.re_render();
         }
         ok
-    }
-
-    pub fn define_counter(&mut self, def: &CounterPacketDef) {
-        let def = def.clone();
-        self.apply_m1_edit(format!("Defined Counter: {}", def.name), move |doc, sel| {
-            *sel = None;
-            doc.define_counter(&def);
-        });
     }
 
     pub fn insert_counter_op(&mut self, name: &str, level: u8, action: CounterAction) {
@@ -2773,11 +2793,13 @@ impl AppState {
     }
 
     pub fn apply_builtin_heading(&mut self, level: u8) {
-        let (lo, hi) = self.style_target_range();
+        let pieces = self.selected_pieces().unwrap_or_else(|| vec![self.style_target_range()]);
         self.edit_with_undo(|doc, sel| {
             let shift = doc.ensure_initial_codes();
             let pid = doc.ensure_builtin_heading_style(level);
-            doc.apply_style_to_range(pid, lo + shift, hi + shift);
+            for (lo, hi) in pieces {
+                doc.apply_style_to_range(pid, lo + shift, hi + shift);
+            }
             doc.enter_paragraph_style();
             *sel = None;
         });
@@ -2786,6 +2808,15 @@ impl AppState {
         self.note_activity();
         self.set_status_message(format!("Applied Heading {}", level.clamp(1, 5)));
         self.re_render_at_caret();
+    }
+
+    /// `<None>` of the Style List: the paragraphs of the selection or cursor lose their style.
+    pub fn take_paragraph_style(&mut self) {
+        let (lo, hi) = self.style_target_range();
+        self.apply_m1_edit("Style: <None>", |doc, sel| {
+            doc.remove_paragraph_styles(lo, hi);
+            *sel = None;
+        });
     }
 
     pub fn apply_style(&mut self, pid: u16) -> bool {
@@ -2798,18 +2829,17 @@ impl AppState {
         else {
             return false;
         };
-        let char_sel = self.normalized_selection();
+        let pieces = self.selected_pieces();
         let para_range = self.style_target_range();
         let (ok, _) = self.edit_with_undo(|doc, sel| {
             let applied = if def.kind == StyleKind::Open {
                 doc.insert_open_style(pid)
             } else {
-                let (lo, hi) = if def.kind == StyleKind::Character {
-                    char_sel.unwrap_or((doc.cursor(), doc.cursor()))
-                } else {
-                    para_range
-                };
-                let applied = doc.apply_style_to_range(pid, lo, hi);
+                let usual = if def.kind == StyleKind::Character { (doc.cursor(), doc.cursor()) } else { para_range };
+                let mut applied = false;
+                for (lo, hi) in pieces.unwrap_or_else(|| vec![usual]) {
+                    applied |= doc.apply_style_to_range(pid, lo, hi);
+                }
                 doc.enter_paragraph_style();
                 applied
             };
@@ -2828,6 +2858,7 @@ impl AppState {
         ok
     }
 
+    #[cfg(test)]
     pub fn create_and_apply_style(
         &mut self,
         name: &str,
@@ -3004,6 +3035,12 @@ impl AppState {
         self.note_activity();
         self.re_render_at_caret();
         true
+    }
+
+    /// Use the number of items of the preferences for the documents that are open.
+    pub fn limit_undo(&mut self) {
+        let most = self.preferences.file_menu.undo_items as usize;
+        self.sessions.iter_mut().for_each(|s| s.undo_log.set_max_entries(most));
     }
 
     /// The edits that can be undone and redone, each named after what it did; the next one to
@@ -3948,6 +3985,7 @@ impl AppState {
         Ok(bytes.len())
     }
 
+    #[cfg(test)]
     pub fn insert_paper_size(&mut self, width: Wpu, height: Wpu) {
         self.edit_with_undo(|doc, _| {
             doc.insert_paper_size(width, height);
@@ -3964,7 +4002,13 @@ impl AppState {
     }
 
     pub fn set_preferences(&mut self, prefs: Preferences) {
+        // The zoom and the view of a document change only with their preferences.
+        let (old, new) = (&self.preferences.display, &prefs.display);
+        let same_view = (old.default_view, old.default_zoom) == (new.default_view, new.default_zoom) && self.interactive;
+        let (now_codes, now_symbols) = (new.show_reveal_codes_on_new, new.show_symbols);
+        let (codes, symbols) = (old.show_reveal_codes_on_new != now_codes, old.show_symbols != now_symbols);
         self.preferences = prefs;
+        self.renderer.spell_dictionary_mut().options = self.preferences.proofing.spell_options();
         Self::sync_quick_correct_from_prefs(&mut self.quick_correct, &self.preferences.proofing);
         self.config.apply_preferences(&self.preferences);
         let show_guides = self.config.show_margin_guides;
@@ -3974,8 +4018,16 @@ impl AppState {
         let s = self.active_mut();
         s.show_margin_guides = show_guides;
         s.reveal_codes_ratio_bps = reveal_ratio_bps;
-        s.zoom_percent = zoom_pct;
-        s.view_mode = if view_mode == ViewMode::WebPage { ViewMode::PageDirect } else { view_mode };
+        if !same_view {
+            s.zoom_percent = zoom_pct;
+            s.view_mode = if view_mode == ViewMode::WebPage { ViewMode::PageDirect } else { view_mode };
+        }
+        if codes && s.part.is_none() {
+            s.show_reveal_codes = now_codes;
+        }
+        if symbols {
+            s.show_symbols = now_symbols;
+        }
         self.note_activity();
         self.clamp_scroll();
         self.re_render();
@@ -4089,6 +4141,18 @@ impl AppState {
         self.save_document_file(&path, Some(format), password.as_deref())
     }
 
+    /// Letters that a file in `format` would lose, if nobody has agreed to that yet: how many, and some of them.
+    pub fn letters_to_lose(&self, format: Option<wp_core::DocumentFormat>) -> Option<(usize, String)> {
+        use wp_core::DocumentFormat as F;
+        let wordperfect = matches!(format.unwrap_or(F::Wpd68), F::Wpd68 | F::WpdOle2 | F::WpdEncrypted | F::Wp51 | F::Wp50 | F::Wp42);
+        Some(self.document().letters_without_a_place()).filter(|(n, _)| wordperfect && *n > self.active().lost_letters)
+    }
+
+    /// The letters of now may be lost; only more of them are asked about again.
+    pub fn agree_to_lose_letters(&mut self, count: usize) {
+        self.active_mut().lost_letters = count;
+    }
+
     /// Whether "Save" can write the format the active document's file has now.
     pub fn can_keep_disk_format(&self) -> bool {
         use wp_core::DocumentFormat as F;
@@ -4118,6 +4182,20 @@ impl AppState {
     }
 
     /// Problem that did not stop the last save (the original could not be backed up).
+    /// The text of the note, header or box in session `index` goes into its document, in the form of the file:
+    /// say which letters that form has no place for.
+    fn tell_lost_letters(&mut self, index: usize) {
+        let (lost, first) = self.sessions[index].document.letters_without_a_place();
+        if lost > 0 {
+            let what = "WordPerfect's format has no place for these letters of a note, header or box, which became question marks";
+            self.part_warning = Some(format!("{what}:\n{first}"));
+        }
+    }
+
+    pub fn take_part_warning(&mut self) -> Option<String> {
+        self.part_warning.take()
+    }
+
     pub fn take_save_warning(&mut self) -> Option<String> {
         self.save_warning.take()
     }
@@ -4279,6 +4357,9 @@ impl AppState {
         }
         // A command like any other: work put off for idle time does not start during it.
         self.note_activity();
+        if is_wpd && self.preferences.file_menu.quickmark_on_save && !self.in_part_view() {
+            self.set_quickmark();
+        }
         let opts = PageRenderer::layout_options(&self.config);
         let session = &mut self.sessions[self.active_session];
         let layout = (is_wpd && session.document.save_needs_layout()).then(|| {
@@ -4361,6 +4442,7 @@ impl AppState {
     }
 
     /// All issues in the active document; only the first one carries suggestions.
+    #[cfg(test)]
     pub fn spell_issues(&self) -> Vec<wp_core::SpellIssue> {
         self.renderer
             .spell_dictionary()
@@ -4388,6 +4470,7 @@ impl AppState {
         let added = self.renderer.spell_dictionary_mut().add_user_word(word);
         if added {
             self.set_status_message(format!("Added '{word}' to user dictionary"));
+            self.keep_user_words(&[word.to_string()], &[]);
             self.re_render();
         }
         added
@@ -4432,7 +4515,59 @@ impl AppState {
 
     pub fn set_proofing(&mut self, proofing: wp_core::ProofingPrefs) {
         self.preferences.proofing = proofing;
+        self.renderer.spell_dictionary_mut().options = self.preferences.proofing.spell_options();
         Self::sync_quick_correct_from_prefs(&mut self.quick_correct, &self.preferences.proofing);
+    }
+
+    /// Proofing settings that a writing tool changed: used at once and kept.
+    pub fn keep_proofing(&mut self, proofing: wp_core::ProofingPrefs) {
+        self.set_proofing(proofing);
+        self.change_proofing(|_| ());
+        self.re_render();
+    }
+
+    /// The user's words: `old` is what was shown, `new` what is to be there.
+    pub fn change_user_words(&mut self, old: &[String], new: &[String]) {
+        let gone: Vec<String> = old.iter().filter(|w| !new.contains(w)).cloned().collect();
+        let added: Vec<String> = new.iter().filter(|w| !old.contains(w)).cloned().collect();
+        let dictionary = self.renderer.spell_dictionary_mut();
+        gone.iter().for_each(|w| _ = dictionary.remove_user_word(w));
+        added.iter().for_each(|w| _ = dictionary.add_user_word(w));
+        self.keep_user_words(&added, &gone);
+        self.re_render();
+    }
+
+    /// The file with the words the user has added: that of the preferences, or one beside the settings.
+    fn user_words_path(&self) -> Option<PathBuf> {
+        let own = self.preferences.proofing.user_dictionary_path.trim();
+        let settings = self.prefs_path.as_ref()?;
+        Some(if own.is_empty() { settings.with_file_name("words.dic") } else { PathBuf::from(own) })
+    }
+
+    /// Put words into the file and take others out. Other windows may have changed it since.
+    fn keep_user_words(&mut self, added: &[String], gone: &[String]) {
+        let Some(path) = self.user_words_path() else { return };
+        let now = match fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            now => now,
+        };
+        // A file that cannot be read is left as it is: writing it would lose the words in it.
+        let result = now.and_then(|now| wp_core::atomic_write(&path, changed_words(&now, added, gone).as_bytes()));
+        if let Err(e) = result {
+            self.set_status_message(format!("The words count only in this session: {}: {e}", path.display()));
+        }
+    }
+
+    /// Read the words the user added before.
+    pub fn load_user_words(&mut self) {
+        if let Some(text) = self.user_words_path().and_then(|p| fs::read_to_string(p).ok()) {
+            self.renderer.spell_dictionary_mut().import_user_dic(&text);
+        }
+    }
+
+    /// Take the entries of a thesaurus file in. Returns how many there were.
+    pub fn load_thesaurus(&mut self, text: &str) -> usize {
+        std::cell::LazyCell::force_mut(&mut self.thesaurus).load_custom_str(text)
     }
 
     pub fn run_quick_correct_batch(&mut self) -> usize {
@@ -4727,6 +4862,18 @@ impl AppState {
         opts: &wp_core::PrintJobOptions,
         no_graphics: bool,
     ) -> Result<wp_core::PrintJobReport, String> {
+        self.print_range_of(document, None, opts, no_graphics)
+    }
+
+    /// The pages with the numbers of Multiple Pages, or all.
+    pub fn print_range_of(
+        &self,
+        document: &Document,
+        range: Option<&wp_core::PrintRange>,
+        opts: &wp_core::PrintJobOptions,
+        no_graphics: bool,
+    ) -> Result<wp_core::PrintJobReport, String> {
+        let mut opts = opts.clone();
         let mut layout = self.renderer.layout_document_with_options(
             document,
             &LayoutOptions {
@@ -4736,6 +4883,9 @@ impl AppState {
                 ..LayoutOptions::default()
             },
         );
+        if let Some(range) = range {
+            opts.export_options.page_subset = wp_core::PageSubset::Pages(range.choose(document, &layout)?);
+        }
         if no_graphics {
             for page in &mut layout.pages {
                 std::sync::Arc::make_mut(page).graphics_boxes.retain(|b| b.content.graphic().is_none());
@@ -4747,7 +4897,7 @@ impl AppState {
             } else {
                 None
             };
-        wp_core::print_document_layout(&layout, provider, opts).map_err(|e| e.to_string())
+        wp_core::print_document_layout(&layout, provider, &opts).map_err(|e| e.to_string())
     }
 
     pub fn default_prefs_path() -> PathBuf {
@@ -4783,6 +4933,30 @@ impl AppState {
         self.re_render();
         self.status_message = status;
         problem.map(|e| format!("{e}\nThe default preferences are used (backups included)."))
+    }
+
+    /// Another window kept preferences: take them over, but not over changes that are not kept yet. Returns
+    /// whether something is different now.
+    pub fn take_kept_preferences(&mut self) -> bool {
+        let path = self.prefs_path.clone();
+        let raw = path.and_then(|p| fs::read_to_string(p).ok());
+        let Some(theirs) = raw.and_then(|raw| Preferences::from_ini_str(&raw).ok()) else { return false };
+        if theirs == self.kept_preferences {
+            return false;
+        }
+        let new = theirs.with_changes(&self.kept_preferences, &self.preferences);
+        self.kept_preferences = theirs;
+        if new == self.preferences {
+            return false;
+        }
+        let proofing = new.proofing != self.preferences.proofing;
+        self.set_preferences(new);
+        if proofing {
+            self.config.show_spell_as_you_go = self.preferences.proofing.spell_as_you_go;
+            self.config.show_grammar_as_you_go = self.preferences.proofing.grammar_as_you_go;
+            self.re_render();
+        }
+        true
     }
 
     pub fn save_preferences_file(&mut self, path: &Path) -> Result<(), String> {
@@ -5077,6 +5251,81 @@ impl AppState {
         }
     }
 
+    /// Find Next and Find Prev of the dialog. What went wrong is said there.
+    pub fn find_and(
+        &mut self,
+        text: &str,
+        opts: FindOptions,
+        settings: &crate::find_forms::FindSettings,
+        within: Option<(usize, usize)>,
+    ) -> Result<(), String> {
+        use crate::find_forms::AtMatch;
+        self.last_find = text.to_string();
+        let (anchor, cursor) = (self.active().selection_anchor, self.document().cursor());
+        let start = match self.normalized_selection() {
+            _ if settings.from_top => if opts.backward { self.document().tokens().len() } else { 0 },
+            // The whole selection is searched, not what stands behind it.
+            Some(pair) if within == Some(pair) => if opts.backward { pair.1 } else { pair.0 },
+            Some((lo, hi)) => if opts.backward { lo } else { hi },
+            None => cursor,
+        };
+        let found = self.document().find_with_codes(text, start, opts, within.map(|(a, b)| a..b));
+        let Some((lo, hi)) = found else { return Err(format!("Not found: \"{text}\"")) };
+        let s = self.active_mut();
+        let (anchor, cursor) = match settings.action {
+            AtMatch::Select => (Some(lo), hi),
+            AtMatch::Before => (None, lo),
+            AtMatch::After => (None, hi),
+            AtMatch::Extend => (Some(anchor.unwrap_or(cursor)), if opts.backward { lo } else { hi }),
+        };
+        s.selection_anchor = anchor;
+        s.document.set_cursor(cursor);
+        s.preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render_at_caret();
+        Ok(())
+    }
+
+    /// The Replace button: the match that is selected is replaced and the next one shown.
+    pub fn replace_and(
+        &mut self,
+        text: &str,
+        new: &str,
+        settings: &crate::find_forms::FindSettings,
+        within: Option<(usize, usize)>,
+    ) -> Result<(), String> {
+        (self.last_find, self.last_replace) = (text.to_string(), new.to_string());
+        let opts = FindOptions { wrap: false, ..settings.options(false) };
+        let here = self.normalized_selection().filter(|&(lo, hi)| self.document().find_with_codes(text, lo, opts, Some(lo..hi)) == Some((lo, hi)));
+        let select = crate::find_forms::FindSettings { action: crate::find_forms::AtMatch::Select, ..*settings };
+        let Some((lo, hi)) = here else { return self.find_and(text, settings.options(false), &select, within) };
+        self.edit_with_undo(|doc, sel| {
+            doc.replace_range_with_text(lo, hi, new);
+            *sel = None;
+        });
+        self.active_mut().dirty = true;
+        self.note_activity();
+        self.re_render_at_caret();
+        let within = within.map(|(a, b)| (a, (b + new.chars().count()).saturating_sub(hi - lo).max(a)));
+        self.find_and(text, settings.options(false), &select, within).map_err(|e| format!("Replaced. {e}"))
+    }
+
+    pub fn replace_all_and(&mut self, text: &str, new: &str, opts: FindOptions, within: Option<(usize, usize)>, most: usize) -> usize {
+        (self.last_find, self.last_replace) = (text.to_string(), new.to_string());
+        let (count, _) = self.edit_with_undo(|doc, sel| {
+            *sel = None;
+            doc.replace_with_codes(text, new, opts, within.map(|(a, b)| a..b), most)
+        });
+        if count > 0 {
+            self.active_mut().dirty = true;
+        }
+        self.active_mut().preferred_x_wpu = None;
+        self.note_activity();
+        self.re_render_at_caret();
+        count
+    }
+
+    #[cfg(test)]
     pub fn replace_current(&mut self, needle: &str, replacement: &str, opts: FindOptions) -> bool {
         self.last_find = needle.to_string();
         self.last_replace = replacement.to_string();
@@ -5109,6 +5358,7 @@ impl AppState {
         }
     }
 
+    #[cfg(test)]
     pub fn replace_all(&mut self, needle: &str, replacement: &str, opts: FindOptions) -> usize {
         self.last_find = needle.to_string();
         self.last_replace = replacement.to_string();
@@ -5269,6 +5519,8 @@ impl AppState {
         if self.selects_parts() {
             return self.on_every_part(|s| s.set_font_face_only(family));
         }
+        let size = f64::from(self.font_and_layout_at_cursor().1) / 50.0;
+        self.note_font(family, size);
         self.change_font(Some(family), None);
         self.macro_recorder.record(RecordedAction::FontFace {
             family: family.to_string(),
@@ -5333,9 +5585,11 @@ impl AppState {
             return self.on_every_part(|s| s.apply_font_selection(family, size_pt, color_rgb, attrs));
         }
         let clamped_pt = size_pt.clamp(4.0, 144.0);
+        self.note_font(family, clamped_pt);
         let size_50pt = (clamped_pt * 50.0).round() as u32;
         let cur_sel = self.normalized_selection();
         let mut toggled_attrs = Vec::new();
+        let in_style = self.active().part.as_ref().is_some_and(|p| p.style.is_some());
         // Only what the dialog changed gets codes.
         let at = cur_sel.map_or(self.document().cursor(), |s| s.0 + 1);
         let now = self.format_at(at).map(|f| (f.family().to_string(), f.size_50pt()));
@@ -5369,7 +5623,11 @@ impl AppState {
                 }
                 for &attr in attrs {
                     if !doc.is_attribute_active(attr) {
-                        doc.toggle_attribute(attr);
+                        if in_style {
+                            doc.switch_in_style(attr);
+                        } else {
+                            doc.toggle_attribute(attr);
+                        }
                         toggled_attrs.push(attr);
                     }
                 }
@@ -7023,7 +7281,7 @@ mod tests {
             },
             "Spec",
         );
-        state.insert_outline_define(OutlinePreset::Legal, None);
+        state.apply_m1_edit("Outline", |doc, _| _ = doc.insert_outline_define(OutlinePreset::Legal, None));
         state.insert_outline_item(1, false, "1.");
         state.insert_text("Heading");
         state.insert_token(Token::HardReturn);
@@ -7559,4 +7817,46 @@ mod tests {
         assert!(!state.is_dirty());
         assert_eq!(state.file_path(), Some(a.as_path()));
     }
+
+    /// Words are added to the user's list without touching its other lines, and a list that cannot be read stays.
+    #[test]
+    fn a_word_list_keeps_what_is_in_it() {
+        let add = ["Ab\u{2019}c".to_string(), "new".to_string()];
+        assert_eq!(changed_words("# mine\nab'c\nOld\n", &add, &["old".to_string()]), "# mine\nab'c\nnew\n");
+        let dir = std::env::temp_dir().join(format!("wordexact_words_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut s = AppState::new(Document::new(), RenderConfig::default());
+        s.prefs_path = Some(dir.join("prefs.ini"));
+        let list = dir.join("words.dic");
+        fs::write(&list, b"caf\xE9\n").unwrap();
+        s.spell_add_word("zzyzx");
+        assert_eq!(fs::read(&list).unwrap(), b"caf\xE9\n");
+        fs::remove_file(&list).unwrap();
+        s.spell_add_word("zzyzy");
+        assert_eq!(fs::read(&list).unwrap(), b"zzyzy\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// In live WP 8.1 a style, a link and a mark for the contents take every selected cell with text, and no other.
+    #[test]
+    fn links_styles_and_marks_take_each_selected_cell() {
+        let with = |act: fn(&mut AppState)| {
+            let mut doc = Document::new();
+            let cells: Vec<Vec<Token>> = ["a", "b", "x", "c", "", "y"].iter().map(|t| t.chars().map(Token::Char).collect()).collect();
+            doc.insert_table(3, 2, None, &cells, None);
+            let mut s = AppState::new(doc, RenderConfig::default());
+            let of = |s: &AppState, c: char| s.document().tokens().iter().position(|t| *t == Token::Char(c)).unwrap();
+            // From `a` to the empty cell below `b`.
+            let (from, to) = (of(&s, 'a'), of(&s, 'y') - 1);
+            s.select_between(from, to);
+            act(&mut s);
+            s.document().reveal_codes_string()
+        };
+        let linked = with(|s| s.insert_or_apply_hyperlink(&HyperlinkDef { target: "x.org".into(), bookmark: String::new() }, ""));
+        assert_eq!(linked.matches("[Hypertext Begin").count().max(linked.matches("[Hypertext").count() / 2), 3, "{linked}");
+        let headed = with(|s| s.apply_builtin_heading(1));
+        assert_eq!(headed.matches("[Very Large On]").count(), 3, "{headed}");
+        assert!(headed.contains("x") && headed.ends_with("y[Tbl Off]"), "{headed}");
+    }
+
 }

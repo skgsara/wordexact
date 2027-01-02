@@ -2,7 +2,7 @@
 <!-- index: File menu -->
 
 ## New, open and close
-<!-- index: New; Open; Close; Open Password-Protected Document; password, open a document with -->
+<!-- index: New; Open; Close; Open Password-Protected Document; password, open a document with; File Browser -->
 
 - **New** starts an empty document (Ctrl+N or Shift+F4).
 - **Open...** shows the files of a directory (F4). Type a name, a path or the start of a name, or double-click. A protected document asks for its password.
@@ -43,20 +43,20 @@ The files are copied with `scp`, so you need an account there and a key that wor
 <!-- index: Save; Save As; Save Format; Save Password-Protected; password, save with; Save All -->
 
 - **Save** writes the document to its file (Ctrl+S or F10). A document that came from another format asks which format to write. A document marked (Read Only) is open in another window, and Save asks for another name.
-- **Save As...** writes it under another name or in another format (F3). Mark **Save with Password** to protect the file.
+- **Save As...** writes it under another name or in another format (F3). Mark **Save with Password** to protect the file. Letters that WordPerfect's format has no place for, such as Chinese ones, are asked about first.
 - **Save Password-Protected...** asks for a password. Nobody can open the file without it, you included.
 - **Save All** saves every open document that was changed (Shift+Ctrl+S).
 
 See [Files and formats](files.md) for what happens when a disk is full.
 
 ## Properties
-<!-- index: Document Summary; Document Info; word count; author -->
+<!-- index: Document Summary; Document Info; word count; author; Document Information -->
 
 - **Properties > Document Summary...** holds a descriptive name, author, subject, keywords and an abstract. They are saved in the file.
 - **Properties > Document Info...** counts pages, words, lines and characters.
 
 ## Master documents
-<!-- index: Master Document; subdocument; expand a master document; condense a master document -->
+<!-- index: Master Document; subdocument; expand a master document; condense a master document; Include Subdocument; Expand Master Document; Condense/Save Subdocuments -->
 
 A master document holds links to other documents, its subdocuments, such as the chapters of a book.
 
@@ -72,10 +72,10 @@ A master document holds links to other documents, its subdocuments, such as the 
 - **Document > Redline Method...** chooses how redlined text is marked on paper: in the printer's own way, or with a character beside the line.
 
 ## Compare documents
-<!-- index: Add Compare Markings; compare documents; redline; strikeout; revisions -->
+<!-- index: Add Compare Markings; compare documents; redline; strikeout; revisions; Remove Markings -->
 
 - **Document > Add Compare Markings...** compares the document with an older file. New text is marked with redline, removed text with strikeout.
-- **Document > Remove Compare Markings** accepts the changes: it removes the redline marks and the struck-out text.
+- **Document > Remove Compare Markings...** accepts the changes: it removes the redline marks and the struck-out text. The dialog can also take away only the struck-out text.
 - **Document > Remove Strikeout Only** removes the struck-out text and keeps the redline marks.
 - **Document > Reject Compare Changes** goes back to the older text.
 
@@ -88,9 +88,12 @@ A master document holds links to other documents, its subdocuments, such as the 
 - **Page Setup > Two-Sided Printing...** moves the text away from the edge where the pages are bound, and asks the printer for both sides of the paper.
 
 ## Print and export
-<!-- index: Print; Output Options; Select Printer; PDF; PostScript; copies; two-sided printing -->
+<!-- index: Print; Output Options; Booklet Printing; Multiple Pages; Print Quality; Select Printer; PDF; PostScript; copies; two-sided printing; Printer Control -->
 
-- **Print...** prints all pages, this page, or the pages you type, such as 1,3-5 (F5). **Output Options...** in that dialog has reverse order, both sides, and printing into a file.
+- **Print...** prints all pages, this page, the selected text, or some of the pages (F5). **Output Options...** in that dialog has reverse order, both sides, and printing into a file.
+- **Multiple Pages** in the Print dialog asks for pages, secondary pages, chapters and volumes, such as `1,3-5` or `7-`. A page is printed if it fits every field that is filled in.
+- **Booklet Printing** in Output Options puts the pages of a document that is subdivided into halves (**Page Setup > Subdivide Page...**) on the sheets in such an order that they can be folded and laid into each other.
+- **Print Quality** and **Print Color** ask the printer for a draft or for black only.
 - **Print Document** prints the whole document at once, without a dialog.
 - **Printer Control...** shows your printers and the jobs that wait. **Cancel Job** takes one out.
 - **Export PDF...** writes a PDF file that looks like the printed pages.

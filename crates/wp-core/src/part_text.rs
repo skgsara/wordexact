@@ -24,6 +24,8 @@ pub enum PartKind {
     Caption,
     /// The full form of a table of authorities.
     FullForm,
+    /// The codes that a Delay code brings into force some pages later.
+    DelayCodes,
 }
 
 /// Something shown in the text, and the tokens it comes from.
@@ -132,6 +134,7 @@ impl Document {
             (0xD6, 0..=1) => (PartKind::Header, *rv.prefix_ids().first()?),
             (0xD6, 2..=3) => (PartKind::Footer, *rv.prefix_ids().first()?),
             (0xD6, 4..=5) => (PartKind::Watermark, *rv.prefix_ids().first()?),
+            (0xD1, 0x15) => (PartKind::DelayCodes, rv.delay_codes_spec()?.subdoc_pid),
             (0xD4, 0x07) => match self.ref_code(rv)? {
                 crate::refs::RefCode::ToaFull { text_pid, .. } => (PartKind::FullForm, text_pid),
                 _ => return None,
@@ -213,7 +216,12 @@ impl Document {
     pub fn part_document(&self, at: usize, caption: bool) -> Option<(PartKind, u16, Document)> {
         let (kind, pid) = self.part_packet(at, caption)?;
         let tokens = self.subdocument_tokens(pid)?;
-        Some((kind, pid, Document::of_part(self.wpd_prefix().cloned(), tokens, *self.page())))
+        let mut page = *self.page();
+        if kind == PartKind::Comment {
+            // WP's window for a comment has margins of a quarter of an inch.
+            (page.margin_left, page.margin_right, page.margin_top, page.margin_bottom) = (crate::Wpu(300), crate::Wpu(300), crate::Wpu(300), crate::Wpu(300));
+        }
+        Some((kind, pid, Document::of_part(self.wpd_prefix().cloned(), tokens, page)))
     }
 
     /// Where the code stands that shows the part kept in packet `pid`: `near` if it is still

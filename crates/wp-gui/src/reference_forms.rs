@@ -5,7 +5,8 @@
 use crate::format_forms::Form;
 use fltk::browser::{BrowserScrollbar, CheckBrowser, HoldBrowser};
 use fltk::button::Button;
-use fltk::enums::{Align, CallbackTrigger, Color, Font, FrameType};
+use fltk::app;
+use fltk::enums::{Align, CallbackTrigger, Color, Event, Font, FrameType, Key};
 use fltk::frame::Frame;
 use fltk::input::Input;
 use fltk::menu::{Choice, MenuButton};
@@ -528,7 +529,7 @@ pub fn include_subdocument() -> Option<String> {
     let form = Form::new("Include Subdocument", 320, 110);
     form.note(8, 6, 200, 18, "Subdocument Name:");
     let mut name = form.text(8, 28, 236, "", "");
-    let mut browse = push(250, 28, 60, "Find...");
+    let mut browse = form.file_button(250, 28);
     {
         let mut field = name.clone();
         browse.set_callback(move |_| {
@@ -539,6 +540,59 @@ pub fn include_subdocument() -> Option<String> {
     }
     let _ = name.take_focus();
     form.run(62).then(|| name.value().trim().to_string()).filter(|n| !n.is_empty())
+}
+
+/// FLTK's list with check marks takes no keys: the arrows move a frame here and the space bar sets the mark.
+pub(crate) fn use_keys(list: &mut CheckBrowser) {
+    let at = Rc::new(Cell::new(1i32));
+    let row = |l: &CheckBrowser| l.text_size() + 2;
+    {
+        let at = Rc::clone(&at);
+        list.draw(move |l| {
+            if l.has_focus() && l.nitems() > 0 {
+                let y = l.y() + 2 + (at.get() - 1) * row(l) - l.position();
+                fltk::draw::push_clip(l.x() + 2, l.y() + 2, l.w() - 4, l.h() - 4);
+                fltk::draw::draw_rect_with_color(l.x() + 3, y, l.w() - 6, row(l), fltk::enums::Color::Selection);
+                fltk::draw::pop_clip();
+            }
+        });
+    }
+    list.handle(move |l, event| match event {
+        Event::Focus | Event::Unfocus => {
+            l.redraw();
+            true
+        }
+        Event::KeyDown if l.nitems() > 0 => {
+            let most = l.nitems() as i32;
+            let now = at.get().clamp(1, most);
+            let key = app::event_key();
+            if key == Key::from_char(' ') {
+                // One mark alone cannot be taken away: all go, and the others come back.
+                let marked: Vec<i32> = (1..=most).filter(|&i| l.checked(i) != (i == now)).collect();
+                l.check_none();
+                marked.into_iter().for_each(|i| l.set_checked(i));
+                l.do_callback();
+            } else {
+                let to = match key {
+                    Key::Up => now - 1,
+                    Key::Down => now + 1,
+                    Key::Home => 1,
+                    Key::End => most,
+                    _ => return false,
+                };
+                at.set(to.clamp(1, most));
+                let (top, room) = ((at.get() - 1) * row(l), l.h() - 4);
+                if top < l.position() {
+                    l.set_position(top);
+                } else if top + row(l) > l.position() + room {
+                    l.set_position(top + row(l) - room);
+                }
+            }
+            l.redraw();
+            true
+        }
+        _ => false,
+    });
 }
 
 fn checked(list: &CheckBrowser, n: usize) -> Vec<bool> {
@@ -560,6 +614,7 @@ pub fn expand_master(names: &[String]) -> Option<Vec<bool>> {
     let form = Form::new("Expand Master Document", 400, 260);
     form.note(8, 4, 200, 18, "Subdocuments:");
     let mut list = CheckBrowser::new(8, 24, 290, 170, None);
+    use_keys(&mut list);
     list.set_text_size(PX);
     for name in names {
         list.add(name, true);
@@ -578,6 +633,7 @@ pub fn condense_master(names: &[String]) -> Option<Vec<(bool, bool)>> {
     let form = Form::new("Condense/Save Subdocuments", 520, 280);
     form.note(8, 4, 200, 18, "Subdocuments:");
     let mut list = CheckBrowser::new(8, 24, 390, 190, None);
+    use_keys(&mut list);
     list.set_text_size(PX);
     for name in names {
         list.add(&format!("Condense  {name}"), true);
@@ -617,20 +673,25 @@ pub fn define_outline(all: &[OutlineStylePacket], chosen: usize, restart: bool) 
     let list = rows(8, 24, 196, 140, &names, chosen);
     form.note(8, 168, 120, 18, "Search/Selection");
     let mut search = form.text(8, 188, 196, "", names.get(chosen).map_or("", |n| n));
-    let mut about = Frame::new(8, 216, 284, 44, None);
-    about.set_label_size(PX);
-    about.set_align(Align::Left | Align::Inside | Align::Wrap | Align::Top);
-    let show = {
+    let line = |y: i32| {
+        let mut f = Frame::new(8, y, 284, 18, None);
+        f.set_label_size(PX);
+        f.set_align(Align::Left | Align::Inside | Align::Clip);
+        f
+    };
+    let (mut about, mut place) = (line(216), line(236));
+    let mut show = {
         let all = all.to_vec();
         move |at: usize, f: &mut Frame| {
             let Some(d) = all.get(at) else { return };
             let text = if d.description.is_empty() { d.templates[..4].join("  ") } else { d.description.clone() };
-            f.set_label(&format!("Description:  {text}\nLocation:  {}", if d.is_system() { "wordexact" } else { "Current Document" }).replace('@', "@@"));
+            f.set_label(&format!("Description:  {text}").replace('@', "@@"));
+            place.set_label(if d.is_system() { "Location:  wordexact" } else { "Location:  Current Document" });
         }
     };
     show(chosen, &mut about);
     {
-        let (mut search, mut about, show, names) = (search.clone(), about.clone(), show.clone(), names.clone());
+        let (mut search, mut about, mut show, names) = (search.clone(), about.clone(), show.clone(), names.clone());
         list.clone().set_callback(move |l| {
             let at = (l.value() - 1).max(0) as usize;
             search.set_value(names.get(at).map_or("", |n| n));

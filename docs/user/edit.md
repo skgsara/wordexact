@@ -70,7 +70,7 @@ Drag from one cell to another, or go on with Shift and the cursor keys behind th
 **Edit Graphic Line...** changes the line nearest to the cursor: its style, place, length, thickness, color and the space around it.
 
 ## Find
-<!-- index: Find and Replace; search; replace; Go To; Bookmark, go to -->
+<!-- index: Find and Replace; search; replace; Go To; Bookmark, go to; Find and Replace Text -->
 
 - **Find and Replace...** searches for text (F2 or Ctrl+F). It can look for whole words, the same capitals, or the other way, and replace one or all.
 - **Go To...** goes to a page or a bookmark, or to the top or bottom of the page (Ctrl+G).

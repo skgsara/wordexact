@@ -3,16 +3,16 @@
 //!
 //! Read from charts that live WP 8.1 made, each with one setting changed; see `docs/re/38-graphics.md`.
 
+use crate::chart_look::{ChartLook, SeriesPlaces};
 use crate::chart::{ChartSeries, ChartSpec, ChartType, DEFAULT_CHART_PALETTE};
 
-/// How the series of a chart stand to each other.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum Arrangement {
-    Overlap = 0,
-    Cluster = 1,
-    Stacked = 2,
-    Percent = 3,
+fn arrangement_of(places: SeriesPlaces) -> u8 {
+    match places {
+        SeriesPlaces::Overlap => 0,
+        SeriesPlaces::Cluster => 1,
+        SeriesPlaces::Stacked => 2,
+        SeriesPlaces::Percent => 3,
+    }
 }
 
 const KIND_BAR: u8 = 0;
@@ -37,7 +37,22 @@ const MOST_CELLS: usize = 999;
 const SERIES: u8 = 24;
 /// Texts of a chart: title, subtitle, both Y axes, X axis, legend and seven more.
 const TEXTS: usize = 13;
+const SUBTITLE: usize = 1;
 const LEGEND: usize = 5;
+/// What is shown: the parts of the axes' grids, and of legend, names of the axes and values.
+const PART_GRID: u8 = 0x04;
+const PART_SHOW: u8 = 0x0F;
+const SHOW_LEGEND: u8 = 6;
+const HIDE_X_NAMES: u8 = 7;
+const HIDE_Y_NAMES: u8 = 8;
+const SHOW_VALUES: u8 = 11;
+/// In the last byte of an axis: this end is automatic.
+const AUTO_HIGH: u8 = 1;
+const AUTO_LOW: u8 = 2;
+const AUTO_STEP: u8 = 8;
+/// In the first byte of the space: with depth, and lying.
+const DEEP: u8 = 1;
+const LYING: u8 = 4;
 const TITLE_Y: usize = 2;
 const TITLE_X: usize = 4;
 
@@ -188,13 +203,14 @@ fn settings(spec: &ChartSpec, old: &[u8], highest: f64, step: f64) -> Vec<u8> {
             parts(&fresh).unwrap_or_default()
         }
     };
-    let (kind, arrangement) = match spec.chart_type {
-        ChartType::Bar => (KIND_BAR, Arrangement::Cluster),
-        ChartType::StackedBar => (KIND_BAR, Arrangement::Stacked),
-        ChartType::Line => (KIND_LINE, Arrangement::Overlap),
-        ChartType::Area => (KIND_AREA, Arrangement::Overlap),
-        ChartType::Scatter => (KIND_SCATTER, Arrangement::Overlap),
-        ChartType::Pie => (KIND_PIE, Arrangement::Overlap),
+    let look = &spec.look;
+    let arrangement = arrangement_of(spec.series_places());
+    let kind = match spec.chart_type {
+        ChartType::Bar | ChartType::StackedBar => KIND_BAR,
+        ChartType::Line => KIND_LINE,
+        ChartType::Area => KIND_AREA,
+        ChartType::Scatter => KIND_SCATTER,
+        ChartType::Pie => KIND_PIE,
     };
     let between = matches!(kind, KIND_LINE | KIND_AREA);
     let categories = spec.categories.len().max(1) as f64 - if between { 1.0 } else { 0.0 };
@@ -207,11 +223,43 @@ fn settings(spec: &ChartSpec, old: &[u8], highest: f64, step: f64) -> Vec<u8> {
     for (i, &(part_kind, data)) in read.iter().enumerate() {
         let mut d = data.to_vec();
         match (part_kind, d.first().copied()) {
-            (PART_AXIS, Some(0)) => d = axis(0, highest, step, true),
+            (PART_AXIS, Some(0)) => {
+                let scale = d.get(1..9).map(<[u8]>::to_vec);
+                d = axis(0, highest, step, true);
+                if let Some(scale) = scale {
+                    d[1..9].copy_from_slice(&scale);
+                }
+                let low = look.lowest_milli.unwrap_or(0) as f64 / 1000.0;
+                d[17..25].copy_from_slice(&low.to_le_bytes());
+                let last = d.len() - 1;
+                for (set, bit) in [(look.highest_milli, AUTO_HIGH), (look.lowest_milli, AUTO_LOW), (look.step_milli, AUTO_STEP)] {
+                    if set.is_some() {
+                        d[last] &= !bit;
+                    }
+                }
+            }
+            (PART_GRID, Some(n @ (0 | 2))) if d.len() >= 2 => {
+                let on = if n == 0 { look.y_grid } else { look.x_grid };
+                // WP's other kinds of lines stay.
+                if on != (d[1] != 0) {
+                    d[1] = on.into();
+                }
+            }
+            (PART_SHOW, Some(n)) if d.len() >= 4 => match n {
+                SHOW_LEGEND => {
+                    (d[1], d[2]) = (look.legend.place[0].min(2), look.legend.place[1].min(2));
+                    d[3] = d[3] & !7 | u8::from(look.legend.show) | u8::from(look.legend.vertical) << 1 | u8::from(look.legend.inside) << 2;
+                }
+                HIDE_X_NAMES => d[3] = d[3] & !1 | u8::from(!look.x_labels),
+                HIDE_Y_NAMES => d[3] = d[3] & !1 | u8::from(!look.y_labels),
+                SHOW_VALUES => d[3] = d[3] & !1 | u8::from(look.data_labels),
+                _ => {}
+            },
             (PART_AXIS, Some(2)) => d = axis(2, categories.max(1.0), 0.5, false),
-            (PART_KIND, _) if d.len() >= 2 => (d[0], d[1]) = (kind, arrangement as u8),
-            // The picture is drawn flat, and so the editor shows it.
-            (PART_SPACE, _) if !d.is_empty() => d[0] = d[0] & !5 | 2,
+            (PART_KIND, _) if d.len() >= 2 => (d[0], d[1]) = (kind, arrangement),
+            (PART_SPACE, _) if !d.is_empty() => {
+                d[0] = d[0] & !(DEEP | LYING) | 2 | if look.three_d { DEEP } else { 0 } | if look.horizontal { LYING } else { 0 };
+            }
             (PART_SERIES, _) if d.len() >= 3 => d[2] = if kind == KIND_PIE { KIND_BAR } else { kind },
             (PART_LOOK, Some(2)) if d.len() >= 39 => {
                 let s = usize::from(d[1]);
@@ -357,7 +405,8 @@ fn sheet(spec: &ChartSpec) -> Vec<u8> {
             0 => &*spec.title,
             TITLE_Y => &*spec.y_label,
             TITLE_X => &*spec.x_label,
-            LEGEND => "Legend",
+            SUBTITLE => &*spec.look.subtitle,
+            LEGEND => &*spec.look.legend.title,
             _ => "",
         };
         let units: Vec<u16> = text.encode_utf16().take(255).collect();
@@ -465,9 +514,7 @@ pub(crate) fn read(settings: &[u8], sheet: &[u8]) -> Option<ChartSpec> {
     let kind = *find(PART_KIND)?.first()?;
     let arrangement = *find(PART_KIND)?.get(1)?;
     let chart_type = match kind {
-        KIND_BAR if arrangement >= Arrangement::Stacked as u8 && arrangement <= Arrangement::Percent as u8 => {
-            ChartType::StackedBar
-        }
+        KIND_BAR if matches!(arrangement, 2 | 3) => ChartType::StackedBar,
         KIND_BAR => ChartType::Bar,
         KIND_LINE => ChartType::Line,
         KIND_AREA => ChartType::Area,
@@ -542,8 +589,33 @@ pub(crate) fn read(settings: &[u8], sheet: &[u8]) -> Option<ChartSpec> {
             }
         }
     }
+    let first = |kind: u8, number: u8| parts.iter().find(|p| p.0 == kind && p.1.first() == Some(&number)).map_or(&[][..], |p| p.1);
+    let mut look = ChartLook { subtitle: text(SUBTITLE), ..ChartLook::default() };
+    let space = find(PART_SPACE).and_then(|d| d.first()).copied().unwrap_or(0);
+    (look.three_d, look.horizontal) = (space & DEEP != 0, space & LYING != 0);
+    let usual = ChartSpec { chart_type, ..ChartSpec::from_table_grid(chart_type, "", &[]) }.series_places();
+    let places = [SeriesPlaces::Overlap, SeriesPlaces::Cluster, SeriesPlaces::Stacked, SeriesPlaces::Percent];
+    look.places = places.get(usize::from(arrangement)).copied().filter(|p| *p != usual);
+    if let [_, across, down, flags, ..] = first(PART_SHOW, SHOW_LEGEND) {
+        look.legend.place = [(*across).min(2), (*down).min(2)];
+        (look.legend.show, look.legend.vertical, look.legend.inside) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+    }
+    look.legend.title = text(LEGEND);
+    let on = |number: u8| first(PART_SHOW, number).get(3).is_some_and(|f| f & 1 != 0);
+    (look.x_labels, look.y_labels, look.data_labels) = (!on(HIDE_X_NAMES), !on(HIDE_Y_NAMES), on(SHOW_VALUES));
+    (look.y_grid, look.x_grid) = (first(PART_GRID, 0).get(1) != Some(&0), first(PART_GRID, 2).get(1).is_some_and(|g| *g != 0));
+    let scale = first(PART_AXIS, 0);
+    if let Some(flags) = scale.get(34) {
+        let real = |at: usize| {
+            let v = scale.get(at..at + 8).and_then(|b| b.try_into().ok()).map_or(0.0, f64::from_le_bytes);
+            if v.is_finite() { (v * 1000.0).round().clamp(-9e15, 9e15) as i64 } else { 0 }
+        };
+        let set = |bit: u8, at: usize| (flags & bit == 0).then(|| real(at));
+        (look.highest_milli, look.lowest_milli, look.step_milli) = (set(AUTO_HIGH, 9), set(AUTO_LOW, 17), set(AUTO_STEP, 25));
+    }
     Some(ChartSpec {
         chart_type,
+        look,
         title: text(0),
         x_label: text(TITLE_X),
         y_label: text(TITLE_Y),

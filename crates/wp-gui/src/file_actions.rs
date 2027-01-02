@@ -37,6 +37,8 @@ pub enum FileAction {
     SheetEdit,
     SheetUpdate,
     SheetOptions,
+    /// The web browser of the system.
+    Browse,
 }
 
 impl FileAction {
@@ -60,7 +62,7 @@ fn prefs(state: &State) -> FileMenuPrefs {
 }
 
 /// Change what the dialogs remember, and keep it for the next time the program runs.
-fn set_prefs(state: &State, change: impl FnOnce(&mut FileMenuPrefs)) {
+pub(crate) fn set_prefs(state: &State, change: impl FnOnce(&mut FileMenuPrefs)) {
     let mut st = state.borrow_mut();
     let mut all = st.preferences().clone();
     change(&mut all.file_menu);
@@ -123,13 +125,16 @@ pub fn open(state: &State, manager: bool) -> bool {
     }
 }
 
+/// Choose a picture to insert.
+pub fn pick_image(state: &State) -> Option<(PathBuf, bool)> {
+    let (dir, quick) = (directory(state), prefs(state).quicklist);
+    file_dialog::insert_image(dir.as_deref(), &quick)
+}
+
 /// Choose a file without opening it, for a command that reads it.
 pub fn pick(state: &State) -> Option<PathBuf> {
     let (dir, quick) = (directory(state), prefs(state).quicklist);
-    match file_dialog::open(dir.as_deref(), &quick, &mut |_| ()) {
-        Some(Picked::Open(p)) => Some(p),
-        _ => None,
-    }
+    file_dialog::insert_file(dir.as_deref(), &quick)
 }
 
 // ----------------------------------------------------------------------- Print
@@ -149,6 +154,7 @@ fn print_now(state: &State) {
 pub fn print_as_asked(
     state: &State,
     what: &PrintWhat,
+    range: Option<&wp_core::PrintRange>,
     no_graphics: bool,
     with_summary: bool,
     opts: &wp_core::PrintJobOptions,
@@ -157,7 +163,7 @@ pub fn print_as_asked(
     let doc = st.document();
     let whole = || doc.document_summary().map(|s| summary_page(&s)).ok_or_else(|| "This document has no summary".to_string());
     let report = match what {
-        PrintWhat::Document => st.print_document_with(doc, opts, no_graphics),
+        PrintWhat::Document => st.print_range_of(doc, range, opts, no_graphics),
         PrintWhat::Summary => st.print_document_with(&whole()?, opts, no_graphics),
         PrintWhat::SelectedText => {
             let (a, b) = st.normalized_selection().ok_or("No text is selected")?;
@@ -176,8 +182,30 @@ pub fn print_as_asked(
     Ok(report)
 }
 
+/// Print the document summary alone.
+pub(crate) fn print_summary(state: &State) {
+    let page = state.borrow().document_summary().map(|s| summary_page(&s));
+    let Some(page) = page else { return };
+    let result = state.borrow().print_document(&page, &print_options("Document Summary".into(), page.duplex()));
+    told(state, result);
+}
+
+/// Print a document that is in no window, such as an envelope.
+pub(crate) fn print_alone(state: &State, doc: &Document, title: &str) {
+    let result = state.borrow().print_document(doc, &print_options(title.into(), doc.duplex()));
+    told(state, result);
+}
+
+/// A page of the help, printed by its Print button.
+pub(crate) fn print_help(state: &State, title: &str, text: &str) {
+    let mut doc = Document::new();
+    doc.insert_str(text);
+    let result = state.borrow().print_document(&doc, &print_options(format!("Help - {title}"), doc.duplex()));
+    told(state, result);
+}
+
 /// The document summary as a page.
-fn summary_page(s: &wp_core::DocumentSummary) -> Document {
+pub(crate) fn summary_page(s: &wp_core::DocumentSummary) -> Document {
     let mut doc = Document::new();
     let date = |d: &Option<wp_core::SummaryDate>| d.as_ref().map(wp_core::SummaryDate::format_iso).unwrap_or_default();
     for (name, value) in [
@@ -660,7 +688,7 @@ fn scp(from: &str, to: &str) -> Result<(), String> {
 }
 
 /// A new directory for a file on its way, which nobody else can look into or has put there.
-fn private_directory() -> Result<PathBuf, String> {
+pub(crate) fn private_directory() -> Result<PathBuf, String> {
     for n in 0..1000 {
         let dir = std::env::temp_dir().join(format!("wordexact-remote-{}-{n}", std::process::id()));
         #[allow(unused_mut)]
@@ -827,11 +855,11 @@ fn spreadsheet(state: &State, action: &FileAction) -> bool {
 }
 
 fn update_links(state: &State) -> bool {
-    if sheet_link::links(state.borrow().document()).is_empty() {
-        show_error_dialog("Unable to find spreadsheet link");
+    if button_dialog("Update Spreadsheet Link", "Update All Spreadsheet Links?", ["&Yes", "&No"]) != Some(0) {
         return false;
     }
-    if button_dialog("Update", "Update All Spreadsheet Links?", ["&Yes", "&No"]) != Some(0) {
+    if sheet_link::links(state.borrow().document()).is_empty() {
+        show_error_dialog("Unable to find spreadsheet link");
         return false;
     }
     let document = state.borrow().file_path().map(Path::to_path_buf);
@@ -867,7 +895,11 @@ pub fn run(action: FileAction, state: &State) -> bool {
                 }
             }
         }
-        FileAction::VersionRetrieveDocument => pick(state).is_some_and(|p| retrieve(state, &p)),
+        FileAction::Browse => {
+            crate::help::browse_the_web();
+            false
+        }
+        FileAction::VersionRetrieveDocument => file_dialog::choose_file(directory(state).as_deref()).is_some_and(|p| retrieve(state, &p)),
         FileAction::VersionPreferences => {
             let p = prefs(state);
             let usual = own_directory(state, "versions");

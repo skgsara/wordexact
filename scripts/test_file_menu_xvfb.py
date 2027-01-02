@@ -24,23 +24,7 @@ from pathlib import Path
 from test_phase14_gui_xvfb import Phase14
 from test_safe_saving_xvfb import REPO_ROOT, Gui
 
-MENUS = REPO_ROOT / "crates/wp-gui/src/menus.rs"
 SHEETS = REPO_ROOT / "tests/exchange"
-
-
-def menu_steps(path: str) -> list[int]:
-    """How many times Down leads to each part of a menu path."""
-    entries = re.findall(r'add\(\s*"([^"]+)"', MENUS.read_text())
-    plain = [e.replace("\\\\/", "\x01").replace("&&", "\x02").replace("&", "").replace("\x02", "&") for e in entries]
-    want, steps = path.replace("\\/", "\x01").split("/"), []
-    for depth in range(1, len(want)):
-        level = []
-        for p in plain:
-            parts = p.split("/")
-            if parts[:depth] == want[:depth] and len(parts) > depth and parts[depth] not in level:
-                level.append(parts[depth])
-        steps.append(level.index(want[depth]))
-    return steps
 
 
 class FileMenu(Phase14):
@@ -78,20 +62,7 @@ class FileMenu(Phase14):
 
     def item(self, g: Gui, path: str) -> None:
         """Choose a menu item with the arrow keys."""
-        g.run("windowfocus", "--sync", g.main)
-        g.key(f"alt+{path[0].lower()}")
-        steps = menu_steps(path)
-        for i, n in enumerate(steps):
-            if i:
-                g.run("key", "Right")
-                time.sleep(0.2)
-            for _ in range(n + (i == 0)):
-                g.run("key", "Down")
-                time.sleep(0.04)
-        time.sleep(0.2)
-        g.shot("menu")
-        g.key("Return")
-        time.sleep(0.3)
+        g.choose(path)
 
     def quiet(self, g: Gui) -> None:
         """No dialog, and no tip of a button under the pointer either."""
@@ -129,11 +100,9 @@ class FileMenu(Phase14):
             self.write(g, name)
             if magic is None:
                 g.shot("save_as")
-                self.click_in(g, wid, 200, 444)  # File Format: the second one, WordPerfect 5.1/5.2
-                time.sleep(0.3)
-                g.key("Down", "Return")
+                g.pick("File Format:", "WordPerfect 5.1/5.2")
                 g.shot("save_as_51")
-                self.click_in(g, wid, 40, 497)
+                g.press("OK")
             else:
                 g.key("Return")
             self.quiet(g)
@@ -146,9 +115,9 @@ class FileMenu(Phase14):
         wid = g.dialog("Save As", 5.0)
         g.key("ctrl+a")
         self.write(g, "secret.wpd")
-        self.click_in(g, wid, 368, 444)
+        g.press("Save with Password")
         g.shot("save_as_password")
-        self.click_in(g, wid, 40, 497)
+        g.press("OK")
         g.dialog("Password Protection", 5.0)
         self.write(g, "KEY")
         g.key("Return")
@@ -349,6 +318,37 @@ class FileMenu(Phase14):
         assert "Unsaved" in out, out  # QuickCorrect makes the capital
         return "OK (the text saved on the way is a version)"
 
+    def letters(self) -> str:
+        """Letters WordPerfect's format has no place for: a question before they become question marks."""
+        text = self.tmp / "letters.txt"
+        text.write_text("Plain \u4e2d\u6587 and \U0001f600.\n", encoding="utf-8")
+        g = self.start("--no-reveal-codes", text)
+        g.key("F3")
+        g.dialog("Save As", 5.0)
+        g.put("Filename/Current Selection:", str(self.tmp / "letters.wpd"))
+        g.pick("File Format:", "WordPerfect 6.x/7/8")
+        g.press("OK")
+        g.dialog("Save", 5.0)
+        g.shot("lost_letters")
+        g.press("Cancel")
+        self.quiet(g)
+        assert not (self.tmp / "letters.wpd").exists(), "saved without an answer"
+        g.key("F3")
+        g.dialog("Save As", 5.0)
+        g.put("Filename/Current Selection:", str(self.tmp / "letters.wpd"))
+        g.pick("File Format:", "WordPerfect 6.x/7/8")
+        g.press("OK")
+        g.dialog("Save", 5.0)
+        g.press("Save As...")
+        g.dialog("Save As", 5.0)
+        g.put("Filename/Current Selection:", str(self.tmp / "letters.rtf"))
+        g.pick("File Format:", "Rich Text Format (RTF)")
+        g.press("OK")
+        self.quiet(g)
+        assert "\u4e2d\u6587" in self.text(self.tmp / "letters.rtf")
+        assert not (self.tmp / "letters.wpd").exists()
+        return "OK (Cancel saves nothing, another format keeps the letters)"
+
     def font_options(self) -> str:
         """Underline Options and Initial Font in the Font dialog, and File Info of ExpressDocs."""
         doc = self.text_doc("under.wpd", "One two three\n")
@@ -356,17 +356,17 @@ class FileMenu(Phase14):
         g.key("ctrl+Home", "shift+End")
         g.key("F9")
         wid = g.dialog("Font", 5.0)
-        self.click_in(g, wid, 262, 227)  # Spaces off
-        self.click_in(g, wid, 366, 227)  # Tabs on
-        self.click_in(g, wid, 396, 335)  # Initial Font...
+        g.press("Spaces")  # off
+        g.press("Tabs")  # on
+        g.press("Initial Font...")
         time.sleep(0.5)
         inner = next(w for w in g.windows() if w != wid and g.name(w) == "Font")
         self.field(g, inner, 218, 33, "20")
         g.shot("font_initial")
-        self.click_in(g, inner, 36, 414)
+        g.press("OK")
         time.sleep(0.3)
         g.shot("font_options")
-        self.click_in(g, wid, 36, 414)
+        g.press("OK")
         self.quiet(g)
         codes, _ = self.saved(g, doc)
         text = codes.index("One two three")
@@ -547,13 +547,13 @@ class FileMenu(Phase14):
         before = self.calls.read_text().count("lp|")
         g.key("F5")
         wid = g.dialog("Print", 5.0)
-        self.click_in(g, wid, 20, 170)
+        g.press("Document on Disk")
         g.shot("print")
-        self.click_in(g, wid, 34, 323)
+        g.press("OK")
         ask = g.dialog("Document on Disk", 5.0)
         self.write(g, str(other))
         g.shot("document_on_disk")
-        self.click_in(g, ask, 36, 84)
+        g.press("OK")
         time.sleep(0.8)
         self.quiet(g)
         assert self.calls.read_text().count("lp|") == before + 1, self.calls.read_text()
@@ -562,15 +562,14 @@ class FileMenu(Phase14):
         g.key("ctrl+Home", "F8", "ctrl+Right")
         g.key("F5")
         wid = g.dialog("Print", 5.0)
-        self.click_in(g, wid, 20, 224)
-        self.click_in(g, wid, 230, 287)
+        g.press("Selected Text")
+        g.press("Output Options...")
         opt = g.dialog("Output Options", 5.0)
         g.shot("output_options")
-        self.click_in(g, opt, 200, 159)
-        self.write(g, str(self.tmp / "sel.ps"))
-        self.click_in(g, opt, 40, 218)
+        g.put("Print to File:", str(self.tmp / "sel.ps"))
+        g.press("OK")
         time.sleep(0.3)
-        self.click_in(g, wid, 34, 323)
+        g.press("OK")
         time.sleep(0.8)
         self.quiet(g)
         ps = (self.tmp / "sel.ps").read_bytes()
@@ -624,7 +623,7 @@ class FileMenu(Phase14):
         self.quiet(g)
 
 
-CHECKS = ("formats", "manager", "express", "versions", "versions_dirty", "font_options", "sheets", "web", "mail", "remote_files", "printing", "dialogs_seen")
+CHECKS = ("formats", "letters", "manager", "express", "versions", "versions_dirty", "font_options", "sheets", "web", "mail", "remote_files", "printing", "dialogs_seen")
 
 
 def main() -> int:

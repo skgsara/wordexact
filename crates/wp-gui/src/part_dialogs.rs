@@ -98,7 +98,7 @@ pub fn show_select_part_dialog(title: &str, names: &[&str], with_shading: bool) 
     }
 
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }

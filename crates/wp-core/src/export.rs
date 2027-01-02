@@ -5,7 +5,7 @@
 //! zero timestamps, and zero random IDs so output bytes are bit-for-bit
 //! identical across Linux, macOS, and Windows.
 
-use crate::sheet::compose_sheets;
+use crate::sheet::{booklet_sheets, compose_sheets};
 use crate::afm::AfmMetrics;
 use crate::codes::PageNumberMethod;
 use crate::graphics::{DecodedGraphic, DecodedRaster, SharedGraphic};
@@ -17,6 +17,8 @@ use thiserror::Error;
 /// Errors returned by configurable PostScript / PDF export APIs.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ExportError {
+    #[error("For booklet printing, each page must be a 1x2 or 2x1 label/subdivided page.")]
+    NotABooklet,
     #[error("invalid PFB Type 1 font data: {0}")]
     InvalidPfb(String),
     #[error("invalid page subset specification '{0}'")]
@@ -188,12 +190,23 @@ pub struct ExportMetadata {
     pub keywords: Option<String>,
 }
 
+/// The order in which WP 8.1 prints the sides of a booklet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Booklet {
+    /// First the front of every sheet, then every back: the paper is turned by hand.
+    FrontsFirst,
+    /// The back follows its front, for a printer that prints on both sides.
+    TwoSided,
+}
+
 /// Options controlling deterministic PostScript and PDF 1.4 export.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportOptions {
     pub font_embed_mode: FontEmbedMode,
     pub page_subset: PageSubset,
     pub reverse_order: bool,
+    /// The pages of a booklet: two beside each other on a sheet, in the order for folding.
+    pub booklet: Option<Booklet>,
     pub emit_page_labels: bool,
     pub metadata: ExportMetadata,
 }
@@ -204,6 +217,7 @@ impl Default for ExportOptions {
             font_embed_mode: FontEmbedMode::Base14,
             page_subset: PageSubset::All,
             reverse_order: false,
+            booklet: None,
             emit_page_labels: true,
             metadata: ExportMetadata::default(),
         }
@@ -1269,7 +1283,10 @@ pub fn export_postscript_with_options(
         .page_subset
         .select_indices(layout.pages.len(), options.reverse_order)?;
     let refs: Vec<&PageLayout> = indices.into_iter().map(|i| &*layout.pages[i]).collect();
-    let sheets = compose_sheets(&refs);
+    let sheets = match options.booklet {
+        Some(order) => booklet_sheets(&refs, order == Booklet::TwoSided).ok_or(ExportError::NotABooklet)?,
+        None => compose_sheets(&refs),
+    };
     let refs: Vec<&PageLayout> = sheets.iter().map(AsRef::as_ref).collect();
     Ok(export_postscript_pages(&refs, options, fonts))
 }
@@ -2698,7 +2715,10 @@ pub fn export_pdf_with_options(
         .page_subset
         .select_indices(layout.pages.len(), options.reverse_order)?;
     let refs: Vec<&PageLayout> = indices.into_iter().map(|i| &*layout.pages[i]).collect();
-    let sheets = compose_sheets(&refs);
+    let sheets = match options.booklet {
+        Some(order) => booklet_sheets(&refs, order == Booklet::TwoSided).ok_or(ExportError::NotABooklet)?,
+        None => compose_sheets(&refs),
+    };
     let refs: Vec<&PageLayout> = sheets.iter().map(AsRef::as_ref).collect();
     Ok(export_pdf_pages(&refs, options, fonts))
 }
@@ -4366,6 +4386,7 @@ mod tests {
             font_embed_mode: FontEmbedMode::Base14,
             page_subset: PageSubset::All,
             reverse_order: false,
+            booklet: None,
             emit_page_labels: true,
             metadata: ExportMetadata {
                 title: Some("Phase 5 (M3) Test".to_string()),
@@ -4635,6 +4656,7 @@ mod tests {
                 fill_rgb: Some([200, 220, 250]),
                 stroke_rgb: Some([20, 40, 100]),
                 stroke_wpu: 18,
+                dash: 0,
             }],
         };
         doc.insert_vector_box(&scene, vec_def, None);

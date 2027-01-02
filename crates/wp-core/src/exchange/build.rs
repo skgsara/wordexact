@@ -97,6 +97,8 @@ struct Stream {
     state: State,
     depth: usize,
     in_body: bool,
+    /// Names and packets of the bookmarks whose end is still to come.
+    bookmarks: Vec<(String, u16)>,
 }
 
 pub fn document(flow: &Flow) -> Document {
@@ -117,7 +119,7 @@ pub fn document(flow: &Flow) -> Document {
         page_method: PageNumberMethod::Arabic,
         initial: Vec::new(),
     };
-    let mut s = Stream { out: Vec::new(), state: State::default(), depth: 0, in_body: true };
+    let mut s = Stream { out: Vec::new(), state: State::default(), depth: 0, in_body: true, bookmarks: Vec::new() };
     if flow.widow {
         s.out.push(code(RawVariableFunction::widow_orphan_code(true)));
     }
@@ -176,7 +178,7 @@ impl Builder {
 
     /// The text of a note, header, comment or cell, without the last line end.
     fn part(&mut self, blocks: &[Block], state: State, depth: usize) -> Vec<Token> {
-        let mut s = Stream { out: Vec::new(), state, depth, in_body: false };
+        let mut s = Stream { out: Vec::new(), state, depth, in_body: false, bookmarks: Vec::new() };
         if matches!(blocks, [Block::Paragraph(p)] if p.content.is_empty() && p.marker.is_none()) {
             return s.out;
         }
@@ -559,13 +561,23 @@ impl Builder {
     }
 
     fn bookmark(&mut self, name: &str, end: bool, s: &mut Stream) {
+        if end {
+            // The end names the packet of its start.
+            if let Some(at) = s.bookmarks.iter().rposition(|b| b.0 == name) {
+                let (_, pid) = s.bookmarks.remove(at);
+                s.out.push(code(RawVariableFunction::bookmark_around(pid, true)));
+            }
+            return;
+        }
         if !self.has_room() {
             return;
         }
+        let whole = name.to_string();
         let name: String = name.chars().take(60).collect();
-        let data = BookmarkPacketData { name, is_quickmark: false, is_selected: true, is_selected_end: end };
+        let data = BookmarkPacketData { name, is_quickmark: false, is_selected: true, is_selected_end: false };
         let pid = self.prefix().add_bookmark_packet(&data);
-        s.out.push(code(RawVariableFunction::bookmark_ref(pid)));
+        s.bookmarks.push((whole, pid));
+        s.out.push(code(RawVariableFunction::bookmark_around(pid, false)));
     }
 
     fn picture(&mut self, p: &Picture, s: &mut Stream) {

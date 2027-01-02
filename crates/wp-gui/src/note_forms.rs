@@ -3,6 +3,7 @@
 
 use crate::format_forms::{whole, wpu, Form};
 use fltk::button::Button;
+use fltk::enums::Color;
 use fltk::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -102,6 +103,15 @@ pub fn note_options(kind: NoteKind, now: &NoteOptions) -> Option<(NoteOptions, O
         form.frame(8, 218, 304, 54, "Position");
         let rows = [(14, 222, "Place Notes Below Text"), (14, 246, "Place Notes at Bottom of Page")];
         let place = form.radios(&rows, usize::from(!now.below_text));
+        let shown = place.clone();
+        let picture = form.preview(266, 222, 40, 46, move |x, y, w, h| {
+            crate::page_forms::sheet(x, y, w, h);
+            crate::page_forms::lines(x + 4, y + 5, w - 12, 10, 3, Color::Black);
+            let notes = if shown.chosen() == 0 { y + 18 } else { y + h - 16 };
+            crate::page_forms::lines(x + 4, notes, (w - 12) / 3, 1, 3, Color::Black);
+            crate::page_forms::lines(x + 4, notes + 3, w - 12, 6, 3, Color::Black);
+        });
+        place.on_any(move |_| picture.clone().redraw());
         let mut line = Button::new(8, 280, 80, 22, "Separator...");
         line.set_label_size(12);
         let cell = chosen_line.clone();

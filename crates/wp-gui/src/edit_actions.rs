@@ -25,6 +25,23 @@ pub enum EditAction {
     FontSizeBy(i8),
     /// All notes of this kind, or the selected ones, become notes of the other kind.
     ConvertNotes(wp_core::NoteKind),
+    /// Outline Tools toolbar.
+    Outline(OutlineStep),
+    /// A menu with the levels that are shown.
+    OutlineLevels,
+    /// The sum of the cells above, or to the left (Tables toolbar).
+    QuickSum,
+    /// Back to where a link or Go To was used.
+    GoBack,
+    /// A click on a link goes to its target, or only puts the cursor there.
+    ToggleLinks,
+    HyperlinkStyle,
+    /// A menu with the fonts chosen last (Font toolbar).
+    RecentFonts,
+    /// A menu with the shapes of Insert > Shape.
+    DrawObject,
+    /// From Web Page view to Page view and back.
+    SwitchWebView,
     /// View > Shadow Cursor.
     ToggleShadowCursor,
     /// Window > New Window: a document window of its own.
@@ -33,10 +50,90 @@ pub enum EditAction {
     OpenWindow,
 }
 
+/// What the buttons for an outline do with the item at the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutlineStep {
+    Up,
+    Down,
+    ShowFamily,
+    HideFamily,
+    BodyText,
+    /// Items of so many levels; 0 none.
+    Levels(u8),
+}
+
+/// A menu at the mouse. Returns the number of the line that was chosen.
+pub fn choose_from_menu(names: &[String]) -> Option<usize> {
+    // FLTK keeps the lines of such a menu as long as the program runs: they are few and short.
+    let lines: Vec<&'static str> = names.iter().map(|n| &*Box::leak(crate::format_forms::menu_text(n).into_boxed_str())).collect();
+    let menu = fltk::menu::MenuItem::new(&lines);
+    let chosen = menu.popup(fltk::app::event_x(), fltk::app::event_y())?.label()?;
+    names.iter().position(|n| *n == chosen || crate::format_forms::menu_text(n) == chosen)
+}
+
+/// Commands that ask with a menu or a dialog before they change something.
+fn run_asking(action: EditAction, state: &Rc<RefCell<AppState>>) -> Option<bool> {
+    Some(match action {
+        EditAction::OutlineLevels => {
+            let names = ["One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "<None>"].map(String::from);
+            let Some(n) = choose_from_menu(&names) else { return Some(false) };
+            return Some(run(EditAction::Outline(OutlineStep::Levels(if n == 8 { 0 } else { n as u8 + 1 })), state));
+        }
+        EditAction::DrawObject => {
+            let shapes = crate::toolbars::SHAPES;
+            let Some(n) = choose_from_menu(&shapes.map(|s| s.0.to_string())) else { return Some(false) };
+            crate::graphics_actions::run(crate::graphics_actions::GraphicsAction::Draw(shapes[n].1), state)
+        }
+        EditAction::RecentFonts => {
+            let fonts = state.borrow().recent_fonts().to_vec();
+            if fonts.is_empty() {
+                state.borrow_mut().set_status_message("No font was chosen yet.");
+                return Some(true);
+            }
+            let names: Vec<String> = fonts.iter().map(|f| format!("{} {}", f.0, crate::wp_dialogs::size_text((f.1 * 50.0) as u32))).collect();
+            let Some(n) = choose_from_menu(&names) else { return Some(false) };
+            state.borrow_mut().apply_font_selection(&fonts[n].0, fonts[n].1, None, &[]);
+            true
+        }
+        EditAction::ToggleLinks => {
+            crate::file_actions::set_prefs(state, |p| p.links_active = !p.links_active);
+            let on = state.borrow().preferences().file_menu.links_active;
+            let what = if on { "A click on a link goes to its target." } else { "A click on a link puts the cursor there." };
+            state.borrow_mut().set_status_message(what);
+            true
+        }
+        EditAction::HyperlinkStyle => {
+            let style = state.borrow().document().hyperlink_style();
+            let Some(pid) = style else {
+                crate::dialogs::show_error_dialog("The document has no hyperlink yet.");
+                return Some(false);
+            };
+            if !state.borrow_mut().open_style_view(wp_core::style_contents::EditedStyle::Style(pid)) {
+                crate::dialogs::show_error_dialog("This style cannot be edited here.");
+            }
+            true
+        }
+        _ => return None,
+    })
+}
+
 /// Carry out `action`. `true` if the window has to be drawn again.
 pub fn run(action: EditAction, state: &Rc<RefCell<AppState>>) -> bool {
+    if let Some(done) = run_asking(action, state) {
+        return done;
+    }
     let mut st = state.borrow_mut();
     match action {
+        EditAction::OutlineLevels | EditAction::RecentFonts | EditAction::ToggleLinks | EditAction::HyperlinkStyle => false,
+        EditAction::Outline(step) => st.change_outline(step),
+        EditAction::QuickSum => st.quick_sum(),
+        EditAction::GoBack => match st.last_position() {
+            Some(at) => {
+                st.jump_to(at);
+                true
+            }
+            None => false,
+        },
         EditAction::SelectTable => {
             let at = st.document().cursor();
             st.select_cells_at(at, true, true)
@@ -62,7 +159,7 @@ pub fn run(action: EditAction, state: &Rc<RefCell<AppState>>) -> bool {
             true
         }
         // Carried out where the other commands for files are.
-        EditAction::NewWindow | EditAction::OpenWindow => false,
+        EditAction::NewWindow | EditAction::OpenWindow | EditAction::SwitchWebView | EditAction::DrawObject => false,
         EditAction::ToggleShadowCursor => {
             st.toggle_shadow_cursor();
             true

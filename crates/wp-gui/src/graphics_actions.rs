@@ -182,9 +182,25 @@ impl AppState {
                 [x, y]
             })
             .collect();
-        if page.page_index != self.current_page_index() {
-            self.click_at(corners[0][0], corners[0][1], 0, false);
+        // WP puts the code in front of the paragraph beside the top of the shape.
+        let index = page.page_index;
+        let top = corners.iter().map(|c| c[1]).min().unwrap_or(corners[0][1]);
+        let min = self.document().min_cursor();
+        let beside = self.rendered().hit_test_document_only(corners[0][0], top.max(page.y), min);
+        let mut start = self.document().paragraph_start_at(beside);
+        // Behind the boxes that are there already.
+        while self.document().box_at(start).is_some() {
+            start += 1;
         }
+        let scroll = self.scroll_metrics();
+        for at in [start, beside] {
+            self.move_quietly(at);
+            if self.current_page_index() == index {
+                break;
+            }
+        }
+        self.set_scroll_x(scroll.scroll_x);
+        self.set_scroll_y(scroll.scroll_y);
         let mut at = None;
         self.box_edit_at(d.kind.name(), |doc| {
             at = doc.insert_shape(d.kind, &places);
@@ -251,8 +267,7 @@ pub fn run(action: GraphicsAction, st: &Rc<RefCell<AppState>>) -> bool {
             });
         }
         GraphicsAction::CustomLine => {
-            let own = st.borrow().own_line_styles();
-            let Some(line) = forms::graphics_line("Create Graphics Line", &LineSpec::horizontal(), &own) else { return false };
+            let Some(line) = ask_line(st, "Create Graphics Line", &LineSpec::horizontal()) else { return false };
             let mut st = st.borrow_mut();
             st.apply_m1_edit("Graphics Line", |doc, sel| {
                 *sel = None;
@@ -270,8 +285,7 @@ pub fn run(action: GraphicsAction, st: &Rc<RefCell<AppState>>) -> bool {
                 crate::dialogs::show_error_dialog("There is no graphics line in this document.");
                 return false;
             };
-            let own = st.borrow().own_line_styles();
-            let Some(new) = forms::graphics_line("Edit Graphics Line", &line, &own) else { return false };
+            let Some(new) = ask_line(st, "Edit Graphics Line", &line) else { return false };
             if new == line {
                 return false;
             }
@@ -281,8 +295,14 @@ pub fn run(action: GraphicsAction, st: &Rc<RefCell<AppState>>) -> bool {
             });
         }
         GraphicsAction::CustomBox => {
-            let styles = st.borrow().box_styles();
-            let Some(style) = forms::custom_box(&styles) else { return false };
+            let (styles, style) = loop {
+                let styles = st.borrow().box_styles();
+                match forms::custom_box(&styles) {
+                    None => return false,
+                    Some(None) => _ = graphics_styles(st, StyleSort::Box),
+                    Some(Some(style)) => break (styles, style),
+                }
+            };
             let content = styles.iter().find(|s| s.0 == style).map_or(0, |s| s.1.content);
             st.borrow_mut().box_edit_at("Custom Box", |doc| doc.insert_box_named(&style));
             // As in WP, text is typed straight away.
@@ -290,7 +310,7 @@ pub fn run(action: GraphicsAction, st: &Rc<RefCell<AppState>>) -> bool {
                 return run(GraphicsAction::Box(B::Edit), st);
             }
         }
-        GraphicsAction::Styles => return graphics_styles(st),
+        GraphicsAction::Styles => return graphics_styles(st, StyleSort::Box),
         GraphicsAction::BarCode => {
             let Some(digits) = forms::bar_code() else { return false };
             if wp_core::bar_code::zip_digits(&digits).is_none() {
@@ -505,8 +525,8 @@ impl AppState {
 }
 
 /// The Graphics Styles dialog, which comes back after each of its buttons.
-fn graphics_styles(st: &Rc<RefCell<AppState>>) -> bool {
-    let (mut sort, mut chosen, mut changed) = (StyleSort::Box, None, false);
+fn graphics_styles(st: &Rc<RefCell<AppState>>, first: StyleSort) -> bool {
+    let (mut sort, mut chosen, mut changed) = (first, None, false);
     loop {
         let names = |sort| st.borrow().document().graphics_style_names(sort);
         let Some(answer) = forms::graphics_styles(sort, &names, chosen.as_deref()) else { return changed };
@@ -526,18 +546,11 @@ fn graphics_styles(st: &Rc<RefCell<AppState>>) -> bool {
                 changed |= edit_style(st, sort, &name);
                 chosen = Some(name);
             }
-            StylesAnswer::Delete(which, name) => {
+            StylesAnswer::Option(what, which, name) => {
                 sort = which;
-                let mut done = false;
-                st.borrow_mut().apply_m1_edit("Deleted Graphics Style", |doc, _| {
-                    done = doc.delete_graphics_style(sort, &name);
-                });
-                changed |= done;
-                if !done {
-                    crate::dialogs::show_error_dialog(
-                        "This style cannot be deleted: it is in use, or is one of WordPerfect's own without changes.",
-                    );
-                }
+                let next = crate::style_forms::graphics_option(st, what, sort, &name);
+                chosen = Some(next.unwrap_or(name));
+                changed = true;
             }
         }
     }
@@ -622,6 +635,54 @@ fn edit_style(st: &Rc<RefCell<AppState>>, sort: StyleSort, name: &str) -> bool {
     }
 }
 
+
+/// The dialog of a line, with the styles of the document behind its button.
+fn ask_line(st: &Rc<RefCell<AppState>>, title: &str, line: &LineSpec) -> Option<LineSpec> {
+    loop {
+        let own = st.borrow().own_line_styles();
+        match forms::graphics_line(title, line, &own)? {
+            forms::LineAnswer::Use(line) => return Some(*line),
+            forms::LineAnswer::Styles => {
+                graphics_styles(st, StyleSort::Line);
+            }
+        }
+    }
+}
+
+/// Insert > Graphics > From File: the picture in a box of WP's Image style.
+pub fn insert_image(st: &Rc<RefCell<AppState>>) -> bool {
+    let Some((path, on_disk)) = crate::file_actions::pick_image(st) else { return false };
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            crate::dialogs::show_error_dialog(&format!("{}: {e}", path.display()));
+            return false;
+        }
+    };
+    if let Err(e) = wp_core::decode_graphic(&bytes) {
+        crate::dialogs::show_error_dialog(&format!("{}: {e}", path.display()));
+        return false;
+    }
+    st.borrow_mut().box_edit_at("Insert Image", |doc| {
+        let at = doc.insert_box_named("Image")?;
+        if on_disk {
+            doc.set_box_picture_on_disk(at, &path.to_string_lossy());
+        } else {
+            doc.set_box_picture(at, Some(&bytes));
+        }
+        Some(at)
+    });
+    let how = if on_disk { "LeaveExternal!" } else { "MakeInternal!" };
+    for command in [
+        "BoxCreate (BoxType: ImageBox!)".to_string(),
+        "BoxContentType (Image!)".into(),
+        format!("BoxImageRetrieve (Action: {how}; Filename: \"{}\")", path.display()),
+        "BoxEnd (Save!)".into(),
+    ] {
+        st.borrow_mut().record_command(command);
+    }
+    true
+}
 
 /// Ask for a picture file and read it.
 fn read_picture() -> Option<Vec<u8>> {

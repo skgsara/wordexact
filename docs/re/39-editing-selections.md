@@ -115,14 +115,14 @@ choice in the preferences. Buttons whose command is missing are left out:
 
 | Bar | Left out |
 |---|---|
-| WordPerfect 7, WordPerfect 6, Resume | address book, browser, Grammatik, section heading |
-| Font | font and attributes used recently, Prompt-As-You-Go |
-| Graphics | custom box, draw object, custom line (the two plain lines are there) |
-| Hyperlink Tools | return from a bookmark, edit a link, links on or off, hyperlink style |
+| WordPerfect 7, WordPerfect 6, Resume | section heading |
 | Legal | pleading |
-| Outline Tools | move up and down, show and hide families, body text and levels |
-| Shipping Macros | paragraph break symbol, reverse text, filename stamp, check box |
-| Tables | line style of the selection, QuickSum (Calculate is in its place) |
+| Shipping Macros | paragraph break symbol, reverse text, filename stamp, check box: macros that are Corel's |
+| Tables | line style of the selection |
+
+The main bar has WP's buttons in WP's order, Draw Object and Web Page among them. Document Summary, headers and page
+numbers are in the menus only, as in WP. QuickSum writes `SUM` over the numbers above the cell, or to its left if
+there are none above.
 
 Not WP's: a button without an icon of ours shows letters; the order of the rest is WP's.
 
@@ -144,8 +144,17 @@ the margins and the right margin.
 | less than about an inch behind the text | nothing; the cursor goes to the end of the text |
 
 The distance in the last row was not measured closely (80 pixels: nothing, 110: three indents). wordexact
-takes 1200 WPU. It shows no shadow cursor in Draft view, in columns and tables, in lines that are not left-aligned,
-and while a part is edited; what WP does there was not looked at.
+takes 1200 WPU. It shows no shadow cursor in lines that are not left-aligned and while a part is edited; what WP
+does there was not looked at.
+
+Seen in WP and done here (2027-01-02):
+
+- In Draft view all of this works too, also below the last line.
+- In a cell of a table the mark has no arrow: it stands at the end of the text of the cell, and a click puts the
+  cursor there and writes nothing.
+- In columns the edges, the tab stops and the middle are those of the column. Below the columns a click ends them
+  (`D0 1A`, `D2 02` with one column) and writes the returns behind that, counted from the lowest line; then the
+  edges of the page count.
 
 ## 9. Paste Special and Repeat Next Action
 
@@ -299,7 +308,18 @@ Differences:
 
 - WP drops formatting that a Web page cannot have. wordexact keeps all codes and only does not show headers, footers, page
   numbers, watermarks, margins and paper sizes.
-- WP has other menus and bars in this view (Font, Monospaced, Custom HTML, Title, Text/Background Colors, View in Web
-  Browser, and others). wordexact keeps its own.
+- WP has other menus in this view, and so has wordexact (`web_menu_entries` in `menus.rs`): without page setup,
+  rulers, headers, shapes, line, paragraph and page formats, and with these:
+
+  | Command | What WP writes |
+  |---|---|
+  | Format > Monospaced | character style with the system number `CC`: the face Courier, code `D4 1A` on and off |
+  | Format > Custom HTML | character style `CD`: redline and double underline |
+  | Format > Title | bit 2 of byte 6 of the packet `6D`, and the title as descriptive name of the summary `12`; the base URL as UTF-16 in a packet `07`, its number in bytes 2-3 of `6D`. What is typed as Meta info is not in WP's file, so the field is left out here |
+  | Format > Text/Background Colors | bytes 8-22 of `6D`: text, link, visited and active link, background, three bytes each. The wallpaper is left out |
+  | View > View in Web Browser | the page is written to a private directory and given to the browser of the desktop |
+  | Insert > Line Break | `D0 14` with a byte `8D` in front of its second length; not built: it needs a line end of its own in the layout |
+
+  Publishing writes title, base and colors, and custom HTML as it stands.
 - WP asks for name and format at the first Save. wordexact saves the file as it is.
 - Notes and headers are edited in a window of their own, as in Draft view.

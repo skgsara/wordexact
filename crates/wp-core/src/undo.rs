@@ -104,6 +104,12 @@ impl Default for UndoLog {
 }
 
 impl UndoLog {
+    /// Keep this many entries at most from now on.
+    pub fn set_max_entries(&mut self, most: usize) {
+        self.max_entries = most.max(1);
+        self.evict_excess();
+    }
+
     /// Create a new bounded undo log.
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {

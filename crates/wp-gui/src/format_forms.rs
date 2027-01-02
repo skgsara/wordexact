@@ -29,6 +29,8 @@ const PX: i32 = 12;
 pub(crate) struct Form {
     win: Window,
     width: i32,
+    /// Where Cancel stands, if not in the middle.
+    cancel_x: Option<i32>,
     /// The OK button once it is there, for the Return key.
     ok: Rc<RefCell<Option<ReturnButton>>>,
 }
@@ -43,7 +45,7 @@ impl Form {
     pub(crate) fn new(title: &str, width: i32, height: i32) -> Self {
         let mut win = Window::default().with_size(width, height).with_label(title);
         win.make_modal(true);
-        Self { win, width, ok: Rc::default() }
+        Self { win, width, cancel_x: None, ok: Rc::default() }
     }
 
     /// An engraved frame with its title on the top line.
@@ -137,6 +139,72 @@ impl Form {
         f
     }
 
+    /// Two small arrows behind a field, which change it and run its callback.
+    fn arrows<F: InputExt + Clone + 'static>(&self, field: &F, step: impl Fn(&str, i32) -> Option<String> + Clone + 'static) {
+        let (x, y, h) = (field.x() + field.w(), field.y(), field.h());
+        for (up, at) in [(1, y), (-1, y + h / 2)] {
+            let mut b = Button::new(x, at, 13, h / 2, if up > 0 { "@-58>" } else { "@-52>" });
+            b.set_label_size(8);
+            b.clear_visible_focus();
+            let (mut field, step) = (field.clone(), step.clone());
+            b.set_callback(move |_| {
+                if let Some(new) = step(&field.value(), up).filter(|_| field.active_r()) {
+                    field.set_value(&new);
+                    field.do_callback();
+                }
+            });
+        }
+    }
+
+    /// [`Self::number`] with WP's arrows behind it.
+    pub(crate) fn spin(&self, x: i32, y: i32, w: i32, label: &str, value: i64, range: (i64, i64)) -> IntInput {
+        let f = self.number(x, y, w - 13, label, value);
+        self.arrows(&f, move |now, up| {
+            let n: i64 = now.trim().parse().unwrap_or(range.0);
+            Some((n + i64::from(up)).clamp(range.0, range.1).to_string())
+        });
+        f
+    }
+
+    /// [`Self::length`] with WP's arrows behind it: a tenth of an inch each time.
+    pub(crate) fn spin_length(&self, x: i32, y: i32, w: i32, label: &str, wpu: i32, range: (i32, i32)) -> Input {
+        let f = self.length(x, y, w - 13, label, wpu);
+        self.arrows(&f, move |now, up| inches_to_wpu(now).map(|n| wpu_to_inches((n + 120 * up).clamp(range.0, range.1))));
+        f
+    }
+
+    /// WP's arrows behind a field with a decimal number.
+    pub(crate) fn step(&self, field: &Input, by: f64, range: (f64, f64)) {
+        self.arrows(field, move |now, up| {
+            let n: f64 = now.trim().trim_end_matches('%').parse().ok()?;
+            let text = format!("{:.2}", (n + by * f64::from(up)).clamp(range.0, range.1));
+            Some(text.trim_end_matches('0').trim_end_matches('.').to_string())
+        });
+    }
+
+    /// A plain button; its callback is set by the caller.
+    pub(crate) fn button(&self, x: i32, y: i32, w: i32, label: &str) -> Button {
+        let mut b = Button::new(x, y, w, 22, None).with_label(label);
+        b.set_label_size(PX);
+        b
+    }
+
+    /// The button with a folder that WP has behind a field for a file name.
+    pub(crate) fn file_button(&self, x: i32, y: i32) -> Button {
+        let mut b = Button::new(x, y, 26, 22, None);
+        crate::icons::apply_icon(&mut b, crate::icons::IconId::Open);
+        b.set_tooltip("Browse");
+        b
+    }
+
+    /// A small picture drawn by `draw`, which gets the place and size of it.
+    pub(crate) fn preview(&self, x: i32, y: i32, w: i32, h: i32, mut draw: impl FnMut(i32, i32, i32, i32) + 'static) -> Frame {
+        let mut f = Frame::new(x, y, w, h, None);
+        f.set_tooltip("Preview");
+        f.draw(move |f| draw(f.x(), f.y(), f.w(), f.h()));
+        f
+    }
+
     pub(crate) fn text(&self, x: i32, y: i32, w: i32, label: &str, value: &str) -> Input {
         let mut f = Input::new(x, y, w, 22, None).with_label(label);
         f.set_label_size(PX);
@@ -159,6 +227,13 @@ impl Form {
     pub(crate) fn note(&self, x: i32, y: i32, w: i32, h: i32, text: &str) {
         let mut f = Frame::new(x, y, w, h, None).with_label(text);
         f.set_align(Align::Left | Align::Inside | Align::Wrap);
+        f.set_label_size(PX);
+    }
+
+    /// A centred line of text.
+    pub(crate) fn caption(&self, x: i32, y: i32, w: i32, text: &str) {
+        let mut f = Frame::new(x, y, w, 18, None).with_label(text);
+        f.set_align(Align::Center | Align::Inside);
         f.set_label_size(PX);
     }
 
@@ -194,6 +269,11 @@ impl Form {
     }
 
     /// The window of the dialog, for a control that closes it.
+    /// The button that answers yes, once the dialog is shown.
+    pub(crate) fn ok_button(&self) -> Rc<RefCell<Option<ReturnButton>>> {
+        self.ok.clone()
+    }
+
     pub(crate) fn window(&self) -> Window {
         self.win.clone()
     }
@@ -208,12 +288,16 @@ impl Form {
     }
 
     /// The same with Close in place of OK and Cancel, for a window whose buttons act at once.
-    pub(crate) fn run_close(mut self, y: i32) {
+    pub(crate) fn run_close(self, y: i32) {
+        self.run_close_as(y, "Close");
+    }
+
+    pub(crate) fn run_close_as(mut self, y: i32, label: &str) {
         let w = self.width;
         self.win.set_size(w, y + 43);
         let mut sep = Frame::new(0, y, w, 2, "");
         sep.set_frame(FrameType::EngravedFrame);
-        let ok = ReturnButton::new(8, y + 9, 66, 26, "Close");
+        let ok = ReturnButton::new(8, y + 9, 66, 26, None).with_label(label);
         *self.ok.borrow_mut() = Some(ok.clone());
         let mut cancel = Button::new(0, 0, 0, 0, "");
         cancel.hide();
@@ -224,6 +308,12 @@ impl Form {
     /// The line above the buttons, then OK, Cancel and Help. Shows the dialog; `true` for OK.
     pub(crate) fn run(self, y: i32) -> bool {
         self.run_as(y, Some("OK"), "Cancel")
+    }
+
+    /// [`Self::run`] with Cancel further to the right, for a row of four buttons.
+    pub(crate) fn run_at(mut self, y: i32, cancel_x: i32) -> bool {
+        self.cancel_x = Some(cancel_x);
+        self.run(y)
     }
 
     /// [`Self::run`] with other names on the two buttons; without a first name that one is grey.
@@ -237,7 +327,7 @@ impl Form {
             ok.deactivate();
         }
         *self.ok.borrow_mut() = Some(ok.clone());
-        let cancel = Button::new((w - 54) / 2, y + 9, 54, 26, None).with_label(second);
+        let cancel = Button::new(self.cancel_x.unwrap_or((w - 54) / 2), y + 9, 54, 26, None).with_label(second);
         let _help = help_button(w - 58, y + 9, 50, 26);
         run_modal(self.win, ok, cancel)
     }
@@ -368,7 +458,7 @@ pub fn line_numbering(now: &LineNumberingChoice, faces: &[String], body: (&str, 
             let rows = (start..start + 8).map(|n| {
                 let shown = on.value() && n >= first && (n - first) % step == 0;
                 let number = if shown { method.format_number(n as u32) } else { String::new() };
-                format!("{number}\tLine of text\n")
+                format!("{number}\tLine Numbering Sample\n")
             });
             sample.set_label(&rows.collect::<String>().replace('\t', "  "));
         }
@@ -432,14 +522,34 @@ pub enum OverstrikeAnswer {
     Go { forward: bool },
 }
 
-/// WP's Overstrike dialog. Previous and Next are there when a code is shown.
-pub fn overstrike(shown: Option<&str>) -> Option<OverstrikeAnswer> {
-    let form = Form::new("Overstrike", 290, 120);
-    let mut field = form.text(90, 10, 110, "Characters:", shown.unwrap_or_default());
+/// WP's Overstrike dialog. Previous and Next are there when the document has a code.
+pub fn overstrike(shown: Option<&str>, others: bool) -> Option<OverstrikeAnswer> {
+    let form = Form::new("Overstrike", 360, 116);
+    form.frame(6, 18, 348, 36, "Overstrike Characters");
+    let mut field = form.text(82, 25, 230, "Characters:", shown.unwrap_or_default());
     let _ = field.take_focus();
-    let moves = shown.map(|_| [form.end_button(14, 40, 70, "Previous"), form.end_button(90, 40, 70, "Next")]);
-    if !form.run(72) {
-        let [previous, next] = moves?;
+    // WP's list of sizes and looks that the characters can have.
+    let mut codes = fltk::menu::MenuButton::new(318, 25, 30, 22, "");
+    codes.set_tooltip("Codes");
+    codes.set_text_size(PX);
+    {
+        let field = field.clone();
+        for (name, _) in wp_core::overstrike::OVERSTRIKE_ATTRIBUTES {
+            let mut field = field.clone();
+            codes.add(name, fltk::enums::Shortcut::None, fltk::menu::MenuFlag::Normal, move |_| {
+                let (from, to) = (field.position().min(field.mark()), field.position().max(field.mark()));
+                let text = field.value();
+                let (on, off) = (format!("[{name} On]"), format!("[{name} Off]"));
+                let inside = text.get(from as usize..to as usize).unwrap_or("").to_string();
+                let _ = field.replace(from, to, &format!("{on}{inside}{off}"));
+                let _ = field.set_position(from + (on.len() + inside.len()) as i32);
+                let _ = field.take_focus();
+            });
+        }
+    }
+    let moves = [form.end_button_if(others, 152, 74, 62, "Previous"), form.end_button_if(others, 220, 74, 62, "Next")];
+    if !form.run_at(64, 88) {
+        let [previous, next] = moves;
         return (previous.get() || next.get()).then(|| OverstrikeAnswer::Go { forward: next.get() });
     }
     Some(field.value()).filter(|t| !t.trim().is_empty()).map(OverstrikeAnswer::Characters)
@@ -450,7 +560,16 @@ pub fn printer_command() -> Option<PrinterCommand> {
     let form = Form::new("Printer Command", 330, 130);
     form.frame(8, 18, 314, 62, "Sent to Printer");
     let kind = form.radios(&[(14, 24, "Command"), (110, 24, "Filename"), (200, 24, "Pause Printer")], 0);
-    let mut field = form.text(14, 50, 300, "", "");
+    let mut field = form.text(14, 50, 270, "", "");
+    {
+        let (mut field, kind) = (field.clone(), kind.clone());
+        form.file_button(288, 50).set_callback(move |_| {
+            if let Some(p) = crate::file_dialog::choose_file(None) {
+                field.set_value(&p.display().to_string());
+                kind.choose(1);
+            }
+        });
+    }
     let _ = field.take_focus();
     if !form.run(92) {
         return None;
@@ -493,29 +612,85 @@ pub struct Typesetting {
     pub baseline: bool,
 }
 
-/// WP's Word Spacing and Letterspacing dialog, without the Set Pitch choices.
-pub fn word_letter_spacing(now: &Typesetting) -> Option<Typesetting> {
+/// WP's Word Spacing and Letterspacing dialog. `pitch` is how many spaces and how many letters make an inch
+/// at 100 percent; Set Pitch counts in it and only changes the percentage.
+pub fn word_letter_spacing(now: &Typesetting, pitch: [f64; 2]) -> Option<Typesetting> {
     let form = Form::new("Word Spacing and Letterspacing", 430, 330);
-    let side = |x: i32, title: &str, value: u16| {
-        form.frame(x, 18, 200, 80, title);
+    let side = |x: i32, title: &str, value: u16, pitch: f64| {
+        form.frame(x, 18, 200, 106, title);
         let chosen = match value {
             0 => 0,
             100 => 1,
             _ => 2,
         };
         let rows = [(x + 6, 22, "Normal"), (x + 6, 46, "WordPerfect Optimal"), (x + 6, 70, "Percent of Optimal:")];
-        (form.radios(&rows, chosen), form.number(x + 146, 70, 46, "", if value == 0 { 100 } else { value.into() }))
+        let radios = form.radios(&rows, chosen);
+        let start = if value == 0 { 100 } else { value.into() };
+        let percent = form.spin(x + 140, 70, 56, "", start, (50, 250));
+        let shown = move |percent: i64| {
+            let text = format!("{:.2}", pitch * 100.0 / percent.max(1) as f64);
+            text.trim_end_matches('0').trim_end_matches('.').to_string()
+        };
+        let set = form.text(x + 140, 96, 43, "Set Pitch:", &shown(start));
+        form.step(&set, -0.1, (pitch / 2.5, pitch * 2.0));
+        let busy = Rc::new(Cell::new(false));
+        {
+            let (mut set, busy) = (set.clone(), busy.clone());
+            let mut percent = percent.clone();
+            percent.set_trigger(fltk::enums::CallbackTrigger::Changed);
+            percent.set_callback(move |p| {
+                if !busy.replace(true) {
+                    set.set_value(&shown(whole(p, 1, 999, 100)));
+                    busy.set(false);
+                }
+            });
+        }
+        {
+            let (mut percent, mut set) = (percent.clone(), set.clone());
+            set.set_trigger(fltk::enums::CallbackTrigger::Changed);
+            set.set_callback(move |s| {
+                if let Some(p) = s.value().trim().parse::<f64>().ok().filter(|p| *p > 0.0 && !busy.get()) {
+                    busy.set(true);
+                    percent.set_value(&format!("{}", (pitch * 100.0 / p).clamp(1.0, 999.0) as i64));
+                    busy.set(false);
+                }
+            });
+        }
+        let active = {
+            let (mut percent, mut set) = (percent.clone(), set.clone());
+            move |which: usize| {
+                if which == 2 {
+                    percent.activate();
+                    set.activate();
+                } else {
+                    percent.deactivate();
+                    set.deactivate();
+                }
+            }
+        };
+        active.clone()(chosen);
+        radios.on_choose(active);
+        (radios, percent)
     };
-    let word = side(8, "Word Spacing", now.spacing.1);
-    let letter = side(222, "Letterspacing", now.spacing.0);
-    form.frame(8, 118, 414, 54, "Word Spacing Justification Limits");
-    let least = form.number(200, 122, 50, "Compressed to (0% - 100%):", now.limits.0.into());
-    let most = form.number(200, 146, 50, "Expanded to (100% - 9999%):", now.limits.1.into());
-    form.frame(8, 192, 414, 32, "Line Height [Leading] Adjustment");
-    let adjust = form.check(14, 197, "Adjust Leading", now.leading_wpu != 0);
-    let leading = form.length(300, 197, 60, "Between Lines:", now.leading_wpu.into());
-    let kerning = form.check(8, 232, "Automatic Kerning", now.kerning);
-    let baseline = form.check(8, 256, "Baseline Placement for Typesetting", now.baseline);
+    let word = side(8, "Word Spacing", now.spacing.1, pitch[0]);
+    let letter = side(222, "Letterspacing", now.spacing.0, pitch[1]);
+    form.frame(8, 144, 200, 82, "Word Spacing Justification Limits");
+    form.note(14, 148, 90, 34, "Compressed to:\n[0% to 100%]");
+    let least = form.spin(140, 152, 56, "", now.limits.0.into(), (0, 100));
+    form.note(14, 186, 100, 34, "Expanded to:\n[100% to 9999%]");
+    let most = form.spin(140, 190, 56, "", now.limits.1.into(), (100, 9999));
+    form.frame(222, 144, 200, 82, "Line Height [Leading] Adjustment");
+    let mut adjust = form.check(228, 152, "Adjust Leading", now.leading_wpu != 0);
+    let mut leading = form.spin_length(340, 190, 64, "Between Lines:", now.leading_wpu.into(), (-1200, 9999));
+    {
+        let mut field = leading.clone();
+        adjust.set_callback(move |c| if c.value() { field.activate() } else { field.deactivate() });
+        if !adjust.value() {
+            leading.deactivate();
+        }
+    }
+    let kerning = form.check(8, 234, "Automatic Kerning", now.kerning);
+    let baseline = form.check(8, 258, "Baseline Placement for Typesetting", now.baseline);
     if !form.run(284) {
         return None;
     }

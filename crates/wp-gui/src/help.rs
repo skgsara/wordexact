@@ -277,7 +277,15 @@ struct HelpWindow {
     visited: RefCell<Vec<String>>,
 }
 
+type Printer = Box<dyn Fn(&str, &str)>;
+
+/// What the Print button does with the title and the text of a page.
+pub fn set_printer(print: impl Fn(&str, &str) + 'static) {
+    PRINTER.set(Some(Box::new(print)));
+}
+
 thread_local! {
+    static PRINTER: RefCell<Option<Printer>> = const { RefCell::new(None) };
     static WINDOW: RefCell<Option<Rc<HelpWindow>>> = const { RefCell::new(None) };
     /// The Search window is open, perhaps from a button of the help window.
     static SEARCHING: Cell<bool> = const { Cell::new(false) };
@@ -300,7 +308,8 @@ impl HelpWindow {
         let mut search = button(88, 66, "&Search");
         let mut history = MenuButton::new(158, 6, 84, 26, "&History");
         let mut back = button(246, 56, "&Back");
-        let mut close = button(306, 56, "C&lose");
+        let mut print = button(306, 56, "&Print");
+        let mut close = button(366, 56, "C&lose");
         let mut view = TextDisplay::new(4, 38, w - 8, h - 42, "");
         view.set_buffer(TextBuffer::default());
         view.set_frame(FrameType::DownBox);
@@ -336,6 +345,13 @@ impl HelpWindow {
         });
         back.set_callback(|_| {
             with(HelpWindow::go_back);
+        });
+        print.set_callback(|_| {
+            let page = with(|h| h.visited.borrow().last().cloned()).flatten().unwrap_or(CONTENTS.into());
+            let file = page.split('#').next().unwrap_or(CONTENTS).to_string();
+            if let Some((_, source)) = pages().find(|(name, _)| *name == file) {
+                PRINTER.with_borrow(|p| p.as_ref().map(|print| print(&title_of(&file), &render(source).text)));
+            }
         });
         close.set_callback(|_| {
             with(|h| h.win.clone().hide());
@@ -626,7 +642,7 @@ pub fn browse_the_web() {
     }
 }
 
-fn open_in_browser(url: &str) -> std::io::Result<()> {
+pub(crate) fn open_in_browser(url: &str) -> std::io::Result<()> {
     let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
         ("open", &[])
     } else if cfg!(windows) {
@@ -703,7 +719,7 @@ mod tests {
     #[test]
     fn every_menu_command_is_explained() {
         let mut missing = Vec::new();
-        for entry in menu_entries() {
+        for entry in menu_entries().into_iter().chain(crate::menus::web_menu_entries()) {
             let path = plain_path(&entry.path.replace("&&", "\u{1}")).replace('\u{1}', "&").replace("\\/", "\u{2}");
             let mut parts: Vec<String> = path.split('/').map(|p| p.replace('\u{2}', "/")).collect();
             let menu = parts.remove(0).to_lowercase();
@@ -721,6 +737,8 @@ mod tests {
     fn dialogs_find_their_topics() {
         for (title, target) in [
             ("Font", "format.md#font"),
+            ("HTML Document Properties", "format.md#pages-of-the-web"),
+            ("Chart Options", "insert.md#graphics"),
             ("Margins", "file.md#page-setup"),
             ("Print", "file.md#print-and-export"),
             ("Find and Replace", "edit.md#find"),
@@ -732,6 +750,34 @@ mod tests {
         ] {
             assert_eq!(topic_for_dialog(title), target, "{title}");
         }
+    }
+
+    /// The Help button of every dialog of the menus opens a page about it, not the contents.
+    #[test]
+    fn every_dialog_has_a_topic() {
+        let titles = [
+            "Add Compare Markings", "Address Book", "Advance", "Bookmark", "Bullets & Numbers", "Center Page(s)",
+            "Chart Editor", "Chart Options", "Condense/Save Subdocuments", "Count Pages", "Counter Numbering",
+            "Create Graphics Line", "Create Hypertext Link", "Create Spreadsheet Link", "Create Table", "Custom Box",
+            "Date/Time", "Define Columns", "Delay Codes", "Document Character Map", "Document Information",
+            "Document Summary", "Edit Endnote", "Edit Footnote", "Edit Graphics Line", "Edit Macro", "Endnote Number",
+            "Endnote Options", "Endnote Placement", "Envelope", "Expand Master Document", "File Browser",
+            "File Manager", "Find and Replace Text", "Font", "Footnote Number", "Footnote Options", "Force Page",
+            "Generate", "Go To", "Graphics Styles", "Guidelines", "HTML Document Properties", "Headers/Footers",
+            "Highlight Color", "Import Data", "Include Subdocument", "Insert File", "Insert Image",
+            "Internet Publisher", "Keep Text Together", "Labels", "Language", "Line Height", "Line Hyphenation",
+            "Line Numbering", "Line Spacing", "Make It Fit", "Manual Kerning", "Margins", "Merge", "Multiple Pages",
+            "Open", "Other Codes", "Outline Define", "Output Options", "Overstrike", "POSTNET Bar Code",
+            "Page Border", "Page Numbering", "Paper Size", "Paragraph Border", "Paragraph Format", "Paste Special",
+            "Personal Info", "Play Macro", "Print", "Printer Command", "Printer Control", "Publish to HTML",
+            "QuickCorrect", "QuickFormat", "Record Macro", "Redline Method", "Remote Display", "Remote Open",
+            "Remote Save", "Remove Markings", "Repeat", "Save As", "Set Zoom", "Sort", "Spreadsheet Link Options",
+            "Style List", "Subdivide Page", "Suppress", "Symbols", "Tabs", "Text/Background Colors", "Toolbars",
+            "Two-Sided Printing", "Undo/Redo History", "Version Control Preferences", "Version Control Save Current",
+            "WP Draw", "Watermark", "Web View", "Word Spacing and Letterspacing",
+        ];
+        let lost: Vec<&str> = titles.into_iter().filter(|t| topic_for_dialog(t) == CONTENTS).collect();
+        assert!(lost.is_empty(), "no topic: {lost:?}");
     }
 
     #[test]

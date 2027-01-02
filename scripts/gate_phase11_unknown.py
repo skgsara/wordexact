@@ -610,6 +610,12 @@ def web_page(s):
     """View > Web Page: the codes WP puts into the style the document begins with (docs/re/39, section 15)."""
     s.text("First line\nSecond line with some words")
     s.send(cmd="set_web_page", on=True)
+    s.send(cmd="set_web_page_properties", title="My page", base="https://example.org/", background=[250, 240, 230])
+    for html in (False, True):
+        s.send(cmd="set_web_style", custom_html=html)
+        s.text("<hr>" if html else "one width")
+        s.send(cmd="move_cursor", direction="doc_end")
+        s.text(" and ")
 
 
 def quick_typing(s):
@@ -677,13 +683,76 @@ def drawing(s):
         {"type": "rect", "x": 1500, "y": 1500, "w": 3000, "h": 2000, "radius_wpu": 0, **look},
         {"type": "ellipse", "cx": 7500, "cy": 2500, "rx": 1500, "ry": 1000, **look},
         {"type": "line", "x0": 4500, "y0": 2500, "x1": 6000, "y1": 2500, "stroke_rgb": [200, 0, 0], "stroke_wpu": 34,
-         "arrow_end": True, "dashed": False},
+         "arrow_end": True, "dash": 2},
         {"type": "text", "x": 6500, "y": 6000, "text": "Text", "size_50pt": 2400, "rgb": [0, 0, 0], "bold": False}]})
     for turns, width, offset in ((1, [2, 65535], 0), (2, [1, 32768], 50), (3, [0, 800], 25)):
         at = s.send(cmd="insert_styled_box", style="Figure", anchor="character", vertical="bottom", width_wpu=1200,
                     height_wpu=900, caption_turns=turns, caption_width=width, caption_offset_percent=offset)["token_index"]
         s.send(cmd="edit_box", token_index=at, caption="Turned")
     s.enter()
+
+
+def drawing_curves(s):
+    """Curves, an arc, freehand lines, patterns of lines and a group, as WP Draw keeps them."""
+    s.text("Curves")
+    s.enter()
+    look = {"stroke_rgb": [0, 0, 0], "stroke_wpu": 34}
+    at = s.send(cmd="insert_styled_box", style="Image")["token_index"]
+    s.send(cmd="set_drawing", token_index=at, drawing={"width_wpu": 13200, "height_wpu": 10200, "bg_rgb": None, "shapes": [
+        {"type": "curve", "start": [1000, 6000], "segments": [[1500, 5000, 2000, 4500, 2500, 5000], [3000, 5500, 3500, 6500, 4000, 6000]], **look},
+        {"type": "curve", "start": [5000, 6000], "closed": True, "fill_rgb": [0, 200, 0],
+         "segments": [[5500, 4500, 6500, 4500, 7000, 6000], [7500, 7000, 4500, 7000, 5000, 6000]], **look},
+        {"type": "arc", "cx": 8000, "cy": 2000, "rx": 1500, "ry": 1000, "start_deg10": 2700, "end_deg10": 3600, **look},
+        {"type": "polyline", "points": [[1000, 3000], [2500, 1200], [4000, 3600], [5500, 1600]], "dash": 2, **look},
+        {"type": "group", "shapes": [
+            {"type": "rect", "x": 8500, "y": 4500, "w": 1500, "h": 1000, "fill_rgb": [255, 200, 0], **look},
+            {"type": "ellipse", "cx": 10500, "cy": 6500, "rx": 800, "ry": 500, "fill_rgb": [200, 0, 0], "dash": 3, **look},
+            {"type": "text", "x": 8600, "y": 7600, "text": "Group", "size_50pt": 1500, "rgb": [0, 0, 200]}]}]})
+    s.text("end")
+
+
+def chart_looks(s):
+    """The looks of WP's chart editor: with depth, lying, as parts of a hundred, flat with its own axis, a pie."""
+    legend = {"show": True, "inside": False, "vertical": False, "place": [0, 1], "title": "Legend"}
+    deep = {"three_d": True, "legend": legend}
+    for kind, look in (("bar", {**deep, "places": "overlap"}), ("stacked_bar", {**deep, "places": "percent", "horizontal": True}),
+                       ("line", {"data_labels": True, "x_grid": True, "subtitle": "Second line", "lowest_milli": -50000, "highest_milli": 200000,
+                                 "legend": {**legend, "place": [1, 2]}}), ("pie", deep)):
+        s.send(cmd="insert_chart_box", chart={**CHART, "chart_type": kind, "look": look}, **{"def": CHART_BOX})
+        s.enter()
+    s.text("end")
+
+
+def table_looks(s):
+    """Table > SpeedFormat and QuickSum."""
+    for look in (3, 17):
+        s.send(cmd="insert_table", cols=3, rows=4, cells=["Item", "One", "Two", "a", "1", "2", "b", "3", "4", "", "", ""])
+        s.send(cmd="press_key", key="left")
+        assert s.send(cmd="quick_sum")["formula"] == "SUM(C2:C3)"
+        s.send(cmd="speed_format", look=look)
+        s.send(cmd="press_key", key="ctrl+end")
+        s.enter()
+    s.text("end")
+
+
+def bookmarks(s):
+    """A bookmark at a place, one around text, and a QuickMark (docs/re/42)."""
+    s.text("one two three four")
+    s.send(cmd="insert_bookmark", name="place")
+    s.enter()
+    s.send(cmd="insert_selected_bookmark", name="around", start=4, end=8)
+    s.send(cmd="set_quickmark")
+    s.text("end")
+
+
+def outline_families(s):
+    """An outline with a hidden family and hidden body text."""
+    G.outline(s)
+    s.send(cmd="press_key", key="ctrl+home")
+    for _ in range(3):
+        s.send(cmd="press_key", key="down")
+        if s.send(cmd="outline_family", action="hide")["ok"]:
+            break
 
 
 def graphics_styles(s):
@@ -709,7 +778,7 @@ FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
     subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps,
-    format_menu, note_options, shapes, styled_boxes, graphics_styles, drawing, blocks, quick_typing, web_page, definitions, own_outlines, wp_outlines, note_styles, language, greek_map, cyrillic_map, macro_parts,
+    format_menu, note_options, shapes, styled_boxes, graphics_styles, drawing, drawing_curves, chart_looks, table_looks, bookmarks, outline_families, blocks, quick_typing, web_page, definitions, own_outlines, wp_outlines, note_styles, language, greek_map, cyrillic_map, macro_parts,
     sheetlink, sheetmerge, template_forms, template_invoice, template_report,
     template_resume, *map(imported, ("doc", "docx", "rtf", "html")))}
 

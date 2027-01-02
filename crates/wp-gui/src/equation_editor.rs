@@ -480,7 +480,7 @@ pub fn edit(st: &Rc<RefCell<AppState>>, start: &Equation) -> Option<Equation> {
         let text = text.clone();
         bar.add("F&ont/&Symbol...\t", ctrl | 'w', plain, move |_| {
             let text = text.clone();
-            crate::dialogs::show_wp_chars_dialog(Rc::new(move |set, n| {
+            crate::list_forms::symbols(Rc::new(move |set, n| {
                 if let Some(c) = wp_core::wp_charsets::wp_extended_char_to_unicode(set, n) {
                     text.clone().insert(&c.to_string());
                 }

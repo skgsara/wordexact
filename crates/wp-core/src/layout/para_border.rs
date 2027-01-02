@@ -230,6 +230,87 @@ pub(super) fn frames_in_column(
     (out, end)
 }
 
+/// The border around columns (`0xD2 0x03`), measured in live WP 8.1: its lines stand half of the space between two
+/// columns outside of the margins, and it takes room above and below the columns. A fill alone takes none and ends
+/// at the margins.
+impl ParagraphBorder {
+    pub(super) fn around_columns(rv: &RawVariableFunction, doc: &Document) -> Option<Option<Arc<Self>>> {
+        if (rv.group, rv.subgroup) != (0xD2, 0x03) {
+            return None;
+        }
+        let pid = rv.prefix_ids().first().copied()?;
+        let (border, fill) = read_pids(rv, doc);
+        let between = match doc.wpd_prefix().filter(|p| pid == 0 || p.packet_by_id(pid).is_some()) {
+            Some(prefix) => line_between_columns(prefix, pid),
+            None => Some(LineStyle::system(0)),
+        };
+        if border.is_none() && fill.is_none() && between.is_none() {
+            return Some(None);
+        }
+        Some(Some(Arc::new(Self { border, fill, between })))
+    }
+
+    /// Room between the text above and the first line of the columns.
+    pub(super) fn above_columns(&self) -> i32 {
+        self.outside(TOP) + self.line(TOP) + self.inside(TOP)
+    }
+
+    /// Room between the last line of the columns and the text below.
+    pub(super) fn below_columns(&self) -> i32 {
+        self.foot()
+    }
+
+    /// Draw it around `columns` (left edge and width), whose lines stand from `top` to `end`.
+    pub(super) fn draw_columns(
+        &self,
+        columns: &[(i32, i32)],
+        (top, end): (i32, i32),
+        lines: &mut [LayoutLine],
+        fills: &mut Vec<LayoutRect>,
+        rules: &mut Vec<LayoutRule>,
+    ) {
+        let (Some(first), Some(last)) = (columns.first(), columns.last()) else { return };
+        // The empty line behind the end of the last column does not count.
+        let text = lines.iter().filter(|l| !l.glyphs.is_empty()).map(|l| l.y_top_wpu + l.line_height_wpu).max();
+        let bottom = text.unwrap_or(end).clamp(top, end.max(top));
+        let half = columns.get(1).map_or(0, |next| (next.0 - first.0 - first.1).max(0) / 2);
+        let beside = |edge: usize| match &self.border {
+            Some(b) if b.exact_spacing => i32::from(b.inside[edge]) + self.line(edge),
+            Some(_) => half + self.line(edge),
+            None => 0,
+        };
+        let x0 = first.0 - beside(LEFT);
+        let y0 = top - self.line(TOP) - self.inside(TOP);
+        let below = self.inside(BOTTOM) + self.line(BOTTOM) + if self.border.is_some() { self.outside(BOTTOM) / 2 } else { 0 };
+        let area = LayoutRect {
+            x_wpu: x0,
+            y_wpu: y0,
+            width_wpu: (last.0 + last.1 + beside(RIGHT) - x0).max(1),
+            height_wpu: (bottom + below - y0).max(1),
+            rgb: self.fill.map_or([0xFF; 3], |f| f.0),
+        };
+        match self.fill {
+            Some((_, Some(pattern))) => {
+                if let Some(line) = lines.first_mut() {
+                    line.boxes.push(LayoutGraphicsBox { anchor: BoxAnchor::Paragraph, ..painted(area, Some(pattern), Vec::new()) });
+                }
+            }
+            Some(_) => fills.push(area),
+            None => {}
+        }
+        if let Some(border) = &self.border {
+            border_rules(rules, border, &area);
+            fills.extend(shadow_rects(border, &area));
+        }
+    }
+
+    /// The line between two columns. WP leaves it out of its style Column All around columns, which has a line on every side.
+    pub(super) fn between_columns(&self) -> Option<&LineStyle> {
+        let around = self.border.as_ref().is_some_and(|b| b.edges.iter().all(Option::is_some));
+        self.between.as_ref().filter(|_| !around)
+    }
+}
+
 /// Draw the frames of a page. One that is still open ends below the last of `lines`. Returns the
 /// fills that are not one color.
 pub(super) fn draw(

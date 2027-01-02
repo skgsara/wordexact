@@ -117,6 +117,8 @@ struct Brush {
 const MAX_DASHES: usize = 4000;
 
 struct Decoder {
+    /// For an editor: lines with patterns stay whole, and groups are noted.
+    whole: Option<Whole>,
     double: bool,
     upi: i64,
     /// Left edge and top edge (largest y) of the picture, 16.16.
@@ -130,6 +132,8 @@ struct Decoder {
     text_at: Option<(i64, i64, Matrix)>,
     /// That place is the top edge of a block, not a baseline.
     from_top: bool,
+    /// Parts of the last objects that are still to come, such as the letters of a text.
+    parts_due: usize,
     /// Open groups: records left and transform.
     groups: Vec<(usize, Matrix)>,
     /// Open compound polygon: records left, object, collected subpaths.
@@ -150,9 +154,34 @@ pub(crate) fn repair_start_record(wpg: &mut [u8]) {
     }
 }
 
+/// What is noted for an editor.
+#[derive(Default)]
+struct Whole {
+    dashes: Vec<u8>,
+    groups: Vec<(usize, usize)>,
+    /// First objects of the open groups.
+    open: Vec<usize>,
+}
+
 /// Decode a WPG 2.0 file whose records follow at `start`.
 pub(crate) fn decode(bytes: &[u8], start: usize) -> VectorGraphic {
+    decode_as(bytes, start, None).0
+}
+
+/// The objects of a picture as they stand in the file. `None`: no WPG 2.
+pub(crate) fn decode_whole(bytes: &[u8]) -> Option<crate::drawing::WholePicture> {
+    if !is_native(bytes) {
+        return None;
+    }
+    let start = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+    let (picture, whole) = decode_as(bytes, start, Some(Whole::default()));
+    let whole = whole?;
+    Some(crate::drawing::WholePicture { picture, dashes: whole.dashes, groups: whole.groups })
+}
+
+fn decode_as(bytes: &[u8], start: usize, whole: Option<Whole>) -> (VectorGraphic, Option<Whole>) {
     let mut d = Decoder {
+        whole,
         double: false,
         upi: 1200,
         left: 0,
@@ -164,6 +193,7 @@ pub(crate) fn decode(bytes: &[u8], start: usize) -> VectorGraphic {
         bitmap: None,
         text_at: None,
         from_top: false,
+        parts_due: 0,
         groups: Vec::new(),
         compound: None,
         raster_bytes: 0,
@@ -176,6 +206,9 @@ pub(crate) fn decode(bytes: &[u8], start: usize) -> VectorGraphic {
         },
     };
     d.records(bytes.get(start..).unwrap_or_default(), 0);
+    d.parts_due = 0;
+    d.end_groups();
+    d.note_dash();
     // A plain rectangle behind everything is the paper.
     let whole = (d.out.width_wpu, d.out.height_wpu);
     if let Some(VectorPrimitive::Rect { x: 0, y: 0, w, h, radius_wpu: 0, fill_rgb: Some(c), stroke_rgb: None, .. }) =
@@ -184,9 +217,15 @@ pub(crate) fn decode(bytes: &[u8], start: usize) -> VectorGraphic {
         if (*w, *h) == whole {
             d.out.bg_rgb = Some(*c);
             d.out.primitives.remove(0);
+            if let Some(whole) = &mut d.whole {
+                whole.dashes.remove(0);
+                for (from, to) in &mut whole.groups {
+                    (*from, *to) = (from.saturating_sub(1), to.saturating_sub(1));
+                }
+            }
         }
     }
-    d.out
+    (d.out, d.whole)
 }
 
 impl Decoder {
@@ -298,8 +337,22 @@ impl Decoder {
             }
             _ => {}
         }
-        if is_object {
-            self.count_down(in_compound, self.groups.len() > open);
+        // A part of a text, a bitmap or a chart is none of the group around it. Everything else is, pens included.
+        if self.parts_due > 0 {
+            self.parts_due -= 1;
+        } else if in_compound {
+            if is_object {
+                self.count_down(true, false);
+            }
+        } else {
+            self.count_down(false, self.groups.len() > open);
+        }
+        if !matches!(kind, 0x1A | 0x20) {
+            self.parts_due += parts.min(0xFFFF);
+        }
+        // The letters of a text belong to its group too.
+        if self.parts_due == 0 {
+            self.end_groups();
         }
     }
 
@@ -311,14 +364,25 @@ impl Decoder {
                     self.finish_compound();
                 }
             }
+            return;
         }
         // A new group counts as one part of the group around it.
         let at = self.groups.len().checked_sub(1 + usize::from(opened));
         if let Some((left, _)) = at.and_then(|i| self.groups.get_mut(i)) {
             *left = left.saturating_sub(1);
         }
+    }
+
+    /// Close the groups that have all their parts.
+    fn end_groups(&mut self) {
         while self.groups.last().is_some_and(|(left, _)| *left == 0) {
             self.groups.pop();
+            let now = self.out.primitives.len();
+            if let Some(whole) = &mut self.whole {
+                if let Some(from) = whole.open.pop().filter(|from| *from < now) {
+                    whole.groups.push((from, now));
+                }
+            }
         }
     }
 
@@ -424,11 +488,17 @@ impl Decoder {
                     knots.push([a, b, c].map(|p| self.place(&o.m, p)));
                 }
                 let start = knots.first()?[1];
-                let segments: Vec<[i32; 6]> = knots
+                let mut segments: Vec<[i32; 6]> = knots
                     .windows(2)
                     .map(|w| [w[0][2][0], w[0][2][1], w[1][0][0], w[1][0][1], w[1][1][0], w[1][1][1]])
                     .collect();
                 let closed = o.closed || o.filled;
+                // A closed curve runs back to its first point by the control points of both ends.
+                if let (true, [first, .., last]) = (closed, &knots[..]) {
+                    if last[1] != first[1] || last[2] != last[1] || first[0] != first[1] {
+                        segments.push([last[2][0], last[2][1], first[0][0], first[0][1], first[1][0], first[1][1]]);
+                    }
+                }
                 if let Some((.., paths)) = &mut self.compound {
                     let mut points = vec![start];
                     let mut from = start;
@@ -461,8 +531,16 @@ impl Decoder {
                         stroke_wpu,
                     });
                 } else {
-                    let corners = [a, (b.0, a.1), b, (a.0, b.1)].map(|p| self.place(&o.m, p));
-                    self.path(corners.to_vec(), true, fill, stroke, stroke_wpu);
+                    let corners: Vec<[i32; 2]> = if radius > 0 {
+                        // Turned: the round corners in the units of the file.
+                        let unit = |v: i64| (v / ONE) as i32;
+                        let (x, y, w, h) = (unit(a.0.min(b.0)), unit(a.1.min(b.1)), unit((b.0 - a.0).abs()), unit((b.1 - a.1).abs()));
+                        let round = crate::graphics::rounded_rect_polygon_points(x, y, w, h, unit(radius));
+                        round.into_iter().map(|[x, y]| self.place(&o.m, (i64::from(x) * ONE, i64::from(y) * ONE))).collect()
+                    } else {
+                        [a, (b.0, a.1), b, (a.0, b.1)].map(|p| self.place(&o.m, p)).to_vec()
+                    };
+                    self.path(corners, true, fill, stroke, stroke_wpu);
                 }
             }
             0x19 => {
@@ -493,14 +571,37 @@ impl Decoder {
                 self.text_at = Some((a.0.min(b.0), a.1.max(b.1), o.m));
                 self.from_top = true;
             }
-            0x20 if parts > 0 && self.groups.len() < 64 => self.groups.push((parts, o.m)),
+            0x20 if parts > 0 && self.groups.len() < 64 => {
+                self.groups.push((parts, o.m));
+                if let Some(whole) = &mut self.whole {
+                    whole.open.push(self.out.primitives.len());
+                }
+            }
             _ => {}
         }
         Some(())
     }
 
     /// Add an object, with its fill and line as WP draws them.
-    fn push(&mut self, mut p: VectorPrimitive) {
+    fn push(&mut self, p: VectorPrimitive) {
+        if self.whole.is_some() && self.shading(self.brush).is_none() {
+            self.out.primitives.push(p);
+            self.note_dash();
+        } else {
+            self.push_drawn(p);
+            self.note_dash();
+        }
+    }
+
+    /// The pattern of the pen for the objects that have none yet.
+    fn note_dash(&mut self) {
+        let (now, dash) = (self.out.primitives.len(), u8::try_from(self.pen.dash).unwrap_or(0));
+        if let Some(whole) = &mut self.whole {
+            whole.dashes.resize(now, dash);
+        }
+    }
+
+    fn push_drawn(&mut self, mut p: VectorPrimitive) {
         let (mut fill, mut stroke, outline, closed) = match &mut p {
             VectorPrimitive::Rect { x, y, w, h, radius_wpu, fill_rgb, stroke_rgb, .. } => {
                 let points = crate::graphics::rounded_rect_polygon_points(*x, *y, *w, *h, *radius_wpu);
@@ -839,12 +940,27 @@ fn split_dashes(points: &[[i32; 2]], pattern: &[i32]) -> Option<Vec<[[i32; 2]; 2
 /// Angle of a point on an ellipse, in tenths of a degree counterclockwise from the right.
 fn angle((x, y): (i64, i64), (rx, ry): (i64, i64)) -> i32 {
     let (x, y) = (i128::from(x) * i128::from(ry.abs().max(1)), i128::from(y) * i128::from(rx.abs().max(1)));
-    (0..3600)
-        .max_by_key(|&a| {
-            let (s, c) = integer_sin_cos_1024(a);
-            x * i128::from(c) + y * i128::from(s)
-        })
-        .unwrap_or(0)
+    match (x.signum(), y.signum()) {
+        (1, 0) | (0, 0) => return 0,
+        (0, 1) => return 900,
+        (-1, 0) => return 1800,
+        (0, -1) => return 2700,
+        _ => {}
+    }
+    // The distance from the line through the middle says more than the one along it, which hardly changes.
+    let off = |a: i32| {
+        let (s, c) = integer_sin_cos_1024(a);
+        (y * i128::from(c) - x * i128::from(s)).abs()
+    };
+    let first = match (x > 0, y > 0) {
+        (true, true) => 1,
+        (false, true) => 901,
+        (false, false) => 1801,
+        (true, false) => 2701,
+    };
+    let best = (first..first + 899).map(off).min().unwrap_or(0);
+    let alike: Vec<i32> = (first..first + 899).filter(|a| off(*a) == best).collect();
+    alike[alike.len() / 2]
 }
 
 /// Decode a bitmap data record: width, height, color format, compression, data.
@@ -994,6 +1110,8 @@ fn pack_rle(data: &[u8], row: usize, element: usize) -> Vec<u8> {
 }
 
 struct Writer {
+    /// WP's number of the pattern of lines.
+    dash: u8,
     out: Vec<u8>,
     height: i32,
     /// Records written that are not part of another one, and how many parts are still to come.
@@ -1008,6 +1126,23 @@ fn push_words(out: &mut Vec<u8>, values: &[i32]) {
 }
 
 impl Writer {
+    /// The start of a group of `count` records in an area.
+    fn open_group(&mut self, count: usize, [x0, y0, x1, y1]: [i32; 4]) {
+        self.out.extend([4, 0x20]);
+        match u16::try_from(count.min(0x7FFF)).unwrap_or(0) {
+            n @ 0..=0xFE => self.out.push(n as u8),
+            n => {
+                self.out.push(0xFF);
+                self.out.extend(n.to_le_bytes());
+            }
+        }
+        let mut group = vec![2, 0x80];
+        group.resize(14, 0);
+        push_words(&mut group, &[x0, self.height.saturating_sub(y1), x1, self.height.saturating_sub(y0)]);
+        self.out.push(group.len() as u8);
+        self.out.extend(group);
+    }
+
     fn record(&mut self, class: u8, kind: u8, parts: u8, data: &[u8]) {
         match self.due {
             0 => self.count += 1,
@@ -1038,7 +1173,7 @@ impl Writer {
         }
         if let Some([r, g, b]) = stroke {
             self.record(4, 0x25, 0, &[r, g, b, 0]);
-            self.record(4, 0x29, 0, &[if dashed { 3 } else { 0 }, 0]);
+            self.record(4, 0x29, 0, &[if dashed { 3 } else { self.dash }, 0]);
             let mut size = Vec::new();
             push_words(&mut size, &[width.max(1); 2]);
             self.record(4, 0x2B, 0, &size);
@@ -1101,14 +1236,17 @@ impl Writer {
             VectorPrimitive::PolyCurve { start, segments, closed, fill_rgb, stroke_rgb, stroke_wpu } => {
                 let mut d = self.style(*fill_rgb, *stroke_rgb, *stroke_wpu, false, *closed);
                 let segments = &segments[..segments.len().min(0xFFFE)];
+                // WP does not write the first point of a closed curve again.
+                let back = segments.last().filter(|s| *closed && segments.len() > 1 && [s[4], s[5]] == *start);
+                let segments = if back.is_some() { &segments[..segments.len() - 1] } else { segments };
                 d.extend_from_slice(&(segments.len() as u16 + 1).to_le_bytes());
-                let mut before = *start;
+                let mut before = back.map_or(*start, |s| [s[2], s[3]]);
                 let mut at = *start;
                 for s in segments {
                     self.points(&mut d, [before, at, [s[0], s[1]]]);
                     (before, at) = ([s[2], s[3]], [s[4], s[5]]);
                 }
-                self.points(&mut d, [before, at, at]);
+                self.points(&mut d, [before, at, back.map_or(at, |s| [s[0], s[1]])]);
                 self.record(4, 0x17, 0, &d);
             }
             VectorPrimitive::Text { x, y, text, size_50pt, rgb, bold } => {
@@ -1222,11 +1360,49 @@ pub(crate) fn chart_records(bytes: &[u8]) -> Option<[&[u8]; 2]> {
     None
 }
 
+/// A drawing with its groups.
+pub(crate) fn encode_shapes(scene: &crate::drawing::VectorScene) -> Vec<u8> {
+    let empty = VectorGraphic {
+        width_wpu: scene.width_wpu.max(120),
+        height_wpu: scene.height_wpu.max(120),
+        bg_rgb: scene.bg_rgb,
+        primitives: Vec::new(),
+        meta_json: None,
+    };
+    encode_all(&empty, None, &scene.shapes)
+}
+
+impl crate::drawing::ShapeWriter for Writer {
+    fn object(&mut self, p: &VectorPrimitive, dash: u8) {
+        self.dash = dash;
+        self.primitive(p);
+        self.dash = 0;
+    }
+
+    fn group(&mut self, area: [i32; 4], fill: &mut dyn FnMut(&mut Self)) {
+        let (before, outside) = (self.out.len(), self.count);
+        self.count = 0;
+        fill(self);
+        let inside = self.out.split_off(before);
+        let count = self.count;
+        self.count = outside;
+        if count > 0 {
+            self.open_group(count, area);
+            self.count += 1;
+            self.out.extend(inside);
+        }
+    }
+}
+
 fn encode_with(vg: &VectorGraphic, chart: Option<&[Vec<u8>; 2]>) -> Vec<u8> {
+    encode_all(vg, chart, &[])
+}
+
+fn encode_all(vg: &VectorGraphic, chart: Option<&[Vec<u8>; 2]>, shapes: &[crate::drawing::VectorShape]) -> Vec<u8> {
     let (w, h) = (vg.width_wpu.clamp(1, 32_000), vg.height_wpu.clamp(1, 32_000));
     let mut out = b"\xFFWPC".to_vec();
     out.extend([0x1A, 0, 0, 0, 1, 0x16, 2, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    let mut writer = Writer { out, height: h, count: 0, due: 0 };
+    let mut writer = Writer { dash: 0, out, height: h, count: 0, due: 0 };
     let mut start = vec![0xB0, 0x04, 0xB0, 0x04, 0];
     push_words(&mut start, &[0, 0, w, h, 0, 0, w, h]);
     start.extend([0, 0]);
@@ -1247,6 +1423,7 @@ fn encode_with(vg: &VectorGraphic, chart: Option<&[Vec<u8>; 2]>) -> Vec<u8> {
     for p in &vg.primitives {
         writer.primitive(p);
     }
+    crate::drawing::write_shapes(&mut writer, shapes, 0);
     if let Some([settings, sheet]) = chart {
         // The chart has three parts: its settings, its sheet, and the group of what is drawn.
         let drawn = writer.out.split_off(before);
@@ -1256,19 +1433,7 @@ fn encode_with(vg: &VectorGraphic, chart: Option<&[Vec<u8>; 2]>) -> Vec<u8> {
         writer.record(4, 0x1F, 3, &[&area[..], &[0, 0, 0]].concat());
         writer.record(4, 0x10, 0, settings);
         writer.record(4, 0x11, 0, sheet);
-        writer.out.extend([4, 0x20]);
-        match u16::try_from(count.min(0x7FFF)).unwrap_or(0) {
-            n @ 0..=0xFE => writer.out.push(n as u8),
-            n => {
-                writer.out.push(0xFF);
-                writer.out.extend(n.to_le_bytes());
-            }
-        }
-        let mut group = vec![2, 0x80];
-        group.resize(14, 0);
-        push_words(&mut group, &[0, 0, w, h]);
-        writer.out.push(group.len() as u8);
-        writer.out.extend(group);
+        writer.open_group(count, [0, 0, w, h]);
         writer.out.extend(drawn);
     }
     writer.record(4, 0x02, 0, &[]);
@@ -1342,7 +1507,7 @@ mod tests {
         let wmf: Vec<u8> = words.iter().flat_map(|w: &u16| w.to_le_bytes()).chain([0]).collect();
         assert!(crate::wmf::decode(&wmf).is_some_and(|g| !g.primitives.is_empty()));
         let empty = VectorGraphic { width_wpu: 1000, height_wpu: 800, bg_rgb: None, primitives: vec![], meta_json: None };
-        let mut w = Writer { out: encode(&empty), height: 800, count: 0, due: 0 };
+        let mut w = Writer { dash: 0, out: encode(&empty), height: 800, count: 0, due: 0 };
         w.out.truncate(w.out.len() - 4);
         let mut corners = vec![0, 0];
         push_words(&mut corners, &[0, 0, 1000, 800]);

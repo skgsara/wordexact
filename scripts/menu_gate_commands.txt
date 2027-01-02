@@ -1,0 +1,219 @@
+# The commands of WP 8.1's menus (docs/re/30), for scripts/gate_phase14_menus.py.
+# path | the underlined letters in WP | document | keys pressed first, in both programs | what to compare
+#   dialog: the window that opens; act: the codes of the file saved afterwards; view: the picture of the window
+File > New | fn | text | | view
+File > ExpressDocs... | fx | text | | dialog
+File > Open... | fo | text | | dialog
+File > Close | fc | text | | view
+File > Save | fs | text | ctrl+End space | act
+File > Save As... | fa | text | | dialog
+File > Remote Open... | fm | text | | dialog
+File > Remote Save... | ft | text | | dialog
+File > Properties > Document Summary... | fry | text | | dialog
+File > Properties > Document Info... | fri | text | | dialog
+File > Version Control > Save Current... | fvs | text | | dialog
+File > Version Control > Retrieve Current... | fvr | text | | view
+File > Version Control > Retrieve Document... | fvd | text | | dialog
+File > Version Control > Preferences... | fvp | text | | dialog
+File > Document > Subdocument... | fds | text | | dialog
+File > Document > Expand Master... | fde | master | | dialog
+File > Document > Condense Master... | fdc | master | | dialog
+File > Document > Default Font... | fdf | text | | dialog
+File > Document > Current Document Style... | fdd | text | | dialog
+File > Document > Redline Method... | fdm | text | | dialog
+File > Document > Add Compare Markings... | fda | text | | dialog
+File > Document > Remove Compare Markings... | fdr | text | | dialog
+File > Page Setup > Page Size... | fgs | text | | dialog
+File > Page Setup > Subdivide Page... | fgv | text | | dialog
+File > Page Setup > Margins... | fgm | text | | dialog
+File > Page Setup > Two-Sided Printing... | fgt | text | | dialog
+File > Print... | fp | text | | dialog
+File > Print Document | fu | text | | view
+File > Internet Publisher... | fi | text | | dialog
+File > Send to > Novell GroupWise... | feg | text | | view
+File > Send to > Mail... | fem | text | | dialog
+File > Send to > HTML... | feh | text | | dialog
+Edit > Undo | eu | text | ctrl+Home shift+End Delete | act
+Edit > Redo | er | text | ctrl+Home shift+End Delete ctrl+z | act
+Edit > Undo/Redo History... | eh | text | ctrl+Home x | dialog
+Edit > Cut | et | text | ctrl+Home shift+End | act
+Edit > Copy | ec | text | ctrl+Home shift+End ~ ctrl+End ctrl+v | act
+Edit > Paste | ep | text | ctrl+Home shift+End ctrl+c ctrl+End | act
+Edit > Paste Special... | es | text | ctrl+Home shift+End ctrl+c ctrl+End | dialog
+Edit > Append | ea | text | ctrl+Home shift+End ctrl+c Down Home shift+End ~ ctrl+End ctrl+v | act
+Edit > Repeat Next Action... | ex | text | | dialog
+Edit > Convert Case > lowercase | evl | text | ctrl+Home shift+End | act
+Edit > Convert Case > UPPERCASE | evu | text | ctrl+Home shift+End | act
+Edit > Convert Case > Initial Capitals | evi | text | ctrl+Home shift+End | act
+Edit > Select > Sentence | els | text | ctrl+Home ~ ctrl+b | act
+Edit > Select > Paragraph | ela | text | ctrl+Home ~ ctrl+b | act
+Edit > Select > Page | elp | text | ctrl+Home ~ ctrl+b | act
+Edit > Select > All | ell | text | ctrl+Home ~ ctrl+b | act
+Edit > Select > Tabular Column | elc | tabs | ctrl+Home ctrl+Right shift+Down ~ ctrl+b | act
+Edit > Select > Rectangle | elr | tabs | ctrl+Home ctrl+Right shift+Down shift+Right ~ ctrl+b | act
+Edit > Select > Table | elt | table | ctrl+Home Down ~ ctrl+b | act
+Edit > Edit Graphic Box... | ee | parts | ctrl+Home | view
+Edit > Edit Graphic Line... | ed | parts | ctrl+Home | dialog
+Edit > Find and Replace... | ef | text | | dialog
+Edit > Go To... | eg | text | | dialog
+View > Draft | vd | text | | view
+View > Page | vp | text | ctrl+F5 | view
+View > Web Page | vb | text | | view
+View > Toolbars... | vt | text | | dialog
+View > Ruler | vr | text | | view
+View > Guidelines... | vu | text | | dialog
+View > Shadow Cursor | vo | text | | view
+View > Graphics | vg | parts | | view
+View > Table Gridlines | vl | table | | view
+View > Hidden Text | vx | hidden | | view
+View > Show ¶ | vs | tabs | | view
+View > Reveal Codes | vc | text | | view
+View > Zoom... | vz | text | | dialog
+Insert > Symbol... | iy | text | | dialog
+Insert > Date/Time... | id | text | | dialog
+Insert > Bullets & Numbering... | in | text | | dialog
+Insert > Table... | it | text | | dialog
+Insert > Header/Footer... | ih | text | | dialog
+Insert > Footnote > Create | ifc | text | ctrl+Home End ~ n o t e ctrl+F4 | act
+Insert > Footnote > Edit... | ife | parts | | dialog
+Insert > Footnote > New Number... | ifn | parts | | dialog
+Insert > Footnote > Options... | ifo | parts | | dialog
+Insert > Endnote > Create | iec | text | ctrl+Home End ~ n o t e ctrl+F4 | act
+Insert > Endnote > Edit... | iee | parts | | dialog
+Insert > Endnote > New Number... | ien | parts | | dialog
+Insert > Endnote > Options... | ieo | parts | | dialog
+Insert > Endnote > Placement... | iep | parts | | dialog
+Insert > Watermark... | iw | text | | dialog
+Insert > Graphics > From File... | igf | text | | dialog
+Insert > Graphics > Draw Picture | igd | text | | view
+Insert > Graphics > Chart... | igh | text | | view
+Insert > Graphics > Custom Box... | igb | text | | dialog
+Insert > Shape > Draw Line | iad | text | ~ @200,300:400,450 | act
+Insert > Shape > Horizontal Line | iah | text | ctrl+Home | act
+Insert > Shape > Vertical Line | iav | text | ctrl+Home | act
+Insert > Shape > Custom Line... | ial | text | | dialog
+Insert > Shape > Polyline | iap | text | ~ @200,300 @400,300 @@300,450 | act
+Insert > Shape > Polygon | iay | text | ~ @200,300 @400,300 @@300,450 | act
+Insert > Shape > Rectangle | iar | text | ~ @200,300:400,450 | act
+Insert > Shape > Rounded Rectangle | ian | text | ~ @200,300:400,450 | act
+Insert > Shape > Circle | iac | text | ~ @200,300:400,450 | act
+Insert > Shape > Ellipse | iae | text | ~ @200,300:400,450 | act
+Insert > Shape > Arrow | iaw | text | ~ @200,300:400,450 | act
+Insert > Text Box | ix | text | ctrl+Home ~ n o t e @150,450 | act
+Insert > Comment > Create | imc | text | | view
+Insert > Comment > Edit | ime | parts | ctrl+End | view
+Insert > Comment > Convert to Text | imt | parts | ctrl+End | act
+Insert > Equation... | iu | text | | view
+Insert > Spreadsheet/Database > Import... | iri | text | | dialog
+Insert > Spreadsheet/Database > Create Link... | irc | text | | dialog
+Insert > Spreadsheet/Database > Edit Link... | ire | text | | dialog
+Insert > Spreadsheet/Database > Update... | iru | text | | dialog
+Insert > Spreadsheet/Database > Options... | iro | text | | dialog
+Insert > Other > Filename | iof | text | ctrl+End | act
+Insert > Other > Path and Filename | iop | text | ctrl+End | act
+Insert > Other > Counter... | ioc | text | | dialog
+Insert > Other > Bar Code... | iob | text | | dialog
+Insert > File... | ii | text | | dialog
+Insert > New Page | ip | text | ctrl+Home Down | act
+Format > Font... | rf | text | | dialog
+Format > Line > Tab Set... | rlt | text | | dialog
+Format > Line > Height... | rlh | text | | dialog
+Format > Line > Spacing... | rls | text | | dialog
+Format > Line > Numbering... | rln | text | | dialog
+Format > Line > Center | rlc | text | ctrl+Home | act
+Format > Line > Flush Right | rlf | text | ctrl+Home | act
+Format > Line > Flush Right with Dot Leaders | rll | text | ctrl+Home End | act
+Format > Line > Other Codes... | rlo | text | | dialog
+Format > Paragraph > Format... | raf | text | | dialog
+Format > Paragraph > Drop Cap | rar | text | ctrl+Home | act
+Format > Paragraph > Border/Fill... | rab | text | | dialog
+Format > Paragraph > Indent | rai | text | ctrl+Home | act
+Format > Paragraph > Hanging Indent | rah | text | ctrl+Home | act
+Format > Paragraph > Double Indent | rad | text | ctrl+Home | act
+Format > Paragraph > Back Tab | rat | text | ctrl+Home | act
+Format > Columns... | rc | text | | dialog
+Format > Page > Page Setup > Page Size... | rpgs | text | | dialog
+Format > Page > Page Setup > Subdivide Page... | rpgv | text | | dialog
+Format > Page > Page Setup > Margins... | rpgm | text | | dialog
+Format > Page > Page Setup > Two-Sided Printing... | rpgt | text | | dialog
+Format > Page > Center... | rpc | text | | dialog
+Format > Page > Suppress... | rpu | text | | dialog
+Format > Page > Delay Codes... | rpd | text | | dialog
+Format > Page > Force Page... | rpf | text | | dialog
+Format > Page > Page Numbering > Numbering... | rpnn | text | | dialog
+Format > Page > Page Numbering > Insert Page Number > Page Number | rpnip | text | ctrl+Home | act
+Format > Page > Page Numbering > Insert Page Number > Secondary Number | rpnis | text | ctrl+Home | act
+Format > Page > Page Numbering > Insert Page Number > Chapter Number | rpnic | text | ctrl+Home | act
+Format > Page > Page Numbering > Insert Page Number > Volume Number | rpniv | text | ctrl+Home | act
+Format > Page > Page Numbering > Insert Page Number > Total Pages | rpnit | text | ctrl+Home | act
+Format > Page > Page Numbering > Count Pages... | rpnc | text | | dialog
+Format > Page > Border/Fill... | rpb | text | | dialog
+Format > Justification > Left | rjl | text | ctrl+Home ctrl+r Down | act
+Format > Justification > Right | rjr | text | ctrl+Home | act
+Format > Justification > Center | rje | text | ctrl+Home | act
+Format > Justification > Full | rjf | text | ctrl+Home | act
+Format > Justification > All | rja | text | ctrl+Home | act
+Format > Margins... | rm | text | | dialog
+Format > Make It Fit... | ri | text | | dialog
+Format > Keep Text Together... | rk | text | | dialog
+Format > Typesetting > Advance... | rta | text | | dialog
+Format > Typesetting > Overstrike... | rto | text | | dialog
+Format > Typesetting > Printer Command... | rtp | text | | dialog
+Format > Typesetting > Word/Letter Spacing... | rtw | text | | dialog
+Format > Typesetting > Manual Kerning... | rtm | text | ctrl+Home Right Right | dialog
+Format > Envelope... | rv | text | | dialog
+Format > Labels... | rb | text | | dialog
+Format > QuickFormat... | rq | text | | dialog
+Format > Graphics Styles... | rg | text | | dialog
+Format > Styles... | rs | text | | dialog
+Tools > Spell Check... | ts | text | | dialog
+Tools > Thesaurus... | th | text | ctrl+Home | dialog
+Tools > Grammatik... | tk | text | | dialog
+Tools > QuickCorrect... | tq | text | | dialog
+Tools > Proofread > Off | tfo | text | | view
+Tools > Proofread > Spell-As-You-Go | tfa | text | | view
+Tools > Proofread > Grammar-As-You-Go | tfg | text | | view
+Tools > Proofread > Prompt-As-You-Go | tfp | text | | view
+Tools > Language > Settings... | tus | text | | dialog
+Tools > Language > Hyphenation... | tuh | text | | dialog
+Tools > Language > Character Mapping... | tuc | text | | dialog
+Tools > Macro > Play... | tmp | text | | dialog
+Tools > Macro > Record... | tmr | text | | dialog
+Tools > Macro > Pause | tmu | text | | view
+Tools > Macro > Edit... | tme | text | | dialog
+Tools > Macro > Macro Toolbar | tmm | text | | view
+Tools > Address Book... | ta | text | | dialog
+Tools > Merge... | te | text | | dialog
+Tools > Sort... | tr | text | | dialog
+Tools > Define Outline... | td | text | | dialog
+Tools > Highlight > On | t@276o | text | ctrl+Home shift+End | act
+Tools > Highlight > Print/Show | t@276p | text | | view
+Tools > Highlight > Remove | t@276r | highlight | ctrl+Home shift+End | act
+Tools > Highlight > Color... | t@276c | text | | dialog
+Tools > Hyperlink... | ty | text | | dialog
+Tools > Bookmark... | tb | parts | | dialog
+Tools > Reference > List | tcl | text | | view
+Tools > Reference > Index | tci | text | | view
+Tools > Reference > Cross-Reference | tcc | text | | view
+Tools > Reference > Table of Contents | tct | text | | view
+Tools > Reference > Table of Authorities | tca | text | | view
+Tools > Reference > Generate... | tcn | text | | dialog
+Window > Cascade | wc | text | | view
+Window > Tile Top to Bottom | wt | text | | view
+Window > Tile Side by Side | ws | text | | view
+Window > Minimize All | wm | text | | view
+Window > Close All | wl | text | | view
+Help > Contents... | hc | text | | dialog
+Help > Search for Help on... | hs | text | | dialog
+Help > PerfectExpert | he | text | | dialog
+Help > Macros... | hm | text | | dialog
+Help > Online Help | ho | text | | view
+Help > About Corel WordPerfect... | ha | text | | dialog
+Program > New Window | pn | text | | view
+Program > Open Window... | po | text | | dialog
+Program > Remote Window... | pr | text | | dialog
+Program > Save All | ps | text | ctrl+End space | act
+Program > File Manager... | pf | text | | dialog
+Program > Printer Control... | pc | text | | view
+Program > Exit | pe | text | | view
+Program > Preferences | e | text | | dialog

@@ -29,7 +29,7 @@ pub use prefix::{
     PACKET_MERGE_ASSOCIATED_FILE, PACKET_MERGE_FILE_KIND, PACKET_PAGE_COUNT, PACKET_PAGE_NUM_FORMAT, PACKET_PREFIX_TIMESTAMP, PACKET_PRINTER_SELECTION,
     PACKET_STYLE_DATA, PACKET_SUBDOCUMENT, WPD_INDEX_ENTRY_LEN,
 };
-pub use stream::{
+pub use stream::{has_a_place, 
     decode_document_area, encode_document_area, encode_document_area_iter, fixed_function_len,
     encode_paired_document_area, unpaired_expansion_codes,
 };

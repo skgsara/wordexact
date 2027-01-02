@@ -531,15 +531,19 @@ pub fn run(action: FormatAction, state: &Rc<RefCell<AppState>>) -> bool {
             let code_at = |at: Option<usize>| {
                 let st = state.borrow();
                 let chars = match st.document().tokens().get(at?) {
-                    Some(Token::RawVariable(rv)) => rv.overstrike_chars()?.into_iter().collect::<String>(),
+                    Some(Token::RawVariable(rv)) => wp_core::overstrike::overstrike_text(&rv.overstrike_parts()?),
                     _ => return None,
                 };
                 Some((at?, chars))
             };
             let cursor = state.borrow().document().cursor();
+            let others = {
+                let st = state.borrow();
+                st.document().overstrike_from(cursor, true).or_else(|| st.document().overstrike_from(cursor, false)).is_some()
+            };
             let mut shown = code_at(Some(cursor)).or_else(|| code_at(cursor.checked_sub(1)));
             loop {
-                match forms::overstrike(shown.as_ref().map(|s| s.1.as_str())) {
+                match forms::overstrike(shown.as_ref().map(|s| s.1.as_str()), others) {
                     None => return false,
                     Some(OverstrikeAnswer::Go { forward }) => {
                         let from = shown.as_ref().map_or(cursor, |s| if forward { s.0 + 1 } else { s.0 });
@@ -579,7 +583,8 @@ pub fn run(action: FormatAction, state: &Rc<RefCell<AppState>>) -> bool {
                     baseline: doc.baseline_placement(),
                 }
             };
-            let Some(new) = forms::word_letter_spacing(&now).filter(|new| *new != now) else { return false };
+            let pitch = state.borrow().pitch_at_cursor();
+            let Some(new) = forms::word_letter_spacing(&now, pitch).filter(|new| *new != now) else { return false };
             state.borrow_mut().set_typesetting(&now, &new);
         }
         FormatAction::ManualKerning => {

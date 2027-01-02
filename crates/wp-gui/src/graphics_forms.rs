@@ -386,30 +386,8 @@ pub fn box_wrap(b: &BoxSpec) -> Option<BoxSpec> {
     Some(out)
 }
 
-/// A list of box styles, as WP shows it for Style... and Custom Box. With `describe` each style is
-/// described beside the list.
-fn style_list(title: &str, styles: &[(String, BoxSpec)], chosen: usize, describe: bool) -> Option<String> {
-    let form = Form::new(title, if describe { 366 } else { 234 }, 310);
-    let names: Vec<&str> = styles.iter().map(|s| &*s.0).collect();
-    form.note(6, 6, 120, 18, if describe { "Style Name:" } else { "Styles:" });
-    let list = form.list(6, 26, if describe { 130 } else { 222 }, 166, &names, chosen);
-    if describe {
-        let mut text = Frame::new(146, 26, 212, 166, None);
-        text.set_align(fltk::enums::Align::Left | fltk::enums::Align::Inside | fltk::enums::Align::Top);
-        text.set_label_size(12);
-        let about: Vec<String> = styles.iter().map(|s| describe_style(&s.1)).collect();
-        text.set_label(about.get(chosen).map_or("", |s| s));
-        list.clone().set_callback(move |l| {
-            if let Some(s) = usize::try_from(l.value() - 1).ok().and_then(|i| about.get(i)) {
-                text.set_label(s);
-                text.redraw();
-            }
-        });
-    }
-    form.run(206).then(|| usize::try_from(list.value() - 1).ok().and_then(|i| names.get(i)).map(|n| n.to_string())).flatten()
-}
-
-fn describe_style(b: &BoxSpec) -> String {
+/// What a box style says: placement, content, height, both positions and width.
+fn box_details(b: &BoxSpec) -> [String; 6] {
     let anchor = ["Page", "Paragraph", "Character"][usize::from(b.general & 7).min(2)];
     let content = match b.content {
         CONTENT_TEXT => "Text",
@@ -418,23 +396,86 @@ fn describe_style(b: &BoxSpec) -> String {
         _ => "Empty",
     };
     let size = |(kind, v): (u8, u16)| if kind != 0 { "Auto".to_string() } else { crate::dialogs::wpu_to_inches(v.into()) };
-    let horizontal = ["Left (Margin)", "Right (Margin)", "Center (Margin)", "Full (Margin)"][usize::from(b.h_flags >> 2 & 3)];
-    format!(
-        "Box Placement: {anchor}\nContent Type: {content}\nHoriz Position: {horizontal}\nWidth: {}\nHeight: {}",
-        size(b.width),
-        size(b.height)
-    )
+    let place = |flags: u8, names: [&str; 4], offset: i16| match flags & 3 {
+        0 => crate::dialogs::wpu_to_inches(offset.into()),
+        n => format!("{}{}", names[usize::from(flags >> 2 & 3)], if n == 2 { " (Column)" } else { " (Margin)" }),
+    };
+    let horizontal = match b.general & 7 {
+        2 => "With the Text".into(),
+        _ => place(b.h_flags, ["Left", "Right", "Center", "Full"], b.h_offset),
+    };
+    let vertical = match b.general & 7 {
+        0 => place(b.v_flags, ["Top", "Bottom", "Center", "Full"], b.v_offset),
+        1 => crate::dialogs::wpu_to_inches(b.v_offset.into()),
+        _ => "On the Line".into(),
+    };
+    [anchor.into(), content.into(), size(b.height), horizontal, vertical, size(b.width)]
 }
 
-/// Insert > Graphics > Custom Box.
-pub fn custom_box(styles: &[(String, BoxSpec)]) -> Option<String> {
-    style_list("Custom Box", styles, 0, true)
+/// Insert > Graphics > Custom Box. `Some(None)` is the Styles... button.
+pub fn custom_box(styles: &[(String, BoxSpec)]) -> Option<Option<String>> {
+    let form = Form::new("Custom Box", 400, 320);
+    let names: Vec<&str> = styles.iter().map(|s| &*s.0).collect();
+    form.note(6, 6, 120, 18, "Style Name:");
+    let list = form.list(6, 26, 120, 166, &names, 0);
+    let more = form.end_button(326, 26, 68, "Styles...");
+    let labels = ["Box Placement:", "Content Type:", "Height:", "Horiz Position:", "Vert Position:", "Width:"];
+    let about: Vec<[String; 6]> = styles.iter().map(|s| box_details(&s.1)).collect();
+    let mut values = Vec::new();
+    for (i, name) in labels.into_iter().enumerate() {
+        let (x, y) = (if i < 3 { 6 } else { 190 }, 208 + 18 * (i as i32 % 3));
+        let mut f = Frame::new(x, y, 96, 18, name);
+        f.set_align(fltk::enums::Align::Right | fltk::enums::Align::Inside);
+        f.set_label_size(12);
+        let mut value = Frame::new(x + 100, y, if i < 3 { 80 } else { 110 }, 18, None);
+        value.set_align(fltk::enums::Align::Left | fltk::enums::Align::Inside);
+        value.set_label_size(12);
+        values.push(value);
+    }
+    let specs: Vec<BoxSpec> = styles.iter().map(|s| s.1.clone()).collect();
+    let shown = Rc::new(Cell::new(0usize));
+    let mut picture = {
+        let shown = shown.clone();
+        form.preview(140, 26, 120, 166, move |x, y, w, h| {
+            crate::page_forms::sheet(x, y, w, h);
+            crate::page_forms::lines(x + 10, y + 12, w - 24, h - 28, 5, Color::from_rgb(170, 170, 170));
+            let Some(b) = specs.get(shown.get()) else { return };
+            let (bw, bh) = ((i32::from(b.width.1) / 100).clamp(14, w - 24), if b.height.0 != 0 { 30 } else { (i32::from(b.height.1) / 100).clamp(8, h - 28) });
+            let bx = x + 10 + [0, w - 24 - bw, (w - 24 - bw) / 2, 0][usize::from(b.h_flags >> 2 & 3)];
+            let (bw, bx) = if b.h_flags >> 2 & 3 == 3 { (w - 24, x + 10) } else { (bw, bx) };
+            fltk::draw::draw_rect_fill(bx, y + 14, bw, bh, Color::White);
+            match &b.border {
+                Some(border) if border.has_lines() => crate::pictures::border(bx, y + 14, bw, bh, border, None),
+                _ => {
+                    fltk::draw::set_draw_color(Color::from_rgb(120, 120, 120));
+                    fltk::draw::draw_rect(bx, y + 14, bw, bh);
+                }
+            }
+        })
+    };
+    let mut show = move |i: usize| {
+        shown.set(i);
+        for (f, text) in values.iter_mut().zip(about.get(i).into_iter().flatten()) {
+            f.set_label(text);
+        }
+        picture.redraw();
+    };
+    show(0);
+    list.clone().set_callback(move |l| show(usize::try_from(l.value() - 1).unwrap_or(0)));
+    if !form.run(272) {
+        return more.get().then_some(None);
+    }
+    usize::try_from(list.value() - 1).ok().and_then(|i| names.get(i)).map(|n| Some(n.to_string()))
 }
 
 /// Another style for a box.
 pub fn box_style(styles: &[(String, BoxSpec)], now: Option<&str>) -> Option<String> {
     let chosen = styles.iter().position(|s| Some(&*s.0) == now).unwrap_or(0);
-    style_list("Box Styles", styles, chosen, false).filter(|s| Some(&**s) != now)
+    let form = Form::new("Box Styles", 234, 310);
+    let names: Vec<&str> = styles.iter().map(|s| &*s.0).collect();
+    form.note(6, 6, 120, 18, "Styles:");
+    let list = form.list(6, 26, 222, 166, &names, chosen);
+    form.run(206).then(|| usize::try_from(list.value() - 1).ok().and_then(|i| names.get(i)).map(|n| n.to_string())).flatten().filter(|s| Some(&**s) != now)
 }
 
 /// What the Graphics Styles dialog is left for.
@@ -442,7 +483,8 @@ pub fn box_style(styles: &[(String, BoxSpec)], now: Option<&str>) -> Option<Stri
 pub enum StylesAnswer {
     Create(StyleSort),
     Edit(StyleSort, String),
-    Delete(StyleSort, String),
+    /// An entry of the Options button.
+    Option(usize, StyleSort, String),
 }
 
 /// WP's Graphics Styles dialog: a list of each kind of style. `names` lists the styles of a kind. The
@@ -468,7 +510,7 @@ pub fn graphics_styles(sort: StyleSort, names: &dyn Fn(StyleSort) -> Vec<String>
     }
     let create = form.end_button(170, 22, 62, "Create...");
     let edit = form.end_button(170, 51, 62, "Edit...");
-    let delete = form.end_button(170, 80, 62, "Delete");
+    let more = crate::style_forms::graphics_options(&form, 170, 80, 64);
     form.note(6, 268, 226, 18, "Viewing: Graphics Styles in Current Document");
     form.run_close(300);
     let i = sorts.chosen();
@@ -476,7 +518,7 @@ pub fn graphics_styles(sort: StyleSort, names: &dyn Fn(StyleSort) -> Vec<String>
     match name {
         _ if create.get() => Some(StylesAnswer::Create(sort)),
         Some(name) if edit.get() => Some(StylesAnswer::Edit(sort, name)),
-        Some(name) if delete.get() => Some(StylesAnswer::Delete(sort, name)),
+        name if more.get().is_some() => Some(StylesAnswer::Option(more.get().unwrap_or(0), sort, name.unwrap_or_default())),
         _ => None,
     }
 }
@@ -501,7 +543,11 @@ pub fn edit_box_style(name: &str, b: &BoxSpec) -> BoxStyleAnswer {
     use crate::graphics_actions::BoxCommand as C;
     let form = Form::new("Edit Box Style", 350, 290);
     form.note(8, 8, 200, 20, &format!("Style Name: {name}"));
-    form.note(8, 40, 200, 110, &describe_style(b));
+    let [anchor, content, height, across, down, width] = box_details(b);
+    let about = format!(
+        "Box Placement: {anchor}\nContent Type: {content}\nHoriz Position: {across}\nVert Position: {down}\nWidth: {width}\nHeight: {height}"
+    );
+    form.note(8, 40, 200, 110, &about);
     let parts = [
         ("Caption...", C::Caption), ("Content...", C::Content), ("Position...", C::Position), ("Size...", C::Size),
         ("Border/Fill...", C::BorderFill), ("Text Wrap...", C::Wrap),
@@ -845,9 +891,16 @@ fn fill_names() -> Vec<(String, Option<FillKind>)> {
     out
 }
 
+/// What the line dialog is left with.
+pub enum LineAnswer {
+    Use(Box<LineSpec>),
+    /// The Line Styles... button: the styles of the document first, then this dialog again.
+    Styles,
+}
+
 /// WP's Create and Edit Graphics Line dialog. `own` are the line styles made in the document.
-pub fn graphics_line(title: &str, l: &LineSpec, own: &[(String, LineStyle)]) -> Option<LineSpec> {
-    let form = Form::new(title, 560, 400);
+pub fn graphics_line(title: &str, l: &LineSpec, own: &[(String, LineStyle)]) -> Option<LineAnswer> {
+    let form = Form::new(title, 600, 400);
     let listed: Vec<&str> = std::iter::once("<Own Style>").chain(line_styles::names()).collect();
     let first_own = listed.len();
     let names: Vec<&str> = listed.iter().copied().chain(own.iter().map(|s| s.0.as_str())).collect();
@@ -855,10 +908,11 @@ pub fn graphics_line(title: &str, l: &LineSpec, own: &[(String, LineStyle)]) -> 
         Some(n) => names.iter().position(|x| *x == n).unwrap_or(0),
         None => own.iter().position(|s| s.1 == l.style).map_or(0, |i| first_own + i),
     };
-    let style = form.choice(90, 10, 180, "Line Style:", &names, at);
-    form.frame(6, 58, 150, 32, "Line Type");
-    let kind = form.radios(&[(10, 62, "Horizontal"), (84, 62, "Vertical")], usize::from(l.vertical));
-    form.frame(6, 112, 264, 160, "Position/Length");
+    let style = form.choice(90, 10, 150, "Line Style:", &names, at);
+    let styles = form.end_button(508, 10, 86, "Line Styles...");
+    form.frame(6, 58, 180, 32, "Line Type");
+    let kind = form.radios(&[(10, 62, "Horizontal"), (96, 62, "Vertical")], usize::from(l.vertical));
+    form.frame(6, 112, 234, 160, "Position/Length");
     let across = ["Set", "Left", "Right", "Centered", "Full", "Column Aligned"];
     let down = ["Set", "Top", "Bottom", "Centered", "Full", "Baseline"];
     let index = |flags: u8| match flags & 3 {
@@ -867,33 +921,113 @@ pub fn graphics_line(title: &str, l: &LineSpec, own: &[(String, LineStyle)]) -> 
         _ => 1 + usize::from(flags >> 2 & 3),
     };
     let h = form.choice(90, 120, 110, "Horizontal:", &across, index(l.h_flags));
-    let x = form.length(206, 144, 58, "at", l.h_offset.into());
+    let x = form.spin_length(168, 146, 70, "at:", l.h_offset.into(), (-24_000, 24_000));
     let v = form.choice(90, 176, 110, "Vertical:", &down, index(l.v_flags));
-    let y = form.length(206, 200, 58, "at", l.v_offset.into());
-    let length = form.length(206, 240, 58, "Length:", l.length.into());
-    form.frame(6, 292, 264, 40, "Spacing");
-    let above = form.length(90, 300, 50, "Above Line:", l.space[0].into());
-    let below = form.length(212, 300, 50, "Below Line:", l.space[1].into());
-    form.frame(284, 112, 268, 74, "Change Color");
+    let y = form.spin_length(168, 202, 70, "at:", l.v_offset.into(), (-24_000, 24_000));
+    let length = form.spin_length(168, 240, 70, "Length:", l.length.into(), (1, 60_000));
+    form.frame(6, 292, 234, 54, "Spacing");
+    let above = form.spin_length(168, 296, 70, "Above Line:", l.space[0].into(), (0, 12_000));
+    let below = form.spin_length(168, 321, 70, "Below Line:", l.space[1].into(), (0, 12_000));
+    form.frame(252, 184, 246, 70, "Change Color");
     let chosen_color = Rc::new(Cell::new(false));
     let color = swatch(
-        form.color_button(370, 120, "Line Color:"),
+        form.color_button(330, 192, "Line Color:"),
         [l.rgb[0], l.rgb[1], l.rgb[2], 100],
         chosen_color.clone(),
     );
-    let own_color = form.check(292, 146, "Use Line Style Color", l.style_color);
-    form.frame(284, 206, 268, 74, "Change Thickness");
-    let thickness = form.length(370, 214, 60, "Thickness:", l.thickness.into());
+    let own_color = form.check(260, 220, "Use Line Style Color", l.style_color);
+    form.frame(252, 276, 246, 70, "Change Thickness");
+    let thickness = form.spin_length(330, 284, 76, "Thickness:", l.thickness.into(), (1, 2400));
     let same = i32::from(l.thickness) == l.style.thickness();
-    let own_thickness = form.check(292, 244, "Use Line Style Thickness", same);
+    let own_thickness = form.check(260, 314, "Use Line Style Thickness", same);
+    // The line by itself, and where it stands on the page.
+    let look = {
+        let (style, own, old) = (style.clone(), own.to_vec(), l.style.clone());
+        let plain = wp_core::Document::new();
+        let listed: Vec<Option<LineStyle>> = names.iter().map(|n| plain.line_style_look(n)).collect();
+        move || -> LineStyle {
+            let i = style.value().max(0) as usize;
+            let chosen = match i.checked_sub(first_own) {
+                Some(n) => own.get(n).map(|s| s.1.clone()),
+                None => listed.get(i).cloned().flatten(),
+            };
+            chosen.unwrap_or_else(|| old.clone())
+        }
+    };
+    let line_color = {
+        let (own_color, chosen_color, color) = (own_color.clone(), chosen_color.clone(), color.clone());
+        move || (!own_color.value() || chosen_color.get()).then(|| { let c = color.get(); Color::from_rgb(c[0], c[1], c[2]) })
+    };
+    let one = {
+        let (look, line_color, kind) = (look.clone(), line_color.clone(), kind.clone());
+        form.preview(252, 8, 180, 26, move |x, y, w, h| {
+            crate::page_forms::sheet(x, y, w, h);
+            if kind.chosen() == 1 {
+                crate::pictures::line(x + w / 2, y + 3, h - 10, true, &look(), line_color());
+            } else {
+                let thick = look().thickness() / 16;
+                crate::pictures::line(x + 30, y + ((h - 4 - thick) / 2).max(1), w - 64, false, &look(), line_color());
+            }
+        })
+    };
+    let page = {
+        let (kind, h, v, x_field, y_field, length) = (kind.clone(), h.clone(), v.clone(), x.clone(), y.clone(), length.clone());
+        form.preview(326, 42, 92, 120, move |x, y, w, hh| {
+            crate::page_forms::sheet(x, y, w, hh);
+            // A letter page with margins of an inch: 8 pixels for 1200 WPU.
+            let px = |wpu: i32| wpu * 10 / 1200;
+            let (left, top, wide, high) = (x + 10, y + 10, w - 24, hh - 24);
+            crate::page_forms::lines(left, top, wide, high, 3, Color::from_rgb(150, 150, 150));
+            let vertical = kind.chosen() == 1;
+            let long = px(wpu(&length, 1, 60_000, 7800)).max(2);
+            let (a, d) = (h.value(), v.value());
+            let long = if (vertical && d == 4) || (!vertical && a == 4) { if vertical { high } else { wide } } else { long.min(if vertical { high } else { wide }) };
+            let thick = (look().thickness() / 48).clamp(1, 10);
+            let (lw, lh) = if vertical { (thick, long) } else { (long, thick) };
+            let lx = match a {
+                0 => x + px(wpu(&x_field, -24_000, 24_000, 0)),
+                2 => left + wide - lw,
+                3 => left + (wide - lw) / 2,
+                _ => left,
+            };
+            let ly = match d {
+                0 => y + px(wpu(&y_field, -24_000, 24_000, 0)),
+                2 => top + high - lh,
+                3 => top + (high - lh) / 2,
+                5 => top + high / 4,
+                _ => top,
+            };
+            fltk::draw::set_draw_color(line_color().unwrap_or(Color::Black));
+            fltk::draw::draw_rectf(lx.clamp(x, x + w - 6), ly.clamp(y, y + hh - 6), lw, lh);
+        })
+    };
+    let again = move || {
+        one.clone().redraw();
+        page.clone().redraw();
+    };
+    for mut list in [style.clone(), h.clone(), v.clone()] {
+        let again = again.clone();
+        list.set_callback(move |_| again());
+    }
+    for mut field in [x.clone(), y.clone(), length.clone()] {
+        let again = again.clone();
+        field.set_trigger(fltk::enums::CallbackTrigger::Changed);
+        field.set_callback(move |_| again());
+    }
+    {
+        let again = again.clone();
+        let also = again.clone();
+        kind.on_any(move |_| also());
+        own_color.clone().set_callback(move |_| again());
+    }
     {
         let mut own = own_thickness.clone();
         let mut field = thickness.clone();
         field.set_trigger(fltk::enums::CallbackTrigger::Changed);
         field.set_callback(move |_| own.set_value(false));
     }
-    if !form.run(346) {
-        return None;
+    if !form.run(356) {
+        return styles.get().then_some(LineAnswer::Styles);
     }
     let mut out = l.clone();
     let vertical = kind.chosen() == 1;
@@ -936,7 +1070,7 @@ pub fn graphics_line(title: &str, l: &LineSpec, own: &[(String, LineStyle)]) -> 
         let c = color.get();
         out.rgb = [c[0], c[1], c[2]];
     }
-    Some(out)
+    Some(LineAnswer::Use(Box::new(out)))
 }
 
 /// Insert > Other > Bar Code: the digits, or `None`.

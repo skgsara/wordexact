@@ -372,6 +372,11 @@ pub struct DisplayPrefs {
     pub toolbars: Vec<String>,
     pub blinking_cursor: bool,
     pub show_reveal_codes_on_new: bool,
+    /// The ruler, and the signs of Show ¶, are there from the start.
+    #[serde(default)]
+    pub show_ruler: bool,
+    #[serde(default)]
+    pub show_symbols: bool,
     pub reveal_codes_ratio_pct: u8,
     pub reveal_wrap_lines: bool,
     pub reveal_show_spaces_as_diamonds: bool,
@@ -393,7 +398,9 @@ impl Default for DisplayPrefs {
             web_page_warning: true,
             toolbars: Vec::new(),
             blinking_cursor: true,
-            show_reveal_codes_on_new: true,
+            show_reveal_codes_on_new: false,
+            show_ruler: false,
+            show_symbols: false,
             reveal_codes_ratio_pct: 28,
             reveal_wrap_lines: false,
             reveal_show_spaces_as_diamonds: true,
@@ -449,6 +456,27 @@ pub struct FileMenuPrefs {
     pub link_icons: bool,
     /// QuickList of the file dialogs: `path` or `path|description`, one in a line.
     pub quicklist: String,
+    /// How often Repeat Next Action offers to repeat.
+    pub repeat_times: u32,
+    /// The QuickMark is set when a document is saved, and gone to when it is opened.
+    pub quickmark_on_save: bool,
+    pub quickmark_on_open: bool,
+    /// A click on a link goes to its target.
+    pub links_active: bool,
+    /// Paper sizes the user made, one in a line: see [`crate::paper::Paper::to_line`].
+    pub paper_sizes: String,
+    /// Directories with the user's own Type 1 fonts, one in a line.
+    pub font_dirs: String,
+    /// Font Map: `face=face used in print`, one in a line.
+    pub font_map: String,
+    /// Fields of the Document Summary dialog in their order, one in a line; empty for WP's ten.
+    pub summary_fields: String,
+    /// Labels the user made, one in a line.
+    pub labels: String,
+    /// The Style List shows the styles of the personal library.
+    pub style_library: bool,
+    /// How many actions Undo can take back.
+    pub undo_items: u32,
     /// Personal Info of ExpressDocs: name, title, company, address, city, phone, fax.
     pub personal: [String; 7],
 }
@@ -463,6 +491,17 @@ impl Default for FileMenuPrefs {
             links_on_open: false,
             link_icons: true,
             quicklist: String::new(),
+            repeat_times: 8,
+            quickmark_on_save: false,
+            quickmark_on_open: false,
+            links_active: true,
+            paper_sizes: String::new(),
+            font_dirs: String::new(),
+            font_map: String::new(),
+            summary_fields: String::new(),
+            labels: String::new(),
+            style_library: true,
+            undo_items: 256,
             personal: Default::default(),
         }
     }
@@ -480,6 +519,17 @@ impl FileMenuPrefs {
             ("links_on_open".into(), self.links_on_open.to_string()),
             ("link_icons".into(), self.link_icons.to_string()),
             ("quicklist".into(), self.quicklist.clone()),
+            ("repeat_times".into(), self.repeat_times.to_string()),
+            ("quickmark_on_save".into(), self.quickmark_on_save.to_string()),
+            ("quickmark_on_open".into(), self.quickmark_on_open.to_string()),
+            ("links_active".into(), self.links_active.to_string()),
+            ("paper_sizes".into(), self.paper_sizes.clone()),
+            ("font_dirs".into(), self.font_dirs.clone()),
+            ("font_map".into(), self.font_map.clone()),
+            ("summary_fields".into(), self.summary_fields.clone()),
+            ("labels".into(), self.labels.clone()),
+            ("style_library".into(), self.style_library.to_string()),
+            ("undo_items".into(), self.undo_items.to_string()),
         ];
         out.extend(Self::PERSONAL.iter().zip(&self.personal).map(|(k, v)| (format!("personal_{k}"), v.clone())));
         out
@@ -494,6 +544,17 @@ impl FileMenuPrefs {
             "templates_dir" => self.templates_dir = val.into(),
             "links_on_open" => self.links_on_open = parse_bool_val(val)?,
             "quicklist" => self.quicklist = val.into(),
+            "repeat_times" => self.repeat_times = val.parse::<u32>().ok()?.clamp(1, 9999),
+            "quickmark_on_save" => self.quickmark_on_save = parse_bool_val(val)?,
+            "quickmark_on_open" => self.quickmark_on_open = parse_bool_val(val)?,
+            "links_active" => self.links_active = parse_bool_val(val)?,
+            "paper_sizes" => self.paper_sizes = val.into(),
+            "font_dirs" => self.font_dirs = val.into(),
+            "font_map" => self.font_map = val.into(),
+            "summary_fields" => self.summary_fields = val.into(),
+            "labels" => self.labels = val.into(),
+            "style_library" => self.style_library = parse_bool_val(val)?,
+            "undo_items" => self.undo_items = val.parse::<u32>().ok()?.clamp(1, 9999),
             "link_icons" => self.link_icons = parse_bool_val(val)?,
             _ => {
                 let at = key.strip_prefix("personal_").and_then(|k| Self::PERSONAL.iter().position(|p| *p == k));
@@ -700,6 +761,16 @@ impl ProofingPrefs {
         options
     }
 
+    /// What the speller reports.
+    pub fn spell_options(&self) -> crate::SpellCheckOptions {
+        crate::SpellCheckOptions {
+            check_duplicate_words: self.check_duplicate_words,
+            check_irregular_caps: self.check_irregular_caps,
+            ignore_words_with_numbers: self.ignore_words_with_numbers,
+            ignore_all_caps: self.ignore_all_caps,
+        }
+    }
+
     pub fn quick_correct_options(&self) -> crate::QuickCorrectOptions {
         use crate::SentenceSpaces;
         let mut options = crate::QuickCorrectOptions {
@@ -791,7 +862,7 @@ impl Default for ProofingPrefs {
             quick_correct_words: Vec::new(),
             check_duplicate_words: true,
             check_irregular_caps: true,
-            ignore_words_with_numbers: true,
+            ignore_words_with_numbers: false,
             ignore_all_caps: true,
             user_dictionary_path: String::new(),
         }
@@ -900,6 +971,8 @@ impl Preferences {
         out.push_str(&format!("web_page_warning = {}\n", self.display.web_page_warning));
         out.push_str(&format!("toolbars = {}\n", self.display.toolbars.join(", ")));
         out.push_str(&format!("blinking_cursor = {}\n", self.display.blinking_cursor));
+        out.push_str(&format!("show_ruler = {}\n", self.display.show_ruler));
+        out.push_str(&format!("show_symbols = {}\n", self.display.show_symbols));
         out.push_str(&format!(
             "show_reveal_codes_on_new = {}\n",
             self.display.show_reveal_codes_on_new
@@ -1257,6 +1330,8 @@ impl Preferences {
                 ("display", "blinking_cursor") => {
                     prefs.display.blinking_cursor = parse_bool_val(val).ok_or_else(invalid)?;
                 }
+                ("display", "show_ruler") => prefs.display.show_ruler = parse_bool_val(val).ok_or_else(invalid)?,
+                ("display", "show_symbols") => prefs.display.show_symbols = parse_bool_val(val).ok_or_else(invalid)?,
                 ("display", "show_reveal_codes_on_new") => {
                     prefs.display.show_reveal_codes_on_new =
                         parse_bool_val(val).ok_or_else(invalid)?;
