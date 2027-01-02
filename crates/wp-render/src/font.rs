@@ -1030,6 +1030,19 @@ impl FontCatalog {
         )
     }
 
+    /// Ascents for the baseline row in the window: of the face `style` is laid out with and of that its letters
+    /// come from. The attributes bold and italic do not count, but the faces they bring for a printer's font do. Unlike
+    /// in the layout, a face of one width counts by its own measures.
+    pub(crate) fn ascents(&self, style: &FontStyle) -> [i32; 2] {
+        let of = |style: &FontStyle| {
+            let marks = printer_vertical(style).or_else(|| self.table_face(style).and_then(|face| face.vertical));
+            let marks = marks.or_else(|| self.metrics_for(style).map(|afm| (afm.cap_height, afm.descender.abs())));
+            crate::baseline::ascent(style.size_50pt, marks.unwrap_or((662, 210)), self.is_fixed_pitch(style))
+        };
+        let own = of(&FontStyle { bold: false, italic: false, ..*style });
+        [own, screen_style(style).map_or(own, |drawn| of(&drawn))]
+    }
+
     /// Widths and line height of a style that do not come from the font it is drawn with.
     fn table_face(&self, style: &FontStyle) -> Option<Rc<FaceWidths>> {
         if is_postscript_font(style) {
@@ -1422,9 +1435,9 @@ fn printer_vertical(style: &FontStyle) -> Option<(i32, i32)> {
         });
     }
     if style.family.starts_with(PRINTER_TIMES) {
-        Some((674, 217))
+        Some((661, 222))
     } else if style.family.starts_with(PRINTER_UNIVERS) {
-        Some((723, 207))
+        Some((718, 218))
     } else {
         None
     }

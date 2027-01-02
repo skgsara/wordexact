@@ -3559,10 +3559,8 @@ struct LineRows {
     cut: i32,
 }
 
-/// With Y the top of the line, H its height and D its descent (all rounded to pixels on their
-/// own): the baseline row is round(Y) + round(H) - round(D), and rows from round(Y + H) on are
-/// cut. The first line of a table cell does not start at round(Y) but below the rule over the
-/// cell: the rule's row, its thickness in pixels, then the rounded distance (section 6.5).
+/// The baseline stands below round(Y), with Y the top of the line, as `baseline.rs` says, and rows from
+/// round(Y + H) on are cut, with H its height. In a cell everything counts from the row of the rule over the cell.
 fn line_rows(
     catalog: &FontCatalog,
     line: &LayoutLine,
@@ -3570,7 +3568,7 @@ fn line_rows(
     y_px: &impl Fn(i32) -> i32,
     len_px: &impl Fn(i32) -> i32,
 ) -> LineRows {
-    rows_of(&LineBox { rows: measured_rows(catalog, line, len_px), ..LineBox::of(line) }, standing, y_px, len_px)
+    rows_of(&LineBox { ascents: ascents(catalog, line), ..LineBox::of(line) }, standing, y_px, len_px)
 }
 
 /// Where a line stands among its neighbours, as far as the screen treats it otherwise for that.
@@ -3616,14 +3614,14 @@ fn with_standing(lines: &[LayoutLine], in_box: bool) -> impl Iterator<Item = (&L
     })
 }
 
-/// Rows from the top of `line` to its baseline where they were measured: the largest text of the line
-/// decides, in single spacing.
-fn measured_rows(catalog: &FontCatalog, line: &LayoutLine, len_px: &impl Fn(i32) -> i32) -> Option<i32> {
+/// What decides on the row of the baseline of `line`: the ascents of its largest text (`baseline.rs`).
+fn ascents(catalog: &FontCatalog, line: &LayoutLine) -> Option<[i32; 2]> {
     let style = &line.glyphs.iter().max_by_key(|g| g.style.size_50pt)?.style;
-    let rows = crate::baseline::rows_to_baseline(style, len_px(1200))?;
-    let upright = FontStyle { bold: false, italic: false, ..*style };
-    let ascent = catalog.line_metrics_wpu(&upright).ascender_wpu;
-    (line.baseline_y_wpu - line.y_top_wpu == ascent).then_some(rows)
+    let [own, letters] = catalog.ascents(style);
+    let ascent = line.baseline_y_wpu - line.y_top_wpu;
+    // A line with several sizes has an ascent of its own. Bold and italic text of a printer's font moves it a little.
+    let is_simple = (ascent - own).abs() <= 2 + own / 50;
+    Some([if is_simple { own } else { ascent }, letters])
 }
 
 /// What `rows_of` needs of a line, in WPU.
@@ -3632,8 +3630,8 @@ struct LineBox {
     y_top_wpu: i32,
     line_height_wpu: i32,
     baseline_y_wpu: i32,
-    /// Rows from the top to the baseline, if they are known.
-    rows: Option<i32>,
+    /// Ascents of the face of the layout and of the letters, if they differ from that of the line.
+    ascents: Option<[i32; 2]>,
 }
 
 impl LineBox {
@@ -3642,31 +3640,21 @@ impl LineBox {
             y_top_wpu: line.y_top_wpu,
             line_height_wpu: line.line_height_wpu,
             baseline_y_wpu: line.baseline_y_wpu,
-            rows: None,
+            ascents: None,
         }
     }
 }
 
 fn rows_of(line: &LineBox, standing: Standing, y_px: &impl Fn(i32) -> i32, len_px: &impl Fn(i32) -> i32) -> LineRows {
     let top = y_px(line.y_top_wpu);
-    let descent = line.y_top_wpu.saturating_add(line.line_height_wpu).saturating_sub(line.baseline_y_wpu);
-    let row = if let Some(cell) = standing.cell_top {
-        // The first line of a cell counts from the row of the line above the cell, and the way from there
-        // to the baseline is rounded as a whole; it is 1 more than the layout has (note 29, section 6.5).
-        y_px(cell) + len_px(line.baseline_y_wpu - cell + 1)
-    } else if let Some(rows) = line.rows {
-        top + rows
-    } else if matches!(len_px(3600), 300 | 400 | 600) {
-        // 100, 130 and 200 %.
-        top + len_px(line.line_height_wpu) - len_px(descent)
-    } else {
-        // At other zooms the ascent without half the leading, and that half, rounded apart, come nearer
-        // to WP: 9 of 10 lines instead of 6 at 75 %, 3 of 4 instead of 6 of 10 at 150 %. The rule
-        // itself was not found (note 29, section 9.12).
-        let half = wp_core::afm::WP81_AUTO_LEADING_WPU / 2;
-        let ascent = line.baseline_y_wpu.saturating_sub(line.y_top_wpu);
-        top + len_px(ascent.saturating_sub(half)) + len_px(half - 1)
+    // Everything in a cell counts from the row of the line above the cell, other lines from their own first row.
+    let (from, below) = match standing.cell_top {
+        Some(cell) => (y_px(cell), line.y_top_wpu.saturating_sub(cell)),
+        None => (top, 0),
     };
+    let ascent = line.baseline_y_wpu.saturating_sub(line.y_top_wpu);
+    let [own, letters] = line.ascents.unwrap_or([ascent; 2]);
+    let row = from + crate::baseline::rows(own, below.saturating_add(letters), len_px);
     LineRows {
         top,
         shift: row - y_px(line.baseline_y_wpu),
@@ -4799,7 +4787,7 @@ mod tests {
     fn rows(y_top: i32, height: i32, ascent: i32, cell_top: Option<i32>) -> LineRows {
         // 100 % at 100 pixels per inch: 12 WPU per pixel.
         let px = |v: i32| Wpu(v).to_pixels(100);
-        let line = LineBox { y_top_wpu: y_top, line_height_wpu: height, baseline_y_wpu: y_top + ascent, rows: None };
+        let line = LineBox { y_top_wpu: y_top, line_height_wpu: height, baseline_y_wpu: y_top + ascent, ascents: None };
         let standing = Standing { in_cell: cell_top.is_some(), cell_top, covered: true };
         rows_of(&line, standing, &px, &px)
     }
@@ -4807,7 +4795,7 @@ mod tests {
     /// The row of the baseline and the cut below a line, as measured on WP 8.1's window
     /// (note 29, section 6.2).
     #[test]
-    fn the_baseline_row_comes_from_the_rounded_height_and_descent_of_the_line() {
+    fn the_baseline_row_comes_from_twice_the_ascent_of_the_line() {
         let px = |v: i32| Wpu(v).to_pixels(100);
         let row = |r: LineRows, y_top: i32, ascent: i32| px(y_top + ascent) + r.shift;
         // Roman 12 pt (height 224, ascent 181): 19 rows high, 4 below the baseline.
@@ -4817,12 +4805,13 @@ mod tests {
         // under the baseline, so the fourth (where a double underline has its second line) is cut.
         let second = rows(1424, 224, 181, None);
         assert_eq!((second.top, row(second, 1424, 181), second.cut), (119, 134, 137));
-        // 14 pt (264, 210): 22 - round(4.5) = 17 rows; rounding the baseline itself gives 118.
+        // 14.4 pt (264, 210): round(2 * 210) - round(210) = 17 rows; rounding the baseline itself gives 118.
         let larger = rows(1200, 264, 210, None);
         assert_eq!(row(larger, 1200, 210), 117);
         assert_eq!(px(1200 + 210), 118);
-        // A fixed-pitch 10 pt line (166, 114) at 2172: 181 + 14 - 4 = 191.
-        let fixed = rows(2172, 166, 114, None);
+        // A fixed-pitch 10 pt line (166, 114) at 2172, whose face has the ascent 117: 181 + 20 - 10 = 191.
+        let fixed = LineBox { y_top_wpu: 2172, line_height_wpu: 166, baseline_y_wpu: 2286, ascents: Some([117; 2]) };
+        let fixed = rows_of(&fixed, Standing { in_cell: false, cell_top: None, covered: true }, &px, &px);
         assert_eq!(row(fixed, 2172, 114), 191);
         // Two columns further down the page: 425 + 15, where the rounded baseline is 441.
         let column = rows(5105, 224, 181, None);
@@ -4849,7 +4838,7 @@ mod tests {
     #[test]
     fn the_last_line_of_a_cell_is_not_cut() {
         let px = |v: i32| Wpu(v).to_pixels(100);
-        let line = LineBox { y_top_wpu: 3117, line_height_wpu: 224, baseline_y_wpu: 3298, rows: None };
+        let line = LineBox { y_top_wpu: 3117, line_height_wpu: 224, baseline_y_wpu: 3298, ascents: None };
         let cut = |covered| rows_of(&line, Standing { in_cell: true, cell_top: None, covered }, &px, &px).cut;
         assert_eq!((cut(true), cut(false) > 279), (278, true));
     }

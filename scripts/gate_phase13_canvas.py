@@ -70,7 +70,7 @@ def ink_rows(png: Path, area: tuple[int, int, int, int]) -> list[int]:
 
 def unseen(png: Path) -> list[int]:
     """The places where WP's cursor stood, as `ink_rows` gives the dark pixels: those marked by `wp_window`,
-    and what the cursor left in an upright guide line, a gap as high as a line or a single black dot."""
+    and what the cursor left in an upright guide line, a gap as high as a line or a part of the cursor."""
     x, y, w, h = W.AREA
     rgb = subprocess.run(["convert", str(png), "-crop", f"{w}x{h}+{x}+{y}", "+repage", "-depth", "8", "rgb:-"],
                          capture_output=True, check=True).stdout
@@ -84,9 +84,10 @@ def unseen(png: Path) -> list[int]:
         column = green[c::w]
         if column.count(204) < 300:
             continue
-        for gap in re.finditer(rb"(?<=\xcc)(?:\xff{1,30}|\x00)(?=\xcc)", column):
-            for r in range(*gap.span()):
-                if column[r] or green[r * w + c - 1] == green[r * w + c + 1] == 255:
+        for gap in re.finditer(rb"(?<=\xcc)(?:\xff{1,40}|\x00{1,40})(?=\xcc)", column):
+            run = range(*gap.span())
+            if column[run[0]] or all(green[r * w + c - 1] == green[r * w + c + 1] == 255 for r in run):
+                for r in run:
                     hidden[r] |= 1 << c
     return hidden
 
@@ -157,7 +158,7 @@ def measure(wpd: Path, zoom: int, pages: int, pics: dict, cli: Path, env: dict, 
         drawn = render(cli, wpd, zoom, page, env, tmp, (wide, h))
         us = ink_rows(drawn, (0, 0, wide, h))[:rows]
         if zoom > 100:
-            scroll = side_scroll(wp, us) if page == 1 else scroll
+            scroll = side_scroll(wp, us)
             us = [(r >> scroll) & ((1 << w) - 1) for r in us]
         elif zoom < 100 and page <= len(layout["pages"]):
             # Beside and below the paper there is more than paper.
