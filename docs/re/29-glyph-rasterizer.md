@@ -557,6 +557,9 @@ Measured with Corel's fonts in WP's window. This replaces the tables of 9.14 and
   is as if the bold italic text had the cap height and depth of the *italic* face: 661/197 in Roman-WP beside 662/210, 729/294 in Arrus
   beside 729/289. That gives WP's height for all 45 sizes of both. Helve-WP has no difference. Bold or italic alone changes nothing.
   Before, the lines below such a line stood a row off in the window after a few of them.
+- **Zooms at which 1200 / q is no whole number** (110, 130, 170 %; reviewer): the place where a run begins on the page is `round(x / q)`, as for
+  rules and rows. Only the lengths inside a line go by the `r` of 6.1. At 130 % a margin of 1.25 inch is column 167, not 166. This had put whole
+  lines and the text of cells a pixel off: with it all 323 lines stand in WP's rows (294 before) and 95.65 % of WP's dark pixels are here too (88.83 %).
 - **Small capitals** begin and end a run, also where the letters on both sides look the same (a space, a capital, a figure).
 - **Rows above a line** are not drawn, as those below are not: WP cuts the dots of `Ϊ` and the bar of the root sign at the top of their line.
 
@@ -612,17 +615,17 @@ zoom is refused: WP zooms late now and then (7 of about 330 pictures).
 |---|---|---|---|
 | fixtures, 100 % | Corel's | 99.29 % | 416 of 416 |
 | fixtures, 100 % | as users get it | 93.78 % | 416 of 416 |
-| real files, 100 % | Corel's | 98.09 % | 883 of 883 |
-| real files, 100 % | as users get it | 77.15 % | 805 of 883 |
-| fixtures, 75 / 130 / 150 / 200 % | Corel's | 81.07 / 88.83 / 99.06 / 98.06 % | 412 of 414, 294 of 323, 293 of 296, 220 of 220 |
-| real files, 75 / 150 % | Corel's | 89.22 / 96.94 % | 875 of 885, 673 of 680 |
+| real files, 100 % | Corel's | 98.10 % | 883 of 883 |
+| real files, 100 % | as users get it | 77.16 % | 805 of 883 |
+| fixtures, 75 / 130 / 150 / 200 % | Corel's | 81.07 / 95.65 / 99.06 / 98.08 % | 412 of 414, 323 of 323, 293 of 296, 220 of 220 |
+| real files, 75 / 150 % | Corel's | 89.25 / 96.94 % | 876 of 885, 673 of 680 |
 
 The difference between the two font rows is what comes from drawing with free faces: 5.5 % of the fixtures' ink and 20.9 % of the
 real files'. 78 lines of the real files count as standing in other rows. Their baselines are in WP's rows (they come from the same
 table); the gate looks for the row where the letters cover each other best, and capitals of a free face are higher or lower.
 At 75 % WP's window also shows the next page; the gate compares one page with
-it, so the share is lower than the text deserves. At 130 % the window is scrolled sideways by part of a pixel, which puts many
-columns one pixel off; rows of cells there are not solved (52 of 64 in `phase9_m3`).
+it, so the share is lower than the text deserves. At 130 % single letters still stand a column off; no reason was found. WP's pictures there
+sometimes show an old piece of the page at the right, which counts as missing too.
 
 What is left at 100 % with Corel's fonts: our own icons and signs, letters of a picture (350 pixels), the first row of a page
 when WP's window begins there (WP draws it black, 850 pixels), dates (WP shows today), small caps of printer fonts, single pixels of
