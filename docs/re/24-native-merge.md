@@ -59,7 +59,7 @@ has neither packet.
 
 **Line ends at merge codes** (WP's print of the shipped forms, 2027-01-02). A line can end in front of the text of a
 code and behind it. Behind it only if the next word fits on a line of its own; the word goes on to the next space,
-with the texts of further codes in it. A longer one (`Terms;Terms)VARIABLE(Terms)`) fills the line and is divided
+with the texts of further codes in it. A longer one (`Name;Name)VARIABLE(Name)`) fills the line and is divided
 between two letters.
 
 **Not merge codes.** `0xDB 0x00` is Counter Increase. `0xDB 0x01`-`0x09` raise the numbers WP keeps
