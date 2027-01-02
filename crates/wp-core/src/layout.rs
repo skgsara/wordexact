@@ -3384,6 +3384,43 @@ fn make_merge_pending_item(
     item
 }
 
+/// Whether the word that `item` goes on, and that began behind the text of a merge code at `last_break`, is longer than
+/// a line. Words end at spaces; the text of codes belongs to them. WP moves such a word to the next line
+/// only if it fits there, and else divides it where the line is full (print of the shipped forms).
+#[allow(clippy::too_many_arguments)]
+fn word_behind_merge_code_is_too_long(
+    line: &[PendingItem],
+    last_break: Option<usize>,
+    tokens: &TokenBuffer,
+    idx: usize,
+    max_sub: i64,
+    state: &LayoutState,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+) -> bool {
+    let is_code = |it: &PendingItem| it.glyph.as_ref().is_some_and(|(_, _, dec)| dec.color_rgb == MERGE_CODE_RGB);
+    let Some(at) = last_break.filter(|&at| line.get(at).is_some_and(is_code)) else { return false };
+    let mut width: i64 = line[at + 1..].iter().map(|it| it.sub_wpu_width).sum();
+    let mut merge = state.merge.clone();
+    let wide = |ch: char| make_char_pending_item(idx, ch, state, metrics, options, None).sub_wpu_width;
+    for tok in tokens.iter_range(idx..tokens.len()) {
+        width += match merge.show(tok) {
+            MergeShown::Nothing => continue,
+            MergeShown::Text(text) => text.chars().map(wide).sum(),
+            MergeShown::NotMerge => match tok {
+                Token::Char(' ') | Token::HardReturn | Token::SoftReturn | Token::HardPage | Token::Tab => return false,
+                Token::Char(ch) => wide(*ch),
+                Token::RawVariable(rv) if matches!(rv.group, 0xD0 | 0xE0) => return false,
+                tok => tok.to_plain_text().map_or(0, wide),
+            },
+        };
+        if width > max_sub {
+            return true;
+        }
+    }
+    false
+}
+
 /// The items of an Overstrike code: WP 8.1 prints its characters over each other, each centered
 /// in the room of the widest, which is what the code takes on the line.
 fn overstrike_items(
@@ -6170,6 +6207,12 @@ fn layout_region_lines(
                 last_break_after = Some(current.len() - 1);
             }
             let would_overflow = would_overflow || tab_starts_line;
+            if would_overflow
+                && merge_text.is_none()
+                && word_behind_merge_code_is_too_long(&current, last_break_after, tokens, idx, max_sub, &state, metrics, options)
+            {
+                last_break_after = None;
+            }
             let ends_line = spaces_end_line(&item, &mut current, max_sub, would_overflow, tokens.iter_range(idx + 1..tokens.len()));
             if ends_line {
                 last_break_after = Some(current.len());
@@ -6787,7 +6830,8 @@ fn layout_table_on_page(
             let c0 = cell.col_idx.min(num_cols - 1);
             let c1 = (cell.col_idx + cell.col_span).clamp(c0 + 1, num_cols);
             let x0 = x_edges[c0] + i32::from(tbl.columns[c0].margin_left_wpu);
-            let x1 = (x_edges[c1] - i32::from(tbl.columns[c1 - 1].margin_right_wpu)).max(x0 + 12);
+            // A cell over several columns has both margins of its first (print of `invoice1.wpt`).
+            let x1 = (x_edges[c1] - i32::from(tbl.columns[c0].margin_right_wpu)).max(x0 + 12);
             if !is_repeated_hdr {
                 if let Some((tok, state)) = earlier_flow.take().filter(|e| e.0 <= cell.start_tok) {
                     (flow_tok, flow) = (tok, state);
@@ -10352,6 +10396,12 @@ fn layout_single_page(
                 last_break_footnotes_len = page_footnotes.len();
             }
             let would_overflow = would_overflow || tab_starts_line;
+            if would_overflow
+                && merge_char.is_none()
+                && word_behind_merge_code_is_too_long(&current, last_break_after, tokens, idx, max_sub, &state, metrics, options)
+            {
+                last_break_after = None;
+            }
 
             // Spaces at the right margin stay on the current line, but only two that do not fit.
             let ends_line = spaces_end_line(&item, &mut current, max_sub, would_overflow, tokens.iter_range(idx + 1..tokens.len()));

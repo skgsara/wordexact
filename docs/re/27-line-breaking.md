@@ -135,6 +135,8 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
 - A page box whose page has no room for the text before its code goes to the next page with everything after
   the code. The page ends at the code, also inside a line, which is then not justified. Text that reaches only
   into the space around the box stays. Not done for pages with columns, which do not give way to page boxes here.
+- A table cell over several columns has the left and the right margin of its first column (print of 14 shipped and
+  native files). A centered table wider than the page's room begins at the left margin.
 - Footnotes may begin in the line spacing of the last line of text: with double spacing its second half does not
   count when WP sees how much of the notes fits (9 files with double spacing, 1,600 lines).
 - Whether a line fits on the page goes by the larger of its height and the height of a line in the font in force where
