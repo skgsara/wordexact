@@ -1126,8 +1126,7 @@ impl ChromeHandles {
             }
         }
         if found_idx.is_none() && !cur_fam.trim().is_empty() {
-            self.ch_font.add_choice(&escape_fltk_choice(&cur_fam));
-            found_idx = Some(self.ch_font.size() - 1);
+            found_idx = Some(self.ch_font.add_choice(&escape_fltk_choice(&cur_fam)));
         }
         if let Some(idx) = found_idx {
             self.ch_font.set_value(idx);
@@ -1835,6 +1834,13 @@ fn main() {
                 UiAction::Edit(edit_actions::EditAction::NewWindow) => {
                     if let Err(e) = windows::open(&st_rc.borrow(), None) {
                         dialogs::show_error_dialog(&e);
+                    }
+                }
+                UiAction::Edit(edit_actions::EditAction::SwitchWebView) => {
+                    let web = st_rc.borrow().config().view_mode == ViewMode::WebPage;
+                    let next = if web { UiAction::SetPageDirectView } else { UiAction::SetWebPageView };
+                    if let Some(run) = chrome_rc.borrow().as_ref().map(|c| Rc::clone(&c.dispatch)) {
+                        app::add_timeout3(0.0, move |_| run(next.clone()));
                     }
                 }
                 UiAction::Edit(edit_actions::EditAction::OpenWindow) => {
@@ -3152,9 +3158,8 @@ fn main() {
     root_col.fixed(&menu_row, MENU_H);
 
     // The toolbar in the order of WP 8.1's own (docs/re/30-menu-inventory.md): New to Redo without
-    // a gap, the drawing buttons, Columns and Table, Spell Check and Zoom. WP's QuickFormat, Draw
-    // object, Web view and PerfectExpert buttons have no command here yet. The buttons after the
-    // wide gap are wordexact's own.
+    // a gap, the drawing buttons, Columns and Table, Spell Check to PerfectExpert. The buttons after the wide gap
+    // are wordexact's own.
     let mut toolbar = Group::new(0, MENU_H, win_w, TOOLBAR_H, "");
     toolbar.set_frame(FrameType::UpBox);
     toolbar.set_color(Color::from_rgb(MOTIF_BG.0, MOTIF_BG.1, MOTIF_BG.2));
@@ -3181,10 +3186,14 @@ fn main() {
     tx += 28;
     let _div1 = make_vdiv(tx, ty + 1, th - 2);
     tx += 6;
+    let mut btn_quick = make_icon_btn(tx, ty, 24, th, IconId::QuickFormat, "QuickFormat: take the look of text and give it to other text");
+    tx += 26;
     let mut btn_draw = make_icon_btn(tx, ty, 24, th, IconId::DrawPicture, "Draw Picture");
     tx += 26;
     let mut btn_image =
         make_icon_btn(tx, ty, 24, th, IconId::Image, "Image from File (F11)");
+    tx += 26;
+    let mut btn_object = make_icon_btn(tx, ty, 24, th, IconId::DrawObject, "Draw an object on the document");
     tx += 26;
     let mut btn_text_box =
         make_icon_btn(tx, ty, 24, th, IconId::TextBox, "Text Box (Alt+F11)");
@@ -3203,20 +3212,19 @@ fn main() {
         make_icon_btn(tx, ty, 24, th, IconId::SpellCheck, "Spell Check (Ctrl+F1)");
     tx += 26;
     let mut btn_zoom = make_icon_btn(tx, ty, 24, th, IconId::Zoom, "Zoom...");
+    tx += 26;
+    let mut btn_web = make_icon_btn(tx, ty, 24, th, IconId::WebView, "Switch between Web Page and Page view");
+    tx += 26;
+    let mut btn_expert = make_icon_btn(tx, ty, 24, th, IconId::Expert, "PerfectExpert");
     tx += 28;
     let _div4 = make_vdiv(tx, ty + 1, th - 2);
-    tx += 18;
+    tx += 12;
     // wordexact's own buttons.
     let mut btn_find = make_icon_btn(tx, ty, 24, th, IconId::Find, "Find and Replace (Ctrl+F2)");
     tx += 26;
-    let mut btn_summary = make_icon_btn(tx, ty, 24, th, IconId::Summary, "Document Summary...");
-    tx += 26;
     let mut btn_prefs = make_icon_btn(tx, ty, 24, th, IconId::Preferences, "Preferences...");
     tx += 26;
-    let mut btn_hf = make_icon_btn(tx, ty, 24, th, IconId::HeaderFooter, "Header / Footer...");
-    tx += 26;
-    let mut btn_pgnum = make_icon_btn(tx, ty, 24, th, IconId::PageNumber, "Page Numbering...");
-    tx += 28;
+    tx += 2;
     let _div5 = make_vdiv(tx, ty + 1, th - 2);
     tx += 6;
     let mut btn_page_view =
@@ -3526,6 +3534,10 @@ fn main() {
     bind_btn(&mut btn_paste, UiAction::RequestPaste);
     bind_btn(&mut btn_undo, UiAction::Undo);
     bind_btn(&mut btn_redo, UiAction::Redo);
+    bind_btn(&mut btn_quick, UiAction::Format(format_actions::FormatAction::QuickFormat));
+    bind_btn(&mut btn_object, UiAction::Edit(edit_actions::EditAction::DrawObject));
+    bind_btn(&mut btn_web, UiAction::Edit(edit_actions::EditAction::SwitchWebView));
+    bind_btn(&mut btn_expert, UiAction::TogglePerfectExpert);
     bind_btn(&mut btn_draw, UiAction::ShowVectorDrawDialog);
     bind_btn(&mut btn_image, UiAction::ShowInsertImageBoxDialog);
     bind_btn(&mut btn_text_box, UiAction::ShowTextBoxDialog);
@@ -3533,12 +3545,9 @@ fn main() {
     bind_btn(&mut btn_spell, UiAction::ShowSpellCheckerDialog);
     bind_btn(&mut btn_zoom, UiAction::ShowZoomDialog);
     bind_btn(&mut btn_find, UiAction::ShowFindReplaceDialog);
-    bind_btn(&mut btn_summary, UiAction::ShowDocumentSummaryDialog);
     bind_btn(&mut btn_prefs, UiAction::ShowPreferencesDialog);
     bind_btn(&mut btn_table, UiAction::ShowCreateTableDialog);
     bind_btn(&mut btn_columns, UiAction::ShowColumnsDialog);
-    bind_btn(&mut btn_hf, UiAction::ShowHeaderFooterDialog);
-    bind_btn(&mut btn_pgnum, UiAction::ShowPageNumberingDialog);
     bind_toggle(&mut btn_page_view, UiAction::SetPageDirectView);
     bind_toggle(&mut btn_fit_view, UiAction::SetFitPageView);
     bind_toggle(&mut btn_ruler, UiAction::ToggleRulerBar);

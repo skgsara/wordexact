@@ -129,11 +129,9 @@ class FileMenu(Phase14):
             self.write(g, name)
             if magic is None:
                 g.shot("save_as")
-                self.click_in(g, wid, 200, 444)  # File Format: the second one, WordPerfect 5.1/5.2
-                time.sleep(0.3)
-                g.key("Down", "Return")
+                g.pick("File Format:", "WordPerfect 5.1/5.2")
                 g.shot("save_as_51")
-                self.click_in(g, wid, 40, 497)
+                g.press("OK")
             else:
                 g.key("Return")
             self.quiet(g)
@@ -146,9 +144,9 @@ class FileMenu(Phase14):
         wid = g.dialog("Save As", 5.0)
         g.key("ctrl+a")
         self.write(g, "secret.wpd")
-        self.click_in(g, wid, 368, 444)
+        g.press("Save with Password")
         g.shot("save_as_password")
-        self.click_in(g, wid, 40, 497)
+        g.press("OK")
         g.dialog("Password Protection", 5.0)
         self.write(g, "KEY")
         g.key("Return")
@@ -356,17 +354,17 @@ class FileMenu(Phase14):
         g.key("ctrl+Home", "shift+End")
         g.key("F9")
         wid = g.dialog("Font", 5.0)
-        self.click_in(g, wid, 262, 227)  # Spaces off
-        self.click_in(g, wid, 366, 227)  # Tabs on
-        self.click_in(g, wid, 396, 335)  # Initial Font...
+        g.press("Spaces")  # off
+        g.press("Tabs")  # on
+        g.press("Initial Font...")
         time.sleep(0.5)
         inner = next(w for w in g.windows() if w != wid and g.name(w) == "Font")
         self.field(g, inner, 218, 33, "20")
         g.shot("font_initial")
-        self.click_in(g, inner, 36, 414)
+        g.press("OK")
         time.sleep(0.3)
         g.shot("font_options")
-        self.click_in(g, wid, 36, 414)
+        g.press("OK")
         self.quiet(g)
         codes, _ = self.saved(g, doc)
         text = codes.index("One two three")

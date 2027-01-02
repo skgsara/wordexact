@@ -38,14 +38,15 @@ class Tools(P.Phase14):
     def give(self, g: P.Gui, title: str, *fills: tuple, shot: str = "") -> None:
         """Like `answer`, where another dialog comes back."""
         wid = g.dialog(title, 5.0)
-        for x, y, text in fills:
-            self.fill(g, wid, x, y, text)
+        for f in fills:
+            g.put(*f) if len(f) == 2 else self.fill(g, wid, *f)
         if shot:
             g.shot(shot)
         g.key("Return")
 
     def reference(self, g: P.Gui, index: int) -> None:
-        self.menu(g, "t", "f", sub=index)
+        names = ("List", "Index", "Cross-Reference", "Table of Contents", "Table of Authorities")
+        g.choose(f"Tools/Reference/{names[index]}")
         time.sleep(0.4)
 
     def lists(self) -> str:
@@ -54,16 +55,16 @@ class Tools(P.Phase14):
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         self.reference(g, 0)
         g.shot("bar_list")
-        self.bar(g, 281)  # Define...
+        g.press("Define...")
         wid = g.dialog("Define List")
         g.shot("define_list_empty")
-        self.click_in(g, wid, 450, 37)  # Create...
-        self.give(g, "Create List", (200, 18, "Figures"), shot="create_list")
+        g.press("Create...")
+        self.give(g, "Create List", ("List Name:", "Figures"), shot="create_list")
         wid = g.dialog("Define List")
         g.shot("define_list")
-        self.click_in(g, wid, 450, 73)  # Edit...
+        g.press("Edit...")
         wid = g.dialog("Edit List")
-        self.click_in(g, wid, 220, 119)  # Page Numbering...
+        g.press("Page Numbering...")
         sub = g.dialog("Page Number Format")
         self.click_in(g, sub, 20, 43)
         self.fill(g, sub, 80, 70, "p. [Pg #]")
@@ -75,12 +76,10 @@ class Tools(P.Phase14):
         g.key("Escape")
         g.no_dialog()
         g.key("ctrl+Home", "shift+End")
-        self.bar(g, 130)
-        g.key("ctrl+a")
-        g.run("type", "Figures")
-        self.bar(g, 228)  # Mark
+        g.put("List:", "Figures")
+        g.press("Mark")
         g.key("ctrl+End")
-        self.bar(g, 281)
+        g.press("Define...")
         wid = g.dialog("Define List")
         g.key("Return")  # Insert
         g.no_dialog()
@@ -105,10 +104,10 @@ class Tools(P.Phase14):
         g.key("ctrl+Home", "ctrl+shift+Right")
         self.reference(g, 1)
         g.shot("bar_index")
-        self.bar(g, 471)  # Mark: the selected word is the heading
+        g.press("Mark")  # the selected word is the heading
         g.key("ctrl+End")
-        self.bar(g, 524)  # Define...
-        self.answer(g, "Define Index", (120, 277, words.name), shot="define_index")
+        g.press("Define...")
+        self.answer(g, "Define Index", ("Concordance File:", words.name), shot="define_index")
         g.key("ctrl+F9")
         self.answer(g, "Generate")
         time.sleep(0.5)
@@ -130,12 +129,11 @@ class Tools(P.Phase14):
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         g.key("ctrl+End")
         self.reference(g, 2)
-        self.bar(g, 360)
-        g.run("type", "place")
+        g.put("Target:", "place")
         g.shot("bar_crossref")
-        self.bar(g, 600)  # Mark Target
+        g.press("Mark Target")
         g.key("ctrl+Home", "End")
-        self.bar(g, 505)  # Mark Reference
+        g.press("Mark Reference")
         g.key("ctrl+F9")
         self.answer(g, "Generate")
         time.sleep(0.5)
@@ -151,13 +149,13 @@ class Tools(P.Phase14):
         self.reference(g, 3)
         g.shot("bar_contents")
         g.key("ctrl+Home", "shift+End")
-        self.bar(g, 210)
+        g.press("Mark 1")
         g.key("Down", "Home", "shift+End")
-        self.bar(g, 263)
+        g.press("Mark 2")
         g.key("ctrl+End")
-        self.bar(g, 483)
+        g.press("Define...")
         wid = g.dialog("Define Table of Contents")
-        self.click_in(g, wid, 169, 13)  # one level more
+        g.put("Number of Levels:", "2")
         g.shot("define_contents")
         g.key("Return")
         g.no_dialog()
@@ -176,20 +174,20 @@ class Tools(P.Phase14):
         self.reference(g, 4)
         g.shot("bar_authorities")
         g.key("ctrl+Home", "shift+ctrl+Right", "shift+ctrl+Right", "shift+ctrl+Right")
-        self.bar(g, 353)  # Create Full Form...
-        self.answer(g, "Create Full Form", (190, 18, "Cases"), (190, 48, "Ames"), shot="create_full_form")
+        g.press("Create Full Form...")
+        self.answer(g, "Create Full Form", ("Section Name:", "Cases"), ("Short Form:", "Ames"), shot="create_full_form")
         time.sleep(0.6)
         g.key("ctrl+End")
         g.type(" (1999)")
         g.shot("full_form_window")
-        self.bar(g, 540)  # Close
+        g.press("Close")
         time.sleep(0.5)
         g.key("ctrl+End")
-        self.bar(g, 541)  # Define...
+        g.press("Define...")
         wid = g.dialog("Define Table of Authorities")
         g.shot("define_authorities")
-        self.click_in(g, wid, 450, 37)
-        self.give(g, "Create Table of Authorities", (200, 18, "Cases"), shot="create_authorities")
+        g.press("Create...")
+        self.give(g, "Create Table of Authorities", ("Section Name:", "Cases"), shot="create_authorities")
         g.dialog("Define Table of Authorities")
         g.key("Return")
         g.no_dialog()
@@ -208,10 +206,10 @@ class Tools(P.Phase14):
         doc = self.make("outl.wpd", {"cmd": "insert_text", "text": "Text\n"})
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         g.key("ctrl+End")
-        self.menu(g, "t", "o")
+        g.choose("Tools/Define Outline...")
         wid = g.dialog("Outline Define")
         g.shot("outline_define")
-        self.click_in(g, wid, 250, 35)  # Create...
+        g.press("Create...")
         wid = g.dialog("Edit Outline Definition")
         self.fill(g, wid, 200, 18, "Mine")
         self.fill(g, wid, 215, 116, "A)")
@@ -220,7 +218,7 @@ class Tools(P.Phase14):
         g.dialog("Outline Define")
         g.key("Return")
         g.no_dialog()
-        self.menu(g, "i", "n")
+        g.choose("Insert/Bullets & Numbering...")
         self.answer(g, "Bullets")
         codes, _ = self.saved(g, doc)
         outlines = self.state(doc, {"cmd": "list_outlines"})[0]["outlines"]
@@ -235,15 +233,14 @@ class Tools(P.Phase14):
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         g.key("ctrl+Home")
         for keep in (False, True):
-            self.menu(g, "i", "f", sub=3)
+            g.choose("Insert/Footnote/Options...")
             wid = g.dialog("Footnote Options")
-            self.click_in(g, wid, 46, 108)  # In Text...
+            g.press("In Text...")
             time.sleep(0.8)
             g.key("ctrl+End")
             g.type(")" if keep else "?")
             g.shot("styles_editor_note")
-            # OK and Cancel stand behind "Style: Ftn#inDoc".
-            self.bar(g, 163 if keep else 210)
+            g.press("OK" if keep else "Cancel")
             time.sleep(0.5)
         self.saved(g, doc)
         assert self.plain(doc) == "Text1)", self.plain(doc)
@@ -252,13 +249,15 @@ class Tools(P.Phase14):
         doc = self.make("own.wpd", {"cmd": "insert_text", "text": "Title\n"}, {"cmd": "play_macro", "source": "PosDocTop ()\nStyleSystemOn (Heading1Style!)"})
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         g.key("ctrl+shift+F8")
-        wid = g.dialog("Styles")
-        self.click_in(g, wid, 158, 173)  # Edit... Heading 1
+        g.dialog("Style List")
+        g.put("Search/Selection", "Heading 1")
+        g.press("Edit...")
         time.sleep(0.8)
         g.key("ctrl+Home", "ctrl+i")
         g.shot("styles_editor_heading")
-        self.bar(g, 163)
+        g.press("OK")
         time.sleep(0.5)
+        g.shot("styles_editor_closed")
         codes, _ = self.saved(g, doc)
         assert "Ital" in codes, codes
         return "OK (1) in the text, Italic in Heading 1"
@@ -470,24 +469,24 @@ class Tools(P.Phase14):
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         blue = lambda name: (g.shot(name), self.pixels(g, "640x200+0+100", "#1E3CDC"))[1]
         assert blue("grammar_at_start") > 20, "the marks are on in a new window, as in WP"
-        self.menu(g, "t", "r", sub=0)  # Proofread > Off
+        g.choose("Tools/Proofread/Off")
         time.sleep(0.5)
         assert blue("grammar_off") == 0
-        self.menu(g, "t", "r", sub=2)  # Proofread > Grammar-As-You-Go
+        g.choose("Tools/Proofread/Grammar-As-You-Go")
         time.sleep(0.5)
         marked = blue("grammar_on")
         assert marked > 20, f"only {marked} blue pixels"
         g.key("alt+shift+F1")
         wid = g.dialog("Grammatik")
         g.shot("grammatik")
-        self.click_in(g, wid, 236, 161)  # Replace: has
-        self.click_in(g, wid, 328, 161)  # Skip: An
-        self.click_in(g, wid, 236, 161)  # Replace: were
+        g.press("Replace")  # has
+        g.press("Skip")  # An
+        g.press("Replace")  # were
         g.shot("grammatik_end")
-        self.click_in(g, wid, 236, 187)  # Undo the last one
-        self.click_in(g, wid, 328, 161)  # Skip: An
-        self.click_in(g, wid, 236, 161)  # Replace again
-        self.click_in(g, wid, 328, 213)  # Close
+        g.pick("Options", "Undo Last Change")
+        g.press("Skip")  # An
+        g.press("Replace")
+        g.press("Close")
         g.no_dialog()
         g.key("ctrl+Home")
         time.sleep(1.0)
@@ -495,13 +494,13 @@ class Tools(P.Phase14):
         time.sleep(1.0)
         g.shot("prompt")
         g.key("ctrl+Home", "ctrl+shift+Right", "ctrl+shift+Right")
-        self.menu(g, "t", "l", sub=0)
+        g.choose("Tools/Language/Settings...")
         wid = g.dialog("Language")
         self.fill(g, wid, 100, 163, "FR")
         g.shot("language")
         g.key("Return")
         g.no_dialog()
-        self.menu(g, "t", "l", sub=2)
+        g.choose("Tools/Language/Character Mapping...")
         wid = g.dialog("Document Character Map")
         self.click_in(g, wid, 60, 99)  # Greek
         g.shot("character_map")
@@ -520,17 +519,17 @@ class Tools(P.Phase14):
         doc = self.make("letter.wpd", {"cmd": "insert_text", "text": "To:\n"})
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         g.key("ctrl+End")
-        self.menu(g, "t", "a")
+        g.choose("Tools/Address Book...")
         wid = g.dialog("Address Book")
-        self.click_in(g, wid, 560, 73)  # New...
+        g.press("New...")
         sub = g.dialog("New Address")
         for x, y, text in ((170, 19, "Ann"), (400, 19, "Lee"), (200, 113, "1 High Street"), (170, 154, "Bergen"), (170, 182, "5003")):
             self.fill(g, sub, x, y, text)
         g.shot("new_address")
         g.key("Return")
         wid = g.dialog("Address Book")
-        self.click_in(g, wid, 560, 201)  # Import...
-        sub = g.dialog("Open")
+        g.press("Import...")
+        sub = g.dialog("File Browser")
         g.run("type", str(people))
         g.key("Return")
         sub = g.dialog("Address Book")
@@ -543,18 +542,23 @@ class Tools(P.Phase14):
         g.shot("address_found")
         g.key("Return")  # Insert the only one found
         g.no_dialog()
-        for letter, title in (("v", "Envelope"), ("b", "Labels")):
-            self.menu(g, "r", letter)
-            wid = g.dialog(title)
-            self.click_in(g, wid, 60, 106 if title == "Envelope" else 185)
-            sub = g.dialog("Address Book")
-            self.fill(g, sub, 390, 19, "berg")
-            self.click_in(g, sub, 60, 73)
-            g.key("Return")
-            time.sleep(0.5)
-            g.shot(title.lower())
-            g.key("Escape")
-            g.no_dialog()
+        g.choose("Format/Envelope...")
+        g.dialog("Envelope")
+        g.pick("", "Bob Berg", nth=1)
+        assert "Oslo" in g.find("", "Input")[1].value + g.find("", "Input", nth=1)[1].value, "no address in the envelope"
+        g.shot("envelope")
+        g.key("Escape")
+        g.no_dialog()
+        g.choose("Format/Labels...")
+        g.dialog("Labels")
+        g.press("Addresses...")
+        sub = g.dialog("Address Book")
+        self.fill(g, sub, 390, 19, "berg")
+        g.shot("labels")
+        g.key("Escape")
+        g.dialog("Labels")
+        g.key("Escape")
+        g.no_dialog()
         plain = self.saved(g, doc)[0]
         assert "Ann Lee[HRt]1 High Street[HRt]Bergen, 5003" in plain, plain
         book = next(Path(self.env["HOME"]).rglob("addresses.json"))

@@ -19,9 +19,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_phase14_gui_xvfb as P  # noqa: E402
 
-# The places of the shapes in the Shape menu.
-SHAPES = {"Draw Line": 0, "Polyline": 4, "Polygon": 5, "Rectangle": 6, "Rounded Rectangle": 7, "Circle": 8,
-          "Ellipse": 9, "Arrow": 10}
+SHAPES = ("Draw Line", "Polyline", "Polygon", "Rectangle", "Rounded Rectangle", "Circle", "Ellipse", "Arrow")
 
 
 class Graphics(P.Phase14):
@@ -62,9 +60,9 @@ class Graphics(P.Phase14):
         time.sleep(0.4)
 
     def shape(self, g: P.Gui, name: str) -> None:
+        g.choose(f"Insert/Shape/{name}")
         # A menu that opens under the mouse chooses what is there; keys go to the window under it.
         g.run("mousemove", 800, 640)
-        self.submenu(g, "i", "p", at=[SHAPES[name]])
         time.sleep(0.3)
 
     def box_menu(self, g: P.Gui, x: int, y: int, *keys: str) -> None:
@@ -218,24 +216,22 @@ class Graphics(P.Phase14):
         doc = self.make("lines.wpd", {"cmd": "insert_text", "text": "Lines\n"}, own)
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         g.key("ctrl+End")
-        self.submenu(g, "i", "p", at=[3])
+        g.choose("Insert/Shape/Custom Line...")
         wid = g.dialog("Create Graphics Line")
-        self.click_in(g, wid, 180, 21)
-        g.key("Down", "Down", "Return")
+        g.pick("Line Style:", "Extra Thick Single")
         g.shot("custom_line")
         g.key("Return")
         g.no_dialog()
         line = self.saved_graphics(g, doc)[0]
         assert (line["style"], line["thickness_wpu"]) == ("Extra Thick Single", 80), line
-        self.menu(g, "e", "d")
-        self.answer(g, "Edit Graphics Line", (396, 225, "0.1"))
+        g.choose("Edit/Edit Graphic Line...")
+        self.answer(g, "Edit Graphics Line", ("Thickness:", "0.1"))
         line = self.saved_graphics(g, doc)[0]
         assert line["thickness_wpu"] == 120, line
         # A style of the document stands at the end of the list.
-        self.menu(g, "e", "d")
+        g.choose("Edit/Edit Graphic Line...")
         wid = g.dialog("Edit Graphics Line")
-        self.click_in(g, wid, 180, 21)
-        g.key(*["Down"] * 40, "Return")
+        g.pick("Line Style:", "Mine")
         g.key("Return")
         g.no_dialog()
         line = self.saved_graphics(g, doc)[0]
@@ -275,26 +271,26 @@ class Graphics(P.Phase14):
         doc = self.make("styles.wpd", {"cmd": "insert_text", "text": "Styles\n"})
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         g.key("ctrl+End")
-        self.menu(g, "r", "g")
+        g.choose("Format/Graphics Styles...")
         wid = g.dialog("Graphics Styles")
         g.shot("graphics_styles")
-        self.click_in(g, wid, 16, 59)  # Border
-        self.click_in(g, wid, 200, 33)  # Create
+        g.press("Border")
+        g.press("Create...")
         wid = g.dialog("Create Graphics Style")
-        self.fill(g, wid, 160, 23, "My Round")
+        g.put("Style Name:", "My Round")
         g.key("Return")
         wid = g.dialog("Edit Border Style")
         self.fill(g, wid, 150, 207, "0.2")
         g.shot("edit_border_style")
         g.key("Return")
         wid = g.dialog("Graphics Styles")
-        self.click_in(g, wid, 16, 33)  # Box
+        g.press("Box")
         self.click_in(g, wid, 60, 111)
         g.key(*["Down"] * 3)  # Figure
-        self.click_in(g, wid, 200, 62)  # Edit
+        g.press("Edit...")
         wid = g.dialog("Edit Box Style")
         g.shot("edit_box_style")
-        self.click_in(g, wid, 290, 94)  # Size
+        g.press("Size...")
         wid = g.dialog("Box Size")
         self.fill(g, wid, 150, 35, "2")
         g.key("Return")
@@ -303,7 +299,7 @@ class Graphics(P.Phase14):
         g.dialog("Graphics Styles")
         g.key("Return")
         g.no_dialog()
-        self.submenu(g, "i", "g", at=[3])
+        g.choose("Insert/Graphics/Custom Box...")
         wid = g.dialog("Custom Box")
         self.click_in(g, wid, 50, 43)
         g.key(*["Down"] * 3)  # Figure
@@ -320,10 +316,10 @@ class Graphics(P.Phase14):
         doc = self.make("equation.wpd", {"cmd": "insert_text", "text": "Equation "})
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         g.key("ctrl+End")
-        self.menu(g, "i", "q")
+        g.choose("Insert/Equation...")
         wid = g.dialog("Equation Editor")
         g.type("x^2 ")
-        self.click_in(g, wid, 40, 280)  # Keyword: OVER
+        g.press("Keyword")  # OVER
         g.type("2 + ")
         self.click_in(g, wid, 80, 46)  # Commands
         g.key("Down")
@@ -333,14 +329,14 @@ class Graphics(P.Phase14):
         time.sleep(0.5)
         g.shot("equation_greek")
         self.click_in(g, wid, 17, 76)  # alpha
-        self.click_in(g, wid, 40, 280)
+        g.press("Keyword")
         self.menu(g, "o", "e")
         wid = g.dialog("Equation Font")
         self.fill(g, wid, 130, 53, "18")
         g.key("Return")
         g.dialog("Equation Editor")
         g.shot("equation_editor")
-        self.click_in(g, wid := g.dialog("Equation Editor"), 40, 408)  # OK
+        g.press("OK")
         g.no_dialog()
         g.shot("equation_page")
         box = self.saved_graphics(g, doc)[0]
@@ -351,7 +347,7 @@ class Graphics(P.Phase14):
         wid = g.dialog("Equation Editor")
         g.key("ctrl+End")
         g.type("+ 1")
-        self.click_in(g, wid, 40, 408)
+        g.press("OK")
         g.no_dialog()
         self.saved_graphics(g, doc)
         text = self.part_text(doc, box["token_index"])

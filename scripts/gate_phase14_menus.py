@@ -38,6 +38,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_real_files as C  # noqa: E402
 import wp_code_probe as P  # noqa: E402
+from gui_widgets import ALT, menu_steps, norm, read_rows  # noqa: E402
 
 ROOT = C.REPO_ROOT
 KEPT = ROOT / "reference" / "menu_gate"
@@ -339,66 +340,6 @@ RENAMED = {
     "Program > Exit": "File/Exit",
     "Program > Preferences": "File/Preferences...",
 }
-ALT = {"File": "f", "Edit": "e", "View": "v", "Insert": "i", "Format": "r", "Tools": "t", "Window": "w", "Help": "h"}
-
-
-class Row:
-    """A line of the list of controls wordexact writes."""
-
-    def __init__(self, line: str):
-        f = line.rstrip("\n").split("\t")
-        self.depth, self.kind = int(f[0]), f[1]
-        self.x, self.y, self.w, self.h, active, self.focus, self.label_w, self.label_h = map(int, f[2:10])
-        self.active = bool(active)
-        self.label, self.value = f[10], f[11]
-        self.entries = f[12].split("|") if f[12] else []
-
-
-def read_rows(path: Path) -> list[list[Row]]:
-    """The windows, the newest first, each a list of rows with the window itself in front."""
-    out: list[list[Row]] = []
-    for line in path.read_text().splitlines():
-        row = Row(line)
-        if row.depth == 0:
-            out.append([])
-        out[-1].append(row)
-    return out
-
-
-def plain(label: str) -> str:
-    return label.replace("&&", "\0").replace("&", "").replace("\0", "&").replace("\\/", "/").strip()
-
-
-def menu_steps(rows: list[list[Row]], wanted: str) -> list[int] | None:
-    """How many entries lie above the command in each menu on the way to it."""
-    parts = [x for x in re.split(r"(?<!\\)/", wanted)]
-    for bar in (r for w in rows for r in w if r.kind == "MenuBar"):
-        entries, at, steps = bar.entries, 0, []
-        for level, part in enumerate(parts):
-            part, above, found = part.replace("\\/", "/").strip(), 0, False
-            while at < len(entries) and entries[at] != "":
-                e = entries[at]
-                name = plain(e.lstrip(">-") if e[0] in ">-" else e)
-                if name == part:
-                    if e[0] == "-":
-                        return None
-                    found, at = True, at + 1
-                    break
-                above += e[0] != "-"
-                at += 1
-                if e[0] == ">":  # over the entries of a submenu
-                    depth = 1
-                    while depth:
-                        depth += 1 if entries[at][:1] == ">" else -1 if entries[at] == "" else 0
-                        at += 1
-            if not found:
-                break
-            if level:
-                steps.append(above)
-        else:
-            return steps
-    return None
-
 
 class Ours:
     """One wp-gui with a document and a home directory of its own."""
@@ -512,11 +453,6 @@ def take_ours(rows: list[Command], displays: list[int]) -> dict[str, str]:
 
 
 # ---- the comparison ------------------------------------------------------------------------------------
-
-def norm(name: str) -> str:
-    name = plain(name).replace("\\n", " ").replace("<br>", " ").lower()
-    return re.sub(r"[\s:]+", " ", name.replace("...", " ")).strip()
-
 
 def read_controls() -> dict[str, list[str]]:
     out = {}

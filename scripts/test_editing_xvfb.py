@@ -275,19 +275,19 @@ class Editing(P.Phase14):
         doc = self.make("repeat.wpd", {"cmd": "insert_text", "text": "ab"})
         g = self.start("--no-reveal-codes", doc)
         g.key("ctrl+Home", "shift+End", "F6", "ctrl+a", "ctrl+c", "End")
-        self.menu(g, "e", "o")
+        g.choose("Edit/Repeat Next Action...")
         g.dialog("Repeat", 5.0)
         g.key("Return")
         g.no_dialog()
-        self.menu(g, "e", "p")
+        g.choose("Edit/Paste")
         time.sleep(0.5)
         self.saved(g, doc)
         assert self.text(doc) == " ".join(["ab"] * 9), self.text(doc)
         # The text without its codes.
         g.key("End")
-        self.menu(g, "e", "s")
+        g.choose("Edit/Paste Special...")
         wid = g.dialog("Paste Special", 5.0)
-        self.click_in(g, wid, 20, 61)
+        g.press("Unformatted Text Only")
         g.shot("paste_special")
         g.key("Return")
         g.no_dialog()
@@ -324,14 +324,14 @@ class Editing(P.Phase14):
         for part in ("[Graph Line", "\u201cThe 3[Suprscpt On]rd[Suprscpt Off]\u201d \u2013 [Hypertext",
                      "[Para Style][Tab]\u25cf[Hd Left Ind]sub", "].[Hd Left Ind][Tab]First", "].[Hd Left Ind]Second"):
             assert part in codes, (part, codes)
-        self.menu(g, "t", "q")
+        g.choose("Tools/QuickCorrect...")
         wid = g.dialog("QuickCorrect", 5.0)
         g.shot("quick_1")
-        for n, x in enumerate((112, 202, 346), 2):
-            self.click_in(g, wid, x, 17)
+        for n, page in enumerate(("QuickLinks", "Format-As-You-Go", "SmartQuotes"), 2):
+            g.press(page, "Radio")
             time.sleep(0.3)
             g.shot(f"quick_{n}")
-        self.click_in(g, wid, 22, 73)  # no double quotation marks
+        g.press("Use double quotation marks as you type")  # no double quotation marks
         g.key("Return")
         g.no_dialog()
         g.type(chr(34) + "x")

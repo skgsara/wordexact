@@ -34,7 +34,7 @@ FIXTURE_WPD = REPO_ROOT / "tests" / "fixtures" / "phase5_m3_export_layout.wpd"
 MENU_H = 26
 TOOLBAR_H = 30
 PROPBAR_H = 28
-RULER_H = 24
+RULER_H = 46
 CANVAS_BEZEL_PX = 2
 CANVAS_W = 850
 CANVAS_H = 568
@@ -45,8 +45,8 @@ CANVAS_OFF_X = CANVAS_BEZEL_PX
 CANVAS_OFF_Y = MENU_H + TOOLBAR_H + PROPBAR_H + RULER_H + CANVAS_BEZEL_PX
 
 # Toolbar btn_prefs center computed from main.rs layout:
-# tx: 4 + 26*8 + 28 + 6 + 26*3 + 28 + 6 + 26 + 28 + 6 + 26 + 28 + 18 + 26*2 = 542 (width 24 -> center 554)
-PREFS_BTN_X = 554
+# tx: 4 + 26*8 + 28 + 6 + 26*3 + 28 + 6 + 26 + 28 + 6 + 26 + 28 + 18 + 26*2 = 614 (width 24 -> center 626); the sum is that of main.rs
+PREFS_BTN_X = 626
 PREFS_BTN_Y = MENU_H + TOOLBAR_H // 2
 
 # Scrollbar page-jump button centers (inside mid_row starting at y=108, h=572 -> bottom 680).

@@ -966,7 +966,7 @@ impl Document {
         removed
     }
 
-    fn splice_tokens_raw(
+    pub(crate) fn splice_tokens_raw(
         &mut self,
         start: usize,
         end: usize,

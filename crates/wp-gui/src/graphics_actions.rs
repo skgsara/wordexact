@@ -187,7 +187,11 @@ impl AppState {
         let top = corners.iter().map(|c| c[1]).min().unwrap_or(corners[0][1]);
         let min = self.document().min_cursor();
         let beside = self.rendered().hit_test_document_only(corners[0][0], top.max(page.y), min);
-        let start = self.document().paragraph_start_at(beside);
+        let mut start = self.document().paragraph_start_at(beside);
+        // Behind the boxes that are there already.
+        while self.document().box_at(start).is_some() {
+            start += 1;
+        }
         let scroll = self.scroll_metrics();
         for at in [start, beside] {
             self.move_quietly(at);

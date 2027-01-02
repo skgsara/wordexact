@@ -112,7 +112,7 @@ class Help(Phase14):
         # The Help button of WP's Print dialog.
         g.key("F5")
         dlg = g.dialog("Print", 5.0)
-        self.click_in(g, dlg, 300, 322)
+        g.press("Help")
         self.titled(g, "Help - Print and export")
         g.shot("print_help")
         return f"OK (F1 in {len(rows)} dialogs, and a Help button)"

@@ -1741,7 +1741,12 @@ impl AppState {
             return;
         }
         let area = self.selected_area();
+        let in_style = area.is_none() && self.active().part.as_ref().is_some_and(|p| p.style.is_some());
         self.edit_with_undo(|doc, sel| {
+            if in_style {
+                doc.switch_in_style(attr);
+                return;
+            }
             // In a heading whose style is automatic WP changes the style, block or not.
             let whole = match &area {
                 None => Some((doc.cursor(), doc.cursor())),
@@ -5569,6 +5574,7 @@ impl AppState {
         let size_50pt = (clamped_pt * 50.0).round() as u32;
         let cur_sel = self.normalized_selection();
         let mut toggled_attrs = Vec::new();
+        let in_style = self.active().part.as_ref().is_some_and(|p| p.style.is_some());
         // Only what the dialog changed gets codes.
         let at = cur_sel.map_or(self.document().cursor(), |s| s.0 + 1);
         let now = self.format_at(at).map(|f| (f.family().to_string(), f.size_50pt()));
@@ -5602,7 +5608,11 @@ impl AppState {
                 }
                 for &attr in attrs {
                     if !doc.is_attribute_active(attr) {
-                        doc.toggle_attribute(attr);
+                        if in_style {
+                            doc.switch_in_style(attr);
+                        } else {
+                            doc.toggle_attribute(attr);
+                        }
                         toggled_attrs.push(attr);
                     }
                 }

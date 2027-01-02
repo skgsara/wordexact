@@ -167,6 +167,16 @@ fn return_answers(win: &Window) {
         }
         pressed
     };
+    for item in &items {
+        // The field of a counter keeps the key, and the group it is in goes on to the next control.
+        let Some(mut counter) = fltk::misc::Spinner::from_dyn_widget(&item.widget) else { continue };
+        let field = counter.as_group().and_then(|g| g.child(0)).and_then(|f| fltk::input::Input::from_dyn_widget(&f));
+        if let Some(mut field) = field {
+            field.set_trigger(fltk::enums::CallbackTrigger::Changed | fltk::enums::CallbackTrigger::Release);
+        }
+        let press = press.clone();
+        counter.handle(move |_, event| press(event));
+    }
     for w in leaves() {
         let press = press.clone();
         if let Some(mut b) = CheckButton::from_dyn_widget(w) {

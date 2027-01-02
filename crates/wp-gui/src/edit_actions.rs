@@ -38,6 +38,10 @@ pub enum EditAction {
     HyperlinkStyle,
     /// A menu with the fonts chosen last (Font toolbar).
     RecentFonts,
+    /// A menu with the shapes of Insert > Shape.
+    DrawObject,
+    /// From Web Page view to Page view and back.
+    SwitchWebView,
     /// View > Shadow Cursor.
     ToggleShadowCursor,
     /// Window > New Window: a document window of its own.
@@ -74,6 +78,11 @@ fn run_asking(action: EditAction, state: &Rc<RefCell<AppState>>) -> Option<bool>
             let names = ["One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "<None>"].map(String::from);
             let Some(n) = choose_from_menu(&names) else { return Some(false) };
             return Some(run(EditAction::Outline(OutlineStep::Levels(if n == 8 { 0 } else { n as u8 + 1 })), state));
+        }
+        EditAction::DrawObject => {
+            let shapes = crate::toolbars::SHAPES;
+            let Some(n) = choose_from_menu(&shapes.map(|s| s.0.to_string())) else { return Some(false) };
+            crate::graphics_actions::run(crate::graphics_actions::GraphicsAction::Draw(shapes[n].1), state)
         }
         EditAction::RecentFonts => {
             let fonts = state.borrow().recent_fonts().to_vec();
@@ -150,7 +159,7 @@ pub fn run(action: EditAction, state: &Rc<RefCell<AppState>>) -> bool {
             true
         }
         // Carried out where the other commands for files are.
-        EditAction::NewWindow | EditAction::OpenWindow => false,
+        EditAction::NewWindow | EditAction::OpenWindow | EditAction::SwitchWebView | EditAction::DrawObject => false,
         EditAction::ToggleShadowCursor => {
             st.toggle_shadow_cursor();
             true

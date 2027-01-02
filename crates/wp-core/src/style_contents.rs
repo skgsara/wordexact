@@ -121,6 +121,21 @@ impl Document {
         self.set_style_contents(style, &tokens)
     }
 
+    /// Switch an attribute in the codes of a style, as WP's Styles Editor does: one code that stays on up to the
+    /// end of the style's text. A second time takes it out again, wherever the cursor stands.
+    pub fn switch_in_style(&mut self, attr: Attribute) {
+        if self.is_attribute_active(attr) {
+            let on = self.tokens().iter_range(0..self.cursor()).rposition(|t| *t == Token::AttrOn(attr));
+            if let Some(on) = on {
+                let at = self.cursor() - 1;
+                self.splice_tokens_raw(on, on + 1, Vec::new());
+                self.set_cursor(at);
+            }
+        } else {
+            self.insert_token(Token::AttrOn(attr));
+        }
+    }
+
     /// Change what `style` switches on, in its packet and everywhere the document uses it.
     pub fn set_style_contents(&mut self, style: EditedStyle, codes: &[Token]) -> bool {
         match style {

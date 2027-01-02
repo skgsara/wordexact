@@ -18,18 +18,20 @@ import tempfile
 import time
 from pathlib import Path
 
+from gui_widgets import Controls
 from test_safe_saving_xvfb import REPO_ROOT, Gui, Suite
 
 
-class LoggedGui(Gui):
+class LoggedGui(Controls, Gui):
     """A wp-gui whose error output is kept, so that a panic inside a callback fails the check."""
 
     def __init__(self, t: "Suite", *args: str):
         self.env = t.env
         self.shots = t.shots
-        self.log = t.tmp / f"stderr_{len(list(t.tmp.glob('stderr_*')))}.log"
+        self.log = t.tmp / f"stderr_{len(list(t.tmp.glob('stderr_*.log')))}.log"
+        self.names = self.log.with_suffix(".widgets")
         with open(self.log, "w") as err:
-            self.proc = subprocess.Popen([str(t.gui), *map(str, args)], env=t.env, stderr=err)
+            self.proc = subprocess.Popen([str(t.gui), *map(str, args)], env=dict(t.env, WORDEXACT_WIDGETS=str(self.names)), stderr=err)
         self.main = self.wait_windows(lambda w: any("wordexact" in self.name(x) for x in w))
         self.main = next(x for x in self.main if "wordexact" in self.name(x))
         # A window manager gives a new window the focus. There is none here, and without the focus keys
@@ -46,7 +48,7 @@ class Phase14(Suite):
 
     def panics(self) -> list[str]:
         lines = []
-        for log in self.tmp.glob("stderr_*"):
+        for log in self.tmp.glob("stderr_*.log"):
             lines += [ln for ln in log.read_text(errors="replace").splitlines() if "panicked" in ln]
             log.unlink()
         return lines
@@ -237,15 +239,15 @@ class Phase14(Suite):
         # Edit > Select > Sentence with the cursor in "Ccc", then type over it.
         g.key("ctrl+Home")
         g.key(*["Right"] * 11)
-        self.menu(g, "e", "l", sub=0)
+        g.choose("Edit/Select/Sentence")
         g.type("X")
         # Edit > Select > Paragraph on the second paragraph, then type over it.
         g.key("Down")
-        self.menu(g, "e", "l", sub=1)
+        g.choose("Edit/Select/Paragraph")
         g.type("Y")
         # Edit > Repeat Next Action: three times the next key.
         g.key("ctrl+End")
-        self.menu(g, "e", "o")
+        g.choose("Edit/Repeat Next Action...")
         dlg = g.dialog("Repeat", 5.0)
         g.key("ctrl+a")
         g.run("type", "3")
@@ -254,13 +256,13 @@ class Phase14(Suite):
         g.type("r")
         g.key("Return")
         # Insert > Other > Filename, and Path and Filename.
-        self.menu(g, "i", "o", sub=0)
+        g.choose("Insert/Other/Filename")
         g.type(" ")
-        self.menu(g, "i", "o", sub=1)
+        g.choose("Insert/Other/Path and Filename")
         # The dialogs of the other new commands open and close.
-        for letters, title in ((("e", "h"), "Undo/Redo History"), (("e", "s"), "Paste Special"),
-                               (("v", "z"), "Set Zoom")):
-            self.menu(g, *letters)
+        for path, title in (("Edit/Undo\\/Redo History...", "Undo/Redo History"), ("Edit/Paste Special...", "Paste Special"),
+                            ("View/Zoom...", "Set Zoom")):
+            g.choose(path)
             wid = g.dialog(title, 5.0)
             g.run("key", "--window", wid, "Escape")
             g.key("Escape")
@@ -298,19 +300,19 @@ class Phase14(Suite):
             hh, ww = out.split()
             return int(hh), int(ww)
 
-        self.menu(g, "w", "t")
+        g.choose("Window/Tile Top to Bottom")
         time.sleep(0.6)
         g.shot("tile_rows")
         rows = (rows_and_columns(navy), rows_and_columns(backdrop))
         # Stacked: both titles are as wide as the workspace, one above the other.
         assert rows[0][1] > w - 40 and rows[1][1] > w - 40, rows
-        self.menu(g, "w", "s")
+        g.choose("Window/Tile Side by Side")
         time.sleep(0.6)
         g.shot("tile_columns")
         cols = (rows_and_columns(navy), rows_and_columns(backdrop))
         # Side by side: each title is about half as wide.
         assert cols[0][1] < w * 2 // 3 and cols[1][1] < w * 2 // 3, cols
-        self.menu(g, "w", "m")
+        g.choose("Window/Minimize All")
         time.sleep(0.6)
         g.shot("minimized")
         gray = self.pixels(g, area, backdrop)
@@ -322,7 +324,7 @@ class Phase14(Suite):
         back = (rows_and_columns(navy), rows_and_columns(backdrop))
         assert back[0][1] < w * 2 // 3, back
         assert "one.wpd" in g.name(g.main), g.name(g.main)
-        self.menu(g, "w", "a")
+        g.choose("Window/Close All")
         time.sleep(0.6)
         title = g.name(g.main)
         assert "Document1" in title and "[" not in title, title
@@ -355,32 +357,32 @@ class Phase14(Suite):
         g = self.start("--no-reveal-codes", doc)
         g.key("ctrl+Home", "Down", "End")
         # Format > Line > Height: Fixed, 0.5".
-        self.menu(g, "r", "l", sub=1)
+        g.choose("Format/Line/Height...")
         wid = g.dialog("Line Height", 5.0)
-        self.click_in(g, wid, 84, 23)
-        self.fill(g, wid, 170, 24, "0.5")
-        self.click_in(g, wid, 45, 71)
+        g.press("Fixed")
+        g.put("Fixed", "0.5")
+        g.press("OK")
         g.no_dialog()
         # Format > Paragraph > Format: first line 0.5", left margin adjustment 0.75".
-        self.menu(g, "r", "a", sub=0)
+        g.choose("Format/Paragraph/Format...")
         wid = g.dialog("Paragraph Format", 5.0)
-        self.fill(g, wid, 240, 24, "0.5")
-        self.fill(g, wid, 240, 110, "0.75")
+        g.put("First Line Indent:", "0.5")
+        g.put("Left Margin Adjustment:", "0.75")
         g.key("Return")  # Return presses OK from any field
         g.no_dialog()
         # Format > Typesetting > Word/Letter Spacing: letterspacing 120% of optimal.
-        self.menu(g, "r", "t", sub=3)
+        g.choose("Format/Typesetting/Word\\/Letter Spacing...")
         wid = g.dialog("Word Spacing", 5.0)
-        self.click_in(g, wid, 232, 85)
-        self.fill(g, wid, 374, 86, "120")
+        g.press("Percent of Optimal:", nth=1)
+        g.put("Percent of Optimal:", "120", nth=1)
         g.key("Return")
         g.no_dialog()
         # Format > Page > Force Page: Current Page Odd, on the third paragraph.
         g.key("Down")
-        self.menu(g, "r", "p", sub=4)
+        g.choose("Format/Page/Force Page...")
         wid = g.dialog("Force Page", 5.0)
-        self.click_in(g, wid, 30, 63)
-        self.click_in(g, wid, 43, 165)
+        g.press("Current Page Odd")
+        g.press("OK")
         g.no_dialog()
         g.key("ctrl+s")
         time.sleep(0.6)
@@ -407,15 +409,18 @@ class Phase14(Suite):
         g = self.start("--no-reveal-codes", self.doc("bars.wpd"))
         x, y, w, h = self.geometry(g)
         tool_y, prop_y = 26 + 15, 26 + 30 + 14
-        # New to Redo are nine buttons 26 px apart; then Draw Picture, Image, Text Box, Highlight,
-        # Columns, Table, Spell Check, Zoom, with a divider after the fourth and the sixth.
+        # New to Redo are nine buttons 26 px apart; then QuickFormat, Draw Picture, Image, Draw Object, Text Box,
+        # Highlight | Columns, Table | Spell Check, Zoom, Web view, PerfectExpert, with dividers.
         rows = [
-            (246 + 12, tool_y, "Draw"),
-            (298 + 12, tool_y, "Text Box"),
-            (358 + 12, tool_y, "Columns"),
-            (384 + 12, tool_y, "Table"),
-            (418 + 12, tool_y, "Spell"),
-            (444 + 12, tool_y, "Set Zoom"),
+            (246 + 12, tool_y, "QuickFormat"),
+            (272 + 12, tool_y, "Draw"),
+            (350 + 12, tool_y, "Text Box"),
+            (410 + 12, tool_y, "Columns"),
+            (436 + 12, tool_y, "Table"),
+            (470 + 12, tool_y, "Spell"),
+            (496 + 12, tool_y, "Set Zoom"),
+            (522 + 12, tool_y, "Web View"),
+            (548 + 12, tool_y, "PerfectExpert"),
         ]
         for bx, by, title in rows:
             g.run("mousemove", x + bx, y + by)
@@ -531,7 +536,7 @@ class Phase14(Suite):
         doc = self.make("borders.wpd", {"cmd": "insert_text", "text": "First.\nSecond paragraph.\nThird.\n"})
         g = self.start("--no-reveal-codes", doc)
         g.key("ctrl+Home", "Down")
-        self.menu(g, "r", "a", sub=2)
+        g.choose("Format/Paragraph/Border\\/Fill...")
         wid = g.dialog("Paragraph Border", 5.0)
         # Border Style: the entry after <None> (Single); Fill Style: the second (10% Fill).
         self.click_in(g, wid, 170, 39)
@@ -586,33 +591,30 @@ class Phase14(Suite):
         doc = self.make("other.wpd", {"cmd": "insert_text", "text": "start\n"})
         g = self.start("--no-reveal-codes", doc)
         g.key("ctrl+End")
-        # Radio buttons by their place in the dialog: (x, y) of the button, then what WP writes.
+        # The buttons of the dialog, and what WP writes.
         rows = [
-            ((24, 34), bytes([0xE0, 0x10])),                     # Left [Hd Left Tab]
-            ((24, 60), bytes([0xE0, 0x50])),                     # Center [Hd Center Tab]
-            ((264, 86), bytes([0xE0, 0x92])),                    # Right [...Hd Right Tab]
-            ((264, 112), bytes([0xE0, 0xD2])),                   # Decimal [...Hd Dec Tab]
-            ((24, 159), bytes([ord("a"), 0x84, ord("b")])),      # Hyphen
-            ((24, 185), bytes([0x2D, ord("b"), 0xCC])),          # Hyphen Character
-            ((24, 211), bytes([ord("a"), 0x82, ord("b")])),      # Soft Hyphen
-            ((24, 237), bytes([ord("a"), 0x86, ord("b")])),      # Hyphenation Soft Return
-            ((24, 263), bytes([ord("a"), 0x90, ord("b")])),      # Cancel Hyphenation of Word
-            ((264, 183), bytes([ord("a"), 0x89, ord("b")])),     # End Centering/Alignment
-            ((264, 207), bytes([0xD4, 0x01, 0x0E, 0, 0, 0x02, 0, 0x3B, 0, 0x2C, 0, 0x0E, 0, 0xD4])),  # Thousands Separator ;
+            ("Left [Hd Left Tab]", bytes([0xE0, 0x10])),                     # Left [Hd Left Tab]
+            ("Center [Hd Center Tab]", bytes([0xE0, 0x50])),                     # Center [Hd Center Tab]
+            ("Right [...Hd Right Tab]", bytes([0xE0, 0x92])),                    # Right [...Hd Right Tab]
+            ("Decimal [...Hd Dec Tab]", bytes([0xE0, 0xD2])),                   # Decimal [...Hd Dec Tab]
+            ("Hyphen [- Hyphen]", bytes([ord("a"), 0x84, ord("b")])),      # Hyphen
+            ("Hyphen Character -", bytes([0x2D, ord("b"), 0xCC])),          # Hyphen Character
+            ("Soft Hyphen [- Soft Hyphen]", bytes([ord("a"), 0x82, ord("b")])),      # Soft Hyphen
+            ("Hyphenation Soft Return [HyphSRt]", bytes([ord("a"), 0x86, ord("b")])),      # Hyphenation Soft Return
+            ("Cancel Hyphenation of Word [Cancel Hyph]", bytes([ord("a"), 0x90, ord("b")])),      # Cancel Hyphenation of Word
+            ("End Centering/Alignment [End Cntr/Align]", bytes([ord("a"), 0x89, ord("b")])),     # End Centering/Alignment
+            ("Thousands Separator:", bytes([0xD4, 0x01, 0x0E, 0, 0, 0x02, 0, 0x3B, 0, 0x2C, 0, 0x0E, 0, 0xD4])),  # Thousands Separator ;
         ]
-        for n, ((x, y), _) in enumerate(rows):
+        for n, (name, _) in enumerate(rows):
             g.type("a")
             g.key("ctrl+F6")
             wid = g.dialog("Other Codes", 5.0)
             if n == 0:
                 g.shot("other_codes")
             if n + 1 == len(rows):  # the field of the separator, which holds a comma
-                self.click_in(g, wid, 395, 207)
-                g.key("End")
-                g.key("BackSpace")
-                g.type(";")
-            self.click_in(g, wid, x, y)
-            self.click_in(g, wid, 36, 308)
+                g.put(name, ";")
+            g.press(name)
+            g.press("Insert")
             g.no_dialog()
             g.type("b")
             g.key("Return")
@@ -688,13 +690,12 @@ class Phase14(Suite):
         g.key("F5")
         wid = g.dialog("Print", 5.0)
         g.shot("wp_print")
-        self.click_in(g, wid, 230, 287)          # Output Options...
-        opt = g.dialog("Output Options", 5.0)
-        self.click_in(g, opt, 200, 159)          # Print to File
-        g.run("type", str(spool))
-        self.click_in(g, opt, 40, 218)           # OK
+        g.press("Output Options...")
+        g.dialog("Output Options", 5.0)
+        g.put("Print to File:", str(spool))
+        g.press("OK")
         time.sleep(0.3)
-        self.click_in(g, wid, 34, 323)           # OK
+        g.press("OK")
         g.no_dialog()
         assert spool.exists() and spool.read_bytes().startswith(b"%!PS"), "no PostScript in the print file"
         # Open: the first document by its name.
@@ -771,12 +772,12 @@ class Phase14(Suite):
         g.key("Return")
 
     def answer(self, g: Gui, title: str, *fills: tuple, clicks: tuple = (), shot: str = "") -> None:
-        """Click in the dialog, fill its fields (x, y, text) and press OK."""
+        """Press controls of the dialog, fill its fields (name and text) and press OK. Places can stand for names."""
         wid = g.dialog(title, 5.0)
-        for x, y in clicks:
-            self.click_in(g, wid, x, y)
-        for x, y, text in fills:
-            self.fill(g, wid, x, y, text)
+        for what in clicks:
+            g.press(what) if isinstance(what, str) else self.click_in(g, wid, *what)
+        for f in fills:
+            g.put(*f) if len(f) == 2 else self.fill(g, wid, *f)
         g.shot(shot or title.lower().replace(" ", "_"))
         g.key("Return")
         g.no_dialog()
@@ -812,11 +813,10 @@ class Phase14(Suite):
         doc = self.make("pageborder.wpd", {"cmd": "insert_text", "text": "Page one.\n"})
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         before = self.pixels(g, "700x500+100+150", "black")
-        self.submenu(g, "r", "p", at=[6])
+        g.choose("Format/Page/Border\\/Fill...")
         wid = g.dialog("Page Border", 5.0)
-        self.click_in(g, wid, 170, 39)
-        g.key("Down", "Down", "Down", "Down", "Return")  # Thick
-        self.click_in(g, wid, 20, 200)
+        g.pick("Border Style:", "Thick")
+        assert g.find("Apply border to current page only")[1].value == "1"
         g.shot("page_border")
         g.key("Return")
         g.no_dialog()
@@ -832,16 +832,16 @@ class Phase14(Suite):
         doc = self.make("typesetting.wpd", {"cmd": "insert_text", "text": "Words to space.\n"})
         g = self.start("--no-reveal-codes", doc)
         g.key("ctrl+Home")
-        self.menu(g, "r", "t", sub=1)
-        self.answer(g, "Overstrike", (140, 21, "a/"))
-        self.menu(g, "r", "t", sub=1)
-        self.answer(g, "Overstrike", (140, 21, "W/"), shot="overstrike_edit")
-        self.menu(g, "r", "t", sub=2)
-        self.answer(g, "Printer Command", (150, 61, "<27>E"))
-        self.menu(g, "r", "t", sub=4)
+        g.choose("Format/Typesetting/Overstrike...")
+        self.answer(g, "Overstrike", ("Characters:", "a/"))
+        g.choose("Format/Typesetting/Overstrike...")
+        self.answer(g, "Overstrike", ("Characters:", "W/"), shot="overstrike_edit")
+        g.choose("Format/Typesetting/Printer Command...")
+        self.answer(g, "Printer Command", ("Command", "<27>E"))
+        g.choose("Format/Typesetting/Manual Kerning...")
         self.answer(g, "Manual Kerning", (48, 37, "-0.05"))
-        self.menu(g, "r", "t", sub=3)
-        self.answer(g, "Word Spacing", (225, 133, "50"), (330, 208, "0.1"), clicks=((24, 208), (18, 243), (18, 267)),
+        g.choose("Format/Typesetting/Word\\/Letter Spacing...")
+        self.answer(g, "Word Spacing", ("Compressed to:\\n[0% to 100%]", "50"), ("Between Lines:", "0.1"), clicks=("Adjust Leading", "Automatic Kerning", "Baseline Placement for Typesetting"),
                     shot="word_letter_spacing")
         codes, data = self.saved(g, doc)
         want = "[Leading Adj][Ovrstk][Ptr Cmnd][Adv Left:60][Just Lim][Kern]Words to space."
@@ -858,15 +858,15 @@ class Phase14(Suite):
                         {"cmd": "insert_footnote", "text": "one"}, {"cmd": "insert_text", "text": " more"})
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         g.key("ctrl+End")
-        self.menu(g, "i", "f", sub=2)
-        self.answer(g, "Footnote Number", clicks=((24, 59),))  # Decrease
-        self.menu(g, "i", "f", sub=2)
+        g.choose("Insert/Footnote/New Number...")
+        self.answer(g, "Footnote Number", clicks=("Decrease",))  # Decrease
+        g.choose("Insert/Footnote/New Number...")
         self.answer(g, "Footnote Number")  # Increase
         g.key("ctrl+Home")
-        self.menu(g, "i", "f", sub=3)
-        self.answer(g, "Footnote Options", (245, 108, "0.3"), (270, 160, "0.7"), clicks=((24, 184), (24, 233)))
-        self.menu(g, "i", "e", sub=3)
-        self.answer(g, "Endnote Options", (245, 108, "0.25"))
+        g.choose("Insert/Footnote/Options...")
+        self.answer(g, "Footnote Options", ("Space:", "0.3"), ("Amount of Footnote to Keep Together:", "0.7"), clicks=("Insert (continued...) Message", "Place Notes Below Text"))
+        g.choose("Insert/Endnote/Options...")
+        self.answer(g, "Endnote Options", ("Space:", "0.25"))
         codes, data = self.saved(g, doc)
         for name, code in {"decrease": "dc070e0000010000" "0100", "increase": "db070e0000010000" "0000",
                            "space": "d1070e000002006801c800", "minimum": "d1090e0000020048035802",
@@ -883,20 +883,20 @@ class Phase14(Suite):
         and Count Pages."""
         doc = self.make("settings.wpd", {"cmd": "insert_text", "text": "Text of the document.\n"})
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
-        self.menu(g, "f", "d", sub=7)
+        g.choose("File/Document/Default Font...")
         self.answer(g, "Font", (210, 33, "20"), shot="default_font")
-        self.menu(g, "f", "d", sub=8)
+        g.choose("File/Document/Current Document Style...")
         # WP's Styles Editor: the codes in a window of their own; Close keeps them.
         time.sleep(0.8)
         g.key("ctrl+F8")
-        self.answer(g, "Margins", (110, 33, "2"), shot="styles_editor")
+        self.answer(g, "Margins", ("Left:", "2"), shot="styles_editor")
         g.key("ctrl+F4")
         time.sleep(0.6)
-        self.menu(g, "f", "d", sub=9)
-        self.answer(g, "Redline Method", clicks=((24, 57),))  # Mark Left Margin
-        self.submenu(g, "r", "p", at=[0, 3])
-        self.answer(g, "Two-Sided Printing", (96, 101, "0.5"))
-        self.submenu(g, "r", "p", at=[5, 3])
+        g.choose("File/Document/Redline Method...")
+        self.answer(g, "Redline Method", clicks=("Mark Left Margin",))  # Mark Left Margin
+        g.choose("Format/Page/Page Setup/Two-Sided Printing...")
+        self.answer(g, "Two-Sided Printing", ("Amount:", "0.5"))
+        g.choose("Format/Page/Page Numbering/Count Pages...")
         self.answer(g, "Count Pages")
         codes, data = self.saved(g, doc)
         assert "[Binding Width]" in codes, codes
@@ -915,11 +915,11 @@ class Phase14(Suite):
         ink = lambda: self.pixels(g, "700x400+100+150", "black")
         g.key("ctrl+Home", "shift+End")
         g.key("F9")
-        self.answer(g, "Font", clicks=((368, 129),), shot="font_hidden")
+        self.answer(g, "Font", clicks=("Hidden",), shot="font_hidden")
         time.sleep(0.5)
         g.shot("hidden_before")
         hidden = ink()
-        self.menu(g, "v", "x")
+        g.choose("View/Hidden Text")
         time.sleep(0.5)
         shown = ink()
         g.shot("hidden_shown")
@@ -932,13 +932,13 @@ class Phase14(Suite):
             ["bash", "-c", "import -window root png:- | convert - -crop 700x500+100+150 +repage -format %k info:"],
             env=self.env, text=True)
         many = int(color())
-        self.menu(g, "v", "g")
+        g.choose("View/Graphics")
         time.sleep(0.6)
         g.shot("graphics_off")
         few = int(color())
         assert few < many / 2, f"{many} -> {few} colors"
-        self.menu(g, "v", "u")
-        self.answer(g, "Guidelines", clicks=((24, 34),))
+        g.choose("View/Guidelines...")
+        self.answer(g, "Guidelines", clicks=("Table",))
         return f"OK (hidden text {hidden} -> {shown} black px; Graphics off {many} -> {few} colors)"
 
     def quickformat(self) -> str:
@@ -967,7 +967,7 @@ class Phase14(Suite):
         """Tools > Define Outline."""
         doc = self.make("outline.wpd", {"cmd": "insert_text", "text": "Text\n"})
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
-        self.menu(g, "t", "o")
+        g.choose("Tools/Define Outline...")
         self.answer(g, "Outline Define")
         codes, _ = self.saved(g, doc)
         assert "[Outline" in codes, codes

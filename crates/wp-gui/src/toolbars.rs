@@ -16,6 +16,7 @@ use fltk::group::Group;
 use fltk::menu::{Choice, MenuButton};
 use fltk::prelude::*;
 use std::rc::Rc;
+use wp_core::draw_object::ShapeKind;
 use wp_core::{Attribute, Justification, NoteKind, RemoveMarkingsMode, TabAction};
 
 pub const ROW_H: i32 = 30;
@@ -57,20 +58,20 @@ fn menu(letters: &'static str, tip: &'static str, lines: Vec<(&'static str, A)>)
     Item::Menu(Face::Letters(letters), tip, lines)
 }
 
-/// WP's Draw Object: the shapes, each drawn with the mouse.
+/// The shapes of Insert > Shape, as WP's Draw Object button lists them.
+pub const SHAPES: [(&str, ShapeKind); 8] = [
+    ("Line", ShapeKind::Line),
+    ("Polyline", ShapeKind::Polyline),
+    ("Polygon", ShapeKind::Polygon),
+    ("Rectangle", ShapeKind::Rectangle),
+    ("Rounded Rectangle", ShapeKind::RoundedRectangle),
+    ("Circle", ShapeKind::Circle),
+    ("Ellipse", ShapeKind::Ellipse),
+    ("Arrow", ShapeKind::Arrow),
+];
+
 fn draw_object() -> Item {
-    use wp_core::draw_object::ShapeKind as S;
-    let shapes = [
-        ("Line", S::Line),
-        ("Polyline", S::Polyline),
-        ("Polygon", S::Polygon),
-        ("Rectangle", S::Rectangle),
-        ("Rounded Rectangle", S::RoundedRectangle),
-        ("Circle", S::Circle),
-        ("Ellipse", S::Ellipse),
-        ("Arrow", S::Arrow),
-    ];
-    menu("Draw", "Draw an object on the document", shapes.map(|(name, kind)| (name, A::Graphics(G::Draw(kind)))).to_vec())
+    menu("Draw", "Draw an object on the document", SHAPES.map(|(name, kind)| (name, A::Graphics(G::Draw(kind)))).to_vec())
 }
 
 fn browser() -> Item {
