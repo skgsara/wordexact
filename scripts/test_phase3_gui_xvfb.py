@@ -372,6 +372,9 @@ def main() -> int:
             shot_typed = OUT_DIR / "04_typed.png"
             subprocess.run(["import", "-window", wid, str(shot_typed)], env=env, check=True)
 
+            shot_unselected = OUT_DIR / "05_unselected.png"
+            subprocess.run(["import", "-window", wid, str(shot_unselected)], env=env, check=True)
+
             # Mouse drag across "Selection" on line 2 (~canvas y=128 -> win y=184, x=102..195).
             drag_y = CANVAS_OFF_Y + 128
             drag_x0 = CANVAS_OFF_X + 102
@@ -396,11 +399,12 @@ def main() -> int:
             black_px = count_color_pixels(sel_rgb, (0, 0, 0))
             assert black_px > 400, f"Expected black selection highlight pixels, got {black_px}"
 
-            # Check Reveal Codes [Select] crimson border appeared too.
+            # Reveal Codes shows [Select] too, in the gray of the other codes as WP does: one more code.
             reveal_band = f"{CANVAS_W}x160+{CANVAS_OFF_X}+{CANVAS_OFF_Y + CANVAS_H - 160}"
             _, _, rev_rgb = rgb_bytes(shot_sel, reveal_band)
-            crimson_px = count_color_pixels(rev_rgb, (176, 0, 0))
-            assert crimson_px > 30, f"Expected crimson [Select] marker in Reveal Codes, got {crimson_px}"
+            _, _, before_rgb = rgb_bytes(shot_unselected, reveal_band)
+            more = count_color_pixels(rev_rgb, (193, 193, 193)) - count_color_pixels(before_rgb, (193, 193, 193))
+            assert 300 < more < 1500, f"Expected a [Select] code in Reveal Codes, got {more} more gray pixels"
 
             # Save via Ctrl+S and quit cleanly via Shift+Ctrl+F4.
             subprocess.run(["xdotool", "key", "--window", wid, "ctrl+s"], env=env, check=True)
@@ -424,7 +428,7 @@ def main() -> int:
             )
         print(
             f"[4/5] Interactive test: Alt+F3 diff={toggle_diff}px, "
-            f"selection black_px={black_px}, [Select] crimson_px={crimson_px}, "
+            f"selection black_px={black_px}, [Select] more gray px={more}, "
             f"saved WPD={expected_snippet!r} -> OK"
         )
         # 5. Scrolling: the window moves the rows it shows (fl_scroll) and is sent only the strip
