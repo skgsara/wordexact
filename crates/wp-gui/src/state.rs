@@ -653,7 +653,7 @@ impl AppState {
 
         let untitled_num = self.next_untitled_num;
         self.next_untitled_num += 1;
-        let session = DocumentSession::new(untitled_num, Document::new(), &base_cfg);
+        let session = DocumentSession::new(untitled_num, self.new_document_with_default_style(), &base_cfg);
         self.sessions.push(session);
         self.active_session = self.sessions.len() - 1;
         if let Some(ref mut rv) = self.rendered_opt {

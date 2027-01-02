@@ -6,6 +6,7 @@
 use crate::canvas::UiAction;
 use crate::merge_actions::MergeAction as M;
 use crate::tools_actions::ToolsAction as T;
+use wp_core::style_contents::EditedStyle;
 use fltk::button::Button;
 use fltk::enums::{Align, Color, FrameType};
 use fltk::frame::Frame;
@@ -35,7 +36,8 @@ pub enum BarKind {
     /// The window of a full form: its short form and section.
     FullForm { short_form: String, section: String },
     /// The window of a style: its name.
-    Style { name: String },
+    /// A style; the one of the document can become the default, the others have properties.
+    Style { name: String, style: EditedStyle },
     /// WP's Macro Toolbar: the text of the window is the source of a macro.
     Macro,
     /// A form file of a merge.
@@ -356,10 +358,18 @@ impl ToolBar {
                     Some(T::CloseFullForm { short_form: short.value(), section: section.value().unwrap_or_default() })
                 });
             }
-            BarKind::Style { name } => {
+            BarKind::Style { name, style } => {
                 row.label(&format!("Style: {name}"));
                 row.button("OK", "Keep the codes as the contents of the style", || Some(T::CloseStyle(true)));
                 row.button("Cancel", "Leave the style as it was", || Some(T::CloseStyle(false)));
+                match style {
+                    EditedStyle::Style(_) => {
+                        row.button("Properties...", "Name, description, type and Enter key of the style", || Some(T::StyleProperties));
+                        row.button("Off Codes", "Edit the codes that end the style", || Some(T::StyleOffCodes));
+                    }
+                    EditedStyle::Document => row.button("Use as Default", "New documents begin with this style", || Some(T::StyleAsDefault)),
+                    _ => {}
+                }
             }
             BarKind::Form => {
                 let m = |action: M| move || Some(T::Merge(action.clone()));

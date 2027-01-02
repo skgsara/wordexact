@@ -24,7 +24,7 @@ use wp_core::{
     DefaultZoomPref, DocumentSummary, FindOptions,
     HyperlinkDef, InlineNumberKind, Justification, KeyboardProfile, MeasureUnit, PartNumber, PartNumberOp,
     OutlinePreset, PageNumberMethod, PageNumberPosition, Preferences, RawVariableFunction,
-    RedlineMethod, SaveWorkspacePref, StyleDefinition, StyleKind, TabAlign, TabSetDef, TabStop,
+    RedlineMethod, SaveWorkspacePref, StyleKind, TabAlign, TabSetDef, TabStop,
     Token, Wpu, SUPPRESS_FOOTER_A, SUPPRESS_FOOTER_B,
     SUPPRESS_HEADER_A, SUPPRESS_HEADER_B, SUPPRESS_PAGE_NUMBER, SUPPRESS_PRINT_BOTTOM_CENTER,
     SUPPRESS_WATERMARK_A, SUPPRESS_WATERMARK_B, WP_CHARSET_COUNT,
@@ -669,10 +669,6 @@ pub enum ColumnsDialogResult {
 /// Result returned from the Styles modal dialog.
 #[derive(Debug, Clone)]
 pub enum StylesDialogResult {
-    ApplyHeading(u8),
-    ApplyExisting(u16),
-    /// Open the contents of a style.
-    Edit(Box<StylesDialogResult>),
     CreateAndApply {
         name: String,
         kind: StyleKind,
@@ -793,98 +789,9 @@ pub fn show_columns_dialog() -> Option<ColumnsDialogResult> {
     out
 }
 
-/// Show Motif Styles dialog listing built-in Headings 1-5 plus existing document styles,
-/// with a nested Create Style sub-dialog.
-pub fn show_styles_dialog(existing: &[StyleDefinition]) -> Option<StylesDialogResult> {
-    let result: Rc<RefCell<Option<StylesDialogResult>>> = Rc::new(RefCell::new(None));
-
-    let mut win = Window::default()
-        .with_size(390, 210)
-        .with_label("Styles");
-    win.make_modal(true);
-
-    let mut entries: Vec<(String, StylesDialogResult)> = Vec::new();
-    for lvl in 1..=5u8 {
-        entries.push((
-            format!("Heading {lvl} (Paragraph)"),
-            StylesDialogResult::ApplyHeading(lvl),
-        ));
-    }
-    for def in existing {
-        if def.system_id == Some(0xA1)
-            || (1..=5).any(|l| def.name == format!("Heading {l}"))
-        {
-            continue;
-        }
-        let klabel = match def.kind {
-            StyleKind::Open => "Open",
-            StyleKind::Character => "Character",
-            StyleKind::Paragraph => "Paragraph",
-        };
-        entries.push((
-            format!("{} ({klabel})", def.name),
-            StylesDialogResult::ApplyExisting(def.pid),
-        ));
-    }
-
-    let mut hint = Frame::new(14, 14, 362, 20, "Available Styles:");
-    hint.set_align(Align::Left | Align::Inside);
-
-    let mut choice = Choice::new(14, 38, 362, 26, "");
-    for (lbl, _) in &entries {
-        choice.add_choice(lbl);
-    }
-    choice.set_value(0);
-
-    let mut create_btn = Button::new(14, 160, 100, 26, "Create...");
-    let mut edit_btn = Button::new(120, 160, 78, 26, "Edit...");
-    let mut apply_btn = ReturnButton::new(208, 160, 78, 26, "Apply");
-    let mut close_btn = Button::new(298, 160, 78, 26, "Close");
-
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        create_btn.set_callback(move |_| {
-            if let Some(created) = show_create_style_subdialog() {
-                *res.borrow_mut() = Some(created);
-                w.hide();
-            }
-        });
-    }
-    {
-        let res = Rc::clone(&result);
-        let mut w = win.clone();
-        let ch = choice.clone();
-        let ent = entries.clone();
-        apply_btn.set_callback(move |_| {
-            let idx = ch.value().max(0) as usize;
-            if let Some((_, action)) = ent.get(idx) {
-                *res.borrow_mut() = Some(action.clone());
-            }
-            w.hide();
-        });
-    }
-    {
-        let (res, mut w, ch) = (Rc::clone(&result), win.clone(), choice.clone());
-        edit_btn.set_callback(move |_| {
-            if let Some((_, action)) = entries.get(ch.value().max(0) as usize) {
-                *res.borrow_mut() = Some(StylesDialogResult::Edit(Box::new(action.clone())));
-            }
-            w.hide();
-        });
-    }
-    {
-        let mut w = win.clone();
-        close_btn.set_callback(move |_| w.hide());
-    }
-
-    win.end();
-    win.show();
-    while win.shown() {
-        app::wait();
-    }
-    let out = result.borrow().clone();
-    out
+/// Format > Styles > Create.
+pub fn create_style() -> Option<StylesDialogResult> {
+    show_create_style_subdialog()
 }
 
 fn show_create_style_subdialog() -> Option<StylesDialogResult> {

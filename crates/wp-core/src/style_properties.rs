@@ -238,6 +238,19 @@ impl Document {
         true
     }
 
+    /// Style `<None>`: the paragraph of the cursor loses its paragraph style.
+    pub fn clear_paragraph_style(&mut self) -> bool {
+        let (start, end) = self.line_token_bounds(self.cursor());
+        let begins = |i: &usize| matches!(self.tokens().get(*i).as_deref(), Some(Token::RawVariable(v)) if matches!(v.style_marker(), Some((StyleMarkerKind::ParaBeginOn1, _))));
+        let Some(at) = (start.saturating_sub(4).max(self.min_cursor())..end).find(begins) else { return false };
+        let behind = self.tokens().len() - self.cursor();
+        let Some((lo, hi)) = self.remove_style_around(at) else { return false };
+        // The cursor stays in the text of the paragraph.
+        let cursor = self.tokens().len().saturating_sub(behind).clamp(lo, hi.max(lo));
+        self.set_cursor(cursor);
+        true
+    }
+
     /// The paragraph style the cursor is in.
     fn paragraph_style_here(&self) -> Option<u16> {
         use StyleMarkerKind as K;
@@ -253,6 +266,54 @@ impl Document {
             }
         }
         None
+    }
+
+    /// Take the style `pid` of another document over, with its packets. One of the same name is replaced.
+    pub fn copy_style_from(&mut self, from: &Document, pid: u16) -> Option<u16> {
+        use crate::style_contents::EditedStyle;
+        let old = from.styles().into_iter().find(|s| s.pid == pid)?;
+        let mut properties = from.style_properties(pid)?;
+        if let StyleEnter::Other(_) = properties.enter {
+            properties.enter = StyleEnter::Again; // the other style may not be here
+        }
+        let known = self.styles().into_iter().find(|s| s.name.eq_ignore_ascii_case(&old.name)).map(|s| s.pid);
+        let new = known.unwrap_or_else(|| self.create_style(&old.name, old.kind, &[], &[]));
+        self.set_style_properties(new, &properties);
+        self.set_style_document(EditedStyle::Style(new), &from.style_document(EditedStyle::Style(pid))?);
+        if let Some(end) = from.style_document(EditedStyle::End(pid)) {
+            self.set_style_document(EditedStyle::End(new), &end);
+        }
+        self.note_prefix_mutated();
+        Some(new)
+    }
+
+    /// A second style like `pid` with another name.
+    pub fn duplicate_style(&mut self, pid: u16, name: &str) -> Option<u16> {
+        let name = name.trim();
+        if name.is_empty() || self.styles().iter().any(|s| s.name.eq_ignore_ascii_case(name)) {
+            return None;
+        }
+        let style = self.styles().into_iter().find(|s| s.pid == pid)?;
+        let properties = self.style_properties(pid)?;
+        let on = [style.on_part1.clone(), style.on_part2.clone()].concat();
+        let new = self.create_style(name, style.kind, &on, &[]);
+        self.update_style_parts(new, &style.on_part1, &style.on_part2, &[style.off_part1, style.off_part2].concat());
+        self.set_style_properties(new, &StyleProperties { name: name.to_string(), ..properties });
+        Some(new)
+    }
+
+    /// Styles a person has made, without WP's own.
+    pub fn own_styles(&self) -> Vec<StyleDefinition> {
+        self.styles().into_iter().filter(|s| s.system_id.is_none()).collect()
+    }
+
+    /// A document that holds only `styles` of this one, as WP writes a style file.
+    pub fn style_file(&self, styles: &[u16]) -> Document {
+        let mut out = Document::new();
+        for pid in styles {
+            out.copy_style_from(self, *pid);
+        }
+        out
     }
 
     /// `StyleDelete`: take the definition out of the document. `with_codes`: its codes in the text go as well,

@@ -253,7 +253,9 @@ class Tools(P.Phase14):
         g = self.start("--no-reveal-codes", "--hide-cursor", doc)
         g.key("ctrl+shift+F8")
         wid = g.dialog("Styles")
-        self.click_in(g, wid, 158, 173)  # Edit... Heading 1
+        self.click_in(g, wid, 60, 32)
+        g.key("Down")  # Heading 1
+        self.click_in(g, wid, 268, 62)  # Edit...
         time.sleep(0.8)
         g.key("ctrl+Home", "ctrl+i")
         g.shot("styles_editor_heading")
@@ -262,6 +264,55 @@ class Tools(P.Phase14):
         codes, _ = self.saved(g, doc)
         assert "Ital" in codes, codes
         return "OK (1) in the text, Italic in Heading 1"
+
+    def stylelist(self) -> str:
+        """The list of styles: properties with the Enter key, Copy, off codes, Delete; the default for new documents."""
+        make = ('StyleCreate ("My"; CharacterStyle!)\nStyleEditBegin ("My"; CurrentDoc!)\nStyleCodes (WithoutOffCodes!; CurrentDoc!)\n'
+                'AttributeAppearanceOn (Bold!)\nSubstructureExit ()\nStyleEditEnd (Save!)\nStyleOn ("My")\nType ("Q one")')
+        doc = self.make("my.wpd", {"cmd": "play_macro", "source": make})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+shift+F8")
+        wid = g.dialog("Styles")
+        self.click_in(g, wid, 60, 32)
+        g.key(*["Down"] * 7)  # My is the last one
+        g.shot("styles_list")
+        self.click_in(g, wid, 268, 88)  # Properties...
+        sub = g.dialog("Styles Editor")
+        self.fill(g, sub, 200, 54, "strong words")
+        g.shot("style_properties")
+        self.click_in(g, sub, 20, 118)  # no chain
+        self.click_in(g, sub, 40, 192)  # OK
+        wid = g.dialog("Styles")
+        self.click_in(g, wid, 40, 324)  # Apply, to the word of the cursor
+        g.no_dialog()
+        g.key("ctrl+Home", "End", "Left")
+        g.key("Return")
+        codes, _ = self.saved(g, doc)
+        answer = self.state(doc, {"cmd": "play_macro", "source": 'StyleDelete ("My"; IncludingCodes!; CurrentDoc!)'}, {"cmd": "dump_reveal_codes"})
+        assert self.plain(doc).count("\n") == 1, repr(self.plain(doc))
+        assert "Bold" in codes and "Bold" not in answer[-1]["reveal_codes"], (codes, answer[-1]["reveal_codes"])
+        # File > Document > Current Document Style: Use as Default, then a new document.
+        self.menu(g, "f", "d", sub=8)
+        time.sleep(0.8)
+        g.key("ctrl+End", "ctrl+u")
+        g.shot("style_of_document")
+        self.bar(g, 290)  # Use as Default
+        time.sleep(0.4)
+        self.bar(g, 210)  # Cancel: this document stays as it was
+        time.sleep(0.4)
+        g.key("ctrl+n")
+        time.sleep(0.6)
+        g.type("x")
+        new = self.tmp / "new.wpd"
+        g.key("F3")
+        wid = g.dialog("Save As")
+        g.run("type", str(new))
+        g.key("Return")
+        g.no_dialog()
+        time.sleep(0.5)
+        codes = self.state(new, {"cmd": "dump_reveal_codes"})[0]["reveal_codes"]
+        assert "Und On" in codes, codes
+        return "OK"
 
     def master(self) -> str:
         """Subdocument, Expand Master and Condense Master with their lists."""
@@ -680,7 +731,7 @@ Type (More)
             "TablePosition (PositionVal: AlignFull!)", 'Type ({Text: "a"})', "PosTableTopCellNext ()", 'Type ({Text: "b"})'], lines
         return f"OK ({len(lines)} commands)"
 
-CHECKS = ("quicklinks", "recording", "macrodialog", "addresses", "writing", "merge", "mergemacros", "lists", "index", "crossref", "contents", "authorities", "outlines", "styles", "master", "macros")
+CHECKS = ("stylelist", "quicklinks", "recording", "macrodialog", "addresses", "writing", "merge", "mergemacros", "lists", "index", "crossref", "contents", "authorities", "outlines", "styles", "master", "macros")
 
 if __name__ == "__main__":
     sys.exit(P.main(Tools, CHECKS, __doc__, "tools_gui"))

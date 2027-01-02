@@ -92,6 +92,29 @@ impl Interpreter {
                     _ => return self.not_found(name).map(|()| true),
                 }
             }
+            "stylesave" => {
+                let file = word("filename", 0);
+                let fail = |e: String| MacroError::RuntimeError(format!("StyleSave: {file}: {e}"));
+                if host.file_in_use(&file) {
+                    return Err(fail("the file is open".into()));
+                }
+                let all: Vec<u16> = host.document().own_styles().into_iter().map(|s| s.pid).collect();
+                crate::atomic_write(&file, &host.document().style_file(&all).to_wpd_bytes()).map_err(|e| fail(e.to_string()))?;
+            }
+            "styleretrieve" => {
+                let file = word("file", 0);
+                let fail = |e: String| MacroError::RuntimeError(format!("StyleRetrieve: {file}: {e}"));
+                let bytes = std::fs::read(&file).map_err(|e| fail(e.to_string()))?;
+                let from = crate::Document::from_wpd_bytes(&bytes).map_err(|e| fail(e.to_string()))?;
+                for s in from.own_styles() {
+                    host.document_mut().copy_style_from(&from, s.pid);
+                }
+            }
+            "stylecopy" => {
+                let Some(EditedStyle::Style(pid)) = named(host, &word("style", 0), false) else { return self.not_found(name).map(|()| true) };
+                let new = word("newname", 3);
+                host.document_mut().duplicate_style(pid, &new);
+            }
             "styleoff" => {
                 // The cursor goes behind the end of the style.
                 let doc = host.document_mut();

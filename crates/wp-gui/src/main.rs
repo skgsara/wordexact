@@ -49,6 +49,7 @@ mod reference_forms;
 mod state;
 mod tool_bar;
 mod tools_actions;
+mod style_forms;
 mod table_dialogs;
 mod toolbars;
 mod windows;
@@ -2815,7 +2816,7 @@ fn main() {
                         "Heading 3" => st_rc.borrow_mut().apply_builtin_heading(3),
                         "Heading 4" => st_rc.borrow_mut().apply_builtin_heading(4),
                         "Heading 5" => st_rc.borrow_mut().apply_builtin_heading(5),
-                        "<None>" => st_rc.borrow_mut().set_status_message("Style: <None>"),
+                        "<None>" => st_rc.borrow_mut().apply_m1_edit("Style: <None>", |doc, _| _ = doc.clear_paragraph_style()),
                         other => {
                             let pid = st_rc
                                 .borrow()
@@ -3200,51 +3201,7 @@ fn main() {
                     }
                 }
                 UiAction::ShowStylesDialog => {
-                    let existing = st_rc.borrow().document().styles();
-                    if let Some(res) = dialogs::show_styles_dialog(&existing) {
-                        match res {
-                            dialogs::StylesDialogResult::ApplyHeading(lvl) => {
-                                st_rc.borrow_mut().apply_builtin_heading(lvl);
-                            }
-                            dialogs::StylesDialogResult::ApplyExisting(pid) => {
-                                st_rc.borrow_mut().apply_style(pid);
-                            }
-                            dialogs::StylesDialogResult::Edit(which) => {
-                                let pid = match *which {
-                                    dialogs::StylesDialogResult::ApplyExisting(pid) => Some(pid),
-                                    dialogs::StylesDialogResult::ApplyHeading(level) => {
-                                        let mut pid = None;
-                                        st_rc.borrow_mut().apply_m1_edit("Style", |doc, _| pid = Some(doc.ensure_builtin_heading_style(level)));
-                                        pid
-                                    }
-                                    _ => None,
-                                };
-                                if let Some(pid) = pid {
-                                    let style = wp_core::style_contents::EditedStyle::Style(pid);
-                                    tools_actions::run(tools_actions::ToolsAction::EditStyle(style), &st_rc);
-                                    need_full_redraw = true;
-                                }
-                            }
-                            dialogs::StylesDialogResult::CreateAndApply {
-                                name,
-                                kind,
-                                bold,
-                                italic,
-                                underline,
-                                justification,
-                            } => {
-                                st_rc.borrow_mut().create_and_apply_style(
-                                    &name,
-                                    kind,
-                                    bold,
-                                    italic,
-                                    underline,
-                                    justification,
-                                );
-                            }
-                        }
-                        need_redraw = true;
-                    }
+                    need_full_redraw |= style_forms::run(&st_rc);
                 }
                 UiAction::ShowDocumentInfo => {
                     let (path, stats, wpu_info) = {

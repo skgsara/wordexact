@@ -40,6 +40,10 @@ pub enum ToolsAction {
     /// Close the window of a style, keeping the changes or not.
     CloseStyle(bool),
     EditStyle(EditedStyle),
+    /// For the style whose editor is in front.
+    StyleProperties,
+    StyleOffCodes,
+    StyleAsDefault,
     Generate,
     IncludeSubdocument,
     ExpandMaster,
@@ -751,6 +755,26 @@ pub fn run(action: ToolsAction, state: &Rc<RefCell<AppState>>) -> bool {
         T::EditStyle(style) => {
             if !state.borrow_mut().open_style_view(style) {
                 dialogs::show_error_dialog("This style cannot be edited here.");
+            }
+        }
+        T::StyleProperties => {
+            let Some((index, EditedStyle::Style(pid))) = state.borrow().style_in_front() else { return false };
+            return crate::style_forms::change_properties(state, index, pid).is_some();
+        }
+        T::StyleOffCodes => {
+            let Some((_, EditedStyle::Style(pid))) = state.borrow().style_in_front() else { return false };
+            let problem = state.borrow_mut().close_style_view(true);
+            if let Some(problem) = problem {
+                dialogs::show_error_dialog(&problem);
+            } else if !state.borrow_mut().open_style_view(EditedStyle::End(pid)) {
+                dialogs::show_error_dialog("An open style is never switched off: it has no codes that end it.");
+            }
+        }
+        T::StyleAsDefault => {
+            let done = state.borrow_mut().use_style_as_default();
+            match done {
+                Ok(()) => state.borrow_mut().set_status_message("New documents begin with this style"),
+                Err(e) => dialogs::show_error_dialog(&e),
             }
         }
         T::CloseStyle(keep) => {
