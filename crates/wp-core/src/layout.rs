@@ -9283,7 +9283,7 @@ fn layout_single_page(
                         ) {
                             Some(m) => (line_margin_left, line_margin_right) = m,
                             // Not even empty lines stay over a page box as high as the text.
-                            None if fills_page => y_top_wpu = y_top_wpu.max(chrome.body_bottom_wpu),
+                            None if fills_page && !matches!(tokens.get(idx + 1), Some(Token::HardPage)) => y_top_wpu = y_top_wpu.max(chrome.body_bottom_wpu),
                             None => empty_to_page_end = true,
                         }
                         // A box that fits stays here when the rest of its line finds no room below it.

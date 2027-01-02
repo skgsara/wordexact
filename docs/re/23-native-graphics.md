@@ -240,7 +240,8 @@ Measured in live WP 8.1 with boxes 3600 high after 35, 41 and 45 lines of text:
   also above its own paragraph. The text there then runs beside it. The box goes to the next page
   only if the line with its code does.
 - Empty lines before a hard page or the end of the text stay on the page of the box, over it, when
-  there is no room below it. When text follows, the lines go below the box or to the next page.
+  there is no room below it, but not over a box as high as the text (see below). When text follows, the
+  lines go below the box or to the next page.
 - When a box begins its line and still fits on the page, but the line finds no room below it, the box
   stays and the text or return after it starts the next page (21 documents with two boxes, the second
   4500 to 5300 high after one of 5000). If the box does not fit either, both go to the next page.
@@ -267,9 +268,15 @@ on which the header is set, but a box not above the top margin of that page. On 
 it moves with the margin, also beyond the edge of the paper. A line as thick as the page is high (WP 5.x files draw
 the rules beside numbered lines so: 12 long and 13,200 thick) is cut to 360 from the top and the bottom edge. wordexact
 drew such a line as wide as it is thick, a black page; that is repaired. A vertical line in a header that is as high
-as the page ends where the footers begin, and what the upper edge of the paper (360) takes from it, it also loses
-at its lower end (prints of four files, 3,300 lines). A box in a header that is higher than this room is cut too; by
-how much was not found out (`698f`: 64 less than the room), and wordexact does not cut it.
+as the page ends where the room of the text does, above the footers (prints of four files, 3,300 lines), and a box
+in a header is cut there too (`698f`, 290 pages).
+
+## Page boxes larger than the text
+
+Seven documents printed by live WP (2027-01-02). A box that counts from the margins of the page is no wider and no
+higher than the area of the text: one of 9840 by 13,400 becomes 7800 by 10,800. Moved down it stays 360 above the
+edge of the paper. An empty line behind a box that leaves no room makes a page of its own, also in front of a hard
+page; a hard page right behind the code does not. (Before, wordexact kept such lines over the box.)
 
 ## Captions
 

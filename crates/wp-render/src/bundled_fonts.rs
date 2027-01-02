@@ -316,7 +316,7 @@ mod tests {
         let needle = b"/TeXGyreTermes-Regular";
         assert!(pdf.windows(needle.len()).any(|w| w == needle));
         // TeX Gyre names superscript digits differently from the standard encodings.
-        let needle = b"/Differences [178 /two.superior 179 /three.superior 185 /one.superior]";
+        let needle = b"/Differences [39 /quoteright 96 /quoteleft 129 /quotesingle 178 /two.superior 179 /three.superior 185 /one.superior]";
         assert!(pdf.windows(needle.len()).any(|w| w == needle));
         for face in &FACES {
             let afm = face.metrics().unwrap();

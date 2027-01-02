@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::codes::{BoxAnchor, BoxWrapType, GraphicsBoxKind, RawVariableFunction};
+use super::advance::edges_wpu;
 use crate::native_graphics::{BoxSpec, LineSpec, LineStyle, CONTENT_EQUATION, STYLE_EQUATION};
 
 /// Automatic space around a box with a border, and between the border and text.
@@ -17,10 +18,6 @@ const CAPTION_GAP_WPU: i32 = 21;
 const MAX_NESTED_BOXES: usize = 8;
 /// `inline_origin` of a graphics line, which the text line only moves vertically.
 const FIXED_X: i32 = i32::MIN;
-/// Unprintable edge of the page (left, right, top, bottom) of WP's PostScript printers. A box
-/// that is fixed to the page is kept inside it.
-const PAGE_EDGE: [i32; 4] = [348, 300, 300, 264];
-
 /// The same at the top and the bottom for a line that is as thick as the page is high (print of `e6dc`).
 const LINE_EDGE: i32 = 360;
 
@@ -170,7 +167,7 @@ impl Placed {
                 };
                 // An offset takes a box into the margins of the text, but not to other boxes.
                 let most = if end == sides.1 { i32::MAX } else { (end - width).max(start) };
-                let least = if start == sides.0 { PAGE_EDGE[0].min(start) } else { start };
+                let least = if start == sides.0 { edges_wpu()[0].min(start) } else { start };
                 let x = (aligned + offset).min(most).max(least);
                 let dx = x + reach[0] - b.x_wpu;
                 self.layout.shift(dx, 0);
@@ -480,8 +477,9 @@ fn place_line(s: &LineSpec, at: &Place) -> Placed {
         (_, 2, true) => left + (across - thickness) / 2,
         (_, _, true) => left - gap - thickness,
     };
-    if !s.vertical && x < state.page_width_wpu - PAGE_EDGE[1] {
-        length = length.min(state.page_width_wpu - PAGE_EDGE[1] - x);
+    let edge = edges_wpu();
+    if !s.vertical && x < state.page_width_wpu - edge[1] {
+        length = length.min(state.page_width_wpu - edge[1] - x);
     }
     let in_text = s.v_flags & 3 == 2;
     // A rule as high as the page ends where the printer does.
@@ -503,10 +501,9 @@ fn place_line(s: &LineSpec, at: &Place) -> Placed {
         (_, 1) => bottom - size,
         (_, 2) => top + (bottom - top - size) / 2,
         _ => {
-            // What the upper edge of the paper takes from such a line, WP takes from its lower end as well.
-            let y = top.max(LINE_EDGE);
             if s.vertical {
-                length = bottom - top - 2 * (y - top);
+                let y = top.max(LINE_EDGE);
+                length = bottom.min(state.page_height_wpu - LINE_EDGE) - y;
                 y
             } else {
                 top
@@ -661,7 +658,17 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
     }
     let page_h = (at.page.1 - at.page.0).max(120);
     let mut h = if full_h { page_h } else { i32::from(s.height.1).max(1) };
-    let printable = (state.page_width_wpu - PAGE_EDGE[0] - PAGE_EDGE[1], state.page_height_wpu - PAGE_EDGE[2] - PAGE_EDGE[3]);
+    // WP cuts a page box to the area of the text if it counts from there or stands in a header (live probe, 7
+    // documents, and a header of `698f`).
+    if anchor == BoxAnchor::Page && (s.v_flags & 3 == 1 || state.header_margins.is_some()) {
+        h = h.min(page_h);
+    }
+    if anchor == BoxAnchor::Page && s.h_flags & 3 == 1 {
+        w = w.min(room.max(1));
+    }
+    // A box that is fixed to the page is kept inside the edges that the printer reaches.
+    let edge = edges_wpu();
+    let printable = (state.page_width_wpu - edge[0] - edge[1], state.page_height_wpu - edge[2] - edge[3]);
     let edge_applies = anchor == BoxAnchor::Page && printable.0.min(printable.1) > 2400;
     if edge_applies {
         (w, h) = (w.min(printable.0), h.min(printable.1));
@@ -838,8 +845,8 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
 
     let (x, y) = if edge_applies && total_w <= printable.0 && total_h <= printable.1 {
         (
-            x.clamp(PAGE_EDGE[0] + reach[0], PAGE_EDGE[0] + printable.0 - total_w + reach[0]),
-            y.clamp(PAGE_EDGE[2] + reach[2], PAGE_EDGE[2] + printable.1 - total_h + reach[2]),
+            x.clamp(edge[0] + reach[0], edge[0] + printable.0 - total_w + reach[0]),
+            y.clamp(edge[2] + reach[2], edge[2] + printable.1 - total_h + reach[2]),
         )
     } else {
         (x, y)

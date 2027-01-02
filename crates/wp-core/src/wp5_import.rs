@@ -2131,6 +2131,44 @@ mod tests {
         );
     }
 
+    /// WP's converter writes the definition of a table of contents with styles for its levels, and marks the
+    /// text made from it only if there is any.
+    #[test]
+    fn lists_come_over_with_the_text_made_from_them() {
+        let define = var(0xD7, 0x02, &[1, 4, 4, 0, 0, 0]);
+        let made = translated(&[&define[..], b"Entry", &[0x9B], b"text"].concat());
+        let at = |codes: &[u8], sub: u8| codes.windows(2).position(|w| w == [0xD3, sub]);
+        assert_eq!(at(&made, 0x16), Some(0));
+        assert!(at(&made, 0x08) < made.windows(5).position(|w| w == b"Entry"));
+        assert!(at(&made, 0x09) > at(&made, 0x08));
+        let (prefix, _) = translate(&wp51(&define), 26);
+        let packet = prefix.packets.iter().find(|p| p.packet_type == 0x0B).expect("definition");
+        assert_eq!(packet.data[..2], [3, 0], "two levels and an empty one");
+        assert_eq!(packet.data[8..], [0, 4, 4, 0, 0, 0]);
+        assert_eq!(at(&translated(&define), 0x08), None);
+    }
+
+    /// Conditional End of Page in front of a return at the end of a page goes behind it.
+    #[test]
+    fn conditional_end_of_page_goes_behind_the_return_of_a_page_end() {
+        let keep = var(0xD9, 0x01, &[4]);
+        let first = |area: &[u8]| translated(area)[..2].to_vec();
+        assert_eq!(first(&[&keep[..], &[0x8C], b"a"].concat()), [0xCC, 0xD4]);
+        assert_eq!(first(&[&keep[..], &[0x0A], b"a"].concat()), [0xD4, 0x1F]);
+    }
+
+    #[test]
+    fn leading_goes_by_the_line_height_that_is_set() {
+        let spacing = |before: &[u8]| {
+            let leading = var(0xD9, 0x05, &words(&[0, 0, 0, 200]));
+            let made = translated(&[before, &leading].concat());
+            let at = made.windows(2).position(|w| w == [0xD3, 0x0A]).expect("paragraph spacing");
+            u32::from_le_bytes(made[at + 7..at + 11].try_into().unwrap())
+        };
+        assert_eq!(spacing(&var(0xD0, 0x00, &words(&[0, 200]))), 2 << 16);
+        assert!(spacing(&[]) < 2 << 16);
+    }
+
     #[test]
     fn page_codes_after_text_wait_for_the_next_page() {
         let margins = var(0xD0, 0x05, &words(&[1200, 1200, 1200, 600]));

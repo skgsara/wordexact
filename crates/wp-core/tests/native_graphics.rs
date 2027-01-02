@@ -111,7 +111,7 @@ fn lines_at_a_set_position_do_not_move_text() {
     let place = |d: &Document| layout(d).pages.iter().map(|p| p.lines.len()).collect::<Vec<_>>();
     let (plain, ruled) = (place(&plain), layout(&ruled));
     assert_eq!(ruled.pages.len(), plain.len());
-    assert!(ruled.pages.iter().all(|p| p.graphics_boxes.len() == 3 && p.graphics_boxes.iter().all(|b| b.y_wpu == 0)));
+    assert!(ruled.pages.iter().all(|p| p.graphics_boxes.len() == 3 && p.graphics_boxes.iter().all(|b| (b.y_wpu, b.height_wpu) == (360, 12_480))));
 }
 
 /// A text line that holds nothing but a graphics line is one unit lower than that line is thick: in WP's print the
@@ -561,17 +561,22 @@ fn a_paragraph_box_that_does_not_fit_moves_up() {
     }
 }
 
-/// Empty lines before a hard page stay on the page of a box that leaves no room for text.
+/// An empty line behind a box as high as the text makes a page of its own before the hard page; without one
+/// the next page follows (7 documents printed by live WP 8.1). The box is no larger than the area of the text.
 #[test]
-fn empty_lines_beside_a_full_box_do_not_make_a_page() {
-    let mut doc = Document::new();
-    doc.insert_text_box(&chars("Box"), page_box(wp_core::BoxAnchor::Page, 0, 9840, 13_400), None);
-    doc.insert_token(Token::HardReturn);
-    doc.insert_token(Token::HardPage);
-    doc.insert_str("after");
-    let out = layout(&doc);
-    assert_eq!(out.pages.len(), 2);
-    assert_eq!(out.pages[1].lines[0].text(), "after");
+fn empty_lines_behind_a_full_box_make_a_page() {
+    for (empty, pages) in [(0, 2), (1, 3), (3, 3)] {
+        let mut doc = Document::new();
+        doc.insert_text_box(&chars("Box"), page_box(wp_core::BoxAnchor::Page, 0, 9840, 13_400), None);
+        doc.insert_str(&"\n".repeat(empty));
+        doc.insert_token(Token::HardPage);
+        doc.insert_str("after");
+        let out = layout(&doc);
+        assert_eq!(out.pages.len(), pages, "{empty}");
+        assert_eq!(out.pages[pages - 1].lines[0].text(), "after");
+        let b = &out.pages[0].graphics_boxes[0];
+        assert_eq!((b.x_wpu, b.y_wpu, b.width_wpu, b.height_wpu), (1200, 1200, 7800, 10_800));
+    }
 
     // Text has to go to the next page, though.
     let mut doc = Document::new();
@@ -580,7 +585,8 @@ fn empty_lines_beside_a_full_box_do_not_make_a_page() {
     doc.insert_str("text");
     let out = layout(&doc);
     assert!(out.pages[0].lines.iter().all(|l| l.text() != "text"));
-    assert_eq!((out.pages.len(), out.pages[1].lines[0].text()), (2, "text".to_string()));
+    let second: Vec<String> = out.pages[1].lines.iter().map(|l| l.text()).collect();
+    assert_eq!((out.pages.len(), second), (2, vec![String::new(), "text".to_string()]));
 }
 
 /// Pages with boxes in the text, a header and a watermark are the same whether they are laid out
