@@ -683,7 +683,7 @@ impl Translator<'_> {
         let (mut justified, mut has_paper) = (false, false);
         while let Some((code, len)) = read_code(rest) {
             if let (Code::Var(0xD1, 0x01, body), true) = (&code, src.fonts.first().is_none()) {
-                if let Some(size) = font_size(body) {
+                if let Some(size) = self.src.fonts.listed_size(body).or_else(|| font_size(body)) {
                     let font = self.src.fonts.of_code(body);
                     self.set_initial_font(&font, body.get(5..23).unwrap_or(&[]), size);
                 }
@@ -983,7 +983,7 @@ impl Translator<'_> {
             // ---- Font ----
             (0xD1, 0x00) if body.len() >= 6 => put_nd(out, 0xD4, 0x18, &body[3..6]),
             (0xD1, 0x01) => {
-                if let Some(size) = font_size(body) {
+                if let Some(size) = self.src.fonts.listed_size(body).or_else(|| font_size(body)) {
                     let pid = self.src.fonts.of_code(body).packet(&mut self.prefix);
                     st.line = line_height(body.get(5..23).unwrap_or(&[]), size);
                     (st.format.size, st.format.face) = (size, pid);

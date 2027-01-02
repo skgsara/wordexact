@@ -76,6 +76,16 @@ impl Fonts {
         Some((e.font(&e.metrics), &e.metrics, e.size))
     }
 
+    /// The first of the three bytes counts something else, the others are the number of the font.
+    fn is_of(entry: &Entry, body: &[u8]) -> bool {
+        entry.id[1..] != [0; 2] && body.get(26..28) == Some(&entry.id[1..])
+    }
+
+    /// Size of the font of a Font code, if that is one of the list. It goes before the size in the code.
+    pub(super) fn listed_size(&self, body: &[u8]) -> Option<u16> {
+        self.entries.iter().find(|e| Self::is_of(e, body)).map(|e| e.size).filter(|&size| size != 0)
+    }
+
     /// The font of a Font code.
     pub(super) fn of_code(&self, body: &[u8]) -> Font {
         let Some(metrics) = body.get(5..23) else {
@@ -94,11 +104,12 @@ impl Fonts {
         } else {
             self.entries
                 .iter()
-                .find(|e| e.id[..] == body[25..28])
+                .find(|e| Self::is_of(e, body))
                 .or_else(|| self.entries.iter().find(|e| e.metrics == metrics))
         };
         match entry {
-            Some(e) => e.font(metrics),
+            // The list decides where its font has other measures than the code.
+            Some(e) => e.font(if Self::is_of(e, body) { &e.metrics } else { metrics }),
             None => Font { name: plain_name("", metrics), descriptor: Some(descriptor(metrics, None)) },
         }
     }
