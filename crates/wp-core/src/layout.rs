@@ -4594,7 +4594,7 @@ fn layout_subdocument(
             continue;
         }
 
-        if indent::is_ignored(tok, &current, &state) {
+        if indent::is_ignored(tok, &mut current, (line_margin_left, line_margin_right), &state, metrics, options) {
             continue;
         }
         if let Token::RawVariable(rv) = tok {
@@ -5948,7 +5948,7 @@ fn layout_region_lines(
             continue;
         }
 
-        if indent::is_ignored(tok, &current, &state) {
+        if indent::is_ignored(tok, &mut current, (line_margin_left, line_margin_right), &state, metrics, options) {
             idx += 1;
             continue;
         }
@@ -9661,8 +9661,9 @@ fn layout_single_page(
                     continue;
                 }
                 indent_base = Some((idx, state.line_margins()));
+                let ignored = indent::is_ignored(tok, &mut current, (line_margin_left, line_margin_right), &state, metrics, options);
                 let margins = indent::LineMargins { left: &mut line_margin_left, right: &mut line_margin_right };
-                if indent::is_ignored(tok, &current, &state)
+                if ignored
                     || indent::apply(rv, idx, &mut current, margins, &mut state, metrics, options)
                 {
                     cur_sub_wpu = current.iter().map(|it| it.sub_wpu_width).sum();
@@ -9671,7 +9672,9 @@ fn layout_single_page(
                     continue;
                 }
             }
-            if indent::is_ignored(tok, &current, &state) {
+            // Codes of this group were looked at above.
+            let seen = matches!(tok, Token::RawVariable(rv) if rv.group == 0xE0);
+            if !seen && indent::is_ignored(tok, &mut current, (line_margin_left, line_margin_right), &state, metrics, options) {
                 idx += 1;
                 continue;
             }

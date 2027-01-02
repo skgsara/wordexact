@@ -2,11 +2,11 @@
 //! `docs/re/27-line-breaking.md`.
 
 use super::{
-    indent_stop, max_sub_of, FontMetricsProvider, FontStyle, Justification, LayoutOptions, LayoutState, PendingItem,
+    indent_stop, max_sub_of, resolve_next_tab_stop, FontMetricsProvider, FontStyle, Justification, LayoutOptions, LayoutState, PendingItem,
     PendingKind, PendingLine, TabTarget, SUB_WPU_PER_WPU,
 };
 use super::measure::space_sub;
-use crate::codes::{RawVariableFunction, TabAction, Token};
+use crate::codes::{RawVariableFunction, TabAction, TabAlign, Token};
 
 /// Leftmost place the default printer of WP can print at. A double indent to the first tab stop is
 /// measured from here.
@@ -97,7 +97,16 @@ pub(super) struct LineMargins<'a> {
 
 /// Whether WP passes over a tab, indent or alignment code. It marks such codes with flag `0x40`.
 /// In centered and right-aligned text that is all of them, and after Flush Right those on the same line.
-pub(super) fn is_ignored(token: &Token, line: &[PendingItem], state: &LayoutState) -> bool {
+/// In a paragraph with an indent also a tab or indent that has no stop left on its line, of which
+/// `margins` are the left and right ones.
+pub(super) fn is_ignored(
+    token: &Token,
+    line: &mut PendingLine,
+    margins: (i32, i32),
+    state: &LayoutState,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+) -> bool {
     let code = match token {
         Token::Tab => None,
         Token::RawVariable(rv) if rv.group == 0xE0 => Some(rv),
@@ -107,6 +116,19 @@ pub(super) fn is_ignored(token: &Token, line: &[PendingItem], state: &LayoutStat
         || matches!(state.justification, Justification::Center | Justification::Right)
     {
         return true;
+    }
+    let at_margins = matches!(
+        code.and_then(RawVariableFunction::tab_action),
+        Some(TabAction::FlushRight { .. } | TabAction::CenterOnMargins { .. } | TabAction::BackTab)
+    );
+    if state.indents.left != 0 && !at_margins {
+        let avail_sub = max_sub_of(state.page_width_wpu, margins.0, margins.1);
+        let at = line.end_sub(None, avail_sub) / SUB_WPU_PER_WPU;
+        let avail = avail_sub / SUB_WPU_PER_WPU;
+        let stop = resolve_next_tab_stop(at, space_wpu(state, metrics), margins.0, state, options);
+        if !stop.is_some_and(|(pos, align, _)| pos < avail || pos == avail && align == TabAlign::Right) {
+            return true;
+        }
     }
     let has = |target: TabTarget| line.iter().any(|it| it.tab_meta.as_ref().is_some_and(|m| m.target == target));
     has(TabTarget::MarginRight)
@@ -173,8 +195,7 @@ pub(super) fn apply(
         back_tab(at, token_index, line, margins.left, state, metrics, options);
         return true;
     }
-    let (_, style, _) = state.effective_style_and_offset(' ');
-    let space = space_sub(metrics, &FontStyle { bold: false, ..style }) / SUB_WPU_PER_WPU;
+    let space = space_wpu(state, metrics);
     let on_next_line = at * SUB_WPU_PER_WPU >= avail_sub;
     let (at, left) = if !on_next_line {
         (at, *margins.left)
@@ -199,6 +220,12 @@ pub(super) fn apply(
     }
     state.indents.left = left_indent;
     false
+}
+
+/// How far a tab goes at least.
+fn space_wpu(state: &LayoutState, metrics: &dyn FontMetricsProvider) -> i64 {
+    let (_, style, _) = state.effective_style_and_offset(' ');
+    space_sub(metrics, &FontStyle { bold: false, ..style }) / SUB_WPU_PER_WPU
 }
 
 /// Go back to the tab stop before position `at`. With nothing but tabs on `line` the line starts
