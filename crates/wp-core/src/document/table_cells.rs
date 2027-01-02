@@ -101,6 +101,53 @@ impl Document {
         self.set_table_format(&TableFormat { name: Some(name), ..TableFormat::default() })
     }
 
+    /// `TableQuickSum`: the formula for the numbers above the cell, or where there is none, for those on its left.
+    pub(crate) fn quick_sum(&mut self) -> bool {
+        let (Some(ctx), Some(grid)) = (self.table_context_at_cursor(), self.current_table_grid_text()) else { return false };
+        let number = |r: usize, c: usize| grid.get(r).and_then(|row| row.get(c)).is_some_and(|t| crate::table_formula::parse_numeric_cell_text(t).is_some());
+        let above = (0..ctx.row).rev().take_while(|&r| number(r, ctx.col)).last();
+        let left = (0..ctx.col).rev().take_while(|&c| number(ctx.row, c)).last();
+        let name = |r: usize, c: usize| format!("{}{}", crate::macro_engine::col_idx_to_letters(c), r + 1);
+        let range = match (above, left) {
+            (Some(first), _) => [name(first, ctx.col), name(ctx.row - 1, ctx.col)],
+            (None, Some(first)) => [name(ctx.row, first), name(ctx.row, ctx.col - 1)],
+            _ => return false,
+        };
+        let format = self.table_cell_style(None, None).map(|s| s.num_format).unwrap_or_default();
+        self.set_table_cell_formula(None, None, &format!("SUM({}:{})", range[0], range[1]), format)
+    }
+
+    /// Lines of text with tabs become the rows of a table.
+    pub(crate) fn tabular_to_table(&mut self, start: usize, end: usize) -> bool {
+        let is_tab = |t: &Token| matches!(t, Token::Tab) || matches!(t, Token::RawVariable(v) if v.group == 0xE0 && !matches!(v.subgroup, 0x40 | 0x80));
+        let mut rows: Vec<Vec<Vec<Token>>> = vec![vec![Vec::new()]];
+        let text: Vec<Token> = self.tokens.iter_range(start..end).cloned().collect();
+        for t in text {
+            let row = rows.last_mut().expect("there is a row");
+            if t.is_paragraph_end() {
+                rows.push(vec![Vec::new()]);
+            } else if is_tab(&t) {
+                row.push(Vec::new());
+            } else if let Some(cell) = row.last_mut() {
+                cell.push(t);
+            }
+        }
+        if rows.len() > 1 && rows.last().is_some_and(|r| r.iter().all(Vec::is_empty)) {
+            rows.pop();
+        }
+        let cols = rows.iter().map(Vec::len).max().unwrap_or(1);
+        if cols > 64 {
+            return false;
+        }
+        let count = rows.len();
+        let cells: Vec<Vec<Token>> = rows.into_iter().flat_map(|mut r| {
+            r.resize(cols, Vec::new());
+            r
+        }).collect();
+        self.delete_range(start, end);
+        self.insert_table(cols, count, None, &cells, None)
+    }
+
     fn free_table_name(&self) -> String {
         let taken: Vec<String> = (0..scan_doc_tables(&self.tokens).len())
             .filter_map(|ti| Some(self.table_name_at(scan_doc_tables(&self.tokens).get(ti)?.table_start, ti)))

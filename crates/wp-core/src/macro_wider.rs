@@ -367,6 +367,38 @@ impl Interpreter {
                 let Some(at) = (doc.cursor()..doc.tokens().len()).find(comment) else { return self.not_found(name).map(|()| true) };
                 doc.convert_comment_to_text(at);
             }
+            _ if name.starts_with("outline") && self.outline_command(name, host)? => {}
+            "repeatvalue" | "repeatset" => self.repeat = all.int("value", 0).unwrap_or(1).clamp(1, 1000) as usize,
+            "tablequicksum" => drop(host.document_mut().quick_sum()),
+            "tabletexttoformula" => {
+                let doc = host.document_mut();
+                let Some(cell) = doc.cell_body_at_cursor() else { return Ok(true) };
+                let text = doc.plain_text_range(cell.start, cell.end);
+                let format = doc.table_cell_style(None, None).map(|s| s.num_format).unwrap_or_default();
+                doc.set_table_cell_formula(None, None, text.trim(), format);
+            }
+            "tableconvertfrom" => {
+                let at = host.document().cursor();
+                let Some(a) = host.selection_anchor().filter(|a| *a != at) else { return self.not_found(name).map(|()| true) };
+                host.set_selection_anchor(None);
+                host.document_mut().tabular_to_table(a.min(at), a.max(at));
+            }
+            "pospage" => {
+                let wanted = all.int("page", 2).unwrap_or(1).max(1) as u32;
+                let layout = host.laid_out();
+                let page = layout.as_ref().and_then(|l| l.pages.iter().find(|p| p.displayed_page_number == wanted));
+                if let Some(first) = page.and_then(|p| p.lines.iter().map(|l| l.start_token).min()) {
+                    self.before_cursor_command(host);
+                    let first = first.max(host.document().min_cursor());
+                    host.document_mut().set_cursor(first);
+                }
+            }
+            "undelete" => {
+                let which = all.int("which", 0).unwrap_or(1).clamp(1, 3) as usize;
+                if let Some((text, prefix)) = self.deleted.iter().rev().nth(which - 1).cloned() {
+                    host.document_mut().insert_copied_from(prefix.as_ref(), &text);
+                }
+            }
             "sorttype" | "sortkeys" | "sortaction" | "sortselectstring" | "sortcaseorder" => self.sort_setting(name, args),
             "tabadd" | "tabdelete" => {
                 use crate::codes::{TabAlign, TabStop};
@@ -444,6 +476,69 @@ impl Interpreter {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    fn outline_command(&mut self, name: &str, host: &mut dyn MacroHost) -> Result<bool, MacroError> {
+        let Some((what, family)) = name.strip_prefix("outlinefamily").map(|w| (w, true)).or(name.strip_prefix("outlineparagraph").map(|w| (w, false))) else {
+            let down = match name {
+                "outlineup" => false,
+                "outlinedown" | "outlineright" => true,
+                "outlinebodytext" | "outlinebodytexttoggle" => {
+                    let doc = host.document_mut();
+                    if !doc.outline_item_to_text() {
+                        doc.insert_paragraph_number(1);
+                    }
+                    return Ok(true);
+                }
+                "outlineoff" => return Ok(true),
+                _ => return Ok(false),
+            };
+            self.to_outline_item(host, |items, at, cursor| if down { items.iter().position(|i| i.text > cursor) } else { at.checked_sub(1) });
+            return Ok(true);
+        };
+        match what {
+            "select" | "cut" | "copy" | "delete" => {
+                let Some(part) = host.document().outline_part(family) else { return self.not_found(name).map(|()| true) };
+                match what {
+                    "select" => select(host, (part.start, part.end)),
+                    "delete" => {}
+                    _ => self.copy(host, part.start, part.end),
+                }
+                if matches!(what, "cut" | "delete") {
+                    host.set_selection_anchor(None);
+                    host.document_mut().delete_range(part.start, part.end);
+                    host.document_mut().outline_changed();
+                    let cursor = host.document().cursor();
+                    if let Some(next) = host.document().outline_items().into_iter().find(|i| i.all.start == cursor) {
+                        host.document_mut().set_cursor(next.text);
+                    }
+                }
+            }
+            "dragup" | "dragdown" if !family => drop(host.document_mut().move_outline_item(what == "dragdown")),
+            "up" | "left" if family => self.to_outline_item(host, |items, at, cursor| {
+                if items[at].text != cursor { Some(at) } else { (0..at).rev().find(|&i| items[i].level <= items[at].level) }
+            }),
+            "right" if family => self.to_outline_item(host, |items, _, cursor| items.iter().position(|i| i.text > cursor)),
+            "down" if family => {
+                let found = host.document().outline_item_here().is_some_and(|(items, at)| items[at + 1..].iter().any(|i| i.level <= items[at].level));
+                if found {
+                    self.to_outline_item(host, |items, at, _| (at + 1..items.len()).find(|&i| items[i].level <= items[at].level));
+                } else {
+                    self.exec_command("posdocbottom", &[], host)?;
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// The cursor goes to the text of the item that `choose` names: of all items, the one it is in, and its place.
+    fn to_outline_item(&mut self, host: &mut dyn MacroHost, choose: impl Fn(&[crate::document::OutlineItem], usize, usize) -> Option<usize>) {
+        let Some((items, at)) = host.document().outline_item_here() else { return };
+        if let Some(to) = choose(&items, at, host.document().cursor()).and_then(|i| items.get(i)) {
+            self.before_cursor_command(host);
+            host.document_mut().set_cursor(to.text);
+        }
     }
 
     fn sort_setting(&mut self, name: &str, args: &[(Option<String>, MacroValue)]) {

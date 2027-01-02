@@ -1848,6 +1848,10 @@ pub(crate) struct Interpreter {
     /// The style between `StyleEditBegin` and `StyleEditEnd`, with what it was before.
     pub(crate) edited_style: Option<crate::macro_styles::Edited>,
     pub(crate) box_text: Option<crate::macro_parts::BoxText>,
+    /// `RepeatValue`: how often the next command is done.
+    pub(crate) repeat: usize,
+    /// The last blocks that were deleted, for `Undelete`.
+    pub(crate) deleted: Vec<(crate::CopiedText, Option<crate::wpd::WpdPrefix>)>,
     /// What `SortType`, `SortKeys` and the like have set.
     pub(crate) sort: Option<crate::merge::SortOptions>,
     /// What `PrintCopies` has set.
@@ -1917,6 +1921,8 @@ impl Interpreter {
             selection: Default::default(),
             edited_style: None,
             sort: None,
+            repeat: 1,
+            deleted: Vec::new(),
             cursor_before: None,
             appended: false,
             select_mode: false,
@@ -2228,7 +2234,10 @@ impl Interpreter {
                 let was = (host.document().doc_id(), host.document().revision());
                 let from = host.document().cursor();
                 let block = host.selection_anchor().is_some_and(|a| a != host.document().cursor());
-                self.exec_command(name, args, host)?;
+                let times = std::mem::replace(&mut self.repeat, 1);
+                for _ in 0..times {
+                    self.exec_command(name, args, host)?;
+                }
                 if name.get(..3).is_some_and(|n| n.eq_ignore_ascii_case("pos")) {
                     self.cursor_before = Some(from);
                 }
@@ -2942,6 +2951,12 @@ impl Interpreter {
             let cur = host.document().cursor();
             if anchor != cur {
                 self.last_selection = Some((anchor.min(cur), anchor.max(cur)));
+                let (lo, hi) = (anchor.min(cur), anchor.max(cur));
+                let gone = host.document().copied_range(lo, hi);
+                let prefix = if gone.is_plain() { None } else { host.document().wpd_prefix().cloned() };
+                self.deleted.push((gone, prefix));
+                let over = self.deleted.len().saturating_sub(3);
+                self.deleted.drain(..over);
                 host.document_mut().delete_range(anchor, cur);
             }
         }
@@ -3005,7 +3020,7 @@ impl Interpreter {
     }
 
     /// `EditCopy` and `EditCut`: the codes stay with the text.
-    fn copy(&mut self, host: &mut dyn MacroHost, lo: usize, hi: usize) {
+    pub(crate) fn copy(&mut self, host: &mut dyn MacroHost, lo: usize, hi: usize) {
         let doc = host.document();
         let (text, copied) = (doc.plain_text_range(lo, hi), doc.copied_range(lo, hi));
         let prefix = if copied.is_plain() { None } else { doc.wpd_prefix().cloned() };
