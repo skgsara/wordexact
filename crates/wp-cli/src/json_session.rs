@@ -59,6 +59,18 @@ impl Default for TableSpanArg {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutlineFamilyAction {
+    Hide,
+    Show,
+    Up,
+    Down,
+    BodyText,
+    Levels,
+}
+
+
 /// JSON command protocol accepted by `wp-cli json` (one JSON object per line).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -523,6 +535,20 @@ pub enum Command {
     SetChart {
         token_index: usize,
         chart: wp_core::ChartSpec,
+    },
+    /// Table > SpeedFormat: one of WP's 40 looks by its place in the list.
+    SpeedFormat {
+        look: usize,
+        #[serde(default)]
+        clear: bool,
+    },
+    /// QuickSum: the sum of the numbers above the cell, or to its left.
+    QuickSum,
+    /// Hide, show or move the family of the outline item at the cursor. `levels` is for `action` `levels`.
+    OutlineFamily {
+        action: OutlineFamilyAction,
+        #[serde(default)]
+        levels: u8,
     },
     /// The drawing in a box as shapes.
     GetDrawing {
@@ -3460,6 +3486,28 @@ impl JsonSession {
                 let old = self.doc.box_chart(token_index).ok_or("no chart at that token")?;
                 let chart = wp_core::ChartSpec { wp_settings: old.wp_settings, ..chart };
                 let ok = self.doc.set_box_picture(token_index, Some(&chart.to_wpg2_bytes()));
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::SpeedFormat { look, clear } => {
+                let look = wp_core::document::table_styles::TABLE_LOOKS.get(look).ok_or("no such look")?;
+                let ok = self.doc.set_table_look(look, clear);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::QuickSum => {
+                let formula = self.doc.quick_sum_formula().ok_or("no numbers above or to the left")?;
+                let ok = self.doc.set_table_cell_formula(None, None, &formula, wp_core::CellNumberFormat::General);
+                Ok(serde_json::json!({ "ok": ok, "formula": formula }))
+            }
+            Command::OutlineFamily { action, levels } => {
+                use OutlineFamilyAction as A;
+                let ok = match action {
+                    A::Hide => self.doc.hide_outline_family(),
+                    A::Show => self.doc.show_outline_family(),
+                    A::Up => self.doc.move_outline_family(true),
+                    A::Down => self.doc.move_outline_family(false),
+                    A::BodyText => self.doc.toggle_outline_body_text(),
+                    A::Levels => self.doc.show_outline_levels(levels),
+                };
                 Ok(serde_json::json!({ "ok": ok }))
             }
             Command::GetDrawing { token_index } => {

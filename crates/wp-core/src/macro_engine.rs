@@ -4534,6 +4534,15 @@ impl Interpreter {
                     .unwrap_or(1);
                 host.document_mut().insert_bullet_item(lvl);
             }
+            "outlinefamilyhide" => {
+                host.document_mut().hide_outline_family();
+            }
+            "outlinefamilyshow" => {
+                host.document_mut().show_outline_family();
+            }
+            "outlinehideshowingbodytext" => {
+                host.document_mut().toggle_outline_body_text();
+            }
             "outlinepromote" => {
                 host.document_mut().promote_outline_at_cursor();
             }
