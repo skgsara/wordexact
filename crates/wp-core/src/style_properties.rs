@@ -238,7 +238,16 @@ impl Document {
         let Some(pid) = self.paragraph_style_here() else { return false };
         let enter = self.style_properties(pid).map_or(StyleEnter::Again, |p| p.enter);
         if enter == StyleEnter::Again {
-            return false;
+            let text = |s: &StyleDefinition| s.on_part1.iter().chain(&s.on_part2).any(|t| t.to_plain_text().is_some());
+            if !self.own_styles().iter().any(|s| s.pid == pid && text(s)) {
+                return false;
+            }
+            // A style that puts text in front of each paragraph, such as a word or a sign.
+            self.insert_token(Token::HardReturn);
+            if self.paragraph_style_here() != Some(pid) {
+                self.turn_style_on(pid, None);
+            }
+            return true;
         }
         self.insert_token(Token::HardReturn);
         let at = self.cursor();

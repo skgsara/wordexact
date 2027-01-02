@@ -263,3 +263,9 @@ fn a_macro_plays_others() {
     assert!(!dir.join("out.wpd").exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_style_with_text_goes_on_in_the_next_paragraph() {
+    let doc = play(&format!("{}Type (\"a\")\nStyleOn (\"Nb\")\nHardReturn ()\nType (\"b\")\nHardReturn ()\nType (\"c\")", style("Nb", "Paragraph", "Type (\"z\")")));
+    assert_eq!(doc.plain_text(), "za\nzb\nzc");
+}
