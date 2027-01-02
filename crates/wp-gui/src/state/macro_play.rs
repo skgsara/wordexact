@@ -184,6 +184,17 @@ impl GuiMacroHost<'_> {
         self.pieces = Some(self.hold.state().lend_to_macro());
     }
 
+    /// Let the window carry out `action` on the document as the macro has made it so far.
+    fn carry_out(&mut self, action: crate::canvas::UiAction) {
+        let dispatch = DISPATCH.with_borrow(Clone::clone);
+        let (Some(shared), Some(dispatch), true) = (self.hold.shared, dispatch, self.interactive) else { return };
+        self.between(|host| {
+            host.hold.guard = None;
+            dispatch(action);
+            host.hold.guard = Some(Guard::Shared(shared.borrow_mut()));
+        });
+    }
+
     fn lay_out(&self, doc: &Document, device: OutputDevice) -> wp_core::DocumentLayout {
         let state = self.hold.look();
         let options = LayoutOptions { enable_kerning: state.config.enable_kerning, device, ..LayoutOptions::default() };
@@ -207,14 +218,18 @@ impl MacroHost for GuiMacroHost<'_> {
     }
     fn open_dialog(&mut self, name: &str) -> bool {
         let Some(action) = crate::tools_actions::dialog_for_command(name) else { return false };
-        let dispatch = DISPATCH.with_borrow(Clone::clone);
-        let (Some(shared), Some(dispatch), true) = (self.hold.shared, dispatch, self.interactive) else { return true };
-        self.between(|host| {
-            host.hold.guard = None;
-            dispatch(action);
-            host.hold.guard = Some(Guard::Shared(shared.borrow_mut()));
-        });
+        self.carry_out(action);
         true
+    }
+    fn show_view(&mut self, view: wp_core::macro_engine::MacroView) {
+        use crate::canvas::UiAction as A;
+        use wp_core::macro_engine::MacroView as V;
+        self.carry_out(match view {
+            V::Draft => A::SetDraftView,
+            V::Page => A::SetPageDirectView,
+            V::WholePage => A::SetFitPageView,
+            V::Percent(n) => A::SetZoomPercent(n),
+        });
     }
     fn print(&mut self, other: Option<&Document>, options: &wp_core::PrintJobOptions) -> Result<bool, String> {
         if !self.interactive {

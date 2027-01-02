@@ -173,6 +173,18 @@ date, time and random values of another day or another run; `RATE` and `IRR` whe
 commas, `20` rounding for calculation, `40` negative numbers in parentheses, `80` with CR and DR; byte 1 has `20` for the
 currency sign, and a third byte `80` for its alignment beside the number of the currency.
 
+**Review (2027-01-02, 425 formulas of its own).** 181 of the first 192 gave WP's text, then the rules behind the rest were read
+and built: a value of `VAR` and `STDEV` with one number is empty; `PRODUCT()` is 0; an empty part in `IF` is an error;
+`MID` with a number below 0 leaves so many letters at the end out; the month may be 13 but not more; numbers from
+1e22 on are written as `1.00000000000e+22`; halves go up (`12345678901.25` is `12345678901.3`); `CHAR` from 1 to 31 gives the
+pictures of the IBM PC; `MEDIAN` and `TRUNC` are no functions of WP. Left different: `--5` is -5 in WP, `HOUR` of a number
+below 0, dates from the year 4000 on. A text of a formula ends at 30,000 letters here, so that a few cells cannot fill the memory.
+
+**Typed numbers (live).** When the cursor leaves a cell, a number in it gets the form of the cell: `7` becomes `7.00`, `$7.00`
+or `7.00%`. For per cent `0.256` is 0.26 %. A `%` is a number only in cells for per cent, a `$` only in those for currency and
+accounting. General and Text leave everything alone. wordexact does the same with the keys, with a click and in macros
+(`finish_typed_number`). WP also reads `5 apples` as five o'clock and `+3` as 300 %; that is not copied.
+
 `TableQuickSum` writes `SUM` of the cells above up to the first that is no number; a copied formula moves its
 references; text in columns with tabs becomes a table with one column for each tab (`TabularColumn!`).
 

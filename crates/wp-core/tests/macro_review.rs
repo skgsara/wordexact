@@ -230,3 +230,36 @@ fn text_with_tabs_becomes_a_table_with_the_cursor_in_it() {
     let doc = play("Type (\"a\")\nTab ()\nType (\"b\")\nHardReturn ()\nType (\"c\")\nTab ()\nType (\"d\")\nSelectMode (On!)\nPosDocTop ()\nTableConvertFrom (TabularColumns!)\nType (\"z\")");
     assert_eq!(doc.plain_text(), "zabcd");
 }
+
+#[test]
+fn an_attribute_that_is_put_in_front_in_a_style_holds_for_its_text() {
+    let edit = "StyleEditBegin (\"Ab\"; CurrentDoc!)\nStyleCodes ()\nAttributeAppearanceOn (Bold!)\nSubstructureExit ()\nStyleEditEnd (Save!)\n";
+    let doc = play(&format!("{}{edit}StyleOn (\"Ab\")\nType (\"a\")", style("Ab", "Character", "FontSize (20p)")));
+    assert_eq!(codes(&doc), "<DD 00>[Bold<D4 1B><DD 01>a<DD 02>Bold]<D4 1B><DD 03>");
+}
+
+#[test]
+fn a_macro_plays_others() {
+    let dir = std::env::temp_dir().join(format!("wordexact-nest-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str, source: &str| {
+        std::fs::write(dir.join(name), wp_core::encode_wcm_bytes(source)).unwrap();
+        dir.join(name).to_string_lossy().into_owned()
+    };
+    let b = file("b.wcm", "Type (\"B\")\nv := \"K\"\n");
+    for command in ["Run", "Nest", "MacroFilePlay"] {
+        assert_eq!(play(&format!("v := \"P\"\nType (\"A\")\n{command} (\"{b}\")\nType (\"C\")\nType (v)")).plain_text(), "ABCP", "{command}");
+    }
+    assert_eq!(play(&format!("Type (\"A\")\nChain (\"{b}\")\nType (\"C\")")).plain_text(), "ACB");
+    // One that plays itself, or itself again at its end, comes to an end.
+    let me = dir.join("me.wcm").to_string_lossy().into_owned();
+    file("me.wcm", &format!("Type (\"x\")\nRun (\"{me}\")"));
+    assert!(play_on(&mut Document::new(), &format!("Run (\"{me}\")")).is_err());
+    file("me.wcm", &format!("Type (\"x\")\nChain (\"{me}\")"));
+    assert!(play_on(&mut Document::new(), &format!("Run (\"{me}\")")).is_err());
+    // A note stays a note for the other macro too.
+    let save = file("save.wcm", &format!("FileSave (\"{}\")", dir.join("out.wpd").to_string_lossy()));
+    assert!(play_on(&mut Document::new(), &format!("FootnoteCreate ()\nRun (\"{save}\")")).is_err());
+    assert!(!dir.join("out.wpd").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}

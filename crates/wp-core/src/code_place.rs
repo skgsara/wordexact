@@ -4,7 +4,7 @@
 //! beside it, and a code for what is in force already is not written. All read from macros played in the live
 //! program (docs/re/10-macros-and-preferences.md).
 
-use crate::codes::{RawVariableFunction, Token};
+use crate::codes::{HeaderFooterKind, HeaderFooterOccurrence, RawVariableFunction, Token, WatermarkKind};
 use crate::document::Document;
 use crate::layout::{CaretFormat, DocumentLayout};
 
@@ -49,6 +49,23 @@ pub(crate) fn code_of_command(name: &str) -> Option<(u8, u8)> {
         "textcolor" => (0xD4, 0x18),
         _ => return None,
     })
+}
+
+/// The first token of the page the cursor of `layout` is on.
+pub(crate) fn first_on_page(layout: &DocumentLayout) -> Option<usize> {
+    Some(layout.pages.get(layout.cursor?.page_index)?.lines.first()?.start_token)
+}
+
+/// The kind of a code that has a place of its own in front of the text.
+fn kind_with_place(t: &Token) -> Option<(u8, u8)> {
+    use crate::macro_variables::code_number;
+    let code = code_number(t);
+    let kind = (u8::try_from(code & 0xFF).ok()?, u8::try_from(code >> 8).ok()?);
+    let known = matches!(
+        kind,
+        (0xD2, 0x00..=0x02) | (0xD1, 0x00..=0x06 | 0x18) | (0xD9, 0x02) | (0xD3, 0x00 | 0x01 | 0x04..=0x06 | 0x0A..=0x0D | 0x12 | 0x13) | (0xD6, 0x00..=0x05)
+    );
+    known.then_some(kind)
 }
 
 fn place(group: u8, subgroup: u8) -> Place {
@@ -113,7 +130,11 @@ fn same_setting(doc: &Document, at: usize, code: &Token) -> bool {
             name.is_some_and(|n| n.eq_ignore_ascii_case(&doc.face_at(at)))
         }
         _ => {
-            let value = |v: &RawVariableFunction| v.non_deletable_and_deletable().map(|(nd, _)| nd.to_vec());
+            // A header with the same pages has another text.
+            if group == 0xD6 {
+                return false;
+            }
+            let value = |v: &RawVariableFunction| v.non_deletable_and_deletable().map(|(nd, _)| (nd.to_vec(), v.prefix_ids()));
             let old = doc.tokens().iter_range(0..at).rev().find_map(|t| match t {
                 Token::RawVariable(v) if (v.group, v.subgroup) == (group, subgroup) => Some(value(v)),
                 _ => None,
@@ -152,11 +173,11 @@ impl Document {
         codes.enumerate().filter(|(_, t)| is_margin(t)).last().map_or(start, |(i, _)| start + i + 1)
     }
 
-    /// Where the page of the cursor begins. `layout` knows the pages that no code begins.
-    fn page_start(&self, layout: Option<&DocumentLayout>) -> usize {
+    /// Where the page of the cursor begins. `first`: its first token in the layout, which knows the pages that no
+    /// code begins.
+    fn page_start(&self, first: Option<usize>) -> usize {
         let hard = self.hard_page_start();
-        let page = layout.and_then(|l| l.pages.get(l.cursor?.page_index));
-        let first = page.and_then(|p| p.lines.first()).map_or(hard, |l| l.start_token);
+        let first = first.unwrap_or(hard);
         if first <= hard {
             return hard;
         }
@@ -170,7 +191,7 @@ impl Document {
     }
 
     /// Where a new code of this kind belongs.
-    pub(crate) fn place_of_code(&self, group: u8, subgroup: u8, layout: Option<&DocumentLayout>) -> usize {
+    pub(crate) fn place_of_code(&self, group: u8, subgroup: u8, first: Option<usize>) -> usize {
         let min = self.min_cursor();
         match place(group, subgroup) {
             Place::Cursor => self.cursor(),
@@ -180,9 +201,9 @@ impl Document {
                 let start = self.paragraph_start_at(self.cursor());
                 self.behind_settings(start).min(self.cursor().max(start))
             }
-            Place::PageFront => self.behind_margins(self.page_start(layout)),
+            Place::PageFront => self.behind_margins(self.page_start(first)),
             Place::Page => {
-                let start = self.page_start(layout);
+                let start = self.page_start(first);
                 self.behind_settings(start).min(self.cursor().max(start))
             }
         }
@@ -209,22 +230,74 @@ impl Document {
         self.set_cursor(at - in_front);
     }
 
+    /// Discontinue of a header or footer: one that the same place has put in goes, and a code is written only where
+    /// one from further in front is in force (live WP 8.1).
+    pub fn header_off(&mut self, kind: HeaderFooterKind) {
+        let subgroup = (0..4).find(|s| HeaderFooterKind::from_wpd_subgroup(*s) == Some(kind)).unwrap_or(0);
+        let behind = self.tokens().len() - self.cursor();
+        let place = self.place_of_code(0xD6, subgroup, None);
+        self.set_cursor(place);
+        self.remove_codes_beside(0xD6, subgroup);
+        let on = CaretFormat::at(self, self.cursor()).header_occurrence(usize::from(subgroup));
+        if on.is_some_and(|o| o != HeaderFooterOccurrence::Discontinue) {
+            self.discontinue_header_footer(kind);
+        }
+        self.set_cursor(self.tokens().len().saturating_sub(behind));
+    }
+
+    /// The same for a watermark.
+    pub fn watermark_off(&mut self, kind: WatermarkKind) {
+        let subgroup = if kind == WatermarkKind::WatermarkA { 4 } else { 5 };
+        let behind = self.tokens().len() - self.cursor();
+        let place = self.place_of_code(0xD6, subgroup, None);
+        self.set_cursor(place);
+        self.remove_codes_beside(0xD6, subgroup);
+        let on = self.tokens().iter_range(0..self.cursor()).rev().find_map(|t| match t {
+            Token::RawVariable(v) if v.subgroup == subgroup => v.watermark_def().map(|d| d.1),
+            _ => None,
+        });
+        if on.is_some_and(|o| o != HeaderFooterOccurrence::Discontinue) {
+            self.discontinue_watermark(kind);
+        }
+        self.set_cursor(self.tokens().len().saturating_sub(behind));
+    }
+
     /// All codes of this kind, in their order.
     pub(crate) fn codes_of_kind(&self, (group, subgroup): (u8, u8)) -> Vec<(usize, Token)> {
         let all = self.tokens().iter_range(self.min_cursor()..self.tokens().len()).enumerate();
         all.filter(|(_, t)| is(t, group, subgroup)).map(|(i, t)| (i + self.min_cursor(), t.clone())).collect()
     }
 
+    /// Whether [`Self::settle_captured_codes`] has anything to do.
+    pub fn has_captured_codes(&self) -> bool {
+        self.captured_insertions(8).is_some_and(|new| new.iter().all(|(_, t)| kind_with_place(t).is_some()))
+    }
+
+    /// After an edit of the window that is being captured for Undo and that has put in nothing but codes for paragraphs
+    /// or pages: put them where WP 8.1 puts them, wherever the cursor was in the paragraph.
+    pub fn settle_captured_codes(&mut self, first_on_page: Option<usize>) {
+        let Some(new) = self.captured_insertions(8) else { return };
+        let Some(kinds) = new.iter().map(|(_, t)| kind_with_place(t)).collect::<Option<Vec<_>>>() else { return };
+        let before: Vec<_> = kinds
+            .iter()
+            .zip(&new)
+            .map(|(kind, (at, _))| self.codes_of_kind(*kind).into_iter().filter(|c| c.0 != *at).collect::<Vec<_>>())
+            .collect();
+        for (kind, before) in kinds.into_iter().zip(before) {
+            self.settle_new_code(kind.0, kind.1, &before, first_on_page);
+        }
+    }
+
     /// A code of this kind is new since `before` ([`Self::codes_of_kind`]): put it where WP puts it, take those of its
     /// kind beside it away, and the code itself if it changes nothing.
-    pub(crate) fn settle_new_code(&mut self, group: u8, subgroup: u8, before: &[(usize, Token)], layout: Option<&DocumentLayout>) {
+    pub(crate) fn settle_new_code(&mut self, group: u8, subgroup: u8, before: &[(usize, Token)], first: Option<usize>) {
         let now = self.codes_of_kind((group, subgroup));
         let new = now.iter().enumerate().find(|(i, (_, t))| before.get(*i).is_none_or(|b| b.1 != *t));
         let Some(at) = new.filter(|_| now.len() >= before.len()).map(|(_, (at, _))| *at) else { return };
         let code = self.tokens()[at].clone();
         // The old value that codes carry is the one of the place where they stand.
         self.remove_code(at);
-        let mut to = self.place_of_code(group, subgroup, layout);
+        let mut to = self.place_of_code(group, subgroup, first);
         to -= self.remove_beside(to, group, subgroup);
         if same_setting(self, to, &code) {
             return;

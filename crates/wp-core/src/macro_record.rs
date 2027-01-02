@@ -11,7 +11,7 @@ use crate::table_formula::CellNumberFormat;
 use crate::units::Wpu;
 
 /// A measurement as WP writes it: `1.5"`.
-fn inches(wpu: i32) -> String {
+pub(crate) fn inches(wpu: i32) -> String {
     let text = format!("{:.4}", Wpu(wpu).to_inches());
     let text = text.trim_end_matches('0');
     format!("{text}{}\"", if text.ends_with('.') { "0" } else { "" })
@@ -104,7 +104,10 @@ pub fn commands_between(before: &Document, after: &Document, picture: Option<&st
     let names = ["HeaderA", "HeaderB", "FooterA", "FooterB", "WatermarkA", "WatermarkB"];
     for (subgroup, name) in (0u8..).zip(names) {
         let is = |d: &Document, i: usize| group(d, i) == Some((0xD6, subgroup));
-        if let Some(at) = new_one(&places(before, is), &places(after, is), first) {
+        let (old, new) = (places(before, is), places(after, is));
+        // One can also take the place of another.
+        let other = || new.iter().copied().find(|&i| !old.iter().any(|&o| before.tokens().get(o) == after.tokens().get(i))).filter(|_| old.len() == new.len());
+        if let Some(at) = new_one(&old, &new, first).or_else(other) {
             header(after, at, name, &mut out);
             return out;
         }
@@ -117,6 +120,9 @@ pub fn commands_between(before: &Document, after: &Document, picture: Option<&st
         return out;
     }
     table(before, after, &mut out);
+    if out.is_empty() {
+        out = crate::macro_record_codes::commands(before, first..was - back, after, first..is - back);
+    }
     out
 }
 

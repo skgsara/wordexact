@@ -935,6 +935,22 @@ impl Document {
         self.note_prefix_mutated();
     }
 
+    /// The tokens, `most` at most, that the edit being captured has put in, with their places now. `None` if it has
+    /// taken anything out or put in more.
+    pub(crate) fn captured_insertions(&self, most: usize) -> Option<Vec<(usize, Token)>> {
+        let patches = &self.undo_capture.as_ref()?.token_patches;
+        let mut out: Vec<(usize, Token)> = Vec::new();
+        for p in patches {
+            if !p.removed.is_empty() || p.inserted.len() > most || out.len() > most {
+                return None;
+            }
+            let count = p.inserted.len();
+            out.iter_mut().filter(|(at, _)| *at >= p.pos).for_each(|(at, _)| *at += count);
+            out.extend(p.inserted.tokens().into_iter().enumerate().map(|(i, t)| (p.pos + i, t)));
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     fn insert_token_raw(&mut self, pos: usize, token: Token) {
         let p = pos.min(self.tokens.len());
         if let Some(cap) = self.undo_capture.as_mut() {

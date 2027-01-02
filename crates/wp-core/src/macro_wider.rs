@@ -3,7 +3,7 @@
 
 use crate::codes::{ForcedPage, RawVariableFunction, Token};
 use crate::document::CaseMode;
-use crate::macro_engine::{CallArg, Expr, Interpreter, MacroError, MacroHost, MacroValue};
+use crate::macro_engine::{CallArg, Expr, Interpreter, MacroError, MacroHost, MacroValue, MacroView};
 use crate::macro_format::Args;
 use crate::units::Wpu;
 
@@ -51,23 +51,36 @@ const SAME: &[(&str, &str, &str)] = &[
     ("insertdefaultbullet", "bulletinsert", ""),
     ("footnotenumberdisplay", "", ""),
     ("endnotenumberdisplay", "", ""),
-    ("viewdraft", "", ""),
-    ("viewpage", "", ""),
-    ("viewtwopage", "", ""),
-];
+    ];
 
 /// Commands about the window, the screen and the settings of the program, which change no document. A macro that
 /// runs without a window has nothing to do for them.
 const OF_THE_WINDOW: &[&str] = &[
     "appmaximize", "appminimize", "appmove", "apprestore", "appsize", "apptasklist", "blinkingcursor", "buttonbarsetfont",
-    "buttonbarsetlocation", "buttonbarsetrows", "buttonbarsetstyle", "buttonbarshow", "buttonbarshowtoggle", "displaymode", "displayzoom",
-    "docmaximize", "docminimize", "docmove", "docrestore", "docsize", "draftzoom100", "draftzoommargin", "equationpalette",
+    "buttonbarsetlocation", "buttonbarsetrows", "buttonbarsetstyle", "buttonbarshow", "buttonbarshowtoggle", "displaymode", 
+    "docmaximize", "docminimize", "docmove", "docrestore", "docsize", "draftzoommargin", "equationpalette",
     "equationpalettetoggle", "featurebarpopdown", "horizontalscrollbarshow", "inhibitinput", "infoscreen", "powerbarshow", "redisplay",
     "resetkeyboardmenu", "rulerbarshow", "rulershow", "showboxes", "showgraphics", "showsymbols", "statusbarshow", "tablegridlinestoggle",
-    "tableguides", "viewoutline", "windowcascade", "windowtile", "zoomtofullpage", "zoomtomarginwidth", "zoomtopagewidth", "pagezoomfull",
+    "tableguides", "viewoutline", "windowcascade", "windowtile", "zoomtomarginwidth", "zoomtopagewidth", 
     "outlinebardisplay", "outlinebarsetup", "panenext", "paneprevious", "movemodeend", "wp51cursormovement", "wpactivate",
     "printerinitialize", "hypertextcontrolbar", "macroeditcontrolbar", "toaeditfullformcbar", "tableformulacbar",
 ];
+
+/// Commands that choose the view or its size, and the size in per cent.
+fn view_of(name: &str, args: &Args) -> Option<MacroView> {
+    Some(match name {
+        "viewdraft" => MacroView::Draft,
+        "viewpage" => MacroView::Page,
+        "zoomtofullpage" | "pagezoomfull" => MacroView::WholePage,
+        "zoom50" => MacroView::Percent(50),
+        "zoom75" => MacroView::Percent(75),
+        "zoom100" | "draftzoom100" => MacroView::Percent(100),
+        "zoom150" => MacroView::Percent(150),
+        "zoom200" => MacroView::Percent(200),
+        "displayzoom" => MacroView::Percent(args.int("percent", 0).unwrap_or(100).clamp(25, 400) as u16),
+        _ => return None,
+    })
+}
 
 /// Commands that open an editor of the program, as the dialog commands open a dialog.
 pub(crate) const OPENS_EDITOR: &[&str] = &[
@@ -123,6 +136,10 @@ const SCREEN: usize = 40;
 impl Interpreter {
     /// Carry out `name` if it is one of this module.
     pub(crate) fn wider(&mut self, name: &str, raw: &[CallArg], args: &[(Option<String>, MacroValue)], host: &mut dyn MacroHost) -> Result<bool, MacroError> {
+        if let Some(view) = view_of(name, &Args(args)) {
+            host.show_view(view);
+            return Ok(true);
+        }
         if OF_THE_WINDOW.contains(&name) {
             return Ok(true);
         }
@@ -508,6 +525,8 @@ impl Interpreter {
                 };
                 done.map_err(|e| MacroError::RuntimeError(format!("{name}: {from}: {e}")))?;
             }
+            "run" | "nest" | "macrofileplay" => self.play_other(name, &args.first().map(|a| a.1.as_string()).unwrap_or_default(), host)?,
+            "chain" => self.chained = args.first().map(|a| a.1.as_string()),
             "varassign" => self.set_variable(&all.text("varname", 0).unwrap_or_default(), all.get("varvalue", 1).cloned().unwrap_or(MacroValue::Empty)),
             "vardiscard" => self.drop_variable(&all.text("varname", 0).unwrap_or_default()),
             _ => return Ok(false),

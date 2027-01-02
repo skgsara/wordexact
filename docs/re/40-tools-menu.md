@@ -98,6 +98,20 @@ type and Enter key are in a dialog of their own (Properties), because the codes 
 style libraries and Reset are not there. **Use as Default** for the style of the document: wordexact keeps it in
 `initialstyle.wpd` beside the preferences. Where WP keeps its own was not looked up.
 
+**What a style ends with (live, 2027-01-02).** A paired style ends with the codes it begins with, in the same order. Attributes are
+switched off. A code with a value (font, size, color, language, margins, justification, line and paragraph spacing, tab
+set, indents, hyphenation, page numbers) comes again: in packet `30` with the same value, in the text with the value
+from in front of the style. The code for the face keeps the size of the style; the one for the size follows. wordexact wrote only
+attributes there, so a style with a font or a margin changed all text behind it, in WP too. `document/style_ends.rs` does it
+now and writes the values again after each edit of codes. Of 1,179 files of WP none has other values than this rule gives.
+Not done: the code for page numbers.
+
+Number 0x80 to 0xFF behind the head of packet `30` is one of WP's own styles; anything else there is a name of one
+letter. Some 60 styles of the corpus have such names. They were not read before.
+
+`StyleDelete (..; LeavingCodes!)` leaves no codes between two paragraphs of the same style. WP takes the codes of a deleted style out
+paragraph by paragraph when it lays them out; wordexact takes them all out at once.
+
 ## 2. Merge
 
 **Dialogs.** Merge (Data, Form, Merge), Create Merge File, Create Data File, Quick Data Entry, Insert Merge

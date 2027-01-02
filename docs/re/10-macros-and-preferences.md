@@ -250,6 +250,42 @@ WP's macro reference; of these 446 are unknown here (729 before), 169 of them co
 - A macro with more than about 50 test cases ends WP 8.1 itself, so `scripts/wp_code_probe.py` plays 25 at a time. `CaseToggle` on a
   block ends it too.
 
-**Not equal.** In the window a header or a box that is put in gets its code at the cursor. Attributes over several cells are
-written in each cell; WP writes one pair. `InitialCodesDoc` with `FontSize` has no effect in WP and has one here. The
+**Not equal.** In the window a box that is put in gets its code at the cursor. Attributes over several cells are
+written in each cell; WP writes one pair. `InitialCodesDoc` with `FontSize` has no effect in WP and has one here. WP reads a
+whole number with the letter `c` (`2c`) as a plain number and only `2.0c` as centimetres; here both are centimetres. The
 file `macro_params.rs` holds names of parameters and choices as WP's macro language has them, without any text of WP's help.
+
+## The review of 2027-01-02 (own cases in live WP 8.1)
+
+An independent review played about 300 further cases in both programs. What it found and repaired:
+
+**Places of codes.** 145 pairs of two commands for a paragraph or a page give the same codes now (126 before). A new code
+takes the place of one of its kind beside it, also for tab sets, Force Page, paragraph spacing, First Line Indent, margin
+adjustments, headers and watermarks. Margins stand behind the margins and bookmarks that are there, in front of all other
+codes; the others stand behind the codes the paragraph begins with, attributes and bookmarks too. `HeaderA (Off!)` and
+`WatermarkA (Off!)` take a header away that the same place has put in, and write a code only where one from further in
+front is in force. WP's window puts codes at the same places (checked with Ctrl+E and Ctrl+R in the middle of a line), so
+the window does this too (`settle_captured_codes` in `code_place.rs`).
+
+**Inside of a note, a header, a box or a style** WP has no commands for files: `FileSave` ends the macro. wordexact wrote the
+note alone into the file of the document before; now it stops as WP does.
+
+**Other macros.** `Run`, `Nest` and `MacroFilePlay` play a macro and go on behind it, `Chain` plays one when the macro has
+ended. The other macro has variables of its own. WP wants it to be compiled; wordexact plays the source too. Four macros
+deep at most (`macro_nest.rs`).
+
+**Calculation.** `DefaultUnits` has no influence on sums with a measurement: `1.5" + 2` is two WP units more in every case.
+
+**Files.** `FileChangeDir` holds for the names without a folder that follow. `FileCopy` of a file onto itself and a copy or a move
+onto an open file are refused.
+
+**Recording.** The recorder of live WP was watched key by key. It writes `PosCharNext ()`, `SelectWordPrevious ()`,
+`SelectMode (State: On!)`, `Indent ()`, `HardPageBreak ()` and so on. wordexact did not write moves, font sizes, columns,
+outlines, tab sets and paragraph settings at all, so a recorded macro put attributes on the wrong text, and
+it wrote `MarginLeft (Margin: ...)`, which WP does not compile. Both are repaired (`macro_record_codes.rs`). Seven recorded
+sessions were played in live WP: the codes are those of the window, apart from WP's own signs (line ends, curly marks,
+`D0 1A` twice at the end of columns). As in WP, a click into the text does nothing while a macro is recorded.
+Not recorded: shapes, suppressing, page numbers and what is done in dialogs that have no command here.
+
+**The view.** `ViewDraft`, `ViewPage`, `DisplayZoom`, `Zoom50` to `Zoom200` and `ZoomToFullPage` change the window. Some 45 other
+commands about bars, windows and the screen are known but do nothing (`OF_THE_WINDOW` in `macro_wider.rs`).

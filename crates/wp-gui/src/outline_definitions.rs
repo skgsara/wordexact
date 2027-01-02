@@ -38,13 +38,24 @@ fn library_path(state: &AppState) -> PathBuf {
     state.prefs_path.clone().unwrap_or_else(AppState::default_prefs_path).with_file_name("outlines.wpd")
 }
 
+fn read_library(path: &std::path::Path) -> Result<Document, String> {
+    match std::fs::read(path) {
+        Ok(b) => Document::from_wpd_bytes(&b).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Document::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 fn library(state: &Rc<RefCell<AppState>>) -> Document {
-    let read = std::fs::read(library_path(&state.borrow())).ok();
-    read.and_then(|b| Document::from_wpd_bytes(&b).ok()).unwrap_or_default()
+    read_library(&library_path(&state.borrow())).unwrap_or_default()
 }
 
 fn save_library(state: &Rc<RefCell<AppState>>, doc: &Document) {
     let path = library_path(&state.borrow());
+    // A library that cannot be read was shown empty: writing it would lose what is in it.
+    if let Err(e) = read_library(&path) {
+        return dialogs::show_error_dialog(&format!("{}: {e}", path.display()));
+    }
     let folder = path.parent().map_or(Ok(()), std::fs::create_dir_all);
     if let Err(e) = folder.and_then(|()| wp_core::atomic_write(&path, &doc.to_wpd_bytes())) {
         dialogs::show_error_dialog(&format!("{}: {e}", path.display()));

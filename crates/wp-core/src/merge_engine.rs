@@ -816,8 +816,11 @@ impl Merge<'_> {
                     let name = plain(&self.params(prog, on, depth));
                     let value = self.field(&name).to_vec();
                     self.report.fields_substituted += 1;
+                    // The last field of a line tells: one that the data file does not have keeps the line (live WP 8.1).
+                    let plain_name = name.trim().strip_suffix('?').unwrap_or(name.trim()).trim_end();
+                    let known = self.sources.last().is_some_and(|s| s.data.field_index(plain_name).is_some());
                     let is_blank = plain(&value).trim().is_empty();
-                    out.blank_field |= is_blank;
+                    out.blank_field = known && (out.blank_field || is_blank);
                     self.push_all(out, value);
                 }
                 cmd::DATE => {

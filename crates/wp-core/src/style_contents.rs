@@ -115,6 +115,20 @@ impl Document {
                 tokens.remove(0);
             }
         }
+        // An attribute that was switched on in front of other codes holds for the text that gets the style.
+        let mut i = 0;
+        while i < tokens.len() {
+            let Token::AttrOff(a) = tokens[i] else {
+                i += 1;
+                continue;
+            };
+            let on = tokens[..i].iter().rposition(|t| *t == Token::AttrOn(a) || t.to_plain_text().is_some());
+            if !matches!(style, EditedStyle::End(_)) && on.is_some_and(|k| tokens[k] == Token::AttrOn(a)) {
+                tokens.remove(i);
+            } else {
+                i += 1;
+            }
+        }
         // What is still on at the end goes on with the text that gets the style.
         while !matches!(style, EditedStyle::End(_)) && matches!(tokens.last(), Some(Token::AttrOff(_))) {
             tokens.pop();

@@ -195,38 +195,6 @@ pub(crate) fn run(
     })
 }
 
-/// `HeaderA (Off!)`: a header that the same place has put in goes, and a code is written only where one from further
-/// in front is in force.
-pub(crate) fn header_off(doc: &mut Document, kind: HeaderFooterKind) {
-    let subgroup = (0..4).find(|s| HeaderFooterKind::from_wpd_subgroup(*s) == Some(kind)).unwrap_or(0);
-    let behind = doc.tokens().len() - doc.cursor();
-    let place = doc.place_of_code(0xD6, subgroup, None);
-    doc.set_cursor(place);
-    doc.remove_codes_beside(0xD6, subgroup);
-    let on = crate::layout::CaretFormat::at(doc, doc.cursor()).header_occurrence(usize::from(subgroup));
-    if on.is_some_and(|o| o != HeaderFooterOccurrence::Discontinue) {
-        doc.discontinue_header_footer(kind);
-    }
-    doc.set_cursor(doc.tokens().len().saturating_sub(behind));
-}
-
-/// The same for a watermark.
-pub(crate) fn watermark_off(doc: &mut Document, kind: crate::codes::WatermarkKind) {
-    let subgroup = if kind == crate::codes::WatermarkKind::WatermarkA { 4 } else { 5 };
-    let behind = doc.tokens().len() - doc.cursor();
-    let place = doc.place_of_code(0xD6, subgroup, None);
-    doc.set_cursor(place);
-    doc.remove_codes_beside(0xD6, subgroup);
-    let on = doc.tokens().iter_range(0..doc.cursor()).rev().find_map(|t| match t {
-        Token::RawVariable(v) if v.subgroup == subgroup => v.watermark_def().map(|d| d.1),
-        _ => None,
-    });
-    if on.is_some_and(|o| o != HeaderFooterOccurrence::Discontinue) {
-        doc.discontinue_watermark(kind);
-    }
-    doc.set_cursor(doc.tokens().len().saturating_sub(behind));
-}
-
 /// Go into the codes of a style.
 pub(crate) fn enter_style(parts: &mut Vec<Part>, host: &mut dyn MacroHost, style: EditedStyle) -> bool {
     enter(parts, host, Place::Style(style))

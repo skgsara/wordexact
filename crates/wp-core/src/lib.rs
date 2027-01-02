@@ -56,6 +56,8 @@ mod macro_print;
 mod macro_undo;
 mod macro_wider;
 pub mod macro_record;
+mod macro_record_codes;
+mod macro_nest;
 mod macro_styles;
 mod style_properties;
 mod macro_parts;

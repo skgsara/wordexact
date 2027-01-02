@@ -147,6 +147,9 @@ result, `SYSTEM(line)` the line with its decimals, as `1.0`, and `(footnote)` an
 note. Four forms equal. `line` needs a layout, which `MergeHost::lay_out` makes; the window and the macros use rough
 widths for it.
 
+**Empty lines (live, 2027-01-02).** A line whose field is empty goes. If the last field of the line is one that the data file does not
+have, the line stays. Nine forms equal.
+
 **EMBEDMACRO** fails in WP 8.1 for Linux itself: it reports that the macro it has just written to its temporary
 directory does not exist. wordexact plays the macro. **STEPON** waits for a key after every step in WP; a merge here
 runs without showing its steps, so the command is passed over with a warning.

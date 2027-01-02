@@ -1564,6 +1564,8 @@ pub trait MacroHost {
     fn get_string(&mut self, _prompt: &str, _title: &str) -> Option<String> {
         None
     }
+    /// Show the document in another view or size. A host without a window has none.
+    fn show_view(&mut self, _view: MacroView) {}
     /// Print the document, or `other`, for a macro that asks for it. `Ok(false)` if this host does not print: the
     /// command then makes a trial run.
     fn print(&mut self, _other: Option<&Document>, _options: &PrintJobOptions) -> Result<bool, String> {
@@ -1786,6 +1788,15 @@ pub struct MacroRunResult {
     pub unknown_commands: Vec<String>,
 }
 
+/// A view that a macro asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacroView {
+    Draft,
+    Page,
+    WholePage,
+    Percent(u16),
+}
+
 enum Flow {
     None,
     Break,
@@ -1799,10 +1810,10 @@ pub(crate) struct Interpreter {
     vars: BTreeMap<String, MacroValue>,
     arrays: BTreeMap<String, BTreeMap<String, MacroValue>>,
     labels: BTreeMap<String, Vec<Stmt>>,
-    steps: usize,
-    max_steps: usize,
-    commands_executed: usize,
-    call_depth: usize,
+    pub(crate) steps: usize,
+    pub(crate) max_steps: usize,
+    pub(crate) commands_executed: usize,
+    pub(crate) call_depth: usize,
     on_error: Option<String>,
     last_selection: Option<(usize, usize)>,
     /// Cells, rectangles and tabular columns.
@@ -1839,7 +1850,7 @@ pub(crate) struct Interpreter {
     format: Option<crate::macro_format::Draft>,
     outline: Option<crate::macro_refs::OutlineDraft>,
     pub(crate) messages: Vec<String>,
-    unknown_commands: Vec<String>,
+    pub(crate) unknown_commands: Vec<String>,
     keep_blank_merge_lines: bool,
     merge_selection: crate::merge_select::RecordSelection,
     merge_copies: usize,
@@ -1861,6 +1872,11 @@ pub(crate) struct Interpreter {
     copies: u16,
     /// What `FileChangeDir` has set.
     pub(crate) folder: Option<std::path::PathBuf>,
+    /// How many macros play this one, and whether one of them is inside of a note or the like.
+    pub(crate) nested: usize,
+    pub(crate) inside_part: bool,
+    /// The macro that `Chain` plays at the end.
+    pub(crate) chained: Option<String>,
     search: SearchSettings,
     /// The label for a search that finds nothing, and whether it is called.
     on_not_found: Option<(String, bool)>,
@@ -1919,7 +1935,7 @@ fn uses_command(stmts: &[Stmt], wanted: &str) -> bool {
 }
 
 impl Interpreter {
-    fn new(program: &MacroProgram, max_steps: usize) -> Self {
+    pub(crate) fn new(program: &MacroProgram, max_steps: usize) -> Self {
         let mut labels = BTreeMap::new();
         collect_labels(&program.statements, &[], &mut labels);
         Self {
@@ -1968,6 +1984,9 @@ impl Interpreter {
             box_text: None,
             copies: 1,
             folder: None,
+            nested: 0,
+            inside_part: false,
+            chained: None,
             search: SearchSettings::default(),
             on_not_found: None,
             not_found_off: false,
@@ -1984,7 +2003,7 @@ impl Interpreter {
         Ok(())
     }
 
-    fn run_root(&mut self, stmts: &[Stmt], host: &mut dyn MacroHost) -> Result<bool, MacroError> {
+    pub(crate) fn run_root(&mut self, stmts: &[Stmt], host: &mut dyn MacroHost) -> Result<bool, MacroError> {
         let done = self.run_statements(stmts, host);
         self.finish_cell(host);
         // A macro that ends inside a note leaves it, with what it has written there.
@@ -2275,8 +2294,8 @@ impl Interpreter {
                 }
                 self.typed = if moves { self.typed && cell.is_some() && host.document().cell_start_at_cursor() == cell } else { name.eq_ignore_ascii_case("type") || self.typed };
                 if let Some((group, subgroup)) = setting.filter(|_| !block && was != (host.document().doc_id(), host.document().revision())) {
-                    let layout = host.laid_out();
-                    host.document_mut().settle_new_code(group, subgroup, &codes, layout.as_deref());
+                    let first = host.laid_out().and_then(|l| crate::code_place::first_on_page(&l));
+                    host.document_mut().settle_new_code(group, subgroup, &codes, first);
                 }
                 if let (Some(mark), Some(undo)) = (kept, &mut self.undo) {
                     undo.settle(mark, host);
@@ -2314,8 +2333,7 @@ impl Interpreter {
             "filecopy" | "filemove" | "mergerun" => &[0, 1],
             "fileexists" | "directoryexists" => &[1],
             "fileopen" | "fileopendoc" | "filesave" | "fileinsert" | "fileretrieve" | "filedelete" | "directorycreate" | "fileremovedirectory" | "blocksave"
-            | "selectsave" | "appendtofile" | "printdocondisk" | "stylesave" | "styleretrieve" | "boximageretrieve" | "subdocumentinclude" | "run"
-            | "nest" | "chain" | "macrofileplay" => &[0],
+            | "selectsave" | "appendtofile" | "printdocondisk" | "stylesave" | "styleretrieve" | "boximageretrieve" | "subdocumentinclude" => &[0],
             _ => &[],
         };
         for at in places {
@@ -3251,7 +3269,7 @@ impl Interpreter {
         }
         // Inside of a note, a header or a style WP 8.1 has no commands for files: the macro ends with a message. What
         // would be saved here is the note and not the document.
-        if !self.parts.is_empty() && NOT_IN_PARTS.contains(&&lower[..]) {
+        if (self.inside_part || !self.parts.is_empty()) && NOT_IN_PARTS.contains(&&lower[..]) {
             return Err(MacroError::RuntimeError(format!("{name} is not possible inside of a note, a header, a box or a style")));
         }
         // `FootnoteCreate ()` and the like, unless a box or a border is being made.
@@ -3886,7 +3904,7 @@ impl Interpreter {
                     })
                     .unwrap_or(HeaderFooterOccurrence::Every);
                 if occ == HeaderFooterOccurrence::Discontinue {
-                    crate::macro_parts::header_off(host.document_mut(), kind);
+                    host.document_mut().header_off(kind);
                 } else {
                     let txt = Self::arg(&args, &["text"], 1)
                         .map(MacroValue::as_string)
@@ -4606,7 +4624,7 @@ impl Interpreter {
                 };
                 let text = Self::arg(&args, &["text"], 0).map(MacroValue::as_string).unwrap_or_default();
                 if text.trim_end_matches('!').eq_ignore_ascii_case("off") {
-                    crate::macro_parts::watermark_off(host.document_mut(), kind);
+                    host.document_mut().watermark_off(kind);
                     return Ok(());
                 }
                 let shading = Self::arg(&args, &["shading", "percent"], 1)
@@ -5549,7 +5567,7 @@ pub(crate) fn printed_by(host: &dyn MacroHost) -> crate::layout::DocumentLayout 
 const NOT_IN_PARTS: &[&str] = &[
     "filesave", "filesaveas", "savefile", "saveas", "fileopen", "fileopendoc", "filenew", "newdoc", "fileretrieve", "closedoc", "switchdoc", "mergerun",
     "labelscreate", "envelopecreate", "generate", "generatedoc", "masterexpand", "mastercondense", "mergeenvelopedefinitionbegin",
-    "mergeenvelopedefinitionend", "filesavedlg", "filesaveasdlg", "fileopendlg", "closedlg", "exit", "filecloseall",
+    "mergeenvelopedefinitionend", "filesavedlg", "filesaveasdlg", "fileopendlg", "print", "printfulldoc", "printpage", "printmultiplepages", "printdlg",
 ];
 
 /// What a calculation with whole numbers leaves in WP's 32 bits.
@@ -5689,6 +5707,7 @@ pub fn execute_macro(
     let program = parse_macro(source)?;
     let mut interp = Interpreter::new(&program, max_steps.max(1));
     let quit_early = interp.run_root(&program.statements, host)?;
+    interp.play_chained(host)?;
     Ok(MacroRunResult {
         steps_executed: interp.steps,
         commands_executed: interp.commands_executed,
@@ -5805,6 +5824,11 @@ impl MacroRecorder {
         }
     }
 
+    /// Take the last action back.
+    pub fn take_last(&mut self) {
+        self.actions.pop();
+    }
+
     /// The last whole command that was recorded, if nothing else came after it.
     pub fn last_command(&self) -> Option<&str> {
         match self.actions.last() {
@@ -5879,12 +5903,12 @@ impl MacroRecorder {
                         'b' | 'B' => "MarginBottom",
                         _ => "MarginLeft",
                     };
-                    out.push_str(&format!("{cmd} (Margin: {inches:.2}\")\n"));
+                    out.push_str(&format!("{cmd} (MarginWidth: {inches:.2}\")\n"));
                 }
                 RecordedAction::FontFace { family, size_pt } => {
                     let esc = family.replace('"', "\"\"");
                     if let Some(sz) = size_pt {
-                        out.push_str(&format!("Font (Name: \"{esc}\"; Size: {sz:.1})\n"));
+                        out.push_str(&format!("Font (Name: \"{esc}\")\nFontSize (FontSize: {sz:.1}p)\n"));
                     } else {
                         out.push_str(&format!("Font (Name: \"{esc}\")\n"));
                     }
@@ -5899,7 +5923,7 @@ impl MacroRecorder {
                 }
                 RecordedAction::RemoveHighlight => out.push_str("HighlightRemove ()\n"),
                 RecordedAction::TextColor { r, g, b } => {
-                    out.push_str(&format!("TextColor (Red: {r}; Green: {g}; Blue: {b})\n"));
+                    out.push_str(&format!("TextColor (ColorName: \"\"; Red: {r}; Green: {g}; Blue: {b})\n"));
                 }
                 RecordedAction::RevealCodes(on) => {
                     let state = if *on { "On!" } else { "Off!" };
@@ -5911,7 +5935,7 @@ impl MacroRecorder {
                     out.push_str(&format!("{cmd} ()\n"));
                 }
                 RecordedAction::WpChar { set, ch } => {
-                    out.push_str(&format!("WPChar (Set: {set}; Char: {ch})\n"));
+                    out.push_str(&format!("TypeChar (CharacterSet: {set}; Offset: {ch})\n"));
                 }
                 RecordedAction::Footnote(text) => {
                     let esc = text.replace('"', "\"\"");
@@ -5932,10 +5956,10 @@ impl MacroRecorder {
                 }
                 RecordedAction::TableCellFormula { formula } => {
                     let ef = formula.replace('"', "\"\"");
-                    out.push_str(&format!("TableCellFormula (Formula: \"{ef}\")\n"));
+                    out.push_str(&format!("TableFormula (Formula: \"{ef}\")\n"));
                 }
                 RecordedAction::TableRecalculate => {
-                    out.push_str("TableRecalculate ()\n");
+                    out.push_str("TableCalculate ()\n");
                 }
                 RecordedAction::MergeField(name) => {
                     let en = name.replace('"', "\"\"");

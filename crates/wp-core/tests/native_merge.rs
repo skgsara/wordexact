@@ -743,3 +743,21 @@ fn a_paper_size_ends_labels_unless_it_is_that_of_their_sheet() {
         assert_eq!((page.sheet.is_some(), page.page_width_wpu), (label, if label { form.label.0 } else { size.0 }));
     }
 }
+
+/// Live WP 8.1: a line with an empty field goes, but not if its last field is one that the data file does not have.
+#[test]
+fn only_fields_of_the_data_file_take_their_line_away() {
+    let form = |fields: &[&str]| {
+        let mut form = Document::new();
+        form.insert_str("a\n");
+        fields.iter().for_each(|f| form.insert_merge_field(f));
+        form.insert_str("\nb");
+        merge(&form, &people(&[["Bob", ""]]))
+    };
+    assert_eq!(form(&["City"]), "a\nb");
+    assert_eq!(form(&["2"]), "a\nb");
+    assert_eq!(form(&["Nobody"]), "a\n\nb");
+    assert_eq!(form(&["Nobody?"]), "a\n\nb");
+    assert_eq!(form(&["City", "Nobody"]), "a\n\nb");
+    assert_eq!(form(&["Nobody", "City"]), "a\nb");
+}
