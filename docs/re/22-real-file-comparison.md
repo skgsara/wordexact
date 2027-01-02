@@ -166,6 +166,15 @@ written as `D4 40/41`, as `cvt` does (see [note 39](39-editing-selections.md), s
   (continued...) (`D1 0C`), low bits the numbering. Options in the definitions of styles are taken over after the
   initial codes, without a code for the change.
 
+- **Tables of contents, lists, indexes** (`D7 02`, 25 files): first byte 0 to 4 a table of contents with so many
+  levels plus one, `20` on a list (its number is the name), `10` the index; then a byte for each level, the place of the
+  page number. In WP 6-8 `D3 16` with a packet `0B` and system styles `98`..`9F` of the entries. The text made
+  from it, up to the byte `9B`, stands between `D3 08` and `D3 09`, and begins a line of its own.
+- **Line styles** (`D2 11`, new half from byte 27): width and shade of a single, double, dashed, dotted, thick and
+  extra thick line. They hold for tables and boxes. Thick and extra thick lines have the style numbers -4 and -5.
+- **Leading after a hard return** (`D9 05`) becomes paragraph spacing: one plus the leading over the line height,
+  the set one (`D0 00`) if there is one.
+
 ### WP 4.2
 
 No header; codes from `C0` begin and end with the same byte. Probed code by code with `cvt`:

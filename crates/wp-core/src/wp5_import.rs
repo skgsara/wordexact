@@ -7,6 +7,7 @@
 
 mod fonts;
 mod graphics;
+mod lists;
 mod notes;
 
 use fonts::{Font, Fonts};
@@ -872,8 +873,10 @@ impl Translator<'_> {
                     put_nd(out, 0xD2, 0x02, &[st.column_def[0], 0, 0, lines, 0, 1]);
                     st.in_columns = false;
                 }
+                Code::Byte(0x9B) => lists::generated_end(out),
                 Code::Byte(b) => single_byte(b, st, out),
                 Code::Fixed(b, body) => fixed(b, body, st, out),
+                Code::Var(0xD7, 0x02, body) => self.list_definition(body, rest, out),
                 Code::Var(group, sub, body) => self.variable(group, sub, body, st, out),
             }
         }

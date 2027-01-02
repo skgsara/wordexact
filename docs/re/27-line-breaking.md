@@ -135,6 +135,8 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
 - A page box whose page has no room for the text before its code goes to the next page with everything after
   the code. The page ends at the code, also inside a line, which is then not justified. Text that reaches only
   into the space around the box stays. Not done for pages with columns, which do not give way to page boxes here.
+- Footnotes may begin in the line spacing of the last line of text: with double spacing its second half does not
+  count when WP sees how much of the notes fits (9 files with double spacing, 1,600 lines).
 - Center Page counts the footnotes of the page as used.
 - Paper size `D1 11`: without a printer WP lays landscape paper out as portrait; its print is landscape.
   wordexact does as the print does.

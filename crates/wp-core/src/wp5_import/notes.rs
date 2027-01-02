@@ -112,7 +112,7 @@ impl Translator<'_> {
 
     /// A system style whose codes are `codes`. Opening the file WP 8.1 puts them in
     /// (`wpd/first_open.rs`).
-    fn system_style(&mut self, number: u8, codes: &[u8]) -> u16 {
+    pub(super) fn system_style(&mut self, number: u8, flags: u8, codes: &[u8]) -> u16 {
         let key = (number, codes.to_vec());
         if let Some(&pid) = self.system_styles.get(&key) {
             return pid;
@@ -122,7 +122,7 @@ impl Translator<'_> {
             data.extend_from_slice(&v.to_le_bytes());
         }
         // The hash that says that WP has still to make one.
-        data.extend_from_slice(&[StyleKind::Open as u8, 0x22, 0xFF, 0xFF, 0x24, 0]);
+        data.extend_from_slice(&[StyleKind::Open as u8, flags, 0xFF, 0xFF, 0x24, 0]);
         for _ in 0..2 {
             data.extend_from_slice(&(0x80 + u32::from(number)).to_le_bytes());
         }
@@ -148,7 +148,7 @@ impl Translator<'_> {
         let mut codes = Vec::new();
         self.open_initial_style(&mut codes);
         let number = HEADER_A + sub;
-        let pid = self.system_style(number, &codes);
+        let pid = self.system_style(number, 0x22, &codes);
         self.open_style(pid, number, out);
     }
 
@@ -159,7 +159,7 @@ impl Translator<'_> {
         codes.extend_from_slice(format);
         codes.extend(self.number_in_note(kind));
         let number = FOOTNOTE + kind as u8;
-        let pid = self.system_style(number, &codes);
+        let pid = self.system_style(number, 0x22, &codes);
         self.open_style(pid, number, out);
     }
 
@@ -196,7 +196,7 @@ impl Translator<'_> {
     pub(super) fn note_reference(&mut self, kind: NoteKind, pid: u16, out: &mut Vec<u8>) {
         let codes = self.number_codes(kind, false);
         let number = kind.ref_style_number();
-        let style = self.system_style(number, &codes);
+        let style = self.system_style(number, 0x22, &codes);
         put_token(out, RawVariableFunction::note_on_code(kind, pid));
         self.open_style(style, number, out);
         put_token(out, RawVariableFunction::note_off_code(kind));
