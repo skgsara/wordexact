@@ -598,6 +598,10 @@ pub struct PrintExportDialogResult {
     pub duplex: wp_core::DuplexMode,
     pub spool_to_file: Option<PathBuf>,
     pub what: PrintWhat,
+    /// Multiple Pages.
+    pub range: Option<wp_core::PrintRange>,
+    pub quality: wp_core::PrintQuality,
+    pub black_only: bool,
     pub no_graphics: bool,
     /// The document summary as well.
     pub with_summary: bool,

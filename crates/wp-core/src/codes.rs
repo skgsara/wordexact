@@ -4052,6 +4052,11 @@ impl PartNumbers {
         true
     }
 
+    /// Secondary page, chapter and volume.
+    pub fn values(&self) -> [u32; 3] {
+        self.values
+    }
+
     /// Go on to the next pages.
     pub fn add_pages(&mut self, pages: u32) {
         let page = &mut self.values[PartNumber::SecondaryPage as usize];

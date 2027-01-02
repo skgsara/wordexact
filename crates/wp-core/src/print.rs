@@ -71,6 +71,9 @@ pub struct PrintJobOptions {
     pub copies: u16,
     pub collate: bool,
     pub duplex: DuplexMode,
+    pub quality: PrintQuality,
+    /// Shades of grey, also on a printer with colours.
+    pub black_only: bool,
     pub job_title: String,
     pub payload_format: PrintPayloadFormat,
     pub export_options: ExportOptions,
@@ -85,6 +88,8 @@ impl Default for PrintJobOptions {
             copies: 1,
             collate: true,
             duplex: DuplexMode::Simplex,
+            quality: PrintQuality::High,
+            black_only: false,
             job_title: "wordexact Document".to_string(),
             payload_format: PrintPayloadFormat::PostScript,
             export_options: ExportOptions::default(),
@@ -92,6 +97,16 @@ impl Default for PrintJobOptions {
             dry_run: false,
         }
     }
+}
+
+/// Print Quality of the Print dialog. High is what the printer is set to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrintQuality {
+    #[default]
+    High,
+    Medium,
+    Draft,
 }
 
 /// Planned OS command invocation for printing.
@@ -157,6 +172,15 @@ pub fn plan_print_command(
             };
             args.push("-o".to_string());
             args.push(format!("sides={sides}"));
+            // The names of the Internet Printing Protocol, which CUPS passes on to the printer.
+            let quality = match opts.quality {
+                PrintQuality::High => None,
+                PrintQuality::Medium => Some("print-quality=4"),
+                PrintQuality::Draft => Some("print-quality=3"),
+            };
+            for option in quality.into_iter().chain(opts.black_only.then_some("print-color-mode=monochrome")) {
+                args.extend(["-o".to_string(), option.to_string()]);
+            }
             args.push("-".to_string());
 
             let mut fb = Vec::new();

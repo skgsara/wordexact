@@ -321,6 +321,12 @@ pub enum Command {
         pages: Option<String>,
         #[serde(default)]
         reverse: bool,
+        /// Two pages beside each other on a sheet, in the order for folding.
+        #[serde(default)]
+        booklet: bool,
+        /// Pages by the numbers they carry, as in Print > Multiple Pages.
+        #[serde(default)]
+        range: Option<wp_core::PrintRange>,
         #[serde(default)]
         title: Option<String>,
         #[serde(default)]
@@ -334,6 +340,12 @@ pub enum Command {
         pages: Option<String>,
         #[serde(default)]
         reverse: bool,
+        /// Two pages beside each other on a sheet, in the order for folding.
+        #[serde(default)]
+        booklet: bool,
+        /// Pages by the numbers they carry, as in Print > Multiple Pages.
+        #[serde(default)]
+        range: Option<wp_core::PrintRange>,
         #[serde(default)]
         title: Option<String>,
         #[serde(default)]
@@ -2792,6 +2804,8 @@ impl JsonSession {
                 embed_fonts,
                 pages,
                 reverse,
+                booklet,
+                range,
                 title,
                 author,
             } => {
@@ -2804,9 +2818,10 @@ impl JsonSession {
                         ..LayoutOptions::default()
                     },
                 );
-                let page_subset = match pages.as_deref() {
-                    Some(spec) => PageSubset::parse(spec)?,
-                    None => PageSubset::All,
+                let page_subset = match (pages.as_deref(), range) {
+                    (_, Some(range)) => PageSubset::Pages(range.choose(&self.doc, &doc_layout)?),
+                    (Some(spec), _) => PageSubset::parse(spec)?,
+                    _ => PageSubset::All,
                 };
                 let opts = ExportOptions {
                     font_embed_mode: if embed_fonts {
@@ -2816,6 +2831,7 @@ impl JsonSession {
                     },
                     page_subset,
                     reverse_order: reverse,
+                    booklet: booklet.then_some(wp_core::Booklet::FrontsFirst),
                     emit_page_labels: true,
                     metadata: ExportMetadata {
                         title,
@@ -2852,6 +2868,8 @@ impl JsonSession {
                 embed_fonts,
                 pages,
                 reverse,
+                booklet,
+                range,
                 title,
                 author,
             } => {
@@ -2864,9 +2882,10 @@ impl JsonSession {
                         ..LayoutOptions::default()
                     },
                 );
-                let page_subset = match pages.as_deref() {
-                    Some(spec) => PageSubset::parse(spec)?,
-                    None => PageSubset::All,
+                let page_subset = match (pages.as_deref(), range) {
+                    (_, Some(range)) => PageSubset::Pages(range.choose(&self.doc, &doc_layout)?),
+                    (Some(spec), _) => PageSubset::parse(spec)?,
+                    _ => PageSubset::All,
                 };
                 let opts = ExportOptions {
                     font_embed_mode: if embed_fonts {
@@ -2876,6 +2895,7 @@ impl JsonSession {
                     },
                     page_subset,
                     reverse_order: reverse,
+                    booklet: booklet.then_some(wp_core::Booklet::FrontsFirst),
                     emit_page_labels: true,
                     metadata: ExportMetadata {
                         title,

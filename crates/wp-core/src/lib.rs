@@ -69,6 +69,7 @@ mod portable_math;
 pub mod part_text;
 pub mod prefs;
 pub mod print;
+pub mod print_range;
 pub mod proofing;
 pub mod reference_tools;
 pub mod refs;
@@ -166,6 +167,7 @@ pub use macro_layout::{move_by_character, step_to_letter, MacroLayout};
 pub use token_buffer::TokenBuffer;
 pub use undo::{PrefixDelta, TokenPatch, UndoEntry, UndoLog};
 pub use export::{
+    Booklet,
     base14_font_name, char_to_winansi, export_pdf, export_pdf_document, export_pdf_with_options,
     export_postscript, export_postscript_document, export_postscript_with_options, fmt_centipt,
     parse_pfb_segments, pfb_to_pfa, winansi_to_unicode, EmbeddedType1Font, ExportError,
@@ -200,10 +202,11 @@ pub use prefs::{
     MeasureUnit, Preferences, PrefsError, PrintPrefs, ProofingPrefs, RedlineMethod,
     SaveWorkspacePref, SizeAttributeRatios, SummaryPrefs,
 };
+pub use print_range::PrintRange;
 pub use print::{
     list_printers, parse_lpstat_output, parse_windows_printer_csv, plan_print_command,
     print_document_layout, DuplexMode, PrintCommandPlan, PrintError, PrintJobOptions,
-    PrintJobReport, PrintPayloadFormat, PrintTargetOs, PrinterInfo,
+    PrintJobReport, PrintPayloadFormat, PrintQuality, PrintTargetOs, PrinterInfo,
 };
 pub use proofing::{
     scan_document_words, QuickCorrectEngine, QuickCorrectEvent, QuickCorrectOptions, SentenceSpaces,

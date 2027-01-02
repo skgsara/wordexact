@@ -166,6 +166,9 @@ enum Subcommands {
         pages: Option<String>,
         #[arg(long)]
         reverse: bool,
+        /// Two pages of a divided page beside each other, in the order for folding.
+        #[arg(long)]
+        booklet: bool,
         #[arg(long)]
         title: Option<String>,
         #[arg(long)]
@@ -199,6 +202,9 @@ enum Subcommands {
         pages: Option<String>,
         #[arg(long)]
         reverse: bool,
+        /// Two pages of a divided page beside each other, in the order for folding.
+        #[arg(long)]
+        booklet: bool,
         #[arg(long)]
         title: Option<String>,
         #[arg(long)]
@@ -435,6 +441,15 @@ enum Subcommands {
         pages: Option<String>,
         #[arg(long)]
         reverse: bool,
+        /// Two pages of a divided page beside each other, in the order for folding.
+        #[arg(long)]
+        booklet: bool,
+        /// `high` (as the printer is set), `medium` or `draft`.
+        #[arg(long, default_value = "high")]
+        quality: String,
+        /// Shades of grey, also on a printer with colours.
+        #[arg(long)]
+        black: bool,
         #[arg(long)]
         collate: bool,
         #[arg(long)]
@@ -912,6 +927,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             embed_fonts,
             pages,
             reverse,
+            booklet,
             title,
             author,
         } => {
@@ -931,6 +947,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 page_subset,
                 reverse_order: reverse,
+                booklet: booklet.then_some(wp_core::Booklet::FrontsFirst),
                 emit_page_labels: true,
                 metadata: ExportMetadata {
                     title,
@@ -972,6 +989,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             embed_fonts,
             pages,
             reverse,
+            booklet,
             title,
             author,
         } => {
@@ -991,6 +1009,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 page_subset,
                 reverse_order: reverse,
+                booklet: booklet.then_some(wp_core::Booklet::FrontsFirst),
                 emit_page_labels: true,
                 metadata: ExportMetadata {
                     title,
@@ -1580,6 +1599,9 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             copies,
             pages,
             reverse,
+            booklet,
+            quality,
+            black,
             collate,
             duplex,
             format,
@@ -1631,6 +1653,13 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     &layout,
                     provider,
                     &wp_core::PrintJobOptions {
+                        quality: match quality.as_str() {
+                            "draft" => wp_core::PrintQuality::Draft,
+                            "medium" => wp_core::PrintQuality::Medium,
+                            "high" => wp_core::PrintQuality::High,
+                            other => return Err(format!("no print quality {other}").into()),
+                        },
+                        black_only: black,
                         printer_name: printer,
                         copies: copies.max(1),
                         collate,
@@ -1644,6 +1673,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                             font_embed_mode,
                             page_subset,
                             reverse_order: reverse,
+                booklet: booklet.then_some(wp_core::Booklet::FrontsFirst),
                             ..ExportOptions::default()
                         },
                         dry_run,

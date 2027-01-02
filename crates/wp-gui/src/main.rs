@@ -1984,23 +1984,23 @@ fn main() {
                 }
                 UiAction::ShowPrintExportDialog => {
                     st_rc.borrow_mut().finish_layout();
-                    let (cur_pg, total_pg, base_name) = {
+                    let (cur_pg, base_name) = {
                         let st = st_rc.borrow();
-                        let (cur, total) = st.printed_page();
+                        let (cur, _) = st.printed_page();
                         let stem = st
                             .file_path()
                             .and_then(|p| p.file_stem())
                             .and_then(|n| n.to_str())
                             .unwrap_or("document")
                             .to_string();
-                        (cur, total, stem)
+                        (cur, stem)
                     };
                     let (has_summary, has_selection) = {
                         let st = st_rc.borrow();
                         (st.document().document_summary().is_some(), st.normalized_selection().is_some())
                     };
                     if let Some(req) =
-                        wp_dialogs::show_print_dialog(cur_pg, total_pg, has_summary, has_selection)
+                        wp_dialogs::show_print_dialog(cur_pg, has_summary, has_selection)
                     {
                         let opts = wp_core::PrintJobOptions {
                             printer_name: req.printer_name,
@@ -2011,13 +2011,15 @@ fn main() {
                                 wp_core::DuplexMode::Simplex => st_rc.borrow().document().duplex(),
                                 chosen => chosen,
                             },
+                            quality: req.quality,
+                            black_only: req.black_only,
                             job_title: base_name.clone(),
                             payload_format: wp_core::PrintPayloadFormat::PostScript,
                             export_options: req.options,
                             dry_run: false,
                             spool_to_file: req.spool_to_file,
                         };
-                        let res = file_actions::print_as_asked(&st_rc, &req.what, req.no_graphics, req.with_summary, &opts);
+                        let res = file_actions::print_as_asked(&st_rc, &req.what, req.range.as_ref(), req.no_graphics, req.with_summary, &opts);
                         match res {
                             Ok(rep) => report_output_done(&st_rc, format!(
                                 "Printed ({} bytes, {})",

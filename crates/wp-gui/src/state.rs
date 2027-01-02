@@ -4840,6 +4840,18 @@ impl AppState {
         opts: &wp_core::PrintJobOptions,
         no_graphics: bool,
     ) -> Result<wp_core::PrintJobReport, String> {
+        self.print_range_of(document, None, opts, no_graphics)
+    }
+
+    /// The pages with the numbers of Multiple Pages, or all.
+    pub fn print_range_of(
+        &self,
+        document: &Document,
+        range: Option<&wp_core::PrintRange>,
+        opts: &wp_core::PrintJobOptions,
+        no_graphics: bool,
+    ) -> Result<wp_core::PrintJobReport, String> {
+        let mut opts = opts.clone();
         let mut layout = self.renderer.layout_document_with_options(
             document,
             &LayoutOptions {
@@ -4849,6 +4861,9 @@ impl AppState {
                 ..LayoutOptions::default()
             },
         );
+        if let Some(range) = range {
+            opts.export_options.page_subset = wp_core::PageSubset::Pages(range.choose(document, &layout)?);
+        }
         if no_graphics {
             for page in &mut layout.pages {
                 std::sync::Arc::make_mut(page).graphics_boxes.retain(|b| b.content.graphic().is_none());
@@ -4860,7 +4875,7 @@ impl AppState {
             } else {
                 None
             };
-        wp_core::print_document_layout(&layout, provider, opts).map_err(|e| e.to_string())
+        wp_core::print_document_layout(&layout, provider, &opts).map_err(|e| e.to_string())
     }
 
     pub fn default_prefs_path() -> PathBuf {

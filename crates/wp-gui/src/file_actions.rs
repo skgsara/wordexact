@@ -152,6 +152,7 @@ fn print_now(state: &State) {
 pub fn print_as_asked(
     state: &State,
     what: &PrintWhat,
+    range: Option<&wp_core::PrintRange>,
     no_graphics: bool,
     with_summary: bool,
     opts: &wp_core::PrintJobOptions,
@@ -160,7 +161,7 @@ pub fn print_as_asked(
     let doc = st.document();
     let whole = || doc.document_summary().map(|s| summary_page(&s)).ok_or_else(|| "This document has no summary".to_string());
     let report = match what {
-        PrintWhat::Document => st.print_document_with(doc, opts, no_graphics),
+        PrintWhat::Document => st.print_range_of(doc, range, opts, no_graphics),
         PrintWhat::Summary => st.print_document_with(&whole()?, opts, no_graphics),
         PrintWhat::SelectedText => {
             let (a, b) = st.normalized_selection().ok_or("No text is selected")?;

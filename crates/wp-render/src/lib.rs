@@ -420,6 +420,7 @@ mod tests {
             font_embed_mode: wp_core::FontEmbedMode::EmbedType1,
             page_subset: wp_core::PageSubset::All,
             reverse_order: false,
+            booklet: None,
             emit_page_labels: true,
             metadata: wp_core::ExportMetadata {
                 title: Some("Embed Test".to_string()),

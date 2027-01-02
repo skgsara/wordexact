@@ -151,8 +151,35 @@ pub fn make_room(win: &mut Window) {
     }
 }
 
+/// Return on a check mark or a radio button answers the dialog. The group around them would take the key to
+/// go to the next one.
+fn return_answers(win: &Window) {
+    use fltk::button::{CheckButton, RadioRoundButton, ReturnButton};
+    let mut items = Vec::new();
+    collect(win, 0, &mut items);
+    let leaves = || items.iter().filter(|i| i.leaf).map(|i| &i.widget);
+    let Some(answer) = leaves().find_map(|w| ReturnButton::from_dyn_widget(w).filter(|b| b.visible())) else { return };
+    let press = move |event| {
+        let enter = matches!(fltk::app::event_key(), fltk::enums::Key::Enter | fltk::enums::Key::KPEnter);
+        let pressed = event == fltk::enums::Event::KeyDown && enter && answer.active_r();
+        if pressed {
+            answer.clone().do_callback();
+        }
+        pressed
+    };
+    for w in leaves() {
+        let press = press.clone();
+        if let Some(mut b) = CheckButton::from_dyn_widget(w) {
+            b.handle(move |_, event| press(event));
+        } else if let Some(mut b) = RadioRoundButton::from_dyn_widget(w) {
+            b.handle(move |_, event| press(event));
+        }
+    }
+}
+
 /// Make room in a dialog and show it.
 pub fn show(win: &mut Window) {
     make_room(win);
+    return_answers(win);
     win.show();
 }
