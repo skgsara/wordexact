@@ -379,7 +379,22 @@ The native figures are the same with Corel's fonts.
   does not raise the line in WP (10 point text, 24 point code: the line stays 190); a space after the
   code does. wordexact agrees in all 16 cases tried.
 
+**2027-01-02**, as users get it: line ends 131,960 of 133,383 old files, 20,192 of 20,319 native, 316 of 405 shipped; page
+counts 272 of 283 (WP's window or its print), 47 of 49, 99 of 99. The old files were also printed by live WP (285; the
+prints are kept outside the repository, and four of them stop early) and compared line by line: 271 have WP's number
+of pages, 210,804 of 226,349 lines stand at WP's height (91,287 before the work of this stream), 7,038 of 7,910 rules.
+`compare_print.py --as-users`: lines at WP's height 84.7% native, 93.3% shipped, 86.0% fixtures; page counts 47 of 48, 96
+of 97, 13 of 14.
+
+The eleven old files that still have another count (here, WP's window and print): `4d9d` 22, 21 and 21; `9c13` 52, 53;
+`1b12` 50, 49; `1ff0` 58, 57; `2be9` 30, 28; `409d` 29, 28; `67e3` 123, 122; `76ed` 36, 35; `bc02` 3, 4 and 6; `c9c4` 36, 35 and 34; `f139`
+107, 108. Their print here has WP's number in `4d9d`, `9c13`, `1ff0`, `409d`, `67e3`, `76ed` and `bc02`. `1ff0` has a damaged box code, behind
+which WP goes on reading 5,900 bytes further on; how it finds that place is not known. In `c9c4` and `1b12` the places of
+the equations differ. In `2495` (native, Cyrillic) WP prints one letter a line off the page from page 11 on; not imitated.
+
 ### Page counts of the old files (2027-01-01)
+
+This list is older than the figures above and no longer holds for most files.
 
 44 of the 283 old files have another page count here than in the cache of the comparison. They were
 looked at again in live WP 8.1 in two ways: the line walk (a new page begins where `?Line` falls), and
@@ -415,7 +430,7 @@ code ends: those of a table that goes on, and pages that hold only endnotes.
 - Leading after a hard return (`D9 05` of WP 5.1): WP's converter writes the paragraph spacing
   `1 + extra / line` as wordexact does. The comparison of codes finds four such values unequal in three
   files (`76ed` 2.0 in WP and 1.858 here, `10f3` 1.602 and 1.5, `6470` 2.020 and 2.205 against 2.0):
-  the line height that is divided by is another one there. Not followed up.
+  the line height that is divided by is another one there. It is the one that is set, where one is (2027-01-02).
 - `409d`: the left margin is equal now; its unequal line ends come from the widths of its font.
 
 ## 9. Measuring with the cursor walk

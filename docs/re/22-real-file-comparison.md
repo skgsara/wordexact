@@ -46,6 +46,9 @@ Before = `main` when this work began, after = this work; both measured with the 
 | shipped, before | 99 | 0 | 48 | 86 | | 7,158 |
 | shipped, after | 99 | 0 | 99 | 86 | | 6,988 |
 
+On 2027-01-02, with both sides counted as WP has them after opening the file (section 3, "First opening"), 387,056 of
+392,932 codes of the legacy files are equal (98.5 %).
+
 This table is from phase 11. Page counts and equal soft line ends after the layout work of phase 13 are in
 [27-line-breaking.md](27-line-breaking.md), section 8.
 
@@ -60,7 +63,7 @@ The four legacy files whose text differs:
 |---|---|
 | `93c781cf8f4f_WP1.wpd` | Macintosh WP 1. `cvt` returns garbage; wordexact reads the words. |
 | `3efd09e0b4ea_370562.wp`, `b216cd7f5fc3_778435.wp` | `cvt` loses one character that is in the source ("wentto", "Prevously"). |
-| `1ff026964873_318891.wp` | Damaged source: a header code whose length does not fit. WP finds a header text in it, wordexact skips it. |
+| `1ff026964873_318891.wp` | Damaged source: a header code whose length does not fit. WP finds a header text in it, wordexact skips it. Further on a box code is cut off, and WP leaves out 5,900 bytes behind it. |
 
 Looked at again on 2027-01-01; none of the four was changed. For the two files with a lost
 character: the source has plain ASCII there (`and I went to the door`, `Previously stable`), no

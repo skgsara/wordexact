@@ -132,7 +132,8 @@ fn put_token(out: &mut Vec<u8>, f: RawVariableFunction) {
 /// 8.8 fixed point (WP 5.x) to 16.16 (WP 6-8). WP goes by hundredths, so `0x01CD` is 1.80.
 fn spacing_16_16(v: u16) -> u32 {
     let hundredths = (u32::from(v) * 100 + 128) / 256;
-    hundredths * 65_536 / 100
+    // The fraction counts to 65,535: 0.78 is 0xC7AD.
+    (hundredths / 100 << 16) + (hundredths % 100 * 65_535 + 50) / 100
 }
 
 /// Prefix data of a WP 5.x file.

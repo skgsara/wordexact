@@ -498,18 +498,15 @@ class Wpd:
             return chr(char) if chr(char).isalnum() else ""
         return CYRILLIC[char] if charset == 10 and char < len(CYRILLIC) else "§"
 
-    def style_has_font(self, pids) -> bool:
-        kind, data = self.packets.get(pids[0] if pids else 0, (0, b""))
-        return kind != 0x30 or b"\xd4\x1a" in data or b"\xd4\x1b" in data
-
     def names(self, codes=None, depth=0) -> list[str]:
         """The formatting codes in order, without what cannot matter: prefix IDs and old values."""
         out: list[str] = []
         in_note = in_system_style = False
-        at_style_end = foreign_fonts = False  # between DD 00 and DD 01, when the style has no font: WP drops these
+        # Between DD 00 and DD 01 WP puts in the fonts of the style, or none, when it opens the file.
+        at_style_end = foreign_fonts = False
         for b, sub, _f, pids, nd in self.main if codes is None else codes:
             if b == 0xDD and sub in (0x00, 0x01):
-                foreign_fonts = sub == 0x00 and not self.style_has_font(pids)
+                foreign_fonts = sub == 0x00
             elif foreign_fonts and b == 0xD4 and sub in (0x1A, 0x1B):
                 continue
             if at_style_end and (b, sub) == (0xD4, 0x27):
