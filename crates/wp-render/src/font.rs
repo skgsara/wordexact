@@ -1363,6 +1363,12 @@ impl FontMetricsProvider for FontCatalog {
         if is_line_printer(style) {
             return LINE_PRINTER_WIDTH_EM;
         }
+        // The ASCII quotes are the curly ones of Adobe's StandardEncoding.
+        let ch = match ch {
+            '\'' if is_postscript_font(style) => '’',
+            '`' if is_postscript_font(style) => '‘',
+            _ => ch,
+        };
         if ch == '—' && !is_printer_family(style) && !self.is_fixed_pitch(style) {
             return WP_EM_DASH_EM;
         }

@@ -26,8 +26,11 @@ pub(super) struct NoteOptions {
     in_note: Vec<u8>,
     /// Numbers are this character, repeated, if it is not 0.
     character: u8,
-    /// As last written to the document.
-    written: (u16, u8),
+    /// How much of a note stays together in WPU, and whether a divided one says that it goes on.
+    together: u16,
+    continued: bool,
+    /// As last written to the document: space, character, amount, message.
+    written: (u16, u8, u16, bool),
     /// A number set for the next note.
     next: Option<u16>,
 }
@@ -39,7 +42,7 @@ impl NoteOptions {
             NoteKind::Footnote => [&[b' '; 5][..], &sup].concat(),
             NoteKind::Endnote => vec![0x8D, b'.'],
         };
-        Self { spacing: 0x0100, between: 200, in_text: sup.to_vec(), in_note, character: 0, written: (200, 0), next: None }
+        Self { spacing: 0x0100, between: 200, in_text: sup.to_vec(), in_note, character: 0, together: 600, continued: false, written: (200, 0, 600, false), next: None }
     }
 
     /// The current half of an options code.
@@ -52,7 +55,11 @@ impl NoteOptions {
         if let Some(between) = word(new, 2) {
             self.between = between;
         }
-        self.character = if new[6] & 0x0F == 1 { new[8] } else { 0 };
+        if let Some(together) = word(new, 4).filter(|&t| t != 0) {
+            self.together = together;
+        }
+        self.character = if new[6] & 0x07 == 1 { new[8] } else { 0 };
+        self.continued = new[6] & 0x08 != 0;
         for (to, from) in [(&mut self.in_text, text(18)), (&mut self.in_note, text(38))] {
             if from.contains(&0x8D) {
                 *to = from;
@@ -158,6 +165,14 @@ impl Translator<'_> {
         if let Some(next) = options.next.take() {
             let [lo, hi] = next.to_le_bytes();
             put_nd(out, 0xD8, 0x07 + sub, &[1, 0, lo, hi]);
+        }
+        if options.continued != options.written.3 && sub == 0 {
+            options.written.3 = options.continued;
+            put_nd(out, 0xD1, 0x0C, &[u8::from(options.continued)]);
+        }
+        if options.together != options.written.2 {
+            options.written.2 = options.together;
+            put_nd(out, 0xD1, 0x09 + sub, &options.together.to_le_bytes());
         }
         if options.between != options.written.0 {
             options.written.0 = options.between;

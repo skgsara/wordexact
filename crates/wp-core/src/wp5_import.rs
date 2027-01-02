@@ -715,6 +715,9 @@ impl Translator<'_> {
         self.initial_line = st.line;
         let justification = (!justified).then_some([1]);
         if has_codes {
+            for kind in [NoteKind::Footnote, NoteKind::Endnote] {
+                self.note_options(kind, &mut style);
+            }
             style.extend(first);
             if let Some(full) = justification {
                 put_nd(&mut style, 0xD3, 0x05, &full);
