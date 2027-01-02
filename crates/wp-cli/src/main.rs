@@ -2116,6 +2116,8 @@ mod tests {
 
         let ps_resp = s
             .execute(Command::ExportPs {
+                booklet: false,
+                range: None,
                 out: ps_path.clone(),
                 embed_fonts: false,
                 pages: None,
@@ -2129,6 +2131,8 @@ mod tests {
 
         let pdf_resp = s
             .execute(Command::ExportPdf {
+                booklet: false,
+                range: None,
                 out: pdf_path.clone(),
                 embed_fonts: false,
                 pages: None,
@@ -2205,6 +2209,8 @@ mod tests {
         let tmp = std::env::temp_dir().join("wp_cli_phase5_exports");
         let ps_resp = s
             .execute(Command::ExportPs {
+                booklet: false,
+                range: None,
                 out: tmp.join("p5.ps"),
                 embed_fonts: false,
                 pages: None,
@@ -2215,6 +2221,8 @@ mod tests {
             .unwrap();
         let pdf_resp = s
             .execute(Command::ExportPdf {
+                booklet: false,
+                range: None,
                 out: tmp.join("p5.pdf"),
                 embed_fonts: false,
                 pages: None,
@@ -2452,6 +2460,8 @@ mod tests {
 
         let r_ps = session
             .execute(Command::ExportPs {
+                booklet: false,
+                range: None,
                 out: ps_path.clone(),
                 embed_fonts: false,
                 pages: None,
@@ -2462,6 +2472,8 @@ mod tests {
             .unwrap();
         let r_pdf = session
             .execute(Command::ExportPdf {
+                booklet: false,
+                range: None,
                 out: pdf_path.clone(),
                 embed_fonts: false,
                 pages: None,
@@ -2535,6 +2547,8 @@ mod tests {
         let pdf_path = tmp.join("m3_subset.pdf");
         let r_ps = session
             .execute(Command::ExportPs {
+                booklet: false,
+                range: None,
                 out: ps_path.clone(),
                 embed_fonts: true,
                 pages: None,
@@ -2552,6 +2566,8 @@ mod tests {
 
         let r_pdf = session
             .execute(Command::ExportPdf {
+                booklet: false,
+                range: None,
                 out: pdf_path.clone(),
                 embed_fonts: true,
                 pages: Some("2-3".to_string()),
