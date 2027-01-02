@@ -19,19 +19,24 @@ struct Item {
     left: i32,
     /// It has no children that count.
     leaf: bool,
+    /// Pages of a dialog lie over each other; each has a number.
+    page: usize,
 }
 
-fn collect(group: &impl GroupExt, out: &mut Vec<Item>) {
+fn collect(group: &impl GroupExt, page: usize, out: &mut Vec<Item>) {
     let (left, limit) = (group.x(), group.x() + group.w());
+    let place = |w: &fltk::widget::Widget| (w.x(), w.y(), w.w(), w.h());
+    let groups: Vec<_> = (0..group.children()).filter_map(|i| group.child(i)).filter(|w| w.as_group().is_some()).map(|w| place(&w)).collect();
     for i in 0..group.children() {
         let Some(w) = group.child(i) else { continue };
         let inner = w.as_group();
         // Lists, text windows and choices keep their own children in order.
         let whole = inner.is_none() || fltk::browser::Browser::from_dyn_widget(&w).is_some() || is_text(&w);
         let widget = unsafe { fltk::widget::Widget::from_widget_ptr(w.as_widget_ptr()) };
-        out.push(Item { place: (w.x(), w.y(), w.w(), w.h()), widget, limit, left, leaf: whole });
+        out.push(Item { place: (w.x(), w.y(), w.w(), w.h()), widget, limit, left, leaf: whole, page });
         if let Some(g) = inner.filter(|_| !whole) {
-            collect(&g, out);
+            let pages = groups.iter().filter(|p| **p == (g.x(), g.y(), g.w(), g.h())).count();
+            collect(&g, if pages > 1 { out.len() } else { page }, out);
         }
     }
 }
@@ -52,7 +57,8 @@ fn across(item: &Item, items: &[Item]) -> Option<(i32, i32)> {
     let needs = w.measure_label().0;
     let same_row = |o: &&Item| {
         let (_, oy, ow, oh) = o.place;
-        o.leaf && ow > 0 && o.widget.visible() && oy < y + h && y < oy + oh && o.widget.as_widget_ptr() != w.as_widget_ptr()
+        let seen_together = o.page == item.page || o.page == 0 || item.page == 0;
+        o.leaf && ow > 0 && seen_together && o.widget.visible() && oy < y + h && y < oy + oh && o.widget.as_widget_ptr() != w.as_widget_ptr()
     };
     let inside = align.contains(Align::Inside) || align == Align::Center;
     if !inside {
@@ -107,7 +113,7 @@ fn wrapped_height(w: &fltk::widget::Widget, width: i32) -> i32 {
 /// Move the parts of `win` apart so that no text is cut off.
 pub fn make_room(win: &mut Window) {
     let mut items = Vec::new();
-    collect(win, &mut items);
+    collect(win, 0, &mut items);
     let mut k = 1.0f64;
     for item in &items {
         if let Some((room, needs)) = across(item, &items) {

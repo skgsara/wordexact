@@ -372,6 +372,11 @@ pub struct DisplayPrefs {
     pub toolbars: Vec<String>,
     pub blinking_cursor: bool,
     pub show_reveal_codes_on_new: bool,
+    /// The ruler, and the signs of Show ¶, are there from the start.
+    #[serde(default)]
+    pub show_ruler: bool,
+    #[serde(default)]
+    pub show_symbols: bool,
     pub reveal_codes_ratio_pct: u8,
     pub reveal_wrap_lines: bool,
     pub reveal_show_spaces_as_diamonds: bool,
@@ -394,6 +399,8 @@ impl Default for DisplayPrefs {
             toolbars: Vec::new(),
             blinking_cursor: true,
             show_reveal_codes_on_new: false,
+            show_ruler: false,
+            show_symbols: false,
             reveal_codes_ratio_pct: 28,
             reveal_wrap_lines: false,
             reveal_show_spaces_as_diamonds: true,
@@ -964,6 +971,8 @@ impl Preferences {
         out.push_str(&format!("web_page_warning = {}\n", self.display.web_page_warning));
         out.push_str(&format!("toolbars = {}\n", self.display.toolbars.join(", ")));
         out.push_str(&format!("blinking_cursor = {}\n", self.display.blinking_cursor));
+        out.push_str(&format!("show_ruler = {}\n", self.display.show_ruler));
+        out.push_str(&format!("show_symbols = {}\n", self.display.show_symbols));
         out.push_str(&format!(
             "show_reveal_codes_on_new = {}\n",
             self.display.show_reveal_codes_on_new
@@ -1321,6 +1330,8 @@ impl Preferences {
                 ("display", "blinking_cursor") => {
                     prefs.display.blinking_cursor = parse_bool_val(val).ok_or_else(invalid)?;
                 }
+                ("display", "show_ruler") => prefs.display.show_ruler = parse_bool_val(val).ok_or_else(invalid)?,
+                ("display", "show_symbols") => prefs.display.show_symbols = parse_bool_val(val).ok_or_else(invalid)?,
                 ("display", "show_reveal_codes_on_new") => {
                     prefs.display.show_reveal_codes_on_new =
                         parse_bool_val(val).ok_or_else(invalid)?;

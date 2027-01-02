@@ -29,6 +29,7 @@ mod find_forms;
 mod fit_text;
 mod list_forms;
 mod pictures;
+mod pref_forms;
 mod speller;
 mod style_forms;
 mod file_actions;
@@ -438,6 +439,9 @@ fn build_initial_state(opts: &CliOptions) -> Result<Startup, String> {
     }
     if opts.show_reveal_codes.is_none() && may_ask && state.preferences().display.show_reveal_codes_on_new != state.config().show_reveal_codes {
         state.toggle_reveal_codes();
+    }
+    if may_ask && state.preferences().display.show_symbols {
+        state.toggle_show_symbols();
     }
     if opts.show_spell_as_you_go && !state.show_spell_as_you_go() {
         state.toggle_spell_as_you_go();
@@ -1682,7 +1686,8 @@ fn main() {
     Tooltip::set_color(Color::from_rgb(255, 255, 224));
     Tooltip::set_text_color(Color::Black);
 
-    let initial_ruler_h = if opts.show_ruler { RULER_H } else { 0 };
+    let show_ruler = opts.show_ruler || (opts.smoke_exit_ms.is_none() && opts.dump_canvas.is_none() && initial_state.preferences().display.show_ruler);
+    let initial_ruler_h = if show_ruler { RULER_H } else { 0 };
     let initial_tabs_shown = initial_state.tab_bar_visible();
     let initial_tabs_h = if initial_tabs_shown { DOC_TAB_H } else { 0 };
     let initial_mdi_mode = initial_state.mdi_mode();
@@ -1700,7 +1705,7 @@ fn main() {
     let shared_state = Rc::new(RefCell::new(initial_state));
     let draw_counter = Rc::new(Cell::new(0u64));
     let chrome_cell: Rc<RefCell<Option<ChromeHandles>>> = Rc::new(RefCell::new(None));
-    let bar_vis = Rc::new(Cell::new((true, true, opts.show_ruler, true)));
+    let bar_vis = Rc::new(Cell::new((true, true, show_ruler, true)));
     let syncing_chrome = Rc::new(Cell::new(false));
     let last_styles_sig: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let last_window_menu_sig: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1787,6 +1792,7 @@ fn main() {
                     | UiAction::SaveAll
                     | UiAction::SaveDocEncrypted
                     | UiAction::ExitApp
+                    | UiAction::CloseWindow
                     | UiAction::CloseAll
                     | UiAction::CloseDoc
                     | UiAction::CloseDocumentAt(_)
@@ -1811,6 +1817,7 @@ fn main() {
                     | UiAction::SaveDocEncrypted
                     | UiAction::SaveAll
                     | UiAction::ExitApp
+                    | UiAction::CloseWindow
             ) {
                 need_full_redraw |= st_rc.borrow_mut().show_whole_document();
             }
@@ -2064,8 +2071,11 @@ fn main() {
                         need_redraw = true;
                     }
                 }
-                UiAction::ExitApp => {
+                UiAction::ExitApp | UiAction::CloseWindow => {
                     if confirm_exit_all(&st_rc) {
+                        if matches!(action, UiAction::ExitApp) {
+                            windows::ask_to_exit();
+                        }
                         st_rc.borrow_mut().close_backups();
                         app::quit();
                         return;
@@ -2842,7 +2852,15 @@ fn main() {
                 UiAction::ShowPreferencesDialog => {
                     let cur = st_rc.borrow().preferences().clone();
                     let def_path = st_rc.borrow().prefs_path.clone().unwrap_or_else(AppState::default_prefs_path);
-                    if let Some(next) = dialogs::show_preferences_hub_dialog(&cur, &def_path) {
+                    if let Some(next) = pref_forms::hub(&cur, &def_path) {
+                        let ruler = next.display.show_ruler;
+                        if ruler != cur.display.show_ruler {
+                            let (tb, pb, _, ab) = bar_vis_cb.get();
+                            bar_vis_cb.set((tb, pb, ruler, ab));
+                            if let Some(mut handles) = chrome_rc.borrow().clone() {
+                                handles.apply_bar_visibility(&st_rc);
+                            }
+                        }
                         let mut st = st_rc.borrow_mut();
                         st.set_preferences(next);
                         // WP keeps preferences from the moment they are set.
@@ -3355,7 +3373,7 @@ fn main() {
         Rc::clone(&shared_state),
         Rc::clone(&dispatch),
     );
-    if !opts.show_ruler {
+    if !show_ruler {
         ruler_bar.hide();
     }
     root_col.fixed(&*ruler_bar, initial_ruler_h);
@@ -3721,7 +3739,7 @@ fn main() {
         let d = Rc::clone(&dispatch);
         wind.set_callback(move |_| {
             if app::event() == Event::Close {
-                d(UiAction::ExitApp);
+                d(UiAction::CloseWindow);
             }
         });
     }
@@ -3739,6 +3757,33 @@ fn main() {
                 blink_canvas.redraw_dirty();
             }
             app::repeat_timeout3(0.53, handle);
+        });
+    }
+
+    // What other windows did: new preferences, and File > Exit.
+    if opts.smoke_exit_ms.is_none() && opts.dump_canvas.is_none() {
+        let (state, chrome, dispatch) = (Rc::clone(&shared_state), Rc::clone(&chrome_cell), Rc::clone(&dispatch));
+        let mut seen = windows::Seen::new(&shared_state.borrow());
+        app::add_timeout3(1.0, move |handle| {
+            app::repeat_timeout3(1.0, handle);
+            // A dialog works with the settings it began with.
+            if app::modal().is_some() || app::grab().is_some() {
+                return;
+            }
+            let Ok(mut st) = state.try_borrow_mut() else { return };
+            let news = seen.look(&mut st);
+            drop(st);
+            if news.preferences {
+                let handles = chrome.borrow().clone();
+                if let Some(mut h) = handles {
+                    CHROME_SIG.set(String::new());
+                    h.sync(&state);
+                    h.canvas.redraw();
+                }
+            }
+            if news.exit {
+                dispatch(UiAction::CloseWindow);
+            }
         });
     }
 

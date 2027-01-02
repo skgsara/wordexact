@@ -47,6 +47,8 @@ pub enum UiAction {
     ShowDocumentSummaryDialog,
     ShowPreferencesDialog,
     ExitApp,
+    /// This window ends, and not the others of File > Exit.
+    CloseWindow,
 
     Undo,
     Redo,

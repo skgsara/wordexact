@@ -679,7 +679,7 @@ impl FontCatalog {
                 size_50pt: REVEAL_CODES_SIZE_50PT,
             };
         }
-        for cand in ["helve-wp", "bitstream charter", "courier-wp", "courier"] {
+        for cand in ["helve-wp", "helvetica", "nimbus sans", "bitstream charter", "courier-wp", "courier"] {
             if self.entries.keys().any(|(f, _, _)| f.contains(cand)) {
                 return FontStyle {
                     family: cand.into(),

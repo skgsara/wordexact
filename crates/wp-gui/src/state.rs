@@ -4008,6 +4008,11 @@ impl AppState {
     }
 
     pub fn set_preferences(&mut self, prefs: Preferences) {
+        // The zoom and the view of a document change only with their preferences.
+        let (old, new) = (&self.preferences.display, &prefs.display);
+        let same_view = (old.default_view, old.default_zoom) == (new.default_view, new.default_zoom) && self.interactive;
+        let (now_codes, now_symbols) = (new.show_reveal_codes_on_new, new.show_symbols);
+        let (codes, symbols) = (old.show_reveal_codes_on_new != now_codes, old.show_symbols != now_symbols);
         self.preferences = prefs;
         self.renderer.spell_dictionary_mut().options = self.preferences.proofing.spell_options();
         Self::sync_quick_correct_from_prefs(&mut self.quick_correct, &self.preferences.proofing);
@@ -4019,8 +4024,16 @@ impl AppState {
         let s = self.active_mut();
         s.show_margin_guides = show_guides;
         s.reveal_codes_ratio_bps = reveal_ratio_bps;
-        s.zoom_percent = zoom_pct;
-        s.view_mode = if view_mode == ViewMode::WebPage { ViewMode::PageDirect } else { view_mode };
+        if !same_view {
+            s.zoom_percent = zoom_pct;
+            s.view_mode = if view_mode == ViewMode::WebPage { ViewMode::PageDirect } else { view_mode };
+        }
+        if codes && s.part.is_none() {
+            s.show_reveal_codes = now_codes;
+        }
+        if symbols {
+            s.show_symbols = now_symbols;
+        }
         self.note_activity();
         self.clamp_scroll();
         self.re_render();
@@ -4883,6 +4896,30 @@ impl AppState {
         self.re_render();
         self.status_message = status;
         problem.map(|e| format!("{e}\nThe default preferences are used (backups included)."))
+    }
+
+    /// Another window kept preferences: take them over, but not over changes that are not kept yet. Returns
+    /// whether something is different now.
+    pub fn take_kept_preferences(&mut self) -> bool {
+        let path = self.prefs_path.clone();
+        let raw = path.and_then(|p| fs::read_to_string(p).ok());
+        let Some(theirs) = raw.and_then(|raw| Preferences::from_ini_str(&raw).ok()) else { return false };
+        if theirs == self.kept_preferences {
+            return false;
+        }
+        let new = theirs.with_changes(&self.kept_preferences, &self.preferences);
+        self.kept_preferences = theirs;
+        if new == self.preferences {
+            return false;
+        }
+        let proofing = new.proofing != self.preferences.proofing;
+        self.set_preferences(new);
+        if proofing {
+            self.config.show_spell_as_you_go = self.preferences.proofing.spell_as_you_go;
+            self.config.show_grammar_as_you_go = self.preferences.proofing.grammar_as_you_go;
+            self.re_render();
+        }
+        true
     }
 
     pub fn save_preferences_file(&mut self, path: &Path) -> Result<(), String> {
