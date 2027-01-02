@@ -3568,7 +3568,8 @@ fn line_rows(
     y_px: &impl Fn(i32) -> i32,
     len_px: &impl Fn(i32) -> i32,
 ) -> LineRows {
-    rows_of(&LineBox { ascents: ascents(catalog, line), ..LineBox::of(line) }, standing, y_px, len_px)
+    let (ascents, spaced) = ascents(catalog, line).unzip();
+    rows_of(&LineBox { ascents, spaced: spaced.flatten(), ..LineBox::of(line) }, standing, y_px, len_px)
 }
 
 /// Where a line stands among its neighbours, as far as the screen treats it otherwise for that.
@@ -3614,14 +3615,18 @@ fn with_standing(lines: &[LayoutLine], in_box: bool) -> impl Iterator<Item = (&L
     })
 }
 
-/// What decides on the row of the baseline of `line`: the ascents of its largest text (`baseline.rs`).
-fn ascents(catalog: &FontCatalog, line: &LayoutLine) -> Option<[i32; 2]> {
+/// What decides on the row of the baseline of `line` (`baseline.rs`): the ascents of its largest text, and whether
+/// the line is higher or lower than single spacing makes it.
+fn ascents(catalog: &FontCatalog, line: &LayoutLine) -> Option<([i32; 2], Option<bool>)> {
     let style = &line.glyphs.iter().max_by_key(|g| g.style.size_50pt)?.style;
     let [own, letters] = catalog.ascents(style);
     let ascent = line.baseline_y_wpu - line.y_top_wpu;
     // A line with several sizes has an ascent of its own. Bold and italic text of a printer's font moves it a little.
     let is_simple = (ascent - own).abs() <= 2 + own / 50;
-    Some([if is_simple { own } else { ascent }, letters])
+    // Faces of one size in a line make it a few WPU higher.
+    let more = line.line_height_wpu - catalog.line_metrics_wpu(style).line_height_wpu;
+    let spaced = (is_simple && !(-3..=own / 20).contains(&more)).then_some(more > 0);
+    Some(([if is_simple { own } else { ascent }, letters], spaced))
 }
 
 /// What `rows_of` needs of a line, in WPU.
@@ -3632,6 +3637,8 @@ struct LineBox {
     baseline_y_wpu: i32,
     /// Ascents of the face of the layout and of the letters, if they differ from that of the line.
     ascents: Option<[i32; 2]>,
+    /// For another spacing than single: whether it is wider.
+    spaced: Option<bool>,
 }
 
 impl LineBox {
@@ -3641,6 +3648,7 @@ impl LineBox {
             line_height_wpu: line.line_height_wpu,
             baseline_y_wpu: line.baseline_y_wpu,
             ascents: None,
+            spaced: None,
         }
     }
 }
@@ -3654,7 +3662,10 @@ fn rows_of(line: &LineBox, standing: Standing, y_px: &impl Fn(i32) -> i32, len_p
     };
     let ascent = line.baseline_y_wpu.saturating_sub(line.y_top_wpu);
     let [own, letters] = line.ascents.unwrap_or([ascent; 2]);
-    let row = from + crate::baseline::rows(own, below.saturating_add(letters), len_px);
+    let row = match line.spaced {
+        Some(is_wide) => top + crate::baseline::rows_spaced(own, is_wide, len_px),
+        None => from + crate::baseline::rows(own, below.saturating_add(letters), len_px),
+    };
     LineRows {
         top,
         shift: row - y_px(line.baseline_y_wpu),
@@ -4814,7 +4825,7 @@ mod tests {
     fn rows(y_top: i32, height: i32, ascent: i32, cell_top: Option<i32>) -> LineRows {
         // 100 % at 100 pixels per inch: 12 WPU per pixel.
         let px = |v: i32| Wpu(v).to_pixels(100);
-        let line = LineBox { y_top_wpu: y_top, line_height_wpu: height, baseline_y_wpu: y_top + ascent, ascents: None };
+        let line = LineBox { y_top_wpu: y_top, line_height_wpu: height, baseline_y_wpu: y_top + ascent, ascents: None, spaced: None };
         let standing = Standing { in_cell: cell_top.is_some(), cell_top, covered: true };
         rows_of(&line, standing, &px, &px)
     }
@@ -4837,7 +4848,7 @@ mod tests {
         assert_eq!(row(larger, 1200, 210), 117);
         assert_eq!(px(1200 + 210), 118);
         // A fixed-pitch 10 pt line (166, 114) at 2172, whose face has the ascent 117: 181 + 20 - 10 = 191.
-        let fixed = LineBox { y_top_wpu: 2172, line_height_wpu: 166, baseline_y_wpu: 2286, ascents: Some([117; 2]) };
+        let fixed = LineBox { y_top_wpu: 2172, line_height_wpu: 166, baseline_y_wpu: 2286, ascents: Some([117; 2]), spaced: None };
         let fixed = rows_of(&fixed, Standing { in_cell: false, cell_top: None, covered: true }, &px, &px);
         assert_eq!(row(fixed, 2172, 114), 191);
         // Two columns further down the page: 425 + 15, where the rounded baseline is 441.
@@ -4865,7 +4876,7 @@ mod tests {
     #[test]
     fn the_last_line_of_a_cell_is_not_cut() {
         let px = |v: i32| Wpu(v).to_pixels(100);
-        let line = LineBox { y_top_wpu: 3117, line_height_wpu: 224, baseline_y_wpu: 3298, ascents: None };
+        let line = LineBox { y_top_wpu: 3117, line_height_wpu: 224, baseline_y_wpu: 3298, ascents: None, spaced: None };
         let cut = |covered| rows_of(&line, Standing { in_cell: true, cell_top: None, covered }, &px, &px).cut;
         assert_eq!((cut(true), cut(false) > 279), (278, true));
     }

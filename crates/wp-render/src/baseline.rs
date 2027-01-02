@@ -24,6 +24,17 @@ pub(crate) fn rows(line: i32, letters: i32, len_px: &impl Fn(i32) -> i32) -> i32
     len_px(line.saturating_add(letters)) - len_px(line)
 }
 
+/// The same where the spacing of the lines is not single; the letters do not matter then. Measured in Roman-WP with
+/// spacings of 0.9, 1.25, 1.5 and 2, each in 75 sizes, at 100 and 150 %.
+pub(crate) fn rows_spaced(line: i32, is_wide: bool, len_px: &impl Fn(i32) -> i32) -> i32 {
+    if is_wide {
+        // A fourth of a pixel is enough to go to the next row.
+        (crate::rules::round_down(len_px, line.saturating_mul(4)) + 3).div_euclid(4)
+    } else {
+        len_px(line)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -45,6 +56,10 @@ mod tests {
         // Letters of another face in a line of Roman-WP, and a face of one width.
         let (line, letters) = (ascent(1500, (662, 210), false), ascent(1500, (685, 250), false));
         assert_eq!((rows(line, line, &px), rows(line, letters, &px)), (34, 33));
+        // Wider and narrower spacing.
+        let spaced = |size, wide| rows_spaced(ascent(size, (662, 210), false), wide, &px);
+        assert_eq!([424, 436, 472, 522].map(|s| spaced(s, true)), [12, 12, 13, 14]);
+        assert_eq!([412, 424, 466, 478].map(|s| spaced(s, false)), [11, 12, 12, 13]);
         let courier = ascent(500, (564, 154), true);
         assert_eq!((courier, rows(courier, courier, &px)), (117, 10));
     }
