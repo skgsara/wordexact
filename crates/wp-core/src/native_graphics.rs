@@ -277,10 +277,10 @@ fn i32_at(b: &[u8], at: usize) -> Option<i32> {
     Some(i32::from_le_bytes(*b.get(at..)?.first_chunk()?))
 }
 
-/// Mix a color with white. `shade` is its percentage.
+/// Mix a color with white. `shade` is its percentage; the fraction is dropped as in WP 8.1.
 pub(crate) fn tint(rgb: [u8; 3], shade: u8) -> [u8; 3] {
     let p = u32::from(shade.min(100));
-    rgb.map(|c| ((u32::from(c) * p + 255 * (100 - p) + 50) / 100) as u8)
+    rgb.map(|c| ((u32::from(c) * p + 255 * (100 - p)) / 100) as u8)
 }
 
 /// Reads fields that are each preceded by their size.
@@ -387,7 +387,7 @@ pub(crate) fn read_fill_in(
     };
     let bg = tint([g[0], g[1], g[2]], g[3]);
     let shade = u32::from(f[3].min(100));
-    let mix = |f: u8, g: u8| ((u32::from(f) * shade + u32::from(g) * (100 - shade) + 50) / 100) as u8;
+    let mix = |f: u8, g: u8| ((u32::from(f) * shade + u32::from(g) * (100 - shade)) / 100) as u8;
     let fg = std::array::from_fn(|i| mix(f[i], bg[i]));
     let data = b.get(12..).unwrap_or_default();
     let kind = match (b.get(9), data) {

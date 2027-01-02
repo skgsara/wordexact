@@ -591,6 +591,10 @@ pub struct PositionedGlyph {
     pub new_run: bool,
 }
 
+fn is_zero_sides(sides: &[i32; 4]) -> bool {
+    *sides == [0; 4]
+}
+
 fn is_black_rgb(rgb: &[u8; 3]) -> bool {
     *rgb == [0, 0, 0]
 }
@@ -863,6 +867,9 @@ pub struct PageLayout {
     /// Text for a PostScript printer, each to be sent before the letter of a token.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub printer_commands: Vec<(usize, crate::typesetting::PrinterCommand)>,
+    /// The binding offset, which is part of the margins: left, right, top, bottom.
+    #[serde(default, skip_serializing_if = "is_zero_sides")]
+    pub binding_wpu: [i32; 4],
     /// Redlined text is marked in the margin; on paper it has no color then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub redline_in_margin: bool,
@@ -1632,7 +1639,6 @@ struct LayoutState {
     hzone_left_pct: u8,
     /// Right hyphenation zone in 1/256 of the line width.
     hzone_right_256: u8,
-    /// Binding offset, already part of the left margin.
     /// Binding offset for odd pages: the edge (0 left, 1 right, 2 top, 3 bottom) and its width.
     binding: (u8, i32),
     /// What the binding offset adds to the margins now, in the same order.
@@ -2358,9 +2364,7 @@ impl LayoutState {
                 // Highlight: color and its strength in percent.
                 if let ([r, g, b, shade], false) = (&payload[..], self.hides_highlight) {
                     let (r, g, b, shade) = (*r, *g, *b, *shade);
-                    let pct = u32::from(shade.min(100));
-                    let mix = |c: u8| ((u32::from(c) * pct + 255 * (100 - pct) + 50) / 100) as u8;
-                    self.highlight_rgb = Some([mix(r), mix(g), mix(b)]);
+                    self.highlight_rgb = Some(crate::native_graphics::tint([r, g, b], shade));
                 }
                 true
             }
@@ -11106,6 +11110,7 @@ fn layout_single_page(
                 page_number_line: chrome.page_number_line,
                 line_numbers,
                 redline_in_margin,
+                binding_wpu: state.bound,
                 printer_commands: crate::typesetting::commands_in(
                     doc,
                     page_start_tok..next_page_start_tok,

@@ -1007,9 +1007,10 @@ pub struct LineLook {
 }
 
 /// Blend a colour given as red, green, blue and shade percentage with white.
+/// A color and its strength in percent, on white. WP 8.1 drops the fraction (200 of 200 in its window).
 fn shaded(c: &[u8; 4]) -> [u8; 3] {
     let shade = u32::from(c[3].min(100));
-    [c[0], c[1], c[2]].map(|v| ((u32::from(v) * shade + 255 * (100 - shade) + 50) / 100) as u8)
+    [c[0], c[1], c[2]].map(|v| ((u32::from(v) * shade + 255 * (100 - shade)) / 100) as u8)
 }
 
 /// The part of a style packet after its child list and its style number or name.
@@ -1384,7 +1385,7 @@ impl WpdPrefix {
         let back = shaded(p.get(5..9)?.first_chunk()?);
         let shade = u32::from(fore[3].min(100));
         Some([0, 1, 2].map(|i| {
-            ((u32::from(fore[i]) * shade + u32::from(back[i]) * (100 - shade) + 50) / 100) as u8
+            ((u32::from(fore[i]) * shade + u32::from(back[i]) * (100 - shade)) / 100) as u8
         }))
     }
 

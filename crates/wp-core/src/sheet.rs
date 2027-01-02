@@ -304,6 +304,7 @@ fn empty_sheet(page: &PageLayout, slot: &SheetSlot) -> PageLayout {
         line_numbers: Vec::new(),
         printer_commands: Vec::new(),
         redline_in_margin: page.redline_in_margin,
+        binding_wpu: page.binding_wpu,
         lines: Vec::new(),
         watermark_lines: Default::default(),
         footnote_lines: Vec::new(),

@@ -157,6 +157,7 @@ fn outline_of(p: &PageLayout) -> PageLayout {
         line_numbers: Vec::new(),
         printer_commands: Vec::new(),
         redline_in_margin: false,
+        binding_wpu: [0; 4],
         lines: Vec::new(),
         other_lines: Vec::new(),
         column_frames: Vec::new(),

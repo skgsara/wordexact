@@ -147,7 +147,7 @@ def measure(wpd: Path, zoom: int, pages: int, pics: dict, cli: Path, env: dict, 
     wide = w if zoom <= 100 else w + 900
     scroll = 0
     # Rows that are compared: without the frame, and without the second scroll bar.
-    is_wide = any(p["page_width_wpu"] // q > w for p in layout["pages"])
+    is_wide = any(p["page_width_wpu"] // q > w or "binding_wpu" in p for p in layout["pages"])
     rows = h - 25 if is_wide else h - 1
     for page in range(1, pages + 1):
         wp = ink_rows(pics[wpd, zoom, page], W.AREA)[:rows]

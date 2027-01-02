@@ -159,6 +159,9 @@ fn workspace_color(config: &RenderConfig) -> [u8; 4] {
     if config.view_mode == ViewMode::WebPage { WEB_GROUND } else { [211, 211, 211, 255] }
 }
 
+/// Guide lines of tables are a little darker than those of the margins.
+const TABLE_GUIDE: [u8; 4] = [200, 200, 200, 255];
+
 /// The ground of a page of the Web.
 const WEB_GROUND: [u8; 4] = [0xC0, 0xC0, 0xC0, 255];
 
@@ -1684,6 +1687,18 @@ impl PageRenderer {
                     }
                 }
             }
+            if config.view_mode == ViewMode::PageDirect && page.binding_wpu != [0; 4] {
+                // What the binding takes is not shown as paper. (Seen for the left and right side.)
+                let [left, right, top, bottom] = page.binding_wpu.map(|v| scale.wpu_to_px(v, config.dpi));
+                for (x, y, w, h) in [
+                    (sheet_x, sheet_y, left, sheet_h),
+                    (sheet_x + sheet_w - right, sheet_y, right, sheet_h),
+                    (sheet_x, sheet_y, sheet_w, top),
+                    (sheet_x, sheet_y + sheet_h - bottom, sheet_w, bottom),
+                ] {
+                    buf.fill_rect_clipped(x, y, w, h, crate::sheet::LABEL_SHEET, doc_clip);
+                }
+            }
             if is_multipage_direct && !shares_sheet && rect.page_index > 0 && sheet_y > 0 {
                 buf.fill_rect_clipped(sheet_x - 1, sheet_y, sheet_w + 2, 1, ink, doc_clip);
             }
@@ -1769,7 +1784,7 @@ impl PageRenderer {
                 let (x1, y1) = (wpu_to_screen_x(b[0]), wpu_to_screen_y(b[1]));
                 // An upright one ends above the row of the next cell.
                 let high = if x0 == x1 { y1 - y0 } else { 1 };
-                buf.fill_rect_clipped(x0, y0, x1 - x0 + 1, high, margin_guide, doc_clip);
+                buf.fill_rect_clipped(x0, y0, x1 - x0 + 1, high, TABLE_GUIDE, doc_clip);
             }
             if config.show_table_gridlines {
                 for rule in &page.table_rules {
@@ -4219,6 +4234,7 @@ fn page_diff_vertical_band(
         || old_p.page_width_wpu != new_p.page_width_wpu
         || old_p.page_height_wpu != new_p.page_height_wpu
         || old_p.margin_left_wpu != new_p.margin_left_wpu
+        || old_p.binding_wpu != new_p.binding_wpu
         || old_p.margin_right_wpu != new_p.margin_right_wpu
         || old_p.margin_top_wpu != new_p.margin_top_wpu
         || old_p.margin_bottom_wpu != new_p.margin_bottom_wpu
