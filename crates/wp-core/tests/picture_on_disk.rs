@@ -36,3 +36,12 @@ fn the_document_has_the_name_only() {
     // The place stays when the file is gone.
     assert!(doc.graphics_packet(pid).is_none());
 }
+
+/// Reading some files of the system waits for ever; they say that they are empty.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_name_in_a_document_does_not_make_it_wait() {
+    for name in ["/proc/kmsg", "/dev/zero", "/dev/stdin", "/proc/self/mem", "/"] {
+        assert!(wp_core::graphics::SharedGraphic::on_disk(name).is_none(), "{name}");
+    }
+}
