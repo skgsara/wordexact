@@ -4013,7 +4013,7 @@ fn layout_subdocument_lines(
     uses_total_pages: &mut bool,
     note_num_override: Option<(crate::codes::NoteKind, u32, NoteNumbering)>,
 ) -> Vec<LayoutLine> {
-    layout_subdocument(
+    let mut lines = layout_subdocument(
         doc,
         sub_tokens,
         page_state,
@@ -4027,7 +4027,18 @@ fn layout_subdocument_lines(
         uses_total_pages,
         note_num_override,
     )
-    .lines
+    .lines;
+    let footnote = matches!(note_num_override, Some((crate::codes::NoteKind::Footnote, ..)));
+    // Line spacing below 1 from the style of footnotes takes nothing from the last line of one (WP's print of `c717`);
+    // from a code in the text of the note it does (`4a1d`).
+    let code = |t: &Token| if let Token::RawVariable(rv) = t { (rv.group, rv.subgroup) } else { (0, 0) };
+    let text = sub_tokens.iter().skip_while(|t| code(t) != (0xDD, 0x0B));
+    let in_text = text.map(code).any(|c| c == (0xD3, 0x01));
+    if let Some(last) = lines.last_mut().filter(|_| footnote && !in_text) {
+        let whole = last.glyphs.iter().map(|g| measure::line_metrics(metrics, &g.style).line_height_wpu).max();
+        last.line_height_wpu = last.line_height_wpu.max(whole.unwrap_or(0));
+    }
+    lines
 }
 
 #[allow(clippy::too_many_arguments)]

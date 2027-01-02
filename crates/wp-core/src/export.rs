@@ -317,7 +317,7 @@ pub fn unicode_to_winansi_opt(ch: char) -> Option<u8> {
         '’' => 0x92,
         '“' => 0x93,
         '”' => 0x94,
-        '•' => 0x95,
+        '•' | '∙' => 0x95,
         '–' => 0x96,
         '—' => 0x97,
         '˜' => 0x98,
@@ -780,6 +780,10 @@ const PRINTED_QUOTES: [(u8, &str, char); 1] = [(0x81, "quotesingle", '’')];
 
 /// The string of a letter of the text.
 fn format_text_glyph(ch: char, style: &FontStyle) -> String {
+    if ch == '∙' && style.family.starts_with("Printer ") {
+        // The small bullet, character 4,3, is the printer's `periodcentered`.
+        return format_glyph_string('·');
+    }
     let own = PRINTED_QUOTES.iter().find(|quote| quote.2 == ch && style.family.starts_with("Printer "));
     own.map_or_else(|| format_glyph_string(ch), |quote| format_byte_literal(quote.0))
 }

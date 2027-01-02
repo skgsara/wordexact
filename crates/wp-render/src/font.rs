@@ -554,6 +554,7 @@ impl FontCatalog {
         let wp_name = match ch {
             '\'' => Some("quoteright"),
             '`' => Some("quoteleft"),
+            '∙' => Some("bullet"),
             _ => None,
         };
         let name = wp_name
@@ -1344,6 +1345,11 @@ impl FontMetricsProvider for FontCatalog {
     }
 
     fn char_width_em(&self, style: &FontStyle, ch: char) -> i32 {
+        let ch = match ch {
+            '∙' if is_postscript_font(style) => '·',
+            '∙' => '•',
+            _ => ch,
+        };
         if let Some(width) = self.table_face(style).and_then(|face| face.width(ch)) {
             return width;
         }

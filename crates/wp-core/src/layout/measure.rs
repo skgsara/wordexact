@@ -276,7 +276,7 @@ impl FontMetricsProvider for CachedMetrics<'_> {
 }
 
 /// Line metrics of a style. Bold and italic do not change the height of a line.
-fn line_metrics(metrics: &dyn FontMetricsProvider, style: &FontStyle) -> FontLineMetrics {
+pub(super) fn line_metrics(metrics: &dyn FontMetricsProvider, style: &FontStyle) -> FontLineMetrics {
     let mut lm = metrics.line_metrics_wpu(style);
     if OutputDevice::postscript_fonts() && style.family.starts_with("Printer ") {
         // These have a baseline of their own in each style: 12 point Times Italic stands 2 WPU higher in
