@@ -9083,15 +9083,16 @@ fn layout_single_page(
                         } else {
                             !lines.is_empty()
                         };
-                    // The line of the code itself can stand over the box if it is empty.
-                    let text_under = |e: &BoxExclusion| {
-                        lines.iter().any(|l| l.y_top_wpu < e.y1_wpu && l.y_top_wpu + l.line_height_wpu > e.y0_wpu)
-                            || !current.is_empty() && y_top_wpu < e.y1_wpu
-                    };
+                    // The line of the code itself can stand over the box if it is empty. Text that reaches only into
+                    // the space around the box stays too (seen once in WP's print, with 8 WPU).
+                    let (box_top, box_foot) = (placed.layout.y_wpu, placed.layout.y_wpu + placed.layout.height_wpu);
+                    let text_under = lines.iter().any(|l| l.y_top_wpu < box_foot && l.y_top_wpu + l.line_height_wpu > box_top)
+                        || !current.is_empty() && y_top_wpu < box_foot;
                     if !in_paragraph
                         && late_boxes.contains(&idx)
                         && !on_columns
-                        && placed.exclusion.as_ref().is_some_and(text_under)
+                        && placed.exclusion.is_some()
+                        && text_under
                     {
                         // The text before the code has no room beside a page box: the page ends at the code,
                         // also inside a line, and the box begins the next one.
