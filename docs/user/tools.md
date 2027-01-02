@@ -2,7 +2,7 @@
 <!-- index: Tools menu -->
 
 ## Spelling and words
-<!-- index: Spell Checker; spelling; dictionary; Thesaurus; synonyms; QuickCorrect; QuickBullets; smart quotes; Spell-As-You-Go; Line Hyphenation; hyphenation -->
+<!-- index: Spell Checker; spelling; dictionary; Thesaurus; synonyms; QuickCorrect; QuickBullets; smart quotes; Spell-As-You-Go; Line Hyphenation; hyphenation; Language; Document Character Map -->
 
 - **Spell Check...** goes through the document and stops at every word it does not know (Ctrl+F1). Add keeps a word, Skip All passes it. Load Dict... adds a word list or a Hunspell dictionary.
 - **Thesaurus...** shows words of similar and opposite meaning (Alt+F1).
@@ -91,6 +91,7 @@ A form can play macros and print. wordexact asks before it does either. Files th
   - Numbers and Styles gives every item an indented style: Enter makes the next item, Tab at its start moves it one level down. Numbers Only puts just the number.
   - Edit... changes a kind, and the numbers in the text with it. Options copies, deletes, retrieves from another document or saves.
 - **Outline Promote** and **Outline Demote** move the item one level up or down.
+- The bar **Outline Tools** (View > Toolbars) moves an item with all below it up or down, hides and shows what is below an item, the text between the items, or all but the first levels. Hidden items are kept in the file, and WordPerfect shows them again too.
 
 ## Highlight
 <!-- index: Highlight Color; highlight -->
@@ -100,7 +101,7 @@ A form can play macros and print. wordexact asks before it does either. Files th
 - **Highlight > Print/Show** shows and prints the color, or leaves it out.
 
 ## Links and bookmarks
-<!-- index: Hyperlink; hyperlink; web address; Bookmark; bookmark; QuickMark -->
+<!-- index: Hyperlink; hyperlink; web address; Bookmark; bookmark; QuickMark; Create Hypertext Link -->
 
 - **Hyperlink...** makes the selected text a link to a web address, a document or a bookmark. Ctrl and a click follows it.
 - **Bookmark...** gives a place or a piece of text a name to go to.

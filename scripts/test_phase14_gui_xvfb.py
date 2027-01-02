@@ -974,10 +974,133 @@ class Phase14(Suite):
         return "OK"
 
 
+    def tables(self) -> str:
+        """Table > SpeedFormat gives the table a look, and the Tables bar's QuickSum a formula."""
+        doc = self.make("looks.wpd", {"cmd": "insert_table", "rows": 3, "cols": 2, "cells": ["Item", "No", "a", "4", "b", ""]})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+End", "Left")
+        g.choose("Format/Table/SpeedFormat...")
+        g.dialog("Table SpeedFormat", 5.0)
+        g.key("Down", "Down", "Down")
+        g.shot("speed_format")
+        g.press("Apply", "Default")
+        g.no_dialog()
+        g.choose("View/Toolbars...")
+        g.dialog("Toolbars", 5.0)
+        g.shot("toolbars")
+        g.key("Escape")
+        g.no_dialog()
+        codes, data = self.saved(g, doc)
+        plain = self.make("plain.wpd", {"cmd": "insert_table", "rows": 3, "cols": 2, "cells": ["Item", "No", "a", "4", "b", ""]}).read_bytes()
+        assert len(data) > len(plain) + 40, f"{len(plain)} -> {len(data)} bytes"
+        return f"OK ({len(data) - len(plain)} bytes of lines and fills)"
+
+    def pages(self) -> str:
+        """Print: Multiple Pages asks for the pages; Booklet Printing puts four pages on one sheet."""
+        cmds = [c for n in range(1, 5) for c in ({"cmd": "insert_text", "text": f"Page {n}"}, {"cmd": "press_key", "key": "ctrl+enter"})][:-1]
+        doc = self.make("pages.wpd", *cmds)
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        out = self.tmp / "some.ps"
+        g.key("F5")
+        g.dialog("Print", 5.0)
+        g.press("Multiple Pages")
+        g.press("Output Options...")
+        g.dialog("Output Options", 5.0)
+        g.shot("output_options")
+        g.put("Print to File:", str(out))
+        g.press("OK")
+        g.dialog("Print", 5.0)
+        g.press("OK")
+        g.dialog("Multiple Pages", 5.0)
+        g.put("Page(s):", "2,4")
+        g.shot("multiple_pages")
+        g.press("OK")
+        g.no_dialog()
+        end = time.monotonic() + 8
+        while not out.exists() and time.monotonic() < end:
+            time.sleep(0.2)
+        text = subprocess.run(["sh", "-c", f"ps2pdf '{out}' - | pdftotext - -"], capture_output=True, text=True).stdout.split()
+        assert [w for w in text if w.isdigit()] == ["2", "4"], text
+        # A document that is not subdivided is no booklet.
+        g.key("F5")
+        g.dialog("Print", 5.0)
+        g.press("Full Document")
+        g.press("Output Options...")
+        g.dialog("Output Options", 5.0)
+        g.press("Booklet Printing")
+        g.press("OK")
+        g.dialog("Print", 5.0)
+        g.press("OK")
+        time.sleep(0.5)
+        g.shot("no_booklet")
+        titles = [g.name(w) for w in g.windows()]
+        assert len(titles) > 1, "no message about the booklet"
+        return "OK (pages 2 and 4 printed; a message where a booklet cannot be)"
+
+    def webmenus(self) -> str:
+        """A page of the Web has WP's menus for it, with Title, colors and Monospaced; the others come back."""
+        doc = self.make("site.wpd", {"cmd": "insert_text", "text": "Some words"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.choose("View/Web Page")
+        g.dialog("Web View", 5.0)
+        g.key("Return")
+        g.no_dialog()
+        time.sleep(0.5)
+        g.choose("Format/Title...")
+        g.dialog("HTML Document Properties", 5.0)
+        g.press("Custom Title:")
+        g.key("Tab", "Tab")
+        g.run("type", "My page")
+        g.shot("web_title")
+        g.press("OK")
+        g.no_dialog()
+        g.choose("Format/Text\\/Background Colors...")
+        g.dialog("Text/Background Colors", 5.0)
+        g.shot("web_colors")
+        g.key("Escape")
+        g.no_dialog()
+        g.key("ctrl+Home", "ctrl+shift+Right")
+        g.choose("Format/Monospaced")
+        menus = [e for w in g.rows() for r in w if r.kind == "MenuBar" for e in r.entries]
+        assert not any("Typesetting" in e.replace("&", "") for e in menus), "the menu of a page on paper"
+        codes, data = self.saved(g, doc)
+        assert "[Char Style" in codes and "My page".encode("utf-16-le") in data, codes
+        g.choose("View/Page")
+        time.sleep(0.5)
+        menus = [e for w in g.rows() for r in w if r.kind == "MenuBar" for e in r.entries]
+        assert any("Typesetting" in e.replace("&", "") for e in menus), "the usual menus do not come back"
+        return "OK"
+
+    def exit_all(self) -> str:
+        """File > Exit ends the windows that were opened from this one too, as in WP."""
+        doc = self.make("one.wpd", {"cmd": "insert_text", "text": "Text one"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        # The new window belongs to another process that was started from this one.
+        g.choose("Window/New Window")
+        found = lambda: [w for w in g.run("search", "--onlyvisible", "--name", "wordexact").split() if w != g.main]
+        end = time.monotonic() + 15
+        while not found() and time.monotonic() < end:
+            time.sleep(0.2)
+        assert found(), "no second window"
+        second = found()[-1]
+        pid = int(g.run("getwindowpid", second))
+        assert pid != g.proc.pid, "the same process"
+        time.sleep(1.0)
+        g.shot("two_windows")
+        g.run("windowraise", g.main)
+        g.run("windowfocus", "--sync", g.main)
+        g.key("shift+ctrl+F4")
+        end = time.monotonic() + 10
+        while (found() or g.alive()) and time.monotonic() < end:
+            time.sleep(0.2)
+        assert not g.alive() and not found(), f"still there: {found()}"
+        return "OK (both windows closed)"
+
+
 CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows", "format", "bars", "symbols",
           "parts", "borders", "fit", "othercodes", "undelete",
           "wpdialogs", "faults", "linenumbers", "dropcap", "pageborder", "typesetting", "notes", "document_settings",
-          "view_toggles", "quickformat", "outline")
+          "view_toggles", "quickformat", "outline", "tables", "pages", "webmenus", "exit_all")
 
 
 def main(suite_class=Phase14, checks=CHECKS, about: str | None = __doc__, folder: str = "phase14_gui") -> int:

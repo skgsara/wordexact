@@ -96,7 +96,7 @@ the subject of the other notes.
 |---|---|---|---|
 | Draft | Ctrl+F5 | working |  |
 | Page | Shift+Ctrl+F5 | working | Alt+F5 too |
-| Web Page |  | working | the text in a view as wide as the window; WP's other menus for it are not built (note 39) |
+| Web Page |  | working | the text in a view as wide as the window; with WP's own menus for it, without Line Break (note 39) |
 | Toolbars... |  | working | WP's 17 bars; buttons without a command are left out, see note 39 |
 | Ruler |  | working | Alt+Shift+F3 in WP (pressed live), not shown in the menu |
 | Guidelines... |  | working | see note 39 |
@@ -128,8 +128,8 @@ the subject of the other notes.
 | Endnote > Placement... |  | working |  |
 | Watermark... |  | working | WP's dialog and an editing window of its own, as in WP; an image as watermark is not offered |
 | Graphics > From File... | F11 | working |  |
-| Graphics > Draw Picture |  | working | editor in the manner of WP Draw; no curves, arcs, turning or groups (note 38) |
-| Graphics > Chart... |  | working | opens and writes WP's charts; its own picture is flat, no options for axes and looks (note 38) |
+| Graphics > Draw Picture |  | working | curves, arcs, freehand, patterns, groups and turning as in WP Draw; no skewing, shadows or pattern fills (note 38) |
+| Graphics > Chart... |  | working | opens and writes WP's charts with their looks: depth, lying, overlapping and 100 percent bars, legend, labels, grid, axis (note 38) |
 | Graphics > Custom Box... |  | working |  |
 | Shape > Draw Line |  | working |  |
 | Shape > Horizontal Line | Ctrl+F11 | working |  |

@@ -44,7 +44,9 @@ pub fn start() {
 fn row(out: &mut String, depth: usize, kind: &str, w: &impl WidgetExt, focus: Option<usize>, label: &str, value: &str, entries: &str) {
     let clean = |s: &str| s.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', " ");
     // The size as drawn, with its symbols and its underlined letter.
-    let (lw, lh) = if label.is_empty() { (0, 0) } else { w.measure_label() };
+    // A name above its field has all the room there is.
+    let above = w.align().contains(fltk::enums::Align::Top) && !w.align().contains(fltk::enums::Align::Inside);
+    let (lw, lh) = if label.is_empty() || above { (0, 0) } else { w.measure_label() };
     let _ = writeln!(
         out,
         "{depth}\t{kind}\t{}\t{}\t{}\t{}\t{}\t{}\t{lw}\t{lh}\t{}\t{}\t{}",

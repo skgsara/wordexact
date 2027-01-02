@@ -2,13 +2,13 @@
 <!-- index: Insert menu -->
 
 ## Symbols, date and time
-<!-- index: Symbols (WordPerfect Characters); symbol; special characters; WordPerfect Characters; Date/Time; date; time -->
+<!-- index: Symbols (WordPerfect Characters); symbol; special characters; WordPerfect Characters; Date/Time; date; time; Symbols -->
 
 - **Symbol...** shows WordPerfect's 15 character sets (Ctrl+W). Click a character and choose Insert, or type its number, such as 4,34 for a long dash.
 - **Date/Time...** puts in the date as text, or as a code that shows the date of the day on which the document is opened. Ctrl+D puts in the date as text at once.
 
 ## Bullets and numbering
-<!-- index: Outline / Bullets; bullets; numbers; outline -->
+<!-- index: Outline / Bullets; bullets; numbers; outline; Bullets & Numbers -->
 
 **Bullets & Numbering...** starts a list with bullets or numbers, or an outline with levels. In an outline, Tab and Shift+Tab at the start of an item, or Outline Demote and Outline Promote in the Tools menu, change its level.
 
@@ -38,7 +38,7 @@
 **Watermark...** puts large, light text behind the pages. It works as a header does; Shading sets how dark it is.
 
 ## Graphics
-<!-- index: Insert Image Box; Custom Box; picture; image; WP Draw; drawing; Chart Editor; Chart Options; chart; curve; freehand; group; rotate; Equation Editor; Equation Font; equation; Insert Text Box; text box; lines, horizontal and vertical -->
+<!-- index: Insert Image Box; Custom Box; picture; image; WP Draw; drawing; Chart Editor; Chart Options; chart; curve; freehand; group; rotate; Equation Editor; Equation Font; equation; Insert Text Box; text box; lines, horizontal and vertical; Insert Image -->
 
 - **Graphics > From File...** puts in a picture (F11): WPG, PNG, JPEG, BMP, TIFF, EPS or WMF.
 - **Graphics > Draw Picture** opens a drawing program. Choose a tool at the left and draw with the mouse; Select moves a shape or pulls it larger at a corner. Curve, Closed Curve, Line and Polygon take a click for each point and end with a double click; Freehand follows the mouse; Elliptical Arc is a quarter of an ellipse. Line and Fill choose the colors, Width and Style the line. Ctrl and a click, or an area drawn with the mouse, choose more than one shape. Arrange puts them in front or behind, makes a group of them or takes it apart, and flips them; Edit > Rotate lets you turn them at a corner. WordPerfect can open the drawing in its own WP Draw, and drawings made there open here.
@@ -73,7 +73,7 @@ A comment is a note to yourself or others that is not printed.
 - **Comment > Convert to Text** puts its text into the document.
 
 ## Spreadsheets
-<!-- index: Import Data; Create Spreadsheet Link; Edit Spreadsheet Link; Spreadsheet Link Options; Update; spreadsheet; Excel; Lotus 1-2-3; CSV -->
+<!-- index: Import Data; Create Spreadsheet Link; Edit Spreadsheet Link; Spreadsheet Link Options; Update; spreadsheet; Excel; Lotus 1-2-3; CSV; Update Spreadsheet Link -->
 
 These commands read CSV, Lotus 1-2-3 (WK1) and Excel files (XLS, XLSX). Type the name of the file and press Tab. Then choose a range from the list, or type one such as `A1:D4`, `Sheet2!A1:B5` or a name. The cells become a table, text with tabs, or a merge data file.
 
@@ -86,7 +86,7 @@ These commands read CSV, Lotus 1-2-3 (WK1) and Excel files (XLS, XLSX). Type the
 wordexact does not calculate the formulas of a spreadsheet: it shows the results stored in the file. Links to other computers and to devices are not followed. What you change in linked cells is lost at the next update.
 
 ## Other
-<!-- index: Counters; counter; filename, in the text; insert a file -->
+<!-- index: Counters; counter; filename, in the text; insert a file; POSTNET Bar Code; Counter Numbering; Insert File -->
 
 - **Other > Bar Code...** puts in the POSTNET bar code of a ZIP code with 5, 9 or 11 digits.
 - **Other > Filename** and **Other > Path and Filename** put in a code that always shows the name of this file.

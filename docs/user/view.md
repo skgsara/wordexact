@@ -2,7 +2,7 @@
 <!-- index: View menu -->
 
 ## Ways to show the page
-<!-- index: Draft view; Page view; Web Page; Two Pages -->
+<!-- index: Draft view; Page view; Web Page; Two Pages; Web View -->
 
 - **Draft** leaves out headers, footers, notes and the top and bottom margins (Ctrl+F5).
 - **Page** shows whole pages as they are printed (Alt+F5).

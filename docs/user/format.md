@@ -11,7 +11,7 @@ A setting from this menu holds from the cursor on, to the next setting of its ki
 **QuickFormat...** copies the look of the text at the cursor: choose it, then select the text that is to look the same. Esc ends it.
 
 ## Line
-<!-- index: Line Numbering; Tab Set; tab stops; dot leaders; Line Height; Line Spacing; double spacing; center a line; flush right; Other Codes; hard space; soft hyphen; end of centering -->
+<!-- index: Line Numbering; Tab Set; tab stops; dot leaders; Line Height; Line Spacing; double spacing; center a line; flush right; Other Codes; hard space; soft hyphen; end of centering; Tabs -->
 
 - **Line > Tab Set...** sets tab stops: left, center, right or decimal, with dots before them if you like. They can be counted from the margin or from the edge of the paper.
 - **Line > Height...** sets the distance between lines: as the font needs it, or fixed.
@@ -33,12 +33,12 @@ A setting from this menu holds from the cursor on, to the next setting of its ki
 - **Paragraph > Back Tab** moves the first line one tab stop to the left.
 
 ## Columns
-<!-- index: Columns; newspaper columns; parallel columns -->
+<!-- index: Columns; newspaper columns; parallel columns; Define Columns -->
 
 **Columns...** has four kinds. Newspaper columns run from the foot of one to the head of the next. Balanced ones end at the same height. Parallel columns keep what belongs together side by side, as in a script; with block protect they never divide a row between two pages.
 
 ## Page
-<!-- index: Page Size; Page Border; Margins; Subdivide Page; Center Page(s); Suppress; Delay Codes; Force Page; Page Numbering; Number Values; Insert Page Number; chapter number; total pages -->
+<!-- index: Page Size; Page Border; Margins; Subdivide Page; Center Page(s); Suppress; Delay Codes; Force Page; Page Numbering; Number Values; Insert Page Number; chapter number; total pages; Count Pages -->
 
 - **Page > Page Setup > Page Size...**, **Page > Page Setup > Subdivide Page...** and **Page > Page Setup > Margins...** are the commands of [File > Page Setup](file.md#page-setup).
 - **Page > Page Setup > Two-Sided Printing...** is there as well.
@@ -93,7 +93,7 @@ These commands are in the Format menu while **View > Web Page** is on.
 - **Text/Background Colors...** sets the colors of the page and of its links. The window shows the background.
 
 ## Styles
-<!-- index: Styles; Create Style; styles; headings -->
+<!-- index: Styles; Create Style; styles; headings; Style List -->
 
 **Styles...** keeps formatting under a name (Alt+F8). **Edit...** opens the codes of a style in a window of their own; OK on the bar keeps them, and all text that uses the style changes. Five heading levels are there from the start, and they are in the property bar too.
 

@@ -752,6 +752,34 @@ mod tests {
         }
     }
 
+    /// The Help button of every dialog of the menus opens a page about it, not the contents.
+    #[test]
+    fn every_dialog_has_a_topic() {
+        let titles = [
+            "Add Compare Markings", "Address Book", "Advance", "Bookmark", "Bullets & Numbers", "Center Page(s)",
+            "Chart Editor", "Chart Options", "Condense/Save Subdocuments", "Count Pages", "Counter Numbering",
+            "Create Graphics Line", "Create Hypertext Link", "Create Spreadsheet Link", "Create Table", "Custom Box",
+            "Date/Time", "Define Columns", "Delay Codes", "Document Character Map", "Document Information",
+            "Document Summary", "Edit Endnote", "Edit Footnote", "Edit Graphics Line", "Edit Macro", "Endnote Number",
+            "Endnote Options", "Endnote Placement", "Envelope", "Expand Master Document", "File Browser",
+            "File Manager", "Find and Replace Text", "Font", "Footnote Number", "Footnote Options", "Force Page",
+            "Generate", "Go To", "Graphics Styles", "Guidelines", "HTML Document Properties", "Headers/Footers",
+            "Highlight Color", "Import Data", "Include Subdocument", "Insert File", "Insert Image",
+            "Internet Publisher", "Keep Text Together", "Labels", "Language", "Line Height", "Line Hyphenation",
+            "Line Numbering", "Line Spacing", "Make It Fit", "Manual Kerning", "Margins", "Merge", "Multiple Pages",
+            "Open", "Other Codes", "Outline Define", "Output Options", "Overstrike", "POSTNET Bar Code",
+            "Page Border", "Page Numbering", "Paper Size", "Paragraph Border", "Paragraph Format", "Paste Special",
+            "Personal Info", "Play Macro", "Print", "Printer Command", "Printer Control", "Publish to HTML",
+            "QuickCorrect", "QuickFormat", "Record Macro", "Redline Method", "Remote Display", "Remote Open",
+            "Remote Save", "Remove Markings", "Repeat", "Save As", "Set Zoom", "Sort", "Spreadsheet Link Options",
+            "Style List", "Subdivide Page", "Suppress", "Symbols", "Tabs", "Text/Background Colors", "Toolbars",
+            "Two-Sided Printing", "Undo/Redo History", "Version Control Preferences", "Version Control Save Current",
+            "WP Draw", "Watermark", "Web View", "Word Spacing and Letterspacing",
+        ];
+        let lost: Vec<&str> = titles.into_iter().filter(|t| topic_for_dialog(t) == CONTENTS).collect();
+        assert!(lost.is_empty(), "no topic: {lost:?}");
+    }
+
     #[test]
     fn the_search_finds_words_in_the_text() {
         let found = find_topics("widow");

@@ -115,14 +115,14 @@ choice in the preferences. Buttons whose command is missing are left out:
 
 | Bar | Left out |
 |---|---|
-| WordPerfect 7, WordPerfect 6, Resume | address book, browser, Grammatik, section heading |
-| Font | font and attributes used recently, Prompt-As-You-Go |
-| Graphics | custom box, draw object, custom line (the two plain lines are there) |
-| Hyperlink Tools | return from a bookmark, edit a link, links on or off, hyperlink style |
+| WordPerfect 7, WordPerfect 6, Resume | section heading |
 | Legal | pleading |
-| Outline Tools | move up and down, show and hide families, body text and levels |
-| Shipping Macros | paragraph break symbol, reverse text, filename stamp, check box |
-| Tables | line style of the selection, QuickSum (Calculate is in its place) |
+| Shipping Macros | paragraph break symbol, reverse text, filename stamp, check box: macros that are Corel's |
+| Tables | line style of the selection |
+
+The main bar has WP's buttons in WP's order, Draw Object and Web Page among them. Document Summary, headers and page
+numbers are in the menus only, as in WP. QuickSum writes `SUM` over the numbers above the cell, or to its left if
+there are none above.
 
 Not WP's: a button without an icon of ours shows letters; the order of the rest is WP's.
 
