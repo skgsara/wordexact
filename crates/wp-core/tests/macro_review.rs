@@ -53,6 +53,10 @@ fn a_style_gives_back_what_it_has_changed() {
     let again = Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap();
     assert_eq!(sizes(&again), sizes(&doc));
 
+    let numbers = play(&format!("{}Type (\"a\")\nStyleOn (\"N\")\nHardReturn ()", style("N", "Paragraph", "PageNumberPosition (TopLeft!; UseDefaultValues!)")));
+    let places: Vec<String> = numbers.tokens().iter().filter_map(|t| if let Token::RawVariable(v) = t { v.page_number_position().map(|p| format!("{:?}", p.0)) } else { None }).collect();
+    assert_eq!(places[..2], ["TopLeft", "None"]);
+
     // A style that is changed afterwards.
     play_on(&mut doc, &style("Big", "Paragraph", "JustifyRight ()").split_once('\n').unwrap().1).unwrap();
     assert_eq!(justifications(&doc)[..2], [3, 0]);

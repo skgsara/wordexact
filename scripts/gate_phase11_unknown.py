@@ -592,6 +592,48 @@ CounterDisplay ("Mine"; 1)
 Type (" text")""")
 
 
+def style_values(s):
+    """Styles that change font, size, margins and spacing, and bring the old values back at their end."""
+    s.send(cmd="play_macro", source="""StyleCreate ("Big"; ParagraphStyle!)
+StyleEditBegin ("Big"; CurrentDoc!)
+StyleCodes ()
+Font ("Courier 10 Pitch")
+FontSize (20p)
+MarginLeft (2.0")
+JustifyCenter ()
+LineSpacing (1.5)
+ParagraphSpacing (1.5)
+TabAdd (2.25"; TabRight!)
+SubstructureExit ()
+StyleEditEnd (Save!)
+StyleCreate ("Red"; CharacterStyle!)
+StyleEditBegin ("Red"; CurrentDoc!)
+StyleCodes ()
+FontSize (16p)
+TextColor ("Red"; 200; 0; 0)
+Language ("DE")
+SubstructureExit ()
+StyleEditEnd (Save!)
+StyleCreate ("A"; CharacterStyle!)
+StyleEditBegin ("A"; CurrentDoc!)
+StyleCodes ()
+AttributeAppearanceOn (Bold!)
+SubstructureExit ()
+StyleEditEnd (Save!)
+Type ("one")
+StyleOn ("Big")
+HardReturn ()
+HardReturn ()
+StyleOff ()
+Type ("two ")
+StyleOn ("Red")
+Type ("three")
+StyleOff ()
+Type (" four ")
+StyleOn ("A")
+Type ("five")""")
+
+
 def associated_styles(s):
     """An outline whose first level has a style of the document, and one that is deleted while it is used."""
     s.send(cmd="store_outline", name="Gone", levels=["I-", "a", "(1)", "1.", "a.", "i.", "0", "1"], with_styles=True)
@@ -800,7 +842,7 @@ FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
     subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps,
-    format_menu, note_options, shapes, styled_boxes, graphics_styles, drawing, blocks, quick_typing, web_page, definitions, own_outlines, wp_outlines, style_settings, page_links, counters, associated_styles, note_styles, language, greek_map, cyrillic_map, macro_parts,
+    format_menu, note_options, shapes, styled_boxes, graphics_styles, drawing, blocks, quick_typing, web_page, definitions, own_outlines, wp_outlines, style_settings, page_links, counters, associated_styles, style_values, note_styles, language, greek_map, cyrillic_map, macro_parts,
     sheetlink, sheetmerge, template_forms, template_invoice, template_report,
     template_resume, *map(imported, ("doc", "docx", "rtf", "html")))}
 

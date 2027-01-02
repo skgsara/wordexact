@@ -18,7 +18,7 @@ fn setting(t: &Token) -> Option<Setting> {
         Token::MarginBottom(_) => Some((0xD1, 0x01)),
         Token::RawVariable(v) => matches!(
             (v.group, v.subgroup),
-            (0xD1 | 0xD2, 0x00 | 0x01) | (0xD3, 0x01 | 0x04..=0x06 | 0x0A..=0x0D) | (0xD4, 0x18 | 0x1A..=0x1C)
+            (0xD1 | 0xD2, 0x00 | 0x01) | (0xD1, 0x03) | (0xD3, 0x01 | 0x04..=0x06 | 0x0A..=0x0D) | (0xD4, 0x18 | 0x1A..=0x1C)
         )
         .then_some((v.group, v.subgroup)),
         _ => None,
@@ -64,11 +64,16 @@ fn font(t: &Token) -> (Option<u16>, Option<u32>) {
     }
 }
 
+fn page_number(t: &Token) -> Option<PageNumberPosition> {
+    if let Token::RawVariable(v) = t { v.page_number_position().map(|p| p.0) } else { None }
+}
+
 /// Whether two codes of one kind set the same.
 fn same(a: &Token, b: &Token) -> bool {
     match setting(a) {
         Some((0xD4, 0x1A)) => font(a).0 == font(b).0,
         Some((0xD4, 0x1B)) => font(a).1 == font(b).1,
+        Some((0xD1, 0x03)) => page_number(a) == page_number(b),
         Some((0xD1 | 0xD2, _)) => *a.typed() == *b.typed(),
         // WP adds the signs of numbers to the language.
         Some((0xD4, 0x1C)) => nd(a).get(..2) == nd(b).get(..2),
@@ -116,6 +121,10 @@ impl Values {
             // A code for the face leaves the size as it is; the one for the size follows.
             (0xD4, 0x1A) => raw(RawVariableFunction::font_face(self.font.0, inside.font.1)),
             (0xD4, 0x1B) => raw(RawVariableFunction::font_size(self.font.1)),
+            (0xD1, 0x03) => match before {
+                Some(t) => t.clone(),
+                None => raw(RawVariableFunction::page_number_pos(PageNumberPosition::None, self.font.1)),
+            },
             (0xD1 | 0xD2, _) if before.is_some() => before?.typed().into_owned(),
             (0xD2, 0x00) => Token::MarginLeft(usual),
             (0xD2, _) => Token::MarginRight(usual),

@@ -104,7 +104,6 @@ set, indents, hyphenation, page numbers) comes again: in packet `30` with the sa
 from in front of the style. The code for the face keeps the size of the style; the one for the size follows. wordexact wrote only
 attributes there, so a style with a font or a margin changed all text behind it, in WP too. `document/style_ends.rs` does it
 now and writes the values again after each edit of codes. Of 1,179 files of WP none has other values than this rule gives.
-Not done: the code for page numbers.
 
 Number 0x80 to 0xFF behind the head of packet `30` is one of WP's own styles; anything else there is a name of one
 letter. Some 60 styles of the corpus have such names. They were not read before.
