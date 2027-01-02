@@ -4300,7 +4300,7 @@ fn layout_subdocument(
             *last_break_after = Some(current.len() - 1);
         }
         let would_overflow = would_overflow || tab_starts_line;
-        let ends_line = spaces_end_line(&item, current, max_sub, would_overflow, std::iter::empty());
+        let ends_line = spaces_end_line(&item, current, max_sub, would_overflow, std::iter::empty(), (state, doc));
         if ends_line {
             *last_break_after = Some(current.len());
             current.push(item.clone());
@@ -6232,7 +6232,7 @@ fn layout_region_lines(
             {
                 last_break_after = None;
             }
-            let ends_line = spaces_end_line(&item, &mut current, max_sub, would_overflow, tokens.iter_range(idx + 1..tokens.len()));
+            let ends_line = spaces_end_line(&item, &mut current, max_sub, would_overflow, tokens.iter_range(idx + 1..tokens.len()), (&state, doc));
             if ends_line {
                 last_break_after = Some(current.len());
                 current.push(item.clone());
@@ -10472,7 +10472,7 @@ fn layout_single_page(
                 max_inspected_tok = max_inspected_tok.max(at);
                 tok
             });
-            let ends_line = spaces_end_line(&item, &mut current, max_sub, would_overflow, rest);
+            let ends_line = spaces_end_line(&item, &mut current, max_sub, would_overflow, rest, (&state, doc));
             if ends_line {
                 last_break_after = Some(current.len());
                 last_break_state = state.clone();

@@ -30,9 +30,11 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
   `z` is the right hyphenation zone (`D3 03`, default 10). No further word follows a space that itself
   ends beyond `W`.
 - Of several spaces at the margin two stay on the line and the others start the next one. One space beyond the
-  margin is enough to end the line if an attribute or a style ends between it and the hard return: the return
-  then stands on a line of its own (17 live documents; not with full justification while the space is inside
-  the zone, and not with a code for colour, spacing or an attribute that begins).
+  margin is enough to end the line if a code that changes something stands between it and the hard return: the return then
+  has a line of its own. So do attributes that begin or end, ends of styles, paragraph, line, letter and word spacing,
+  line height, colour, justification, margins, hyphenation, Widow/Orphan, a start of Block Protect and Conditional End of
+  Page (18 kinds live, with the space 47 WPU beyond the margin; a note here said before that colour and spacing do not). A code
+  that sets what is set already does not. Not with full justification while the space is inside the zone.
 - A word can be divided after a hyphen character (`84`) and at an em dash. Digits stay with the word they touch.
 - A line beside a graphics box is filled if the room is at least two average letters of the font wide
   (166 WPU in 12 point Times). If not, text and empty lines go below the box. Every such room of a row
@@ -391,19 +393,28 @@ The native figures are the same with Corel's fonts.
   does not raise the line in WP (10 point text, 24 point code: the line stays 190); a space after the
   code does. wordexact agrees in all 16 cases tried.
 
-**2027-01-02**, as users get it: line ends 131,960 of 133,383 old files, 20,192 of 20,319 native, 316 of 405 shipped; page
-counts 272 of 283 (WP's window or its print), 47 of 49, 99 of 99. The old files were also printed by live WP (285; the
-prints are kept outside the repository, and seven of them stop early) and compared line by line: of the 278 whole
-ones 271 have WP's number of pages (not `0846` 60 for 62, `c9c4` 36 for 34, `1b12` 50 for 49, `2be9` 30 for 28, `b290` 32 for 33,
-`e83f` 18 for 19 and a WP 1 file of the Macintosh), 210,804 of 226,349 lines stand at WP's height (91,287 before the work of this stream), 7,038 of 7,910 rules.
-`compare_print.py --as-users`: lines at WP's height 84.7% native, 93.3% shipped, 86.0% fixtures; page counts 47 of 48, 96
-of 97, 13 of 14.
+**2027-01-02**, as users get it: line ends 132,700 of 133,383 old files, 20,192 of 20,319 native, 316 of 405 shipped; page
+counts 274 of 283 (WP's window or its print), 48 of 49, 99 of 99. About 190 of the 683 old line ends that differ are
+differences of counting: WP's copy of `82d6` has its lines beside a bullet broken anew in another way than WP prints them, and
+a line that ends at a hyphen with `BC` behind it is not counted as ended in WP's copy (`d4dd`).
+The same script with the build of 2027-01-01 gives 127,873, 20,165 and 316: the line ends of shipped files rose from 304
+because the reference was made anew (the old one lost a space at some line ends), not by the program.
 
-The eleven old files that still have another count (here, WP's window and print): `4d9d` 22, 21 and 21; `9c13` 52, 53;
-`1b12` 50, 49; `1ff0` 58, 57; `2be9` 30, 28; `409d` 29, 28; `67e3` 123, 122; `76ed` 36, 35; `bc02` 3, 4 and 6; `c9c4` 36, 35 and 34; `f139`
-107, 108. Their print here has WP's number in `4d9d`, `9c13`, `1ff0`, `409d`, `67e3`, `76ed` and `bc02`. `1ff0` has a damaged box code, behind
-which WP goes on reading 5,900 bytes further on; how it finds that place is not known. In `c9c4` and `1b12` the places of
-the equations differ. In `2495` (native, Cyrillic) WP prints one letter a line off the page from page 11 on; not imitated.
+The old files were also printed by live WP (285; the prints are kept outside the repository, and seven of them stop early)
+and compared line by line: 273 of the 278 whole ones have WP's number of pages (not `0846` 60 for 62, `2be9` 30 for 28,
+`b290` 32 for 33, `e83f` 18 for 19 and a WP 1 file of the Macintosh), 212,006 of 226,349 lines stand at WP's height, 7,097 of
+7,910 rules.
+
+`compare_print.py --as-users`: lines at WP's height 84.3% native, 93.3% shipped, 86.0% fixtures; page counts 46 of 48, 96
+of 97, 13 of 14. Measured with the same script and references the build of 2027-01-01 has 78.6%, 89.6% and 86.0%; the 80.4%
+given for shipped files before came from the old references.
+
+Old files with another count in the window (here, WP's): `4d9d` 22, 21; `9c13` 52, 53; `1ff0` 58, 57; `2be9` 30, 28; `409d` 29, 28;
+`67e3` 123, 122; `76ed` 36, 35; `c9c4` 36, 35 (34 in print, here as well); `f139` 107, 108. In print all but `2be9` are right
+(`f139` is not known: its print stops early). `1ff0` has a damaged box code, behind
+which WP goes on reading 5,900 bytes further on; how it finds that place is not known. In `2495` (native, Cyrillic) WP
+prints one letter a line off the page from page 11 on; not imitated. Its page count here is right in the window (73) and 72 for
+74 in print. `d39c` has 215 pages in the window (WP 214), 213 in print as WP.
 
 ### Page counts of the old files (2027-01-01)
 

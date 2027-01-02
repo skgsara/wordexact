@@ -46,8 +46,8 @@ Before = `main` when this work began, after = this work; both measured with the 
 | shipped, before | 99 | 0 | 48 | 86 | | 7,158 |
 | shipped, after | 99 | 0 | 99 | 86 | | 6,988 |
 
-On 2027-01-02, with both sides counted as WP has them after opening the file (section 3, "First opening"), 387,056 of
-392,932 codes of the legacy files are equal (98.5 %).
+On 2027-01-02, with both sides counted as WP has them after opening the file (section 3, "First opening"), 387,359 of
+392,932 codes of the legacy files are equal (98.6 %).
 
 This table is from phase 11. Page counts and equal soft line ends after the layout work of phase 13 are in
 [27-line-breaking.md](27-line-breaking.md), section 8.

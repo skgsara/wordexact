@@ -331,15 +331,16 @@ pub(super) fn spaced(height_wpu: i32, fp16: u32) -> i32 {
     ((i64::from(height_wpu) * i64::from(fp16)) >> 16).max(1) as i32
 }
 
-/// Whether a space in front of the tokens `rest` ends its line, which is `too_wide` with it. Two spaces that go beyond the margin stay on the line,
-/// others begin the next one. One is enough if an attribute or a style ends between it and the return
-/// (live probes): the return then stands on a line of its own.
+/// Whether a space in front of the tokens `rest` ends its line, which is `too_wide` with it. Two spaces that go
+/// beyond the margin stay on the line, others begin the next one. One is enough if a code that changes something
+/// stands between it and the return (18 kinds of code, live probe): the return then has a line of its own.
 pub(super) fn spaces_end_line<'a>(
     item: &PendingItem,
     line: &mut PendingLine,
     avail_sub: i64,
     too_wide: bool,
     rest: impl Iterator<Item = &'a Token>,
+    (state, doc): (&LayoutState, &Document),
 ) -> bool {
     let is_space = |it: &PendingItem| it.kind == PendingKind::Space && it.suppress_at_wrap;
     if !is_space(item) {
@@ -348,19 +349,23 @@ pub(super) fn spaces_end_line<'a>(
     if line.last().is_some_and(is_space) {
         return line.end_sub(None, avail_sub) > avail_sub;
     }
-    too_wide && !line.is_empty() && ends_something_before_return(rest)
+    too_wide && !line.is_empty() && changes_something_before_return(rest, state, doc)
 }
 
-fn ends_something_before_return<'a>(rest: impl Iterator<Item = &'a Token>) -> bool {
-    let mut ends = false;
+fn changes_something_before_return<'a>(rest: impl Iterator<Item = &'a Token>, state: &LayoutState, doc: &Document) -> bool {
+    let mut changes = false;
+    let mut now = state.clone();
     for tok in rest {
         match tok {
-            Token::AttrOff(_) => ends = true,
-            Token::RawVariable(rv) if (rv.group, rv.subgroup) == (0xDD, 0x08) => ends = true,
-            Token::HardReturn => return ends,
-            Token::RawVariable(rv) if rv.is_hard_eol() => return ends,
-            Token::RawVariable(rv) if rv.group != 0xE0 && rv.group != 0xD0 => {}
-            Token::AttrOn(_) | Token::RawSingleByte(0x8C) => {}
+            Token::HardReturn => return changes,
+            Token::RawVariable(rv) if rv.is_hard_eol() => return changes,
+            Token::RawVariable(rv) if matches!(rv.group, 0xE0 | 0xD0) || tok.to_plain_text().is_some() => return false,
+            // The end of a style; codes that are not part of the format: a start of Block Protect, Conditional End of Page.
+            Token::RawVariable(rv) if matches!((rv.group, rv.subgroup), (0xDD, 0x08) | (0xD4, 0x1F | 0x26)) => changes = true,
+            Token::AttrOn(_) | Token::AttrOff(_) | Token::RawVariable(_) | Token::MarginLeft(_) | Token::MarginRight(_) => {
+                changes = changes || now.apply_inline_formatting_token(tok, doc) && now != *state;
+            }
+            Token::RawSingleByte(0x8C) => {}
             _ => return false,
         }
     }

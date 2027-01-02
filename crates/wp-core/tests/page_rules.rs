@@ -224,3 +224,32 @@ fn a_paper_size_behind_text_begins_a_page() {
     assert_eq!(pages(&[Token::MarginTop(Wpu(2400))], "three").iter().map(|p| p.1).collect::<Vec<_>>(), [2400, 2400]);
     assert_eq!(pages(&[], "").len(), 1);
 }
+
+/// The space behind a full line and a code that changes something: the return goes to a line of its own
+/// (18 kinds of code in live WP 8.1).
+#[test]
+fn a_code_behind_a_space_at_the_margin_gives_the_return_a_line() {
+    // Letters are 100 wide and the room is 7800.
+    let count = |codes: &[Token], letters: usize| {
+        let mut doc = Document::new();
+        doc.insert_font_face("Courier", Some(500));
+        doc.insert_str(&"x".repeat(letters));
+        doc.insert_str(" ");
+        doc.insert_tokens(codes);
+        doc.insert_str("\nnext");
+        lay(&doc).pages[0].lines.len()
+    };
+    let wide = (1..100).find(|&n| count(&[], n) > 2).unwrap() - 1;
+    for changed in [
+        code(0xD3, 0x0A, &[0, 0, 2, 0]),
+        code(0xD3, 0x01, &[0, 0, 2, 0]),
+        code(0xD4, 0x18, &[255, 0, 0]),
+        code(0xD4, 0x1F, &[2]),
+        Token::AttrOn(Attribute::Bold),
+    ] {
+        assert_eq!(count(std::slice::from_ref(&changed), wide), 3, "{changed}");
+        assert_eq!(count(std::slice::from_ref(&changed), wide - 1), 2, "{changed}");
+    }
+    assert_eq!(count(&[code(0xD3, 0x01, &[0, 0, 1, 0])], wide), 2, "what is set already");
+    assert_eq!(count(&[Token::AttrOff(Attribute::Bold)], wide), 2);
+}
