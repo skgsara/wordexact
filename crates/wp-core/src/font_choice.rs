@@ -57,16 +57,23 @@ pub fn layout_face(data: &[u8], name: Option<&str>) -> Option<String> {
         // One group of fonts 0.39 em wide on average is called bold but has the regular widths.
         let bold = bold && !(data[0] == 0x27 && data[10] != 0);
         if OutputDevice::postscript_fonts() {
-            // Seen in WP's print: one font of class 5 (`Clarendon Cd Bold`) comes out in Courier Bold.
-            let face = match (fixed || kind & 0x0F == 5, sans) {
+            // Class 5 is Courier's, also for a font that is not fixed-pitch (`Clarendon Cd Bold`).
+            let face = match (fixed || data[18] & 0x0F == 5, sans) {
                 (true, _) => PRINTER_COURIER,
                 (false, true) => PRINTER_UNIVERS,
                 (false, false) => PRINTER_TIMES,
             };
-            // Bold of the descriptor alone is not printed (`Univers` and others with weight 0x90 and 0xA0), but
-            // for one without a name (`c4ad052906d7`). Italic is.
+            // WP takes the nearest of its faces by the measures: upright bold needs the average width of a bold
+            // face too (30 descriptors printed, docs/re/27), unless the font has no name. Courier and slanted
+            // faces need only the weight.
+            let wide = match face {
+                PRINTER_UNIVERS => data[0] >= 0x30,
+                PRINTER_TIMES => data[0] >= 0x2D,
+                _ => data[0] >= 0x28,
+            };
             let nameless = name.is_none_or(|name| name.trim().is_empty());
-            return Some(styled(face, bold && nameless, italic));
+            let bold = data[15] >= 0x90 && (italic || wide || nameless);
+            return Some(styled(face, bold, italic));
         }
         return Some(match (fixed, sans) {
             // Average width of 16.67 letters to the inch; Courier has 0x3C.

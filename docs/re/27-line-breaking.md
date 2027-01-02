@@ -193,6 +193,12 @@ descriptors in the test files and a guess by kind for others.
 - A descriptor whose measures are all 0 is found by its name alone. WP then knows Times New Roman and Arrus;
   `CG Times Regular`, `Courier Regular`, `Garamond Antiqua` and others come out in Bank Gothic Medium (page numbers of
   four files).
+- Bold in print (30 descriptors of printer fonts with weight `90` or more, each put into a document and printed,
+  2027-01-02): Courier and slanted faces are bold. Upright Helvetica is bold from an average width of `32`
+  (regular up to `2F`), upright Times from `2E` (regular up to `2C`). Without a name both are bold. Class 5
+  (byte 18, low half) is Courier. Of 392 descriptors, 332 had the width of WP's letters before this. Still different:
+  fonts that WP fills in from its Cyrillic, Aachen or OCR-A faces for damaged measures, and some `Univers Regular` of
+  one printer that came out in Times.
 - Printer fonts of family `07 99` (`Wingdings`) are printed in Aachen. Script fonts (kind `1C`) go by their family.
 - WP writes the metrics of the chosen face and prints with it, so the choice decides the line breaks.
 - The two fixed-pitch printer faces cannot be scaled; WP's window lays them out in the sizes they have
