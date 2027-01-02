@@ -2866,13 +2866,14 @@ impl PageRenderer {
                     buf.blit_cached_glyph(x, y, &bmp, fg, Some(text_clip));
                 } else if !g.is_space {
                     let style = drawn_style(&g.style, g.ch);
-                    // Italic letters lean over each other: WP leaves the one before as it is.
-                    let is_italic = style.italic || style.family.contains("Italic");
+                    // Italic letters lean over each other, and thickened ones grow into each other: WP leaves the one
+                    // before as it is.
+                    let is_open = style.italic || style.family.contains("Italic") || self.catalog.is_smeared(&style, g.ch);
                     let drawn = self
                         .catalog
                         .with_cached_glyph(&style, render_dpi, raster_mode, g.ch, |bmp| {
                             let (x, y) = (gx + i32::from(bmp.bitmap_left), gy - i32::from(bmp.bitmap_top));
-                            if is_italic {
+                            if is_open {
                                 buf.blit_cached_glyph(x, y, bmp, fg, Some(text_clip));
                             } else {
                                 buf.blit_glyph_over_neighbor(x, y, bmp, fg, text_clip);

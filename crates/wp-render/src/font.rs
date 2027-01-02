@@ -989,6 +989,11 @@ impl FontCatalog {
         style.italic && !self.slots[slot_id].header.is_italic()
     }
 
+    /// Whether the letters of `style` are thickened, as its font has no bold version.
+    pub(crate) fn is_smeared(&self, style: &FontStyle, ch: char) -> bool {
+        style.bold && self.resolve_slot(style).is_some_and(|slot| self.synthetic(slot, style, ch).1)
+    }
+
     /// Whether WP 8.1's window slants a character and whether it thickens it: the text is italic or bold and the
     /// font of the character has no such version. The symbol fonts have only upright regular ones.
     fn synthetic(&self, slot_id: usize, style: &FontStyle, ch: char) -> (bool, bool) {
