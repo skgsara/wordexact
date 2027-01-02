@@ -10950,6 +10950,13 @@ fn layout_single_page(
                 // The notes may begin in the space below the text of the last table row.
                 .chain(table_rules.iter().map(|r| r.y1_wpu - crate::native_table::DEFAULT_ROW_MARGIN_BOTTOM))
                 .fold(chrome.body_top_wpu, i32::max);
+            let ends_with_endnote = endnote_lines.iter().map(line_bottom).max() == Some(content_end_y);
+            // The line spacing of the last line of text does not hold for the notes below it.
+            let last = lines.last().filter(|l| line_bottom(l) == content_end_y && !ends_with_endnote && l.cell.is_none());
+            let spaced = last.map_or(0, |l| {
+                let height = i64::from(l.line_height_wpu);
+                l.line_height_wpu - div_round_i64(height * 65_536, i64::from(state.line_spacing_fp16.max(1))) as i32
+            });
             let messages = Messages {
                 doc,
                 state: &state,
@@ -10960,7 +10967,7 @@ fn layout_single_page(
             let (placed, rest) = fit_footnotes(
                 std::mem::take(&mut page_footnotes),
                 gap,
-                chrome.body_bottom_wpu - content_end_y + state.leading_wpu.max(0),
+                chrome.body_bottom_wpu - content_end_y + spaced.max(0) + state.leading_wpu.max(0),
                 only_footnotes,
                 Some(&messages).filter(|_| state.footnote_options.continued_message),
             );
@@ -10971,15 +10978,8 @@ fn layout_single_page(
             }
             let at_foot = chrome.body_bottom_wpu - footnote_block_height_wpu(&page_footnotes, gap);
             // WP leaves a line of the text free between endnotes and footnotes right below them.
-            let ends_with_endnote = endnote_lines.iter().map(line_bottom).max() == Some(content_end_y);
             let after_endnotes =
                 if ends_with_endnote { default_metrics_for(&state, metrics).line_height_wpu } else { 0 };
-            // The line spacing of the last line of text does not hold for the notes below it.
-            let last = lines.last().filter(|l| line_bottom(l) == content_end_y && !ends_with_endnote && l.cell.is_none());
-            let spaced = last.map_or(0, |l| {
-                let height = i64::from(l.line_height_wpu);
-                l.line_height_wpu - div_round_i64(height * 65_536, i64::from(state.line_spacing_fp16.max(1))) as i32
-            });
             let fn_block_top = match state.footnote_options.below_text {
                 true => (content_end_y + after_endnotes - spaced).min(at_foot),
                 false => at_foot,
