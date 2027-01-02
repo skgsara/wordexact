@@ -143,24 +143,28 @@ fn with_ends_of_protection(prefix: &WpdPrefix, tokens: Vec<Token>) -> Vec<Token>
     out
 }
 
-/// `tokens` without the fonts between `DD 00` and `DD 01`, where a file repeats the codes of a style, that the style
-/// does not have. WP goes by the style: 391 of 413 such codes are gone when it has opened the files.
-fn without_fonts_not_in_style(prefix: &WpdPrefix, tokens: Vec<Token>) -> Vec<Token> {
-    let is_font = |t: &Token| matches!(t, Token::RawVariable(v) if v.group == 0xD4 && matches!(v.subgroup, 0x1A | 0x1B));
+/// `tokens` with the fonts of the style itself between `DD 00` and `DD 01`, where a file repeats the codes of a style.
+/// WP goes by the style: fonts it does not have go (391 of 413 in the converted files), others take its values.
+fn with_fonts_of_styles(prefix: &WpdPrefix, tokens: Vec<Token>) -> Vec<Token> {
+    let font = |t: &Token| match t {
+        Token::RawVariable(v) if v.group == 0xD4 && matches!(v.subgroup, 0x1A | 0x1B) => Some(v.subgroup),
+        _ => None,
+    };
     let mut out = Vec::with_capacity(tokens.len());
-    let mut foreign = false;
+    let mut style: Option<Vec<Token>> = None;
     for tok in tokens {
         match &tok {
             Token::RawVariable(v) if (v.group, v.subgroup) == (0xDD, 0x00) => {
                 let pid = v.prefix_ids().first().copied().unwrap_or(0);
-                foreign = prefix.packet_by_id(pid).and_then(|p| p.parse_style_data()).is_some()
-                    && !codes_of(prefix, pid, 0).iter().any(is_font);
+                let known = prefix.packet_by_id(pid).and_then(|p| p.parse_style_data()).is_some();
+                style = known.then(|| codes_of(prefix, pid, 0));
             }
-            Token::RawVariable(v) if (v.group, v.subgroup) == (0xDD, 0x01) => foreign = false,
+            Token::RawVariable(v) if (v.group, v.subgroup) == (0xDD, 0x01) => style = None,
             _ => {}
         }
-        if !(foreign && is_font(&tok)) {
-            out.push(tok);
+        match style.as_ref().filter(|_| font(&tok).is_some()) {
+            Some(codes) => out.extend(codes.iter().find(|t| font(t) == font(&tok)).cloned()),
+            None => out.push(tok),
         }
     }
     out
@@ -208,13 +212,13 @@ pub(crate) fn complete_system_styles(prefix: &mut WpdPrefix, tokens: Vec<Token>)
         let Some(codes) = prefix.subdocument_tokens(pid) else { continue };
         let opened = with_returns(with_ends_of_protection(
             prefix,
-            without_fonts_not_in_style(prefix, completed(prefix, &codes).unwrap_or_else(|| codes.clone())),
+            with_fonts_of_styles(prefix, completed(prefix, &codes).unwrap_or_else(|| codes.clone())),
         ));
         if opened != codes {
             prefix.update_subdocument_packet(pid, &opened);
         }
     }
     let tokens = completed(prefix, &tokens).unwrap_or(tokens);
-    let tokens = with_ends_of_protection(prefix, without_fonts_not_in_style(prefix, tokens));
+    let tokens = with_ends_of_protection(prefix, with_fonts_of_styles(prefix, tokens));
     with_returns(without_empty_attributes(without_old_page_ends(tokens)))
 }

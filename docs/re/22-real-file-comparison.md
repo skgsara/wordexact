@@ -158,7 +158,8 @@ written as `D4 40/41`, as `cvt` does (see [note 39](39-editing-selections.md), s
   front of a return. Any other `B4` ends the page. `compare_real_files.py` now compares the codes as they
   are after this step; before, 1,900 of the differences came from it.
   Font codes between `DD 00` and `DD 01`, where the codes of a style are repeated, go if the style has none
-  (391 of 413 in the converted files).
+  (391 of 413 in the converted files), and take the value of the style if it has (165 places in 7 files). Behind
+  `DD 02` WP puts the codes of the style's end, the end of Block Protect (`D4 27`) among them.
 - **Font descriptor** (`D4 1A`, packet `55`) from the 18 bytes about a WP 5.1 font, read from 90 variants run through
   `cvt`. Byte 8: `40` letters `C`, else `05` letters 1, `80` letters 8. Byte 9: `04`, `10`, `02`, `20`, `08` (in this order)
   letters 8 with class `15`, `11`, `14`, `16`, `10`; none of them letters 4. Byte 11: without `10` the font is
@@ -174,6 +175,9 @@ written as `D4 40/41`, as `cvt` does (see [note 39](39-editing-selections.md), s
   from it, up to the byte `9B`, stands between `D3 08` and `D3 09`, and begins a line of its own.
 - **Line styles** (`D2 11`, new half from byte 27): width and shade of a single, double, dashed, dotted, thick and
   extra thick line. They hold for tables and boxes. Thick and extra thick lines have the style numbers -4 and -5.
+- **Tables**: word 16 of the definition is the number of header rows; WP 6-8 marks each in the height of its row (`04`).
+- **Boxes**: their text and their caption begin with the system styles `22` and `23`, as headers do with theirs.
+- **Conditional End of Page** (`D9 01`) right before a return at the end of a page (`8C`) goes behind it.
 - **Leading after a hard return** (`D9 05`) becomes paragraph spacing: one plus the leading over the line height,
   the set one (`D0 00`) if there is one.
 
