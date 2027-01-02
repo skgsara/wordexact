@@ -1755,6 +1755,11 @@ fn shown_total_pages(pages: &[Arc<PageLayout>]) -> usize {
     pages.last().map_or(1, |p| p.displayed_page_number as usize)
 }
 
+/// A header, footer or watermark definition.
+fn sets_header_or_footer(token: &Token) -> bool {
+    matches!(token, Token::RawVariable(raw) if raw.header_footer_def().is_some() || raw.watermark_def().is_some())
+}
+
 fn is_page_level_token(token: &Token) -> bool {
     match &*token.typed() {
         Token::MarginTop(_) | Token::MarginBottom(_) => true,
@@ -2249,6 +2254,12 @@ impl LayoutState {
         indents: Option<Indents>,
     ) {
         let margins = (self.margin_left_wpu, self.margin_right_wpu);
+        // Headers and footers set between the columns stand on the pages after this one.
+        for tok in range.clone().filter_map(|i| tokens.get(i)) {
+            if sets_header_or_footer(tok) {
+                self.apply_page_token(tok, &mut 0, doc);
+            }
+        }
         walk_codes(doc, tokens, range, true, self, |_, _| {});
         (self.margin_left_wpu, self.margin_right_wpu) = margins;
         match indents {
@@ -8262,6 +8273,15 @@ fn layout_single_page(
             if pre_idx >= tokens.len() {
                 max_inspected_tok = max_inspected_tok.max(tokens.len());
             }
+        }
+
+        // Behind the code that begins columns at the top of the page, headers and footers still count for it.
+        if matches!(tokens.get(pre_idx), Some(Token::RawVariable(rv)) if rv.column_def_info().is_some()) {
+            let codes = (pre_idx + 1..tokens.len()).map_while(|i| match &tokens[i] {
+                tok @ Token::RawVariable(rv) if rv.group != 0xE0 && tok.to_plain_text().is_none() => Some((i, tok)),
+                _ => None,
+            });
+            accepted_hoists.extend(codes.filter(|(_, tok)| sets_header_or_footer(tok)).map(|(i, _)| i));
         }
 
         state.text_numbers = (state.displayed_page_number, state.part_numbers);
