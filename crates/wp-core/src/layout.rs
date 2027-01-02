@@ -2195,6 +2195,17 @@ impl LayoutState {
         expanded
     }
 
+    /// Whether delayed codes that come due on the next page switch Widow/Orphan on.
+    fn turns_widow_orphan_on(&self, doc: &Document) -> bool {
+        let due = self.delayed_codes.iter().filter(|(pages, _)| *pages <= 1);
+        let codes = due.filter_map(|&(_, pid)| doc.subdocument_tokens(pid)).flatten();
+        let set = codes.filter_map(|t| match &t {
+            Token::RawVariable(v) => v.widow_orphan(),
+            _ => None,
+        });
+        set.last() == Some(true)
+    }
+
     /// Delay Codes in the cells of a table count from the page that shows the cell.
     fn delay_codes_of(&mut self, tokens: &TokenBuffer, lines: &[LayoutLine]) {
         let mut found = BTreeMap::new();
@@ -2254,9 +2265,10 @@ impl LayoutState {
         indents: Option<Indents>,
     ) {
         let margins = (self.margin_left_wpu, self.margin_right_wpu);
-        // Headers and footers set between the columns stand on the pages after this one.
+        // Headers and footers set between the columns stand on the pages after this one; Delay Codes count
+        // from it.
         for tok in range.clone().filter_map(|i| tokens.get(i)) {
-            if sets_header_or_footer(tok) {
+            if sets_header_or_footer(tok) || matches!(tok, Token::RawVariable(rv) if rv.delay_codes_spec().is_some()) {
                 self.apply_page_token(tok, &mut 0, doc);
             }
         }
@@ -8199,6 +8211,10 @@ fn layout_single_page(
         if !only_footnotes && state.table_resume.is_none() && state.parallel_resume.is_empty() {
             while pre_idx < tokens.len() {
                 max_inspected_tok = max_inspected_tok.max(pre_idx);
+                if let Some(end) = page_end::repeated_codes_end(tokens, pre_idx) {
+                    pre_idx = end;
+                    continue;
+                }
                 let tok = page_end::wake_at(tokens, pre_idx);
                 if let Token::RawFixed { code: 0xF1, payload } = tok {
                     if let Some(&sub) = payload.first() {
@@ -8675,6 +8691,10 @@ fn layout_single_page(
             max_inspected_tok = max_inspected_tok.max(idx);
             if start_height.get().0 != line_start_tok {
                 start_height.set((line_start_tok, default_metrics_for(&line_start_state, metrics).line_height_wpu));
+            }
+            if let Some(end) = page_end::repeated_codes_end(tokens, idx) {
+                idx = end;
+                continue;
             }
             let tok = page_end::wake_at(tokens, idx);
             // A run of kept lines is plain characters up to a hard return.
@@ -10851,10 +10871,14 @@ fn layout_single_page(
         // no line of them can move alone.
         let continues =
             next_page_state.table_resume.is_some() || !next_page_state.parallel_resume.is_empty();
-        if page_ended_by_overflow && state.widow_orphan && lines.len() >= 2 && !continues {
+        if page_ended_by_overflow && (state.widow_orphan || state.turns_widow_orphan_on(doc)) && lines.len() >= 2 && !continues {
             let soft = lines.iter().rev().take_while(|l| l.ended_by == LineBreakKind::SoftReturn).count();
             let ends_with_next = tokens.get(idx).is_none_or(page_end::ends_paragraph);
-            let moved = page_end::lines_to_move(soft, ends_with_next);
+            let moved = match state.widow_orphan {
+                true => page_end::lines_to_move(soft, ends_with_next),
+                // Switched on with the next page, it only keeps that from beginning with a last line (`97a7`).
+                false => usize::from(ends_with_next && soft > 0),
+            };
             if moved > 0 && moved < lines.len() {
                 if let Some(start) = paragraph_lines.back(moved) {
                     lines.truncate(lines.len() - moved);

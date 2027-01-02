@@ -100,7 +100,7 @@ pub(super) struct LastLines([Option<LineStart>; 2]);
 impl LastLines {
     /// Only needed while Widow/Orphan is on.
     pub(super) fn push(&mut self, line: LineStart) {
-        if line.state.widow_orphan {
+        if line.state.widow_orphan || !line.state.delayed_codes.is_empty() {
             self.0[0] = self.0[1].take();
             self.0[1] = Some(line);
         }
@@ -130,6 +130,16 @@ pub(super) fn must_leave(wanted: ForcedPage, number: u32, first_line: bool) -> b
         ForcedPage::Odd => number % 2 == 0,
         ForcedPage::New => !first_line,
     }
+}
+
+/// Behind the codes that WP wrote at `at` where delayed codes came due (`D1 16` .. `D1 17`), at the end of a page of its
+/// own. They repeat what `D1 15` holds, which takes effect here at the beginning of a page of this layout.
+pub(super) fn repeated_codes_end(tokens: &TokenBuffer, at: usize) -> Option<usize> {
+    if tokens.get(at)?.due_delay_codes() != Some(true) {
+        return None;
+    }
+    let end = (at + 1..tokens.len()).take(64).find(|&i| tokens[i].due_delay_codes() == Some(false))?;
+    Some(end + 1)
 }
 
 #[cfg(test)]

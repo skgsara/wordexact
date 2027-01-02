@@ -140,6 +140,11 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
 - Whether a line fits on the page goes by the larger of its height and the height of a line in the font in force where
   it begins, in front of its own codes (live probe, 8 documents: a line in 9 point after text in 12 point goes to
   the next page though there is room for 9 point).
+- The codes that WP writes into the text where Delay Codes came due (`D1 16` .. `D1 17`) repeat what `D1 15` holds. They
+  say nothing for the layout, which counts itself; read as codes of their line they changed the margins and headers
+  of the page before (found by laying out 283 files of WP 5.x as WP saved them: 20 files, 10,000 lines). If Widow/Orphan
+  is among the codes that come due on the next page, this page already leaves no single last line for it.
+  Headers, footers and Delay Codes set between columns count as others do.
 - Center Page counts the footnotes of the page as used.
 - Paper size `D1 11`: without a printer WP lays landscape paper out as portrait; its print is landscape.
   wordexact does as the print does.
