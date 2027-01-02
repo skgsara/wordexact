@@ -15,6 +15,7 @@ use fltk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use wp_core::codes::TocPageFormat;
+use wp_core::generate::GenerateOptions;
 use wp_core::outline::{OutlinePreset, OutlineStylePacket};
 use wp_core::reference_tools::{page_format_from_names, page_format_with_names, StoredDefinition};
 use wp_core::refs::{DefinitionOptions, RefDefinition};
@@ -517,11 +518,26 @@ pub fn choose_row(title: &str, heads: &[(&str, i32)], items: &[Vec<String>]) -> 
     value.filter(|i| *i < items.len())
 }
 
-/// WP's Generate dialog, without its options (saving subdocuments, hypertext links).
-pub fn generate() -> bool {
-    let form = Form::new("Generate", 340, 110);
-    form.note(10, 6, 320, 44, "Write all tables of contents, indexes, lists, tables of authorities, cross-references and endnote places now?");
-    form.run(60)
+/// WP's Generate dialog with its options. WP begins each time with subdocuments saved and no links.
+pub fn generate() -> Option<GenerateOptions> {
+    let mut how = GenerateOptions { save_subdocuments: true, links: false };
+    loop {
+        let form = Form::new("Generate", 340, 126);
+        form.note(10, 4, 320, 40, "Write all tables of contents, indexes, lists, tables of authorities, cross-references and endnote places now?");
+        let options = form.end_button(130, 48, 80, "Options...");
+        if form.run(82) {
+            return Some(how);
+        }
+        if !options.get() {
+            return None;
+        }
+        let form = Form::new("Generate Options", 250, 110);
+        let save = form.check(12, 10, "Save Subdocuments", how.save_subdocuments);
+        let links = form.check(12, 36, "Build Hypertext Links", how.links);
+        if form.run(66) {
+            how = GenerateOptions { save_subdocuments: save.value(), links: links.value() };
+        }
+    }
 }
 
 /// WP's Include Subdocument: the name of a file.
@@ -662,11 +678,13 @@ pub enum OutlineAnswer {
     Delete(usize),
     Retrieve,
     SaveAs,
+    Setup,
+    Reset(usize),
     Close,
 }
 
-/// WP's Outline Define.
-pub fn define_outline(all: &[OutlineStylePacket], chosen: usize, restart: bool) -> OutlineAnswer {
+/// WP's Outline Define. `places`: where each definition is kept.
+pub fn define_outline(all: &[OutlineStylePacket], places: &[&'static str], chosen: usize, restart: bool) -> OutlineAnswer {
     let form = Form::new("Outline Define", 300, 330);
     form.note(8, 4, 60, 18, "Name");
     let names: Vec<String> = all.iter().map(|d| d.name.clone()).collect();
@@ -681,12 +699,12 @@ pub fn define_outline(all: &[OutlineStylePacket], chosen: usize, restart: bool) 
     };
     let (mut about, mut place) = (line(216), line(236));
     let mut show = {
-        let all = all.to_vec();
+        let (all, places) = (all.to_vec(), places.to_vec());
         move |at: usize, f: &mut Frame| {
             let Some(d) = all.get(at) else { return };
             let text = if d.description.is_empty() { d.templates[..4].join("  ") } else { d.description.clone() };
             f.set_label(&format!("Description:  {text}").replace('@', "@@"));
-            place.set_label(if d.is_system() { "Location:  wordexact" } else { "Location:  Current Document" });
+            place.set_label(&format!("Location:  {}", places[at]).replace('@', "@@"));
         }
     };
     show(chosen, &mut about);
@@ -715,7 +733,7 @@ pub fn define_outline(all: &[OutlineStylePacket], chosen: usize, restart: bool) 
     let mut options = MenuButton::new(212, 76, 80, 22, "Options");
     options.set_label_size(PX);
     options.set_text_size(PX);
-    for name in ["Copy...", "Delete...", "Retrieve...", "Save As..."] {
+    for name in ["Setup...", "Copy...", "Delete...", "Reset...", "Retrieve...", "Save As..."] {
         options.add_choice(name);
     }
     let picked = Rc::new(Cell::new(None));
@@ -729,10 +747,12 @@ pub fn define_outline(all: &[OutlineStylePacket], chosen: usize, restart: bool) 
     let ok = form.run(290);
     let at = (list.value() - 1).max(0) as usize;
     match (picked.get(), ok) {
-        (Some(0), _) => OutlineAnswer::Copy(at),
-        (Some(1), _) => OutlineAnswer::Delete(at),
-        (Some(2), _) => OutlineAnswer::Retrieve,
-        (Some(3), _) => OutlineAnswer::SaveAs,
+        (Some(0), _) => OutlineAnswer::Setup,
+        (Some(1), _) => OutlineAnswer::Copy(at),
+        (Some(2), _) => OutlineAnswer::Delete(at),
+        (Some(3), _) => OutlineAnswer::Reset(at),
+        (Some(4), _) => OutlineAnswer::Retrieve,
+        (Some(5), _) => OutlineAnswer::SaveAs,
         _ if create.get() => OutlineAnswer::Create,
         _ if edit.get() => OutlineAnswer::Edit(at),
         (_, true) => OutlineAnswer::Use { at, restart: start.value() },
@@ -755,14 +775,17 @@ const SIGNS: [(&str, &str); 10] = [
 ];
 
 /// WP's Edit Outline Definition. Styles other than WP's own for the levels are kept, not chosen.
-pub fn edit_outline(now: &OutlineStylePacket, new: bool) -> Option<OutlineStylePacket> {
-    let form = Form::new("Edit Outline Definition", 320, 380);
+///
+/// `styles`: names and packets of the paragraph styles a level can have in place of WP's own (packet 0 stands for a
+/// style that is still to be made). The second part of the answer has the place in `styles` for each level.
+pub fn edit_outline(now: &OutlineStylePacket, new: bool, styles: &[(String, u16)]) -> Option<(OutlineStylePacket, [Option<usize>; 8])> {
+    let form = Form::new("Edit Outline Definition", 320, 476);
     let mut name = form.text(90, 8, 222, "Name:", if new { "" } else { &now.name });
     let description = form.text(90, 36, 222, "Description:", &now.description);
     if !new && now.is_system() {
         name.deactivate();
     }
-    form.frame(6, 82, 308, 222, "Outline Definition");
+    form.frame(6, 82, 308, 318, "Outline Definition");
     form.note(14, 86, 100, 18, "Levels:");
     let levels = Rc::new(RefCell::new(now.templates.clone()));
     let show = |all: &[String; 8]| -> Vec<String> { all.iter().enumerate().map(|(i, l)| format!("{}{l}", "  ".repeat(i))).collect() };
@@ -781,8 +804,21 @@ pub fn edit_outline(now: &OutlineStylePacket, new: bool) -> Option<OutlineStyleP
     let preset = |k: OutlinePreset| OutlineStylePacket::of_wp(k).templates;
     let found = quick_kinds.iter().position(|k| preset(*k) == now.templates).unwrap_or(4);
     let quick = form.choice(176, 156, 132, "", &quick_names, found);
-    form.note(14, 250, 60, 22, "Options:");
-    let options = form.choice(76, 250, 170, "", &["Numbers and Styles", "Numbers Only"], usize::from(!now.uses_level_styles()));
+    let chosen: Rc<RefCell<[Option<usize>; 8]>> =
+        Rc::new(RefCell::new(now.styles.map(|pid| styles.iter().position(|s| pid != 0 && s.1 == pid))));
+    form.note(14, 246, 150, 18, "Associated Style:");
+    let own = if now.is_headings() { "Heading" } else if now.is_legal() { "Legal" } else { "Level" };
+    let style_names = {
+        let names: Vec<String> = styles.iter().map(|s| s.0.clone()).collect();
+        move |level: usize| -> Vec<String> { std::iter::once(format!("{own} {}", level + 1)).chain(names.iter().cloned()).collect() }
+    };
+    let style_list = rows(14, 266, 294, 92, &style_names(0), chosen.borrow()[0].map_or(0, |i| i + 1));
+    style_list.clone().set_callback({
+        let (chosen, list) = (Rc::clone(&chosen), list.clone());
+        move |s| chosen.borrow_mut()[(list.value() - 1).clamp(0, 7) as usize] = usize::try_from(s.value() - 2).ok()
+    });
+    form.note(14, 368, 60, 22, "Options:");
+    let options = form.choice(76, 368, 170, "", &["Numbers and Styles", "Numbers Only"], usize::from(!now.uses_level_styles()));
     let redraw = {
         let (levels, mut list) = (Rc::clone(&levels), list.clone());
         move || {
@@ -795,7 +831,15 @@ pub fn edit_outline(now: &OutlineStylePacket, new: bool) -> Option<OutlineStyleP
     };
     {
         let (levels, mut custom) = (Rc::clone(&levels), custom.clone());
-        list.clone().set_callback(move |l| custom.set_value(&levels.borrow()[(l.value() - 1).clamp(0, 7) as usize]));
+        let (chosen, mut style_list) = (Rc::clone(&chosen), style_list.clone());
+        list.clone().set_callback(move |l| {
+            let level = (l.value() - 1).clamp(0, 7) as usize;
+            custom.set_value(&levels.borrow()[level]);
+            style_list.set_text(1, &format!("@.{}", style_names(level)[0]));
+            let row = chosen.borrow()[level].map_or(1, |i| i as i32 + 2);
+            style_list.select(row);
+            style_list.middle_line(row);
+        });
     }
     custom.set_trigger(CallbackTrigger::Changed);
     custom.set_callback({
@@ -827,12 +871,24 @@ pub fn edit_outline(now: &OutlineStylePacket, new: bool) -> Option<OutlineStyleP
         }
     });
     let _ = if name.active() { name.take_focus() } else { custom.take_focus() };
-    if !form.run(316) || name.value().trim().is_empty() {
+    if !form.run(412) || name.value().trim().is_empty() {
         return None;
     }
-    let mut def = OutlineStylePacket::custom(&name.value(), &description.value(), &levels.borrow(), options.value() == 0);
-    def.styles = now.styles;
-    Some(def)
+    let def = OutlineStylePacket::custom(&name.value(), &description.value(), &levels.borrow(), options.value() == 0);
+    let chosen = *chosen.borrow();
+    Some((def, chosen))
+}
+
+/// WP's Setup of outline definitions: what is listed (document, personal library, WP's own) and where new ones go.
+/// WP has a shared library of a network too.
+pub fn outline_setup(shown: [bool; 3], personal: bool) -> Option<([bool; 3], bool)> {
+    let form = Form::new("Outline Define Setup", 330, 150);
+    form.frame(6, 16, 158, 86, "Display");
+    form.frame(170, 16, 154, 86, "Default");
+    let checks = [(22, "Current Document"), (46, "Personal Library"), (70, "System Styles")];
+    let checks = std::array::from_fn::<_, 3, _>(|i| form.check(12, checks[i].0, checks[i].1, shown[i]));
+    let place = form.radios(&[(176, 22, "Current Document"), (176, 46, "Personal")], usize::from(personal));
+    form.run(108).then(|| (std::array::from_fn(|i| checks[i].value()), place.chosen() == 1))
 }
 
 /// A name for a copy, or another single line of text.

@@ -188,6 +188,13 @@ impl AppState {
         self.document().hidden_text_at(at).is_some()
     }
 
+    /// Widths of the average letter and of the space at the cursor, for Set Pitch.
+    pub fn optimal_widths(&self) -> (i32, i32) {
+        let (family, size_50pt, _) = self.active_font_info();
+        let style = wp_core::layout::FontStyle { family: family.as_str().into(), size_50pt, ..Default::default() };
+        wp_core::layout::optimal_widths(self.renderer().catalog(), &style)
+    }
+
     /// File > Document > Default Font, and Initial Font of the Font dialog.
     pub fn set_default_font(&mut self, family: &str, size_pt: f64) {
         let size = (size_pt * 50.0).round().clamp(50.0, 60_000.0) as u16;
@@ -583,8 +590,8 @@ pub fn run(action: FormatAction, state: &Rc<RefCell<AppState>>) -> bool {
                     baseline: doc.baseline_placement(),
                 }
             };
-            let pitch = state.borrow().pitch_at_cursor();
-            let Some(new) = forms::word_letter_spacing(&now, pitch).filter(|new| *new != now) else { return false };
+            let widths = state.borrow().optimal_widths();
+            let Some(new) = forms::word_letter_spacing(&now, widths).filter(|new| *new != now) else { return false };
             state.borrow_mut().set_typesetting(&now, &new);
         }
         FormatAction::ManualKerning => {

@@ -218,3 +218,74 @@ Added in the review of this round: `StyleOn (Heading1Style!)` to `Heading5Style!
 the hard tab `E0 10`; `Type` writes `-` as the Hyphen code `84`, as the key does; `PosCharNext`,
 `PosCharPrevious`, `DeleteCharNext` and `DeleteCharPrevious` pass codes while Reveal Codes is closed
 (note 18, section 11). `Undo` and the place of `LineSpacing` are in note 40.
+
+## The shipped macros, recording and the command list (live WP 8.1, 2027-01-02)
+
+**The 28 shipped macros.** `scripts/check_shipped_macros.py` plays them in both programs and compares kind and order
+of the codes and the text. Dialogs are answered in the source, several macros with several answers, and
+WP's `draft.wpg` stands for pictures that are not in our copy of WP: 45 cases, all equal. Not compared: every value inside
+the codes of boxes; the codes `E2 00` and the line marks that only WP's own formatter writes. Macros that only
+open a dialog, a file or another program have no document to compare; the script names them.
+
+**Recording.** The recorder compares the document before and after each action (`macro_record.rs`) and writes WP's commands:
+`TableCreate` and `TablePosition`, rows, columns and cells with their formats, `FootnoteCreate ()` up to `Close ()`, `HeaderA (Create!)`,
+`CommentCreate`, `TextBoxCreate`, `EquationCreate` with `BoxEnd`, `BoxCreate` with `BoxImageRetrieve`, `BoxEdit` and
+`GraphicCreateChart`. 20 recorded macros were played in live WP: 19 gave the same codes as the document they were
+recorded from, the 20th differs only in WP's own marks at the end of a wrapped line. Shapes become a remark: WP's recorder ignores drawing
+on the page, and its macro language has no command for it. While WP records, clicks into the text do nothing.
+
+**The command list.** WP's compiler knows 2,103 names. 1,178 of them are unknown here (1,469 before). 1,315 are described in
+WP's macro reference; of these 446 are unknown here (729 before), 169 of them commands that open a dialog and do nothing in
+`wp-cli`; most of these open in the window. What is left is mostly about preferences, toolbars, menus, links between programs and sound.
+
+**Rules found on the way**
+
+- Codes go into a style only between `StyleCodes` and `SubstructureExit`. What stands outside changes the document.
+- `StyleDelete (..; LeavingCodes!)` leaves plain codes in place of the style.
+- `BookmarkCreate` calls its parameter `Name`, `CounterSetValue` takes one value for each level, and `OutlineStyleSelect` wants
+  the word `BulletsOutlnStyle!` and not a name.
+- A box that hangs at a paragraph or a page has its code at the start of the paragraph, behind those that are there.
+- `CounterSetMethod` writes `D9 00` with the first level and the methods.
+- `OutlineFamilyDragUp` and `...Down` lose text in WP itself. They are not built.
+- A macro with more than about 50 test cases ends WP 8.1 itself, so `scripts/wp_code_probe.py` plays 25 at a time. `CaseToggle` on a
+  block ends it too.
+
+**Not equal.** In the window a box that is put in gets its code at the cursor. Attributes over several cells are
+written in each cell; WP writes one pair. `InitialCodesDoc` with `FontSize` has no effect in WP and has one here. WP reads a
+whole number with the letter `c` (`2c`) as a plain number and only `2.0c` as centimetres; here both are centimetres. The
+file `macro_params.rs` holds names of parameters and choices as WP's macro language has them, without any text of WP's help.
+
+## The review of 2027-01-02 (own cases in live WP 8.1)
+
+An independent review played about 300 further cases in both programs. What it found and repaired:
+
+**Places of codes.** 145 pairs of two commands for a paragraph or a page give the same codes now (126 before). A new code
+takes the place of one of its kind beside it, also for tab sets, Force Page, paragraph spacing, First Line Indent, margin
+adjustments, headers and watermarks. Margins stand behind the margins and bookmarks that are there, in front of all other
+codes; the others stand behind the codes the paragraph begins with, attributes and bookmarks too. `HeaderA (Off!)` and
+`WatermarkA (Off!)` take a header away that the same place has put in, and write a code only where one from further in
+front is in force. WP's window puts codes at the same places (checked with Ctrl+E and Ctrl+R in the middle of a line), so
+the window does this too (`settle_captured_codes` in `code_place.rs`).
+
+**Inside of a note, a header, a box or a style** WP has no commands for files: `FileSave` ends the macro. wordexact wrote the
+note alone into the file of the document before; now it stops as WP does.
+
+**Other macros.** `Run`, `Nest` and `MacroFilePlay` play a macro and go on behind it, `Chain` plays one when the macro has
+ended. The other macro has variables of its own. WP wants it to be compiled; wordexact plays the source too. Four macros
+deep at most (`macro_nest.rs`).
+
+**Calculation.** `DefaultUnits` has no influence on sums with a measurement: `1.5" + 2` is two WP units more in every case.
+
+**Files.** `FileChangeDir` holds for the names without a folder that follow. `FileCopy` of a file onto itself and a copy or a move
+onto an open file are refused.
+
+**Recording.** The recorder of live WP was watched key by key. It writes `PosCharNext ()`, `SelectWordPrevious ()`,
+`SelectMode (State: On!)`, `Indent ()`, `HardPageBreak ()` and so on. wordexact did not write moves, font sizes, columns,
+outlines, tab sets and paragraph settings at all, so a recorded macro put attributes on the wrong text, and
+it wrote `MarginLeft (Margin: ...)`, which WP does not compile. Both are repaired (`macro_record_codes.rs`). Seven recorded
+sessions were played in live WP: the codes are those of the window, apart from WP's own signs (line ends, curly marks,
+`D0 1A` twice at the end of columns). As in WP, a click into the text does nothing while a macro is recorded.
+Not recorded: shapes, suppressing, page numbers and what is done in dialogs that have no command here.
+
+**The view.** `ViewDraft`, `ViewPage`, `DisplayZoom`, `Zoom50` to `Zoom200` and `ZoomToFullPage` change the window. Some 45 other
+commands about bars, windows and the screen are known but do nothing (`OF_THE_WINDOW` in `macro_wider.rs`).

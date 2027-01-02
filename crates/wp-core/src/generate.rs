@@ -119,7 +119,18 @@ fn page_text(place: &MarkPlace, format: Option<&str>) -> (String, String) {
         out.push_str(&number);
     }
     let rest = out[first.unwrap_or(0)..].to_string();
-    (out, rest)
+    (linked(out, place.link), linked(rest, place.link))
+}
+
+/// Stand for the codes of link `n` while the text is made, and for the end of any link.
+const LINK_START: u32 = 0x10_0000;
+const LINK_STOP: char = '\u{FFFFD}';
+
+fn linked(text: String, link: Option<u32>) -> String {
+    match link.and_then(|n| char::from_u32(LINK_START + n)) {
+        Some(start) if !text.is_empty() => format!("{start}{text}{LINK_STOP}"),
+        _ => text,
+    }
 }
 
 fn page_list(pages: &Pages, combine: bool, format: Option<&str>) -> String {
@@ -473,7 +484,27 @@ pub fn generate_document_in(
     options: &LayoutOptions,
     base_dir: Option<&Path>,
 ) -> (GenerateReport, Vec<String>) {
-    let mut work = Generator::start(doc, base_dir);
+    generate_document_as(doc, metrics, options, base_dir, GenerateOptions::default())
+}
+
+/// The options of WP's Generate dialog. Subdocuments are always read, because their marks count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GenerateOptions {
+    /// Leave the subdocuments expanded, so that condensing writes what was generated in them.
+    pub save_subdocuments: bool,
+    /// Make every generated page number a link to its place. Subdocuments stay expanded then too.
+    pub links: bool,
+}
+
+/// [`generate_document_in`] with WP's options.
+pub fn generate_document_as(
+    doc: &mut Document,
+    metrics: &dyn FontMetricsProvider,
+    options: &LayoutOptions,
+    base_dir: Option<&Path>,
+    how: GenerateOptions,
+) -> (GenerateReport, Vec<String>) {
+    let mut work = Generator::start_as(doc, base_dir, how);
     while work.pass(doc, |doc| std::sync::Arc::new(crate::layout::layout_document_pages(doc, metrics, options))) {}
     (work.report, work.missing)
 }
@@ -485,11 +516,57 @@ pub struct Generator {
     pub missing: Vec<String>,
     concordance: Vec<tools::ConcordanceEntry>,
     done: bool,
+    options: GenerateOptions,
+    base_dir: Option<PathBuf>,
+    /// Subdocuments that were links before.
+    expanded: Vec<String>,
+    /// Packets and text as they were before that.
+    before: Option<(WpdPrefix, Vec<Token>)>,
 }
 
 impl Generator {
     pub fn start(doc: &mut Document, base_dir: Option<&Path>) -> Self {
+        Self::start_as(doc, base_dir, GenerateOptions::default())
+    }
+
+    pub fn start_as(doc: &mut Document, base_dir: Option<&Path>, options: GenerateOptions) -> Self {
         doc.ensure_wpd_prefix_mut();
+        let links = subdocument_paths(doc)[0].clone();
+        let mut missing = Vec::new();
+        let mut expanded = Vec::new();
+        let before = (!links.is_empty()).then(|| (doc.ensure_wpd_prefix_mut().clone(), body_of(doc)));
+        if let (Some(base), false) = (base_dir, links.is_empty()) {
+            // A subdocument that cannot be read stays a link.
+            match expand_subdocuments(doc, base, None) {
+                Ok(report) => missing = report.missing_paths,
+                Err(_) => missing = links.clone(),
+            }
+            let left = subdocument_paths(doc)[0].clone();
+            expanded = links.into_iter().filter(|l| !left.contains(l)).collect();
+        }
+        let mut work = Self::start_expanded(doc, base_dir);
+        missing.append(&mut work.missing);
+        (work.missing, work.options, work.expanded, work.before) = (missing, options, expanded, before);
+        work.base_dir = base_dir.map(Path::to_path_buf);
+        if work.done {
+            work.condense(doc);
+        }
+        work
+    }
+
+    /// Put the links to subdocuments back that were there before.
+    fn condense(&mut self, doc: &mut Document) {
+        let keep = self.options.save_subdocuments || self.options.links;
+        let (Some(base), false, false) = (&self.base_dir, keep, self.expanded.is_empty()) else { return };
+        let options = CondenseOptions { discard_unsaved: true, ..CondenseOptions::default() };
+        let _ = condense_subdocuments(doc, base, options, Some(&self.expanded));
+        // Nothing new was written: the packets of the subdocuments need not stay either.
+        if let Some((prefix, body)) = self.before.take().filter(|(_, body)| *body == body_of(doc)) {
+            doc.replace_wpd_prefix_and_body(prefix, body);
+        }
+    }
+
+    fn start_expanded(doc: &mut Document, base_dir: Option<&Path>) -> Self {
         let changes_text = |t: &Token| match t {
             Token::RawVariable(rv) => {
                 rv.is_gen_txt_begin()
@@ -498,12 +575,20 @@ impl Generator {
             }
             _ => false,
         };
-        let mut work = Self { report: GenerateReport::default(), missing: Vec::new(), concordance: Vec::new(), done: false };
+        let mut work = Self { report: GenerateReport::default(), missing: Vec::new(), concordance: Vec::new(), done: false, options: GenerateOptions::default(), base_dir: None, expanded: Vec::new(), before: None };
         if !doc.tokens().iter().any(changes_text) {
             // Nothing to generate: no need to lay out a long document.
             work.report.passes = 1;
             work.done = true;
             return work;
+        }
+        // The places links led to go with the links.
+        let old: Vec<usize> = doc.bookmarks().into_iter().filter(|(.., b)| b.generated).map(|b| b.0).collect();
+        if !old.is_empty() {
+            let min = doc.min_cursor();
+            let body = doc.tokens().iter_range(min..doc.tokens().len()).enumerate();
+            let body = body.filter(|(i, _)| old.binary_search(&(i + min)).is_err()).map(|(_, t)| t.clone()).collect();
+            doc.replace_body_tokens_preserving_prefix(body);
         }
         let (concordance, missing) = read_concordances(doc, base_dir);
         work.missing = missing;
@@ -529,12 +614,33 @@ impl Generator {
         if self.is_done() {
             return false;
         }
-        let concordance = &self.concordance;
         let pass = self.report.passes + 1;
         let min = doc.min_cursor();
         let prev_body: Vec<Token> = doc.tokens().iter_range(min..doc.tokens().len()).cloned().collect();
-        let index = layout_index_of(doc, &lay_out(doc));
+        let mut index = layout_index_of(doc, &lay_out(doc));
+        let (next_body, report, _) = self.write(doc, &prev_body, &index, &[]);
+        self.report = GenerateReport { passes: pass, ..report };
+        self.done = next_body == prev_body;
+        if self.is_done() && self.options.links {
+            let marks = number_links(&mut index);
+            let (body, _, places) = self.write(doc, &prev_body, &index, &marks);
+            let body = put_links_in(doc, body, &marks, &places);
+            doc.replace_body_tokens_preserving_prefix(body);
+        } else if !self.done {
+            doc.replace_body_tokens_preserving_prefix(next_body);
+        }
+        if self.is_done() {
+            self.condense(doc);
+        }
+        !self.done
+    }
 
+    /// The text with everything generated anew from `index`. `marks`: tokens of `doc` in order whose place in the new
+    /// text is wanted too.
+    fn write(&self, doc: &Document, prev_body: &[Token], index: &LayoutIndexData, marks: &[usize]) -> (Vec<Token>, GenerateReport, BTreeMap<usize, usize>) {
+        let concordance = &self.concordance;
+        let min = doc.min_cursor();
+        let mut places = BTreeMap::new();
         let mut next_body = Vec::with_capacity(prev_body.len());
         let mut gen_depth = 0usize;
         // Place of the end code of the text just generated, until the old text has been passed.
@@ -548,8 +654,11 @@ impl Generator {
         let mut xrefs_ok = 0usize;
         let mut xrefs_missing = 0usize;
 
+        // Definitions that cannot be read, such as a deleted one: their text stays as it is.
+        let mut unknown = 0usize;
+
         while i < prev_body.len() {
-            if let Some(end) = deleted_text_end(&prev_body, i) {
+            if let Some(end) = deleted_text_end(prev_body, i) {
                 if gen_depth == 0 {
                     next_body.extend_from_slice(&prev_body[i..end]);
                 }
@@ -559,6 +668,14 @@ impl Generator {
             let tok = &prev_body[i];
             if let Token::RawVariable(rv) = tok {
                 if rv.is_gen_txt_begin() {
+                    if gen_depth == 0 && unknown > 0 {
+                        unknown -= 1;
+                        let is_end = |t: &Token| matches!(t, Token::RawVariable(rv) if rv.is_gen_txt_end());
+                        let end = prev_body[i..].iter().position(is_end).map_or(prev_body.len(), |n| i + n + 1);
+                        next_body.extend_from_slice(&prev_body[i..end]);
+                        i = end;
+                        continue;
+                    }
                     gen_depth = gen_depth.saturating_add(1);
                     i += 1;
                     continue;
@@ -596,18 +713,23 @@ impl Generator {
                             .filter(|n| ref_code(&prev_body[i + n]) == Some(rv.subgroup + 1));
                         next_body.push(tok.clone());
                         let old = &prev_body[i + 1..i + end.unwrap_or(1).max(1)];
+                        let link = index.targets.get(&target).and_then(|t| t.link).and_then(|n| char::from_u32(LINK_START + n));
                         let box_number = match kind {
                             CrossRefKind::Box(_) => index.targets.get(&target).map(|t| &t.box_number).filter(|b| !b.is_empty()),
                             _ => None,
                         };
-                        match resolve_xref_value(&kind, &target, &index).filter(|v| v != "?") {
+                        match resolve_xref_value(&kind, &target, index).filter(|v| v != "?") {
                             _ if box_number.is_some() => {
                                 xrefs_ok += 1;
+                                next_body.extend(link.map(Token::Char));
                                 next_body.extend(box_number.into_iter().flatten().cloned());
+                                next_body.extend(link.map(|_| Token::Char(LINK_STOP)));
                             }
                             Some(v) => {
                                 xrefs_ok += 1;
+                                next_body.extend(link.map(Token::Char));
                                 next_body.extend(text_tokens(&v));
+                                next_body.extend(link.map(|_| Token::Char(LINK_STOP)));
                             }
                             // Numbers that this program does not work out stay as WP wrote them.
                             None if index.targets.contains_key(&target) && !old.is_empty() => {
@@ -630,7 +752,7 @@ impl Generator {
                         let prefix = doc.wpd_prefix().expect("ensured above");
                         let styles = crate::refs::definition_styles(prefix, rv);
                         let options = rv.prefix_ids().first().and_then(|&pid| crate::refs::definition_options(prefix, pid));
-                        let (text, n) = build_definition(&def, &options.unwrap_or_default(), &styles, &index, concordance);
+                        let (text, n) = build_definition(&def, &options.unwrap_or_default(), &styles, index, concordance);
                         *match def {
                             RefDefinition::Toc(_) => &mut toc_total,
                             RefDefinition::List(_) => &mut list_total,
@@ -645,6 +767,7 @@ impl Generator {
                         i += 1;
                         continue;
                     }
+                    None if is_definition(tok) && has_text(&prev_body[i..]) => unknown += 1,
                     _ => {}
                 }
             } else if gen_depth > 0 {
@@ -653,12 +776,15 @@ impl Generator {
                 continue;
             }
 
+            if marks.binary_search(&(i + min)).is_ok() {
+                places.insert(i + min, next_body.len());
+            }
             next_body.push(tok.clone());
             i += 1;
         }
 
-        self.report = GenerateReport {
-            passes: pass,
+        let report = GenerateReport {
+            passes: 0,
             toc_entries: toc_total,
             index_entries: index_total,
             toa_entries: toa_total,
@@ -666,13 +792,110 @@ impl Generator {
             xrefs_resolved: xrefs_ok,
             xrefs_unresolved: xrefs_missing,
         };
-
-        self.done = next_body == prev_body;
-        if !self.done {
-            doc.replace_body_tokens_preserving_prefix(next_body);
-        }
-        !self.done
+        (next_body, report, places)
     }
+}
+
+fn is_definition(t: &Token) -> bool {
+    matches!(t, Token::RawVariable(rv) if (rv.group, rv.subgroup) == (0xD3, 0x16))
+}
+
+/// Whether the definition that `tokens` begin with has generated text behind it: definitions at one place stand in front of
+/// all their texts, so there must be as many texts as definitions.
+fn has_text(tokens: &[Token]) -> bool {
+    let (mut definitions, mut texts, mut inside) = (0usize, 0usize, false);
+    for t in tokens {
+        match t {
+            Token::RawVariable(rv) if rv.is_gen_txt_begin() => (texts, inside) = (texts + 1, true),
+            Token::RawVariable(rv) if rv.is_gen_txt_end() => inside = false,
+            _ if inside => {}
+            t if is_definition(t) => definitions += 1,
+            _ => break,
+        }
+    }
+    texts >= definitions
+}
+
+fn body_of(doc: &Document) -> Vec<Token> {
+    doc.tokens().iter_range(doc.min_cursor()..doc.tokens().len()).cloned().collect()
+}
+
+/// Give every place of `index` the number of a link; returns the tokens of the marks by number.
+fn number_links(index: &mut LayoutIndexData) -> Vec<usize> {
+    let mut all: Vec<(usize, &mut Option<u32>)> = Vec::new();
+    let LayoutIndexData { toc_entries, list_entries, index_entries, toa_entries, captions, targets, .. } = index;
+    all.extend(toc_entries.iter_mut().map(|e| (e.place.at, &mut e.place.link)));
+    all.extend(list_entries.iter_mut().map(|e| (e.place.at, &mut e.place.link)));
+    all.extend(index_entries.iter_mut().map(|e| (e.place.at, &mut e.place.link)));
+    all.extend(toa_entries.iter_mut().map(|e| (e.place.at, &mut e.place.link)));
+    all.extend(captions.iter_mut().map(|e| (e.place.at, &mut e.place.link)));
+    all.extend(targets.values_mut().map(|t| (t.at, &mut t.link)));
+    all.sort_by_key(|(at, _)| *at);
+    // More than this many have no characters to stand for them; the rest stay without a link.
+    all.truncate(0xFFFD);
+    for (n, (_, link)) in all.iter_mut().enumerate() {
+        **link = Some(n as u32);
+    }
+    all.into_iter().map(|(at, _)| at).collect()
+}
+
+/// WP's codes for the links in `body`: each leads to a bookmark that has a number for a name, in front of its mark
+/// (`0xD4 0x25`). A place in a subdocument is named with the file, as in WP.
+fn put_links_in(doc: &mut Document, body: Vec<Token>, marks: &[usize], places: &BTreeMap<usize, usize>) -> Vec<Token> {
+    let link_of = |t: &Token| match t {
+        Token::Char(c) => u32::from(*c).checked_sub(LINK_START).map(|n| n as usize).filter(|n| *n < marks.len()),
+        _ => None,
+    };
+    let used: BTreeSet<usize> = body.iter().filter_map(link_of).filter(|n| places.contains_key(&marks[*n])).collect();
+    // The subdocument each token is in, by the packet of its path.
+    let mut inside = Vec::new();
+    let mut file = 0u16;
+    for tok in &body {
+        if let Token::RawVariable(rv) = tok {
+            match subdocument_edge(doc, rv) {
+                Some((true, _)) => file = crate::refs::packet_of(tok).unwrap_or(0),
+                Some((false, _)) => file = 0,
+                None => {}
+            }
+        }
+        inside.push(file);
+    }
+    let prefix = doc.ensure_wpd_prefix_mut();
+    let mut bookmarks: BTreeMap<usize, Vec<Token>> = BTreeMap::new();
+    let mut links: BTreeMap<usize, (u16, u16)> = BTreeMap::new();
+    for (i, n) in used.into_iter().enumerate() {
+        let Ok(name) = u16::try_from(i + 1) else { break };
+        let at = places[&marks[n]];
+        let kind = match &body[at] {
+            Token::RawVariable(rv) if rv.group == 0xD4 => match rv.subgroup {
+                0x0A | 0x0C => 0xFF,
+                0x08 => 0x08,
+                _ => 0,
+            },
+            _ => 0,
+        };
+        let (bookmark, name) = prefix.numbered_bookmark(name, kind);
+        bookmarks.entry(at).or_default().push(Token::RawVariable(RawVariableFunction::bookmark_ref(bookmark)));
+        links.insert(n, (name, inside[at]));
+    }
+    let mut out = Vec::with_capacity(body.len());
+    let mut close: Option<Vec<Token>> = None;
+    for (i, tok) in body.into_iter().enumerate() {
+        out.extend(bookmarks.remove(&i).into_iter().flatten());
+        if let Some(n) = link_of(&tok) {
+            if let Some(&(name, file)) = links.get(&n) {
+                let target = if file == inside[i] { 0 } else { file };
+                let [open, end] = prefix.link_codes([target, name], 1);
+                out.extend(open);
+                close = Some(end);
+            }
+        } else if tok == Token::Char(LINK_STOP) {
+            out.extend(close.take().into_iter().flatten());
+        } else {
+            out.push(tok);
+        }
+    }
+    out
 }
 
 /// Attribute codes of a text whose other half is outside it, without those of links.

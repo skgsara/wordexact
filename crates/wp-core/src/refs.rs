@@ -71,6 +71,15 @@ pub(crate) fn name_bytes(text: &str) -> Vec<u8> {
     out
 }
 
+/// The name of a bookmark or of the one a link leads to. Generate gives its own ones a 1 and a number that is not
+/// text; they are `_Page12` here, which can stand in any file format.
+pub(crate) fn bookmark_name(bytes: &[u8]) -> String {
+    match bytes {
+        [1, 0, lo, hi, ..] => format!("_Page{}", u16::from_le_bytes([*lo, *hi])),
+        mut text => take_name(&mut text),
+    }
+}
+
 /// Read a name written like [`name_bytes`] from the front of `bytes` and skip it.
 pub(crate) fn take_name(bytes: &mut &[u8]) -> String {
     let mut out = String::new();
@@ -221,7 +230,7 @@ pub fn decode(prefix: Option<&WpdPrefix>, code: &RawVariableFunction) -> Option<
                 Some([2, ..]) => format!("{MACRO_LINK}{}", packet_name(prefix, pid, PACKET_LINK_TARGET)),
                 _ => packet_name(prefix, pid, PACKET_LINK_TARGET),
             },
-            bookmark: packet_name(prefix, ids.get(1).copied(), PACKET_LINK_BOOKMARK),
+            bookmark: bookmark_name(packet_data(prefix, ids.get(1).copied(), PACKET_LINK_BOOKMARK)),
         }),
         (0xD4, 0x36) => RefCode::LinkEnd,
         _ => return None,
@@ -525,7 +534,7 @@ impl WpdPrefix {
     }
 
     /// WP's own system style `id`, with the contents WP 8.1 gives it.
-    fn ensure_ref_style(&mut self, id: u32) -> StyleDefinition {
+    pub(crate) fn ensure_ref_style(&mut self, id: u32) -> StyleDefinition {
         self.ensure_style_with(id, 0)
     }
 
@@ -794,6 +803,20 @@ impl WpdPrefix {
             name(PACKET_LINK_BOOKMARK, &def.bookmark),
         ];
         let kind = if def.target.starts_with(MACRO_LINK) { 2 } else { 1 };
+        self.link_codes(pids, kind)
+    }
+
+    /// A bookmark that Generate makes for a link, and its name for the link. WP names it with a 1 and a number that is
+    /// not text, sets bit 4 and writes `kind` where the length of a name is: `0xFF` for a mark around text, 8 for a
+    /// target, 0 for an index mark.
+    pub(crate) fn numbered_bookmark(&mut self, number: u16, kind: u8) -> (u16, u16) {
+        let [lo, hi] = number.to_le_bytes();
+        let bookmark = self.shared_packet(0, crate::wpd::PACKET_BOOKMARK_DATA, vec![0, 0, 0x0C, kind, 1, 0, lo, hi, 0, 0]);
+        (bookmark, self.shared_packet(0, PACKET_LINK_BOOKMARK, vec![1, 0, lo, hi, 0, 0]))
+    }
+
+    /// The codes of a link to the document and the bookmark in packets `pids`; `kind` 1, or 2 for a macro.
+    pub(crate) fn link_codes(&mut self, pids: [u16; 2], kind: u8) -> [Vec<Token>; 2] {
         let style = self.ensure_ref_style(STYLE_HYPERTEXT);
         let raw = |subgroup: u8, body: &[u8]| {
             Token::RawVariable(RawVariableFunction::new(0xD4, subgroup, body.to_vec()))

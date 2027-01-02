@@ -121,7 +121,10 @@ Font dialog makes it, View > Hidden Text shows it.
 - **Baseline Placement** (bit 0 of byte 0 of packet 02): the first baseline of a page and of its header
   stands at the margin, so all of it moves up by the ascent of the first line.
 - **Manual Kerning** writes an Advance to the right or left (`D4 04`).
-- Set Pitch of Word/Letter Spacing, another way to say the percentage, is not offered.
+- Set Pitch of Word/Letter Spacing is letters to the inch: 1200 divided by the width in WPU, where the width is the percentage of
+  the font's average letter or space, rounded down. Read from WP's dialog with ITC Galliard 12 pt (82 and 67 WPU): 100 % is
+  14.63 and 17.91, 130 % of the space 13.79, and 12 letters to the inch give 121 %. When both fields were used, WP stored the
+  percentage worked out from the pitch, 129 for a typed 130; wordexact stores what was typed.
 
 ## Redline method
 

@@ -17,7 +17,7 @@ type State = Rc<RefCell<AppState>>;
 /// The bookmarks that have a name, and whether they hold a selection.
 fn named_bookmarks(st: &AppState) -> Vec<(String, bool)> {
     let all = st.document().bookmarks().into_iter().map(|b| b.2);
-    all.filter(|b| !b.is_quickmark && !b.is_selected_end).map(|b| (b.name, b.is_selected)).collect()
+    all.filter(|b| !b.is_quickmark && !b.is_selected_end && !b.generated).map(|b| (b.name, b.is_selected)).collect()
 }
 
 pub fn summary(state: &State) -> bool {

@@ -150,6 +150,11 @@ fn stored_font(tok: &Token) -> Option<FontState> {
     Some(FontState { size: word(0)?, checksum: word(2)?, number: word(4)?, pid })
 }
 
+/// Packet and size of the font that a code of WP's sets.
+pub(crate) fn font_of(tok: &Token) -> Option<(u16, u32)> {
+    stored_font(tok).map(|f| (f.pid, f.size.into()))
+}
+
 fn margin(group: u8, subgroup: u8, value: Wpu, previous: &mut u16) -> Token {
     let value = value.0.clamp(0, i32::from(u16::MAX)) as u16;
     let old = std::mem::replace(previous, value);

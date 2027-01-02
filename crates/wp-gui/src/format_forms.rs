@@ -612,11 +612,23 @@ pub struct Typesetting {
     pub baseline: bool,
 }
 
-/// WP's Word Spacing and Letterspacing dialog. `pitch` is how many spaces and how many letters make an inch
-/// at 100 percent; Set Pitch counts in it and only changes the percentage.
-pub fn word_letter_spacing(now: &Typesetting, pitch: [f64; 2]) -> Option<Typesetting> {
+/// Letters to the inch where a character `width` WPU wide gets `percent` of that, as WP shows it.
+fn pitch_of(width: i32, percent: i64) -> String {
+    let wide = (i64::from(width) * percent / 100).max(1);
+    let pitch = format!("{:.2}", 1200.0 / wide as f64);
+    pitch.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// The percentage for `pitch` letters to the inch. WP 8.1 works it out from a whole number of WPU, rounded down.
+fn percent_of(width: i32, pitch: f64) -> i64 {
+    (1200.0 / pitch).round() as i64 * 100 / i64::from(width.max(1))
+}
+
+/// WP's Word Spacing and Letterspacing dialog. `widths`: the average letter and the space of the font,
+/// in WPU. Set Pitch counts letters to the inch and only changes the percentage.
+pub fn word_letter_spacing(now: &Typesetting, widths: (i32, i32)) -> Option<Typesetting> {
     let form = Form::new("Word Spacing and Letterspacing", 430, 330);
-    let side = |x: i32, title: &str, value: u16, pitch: f64| {
+    let side = |x: i32, title: &str, value: u16, width: i32| {
         form.frame(x, 18, 200, 106, title);
         let chosen = match value {
             0 => 0,
@@ -627,10 +639,8 @@ pub fn word_letter_spacing(now: &Typesetting, pitch: [f64; 2]) -> Option<Typeset
         let radios = form.radios(&rows, chosen);
         let start = if value == 0 { 100 } else { value.into() };
         let percent = form.spin(x + 140, 70, 56, "", start, (50, 250));
-        let shown = move |percent: i64| {
-            let text = format!("{:.2}", pitch * 100.0 / percent.max(1) as f64);
-            text.trim_end_matches('0').trim_end_matches('.').to_string()
-        };
+        let shown = move |percent: i64| pitch_of(width, percent);
+        let pitch = 1200.0 / f64::from(width.max(1));
         let set = form.text(x + 140, 96, 43, "Set Pitch:", &shown(start));
         form.step(&set, -0.1, (pitch / 2.5, pitch * 2.0));
         let busy = Rc::new(Cell::new(false));
@@ -649,9 +659,9 @@ pub fn word_letter_spacing(now: &Typesetting, pitch: [f64; 2]) -> Option<Typeset
             let (mut percent, mut set) = (percent.clone(), set.clone());
             set.set_trigger(fltk::enums::CallbackTrigger::Changed);
             set.set_callback(move |s| {
-                if let Some(p) = s.value().trim().parse::<f64>().ok().filter(|p| *p > 0.0 && !busy.get()) {
+                if let Some(p) = s.value().trim().replace(',', ".").parse::<f64>().ok().filter(|p| *p > 0.0 && !busy.get()) {
                     busy.set(true);
-                    percent.set_value(&format!("{}", (pitch * 100.0 / p).clamp(1.0, 999.0) as i64));
+                    percent.set_value(&format!("{}", percent_of(width, p).clamp(1, 999)));
                     busy.set(false);
                 }
             });
@@ -672,8 +682,8 @@ pub fn word_letter_spacing(now: &Typesetting, pitch: [f64; 2]) -> Option<Typeset
         radios.on_choose(active);
         (radios, percent)
     };
-    let word = side(8, "Word Spacing", now.spacing.1, pitch[0]);
-    let letter = side(222, "Letterspacing", now.spacing.0, pitch[1]);
+    let word = side(8, "Word Spacing", now.spacing.1, widths.1);
+    let letter = side(222, "Letterspacing", now.spacing.0, widths.0);
     form.frame(8, 144, 200, 82, "Word Spacing Justification Limits");
     form.note(14, 148, 90, 34, "Compressed to:\n[0% to 100%]");
     let least = form.spin(140, 152, 56, "", now.limits.0.into(), (0, 100));
@@ -800,4 +810,15 @@ pub fn count_pages(pages: usize) {
     // There is nothing to cancel: this one only takes the Escape key.
     let hidden = Button::new(256, 76, 1, 1, None);
     run_modal(win, close, hidden);
+}
+
+#[cfg(test)]
+mod tests {
+    /// The fields of live WP 8.1 for 12 point ITC Galliard (letter 82 WPU, space 67 WPU).
+    #[test]
+    fn pitch_and_percentage_are_two_ways_to_say_the_same() {
+        assert_eq!((super::pitch_of(67, 100), super::pitch_of(82, 100)), ("17.91".into(), "14.63".into()));
+        assert_eq!(super::pitch_of(67, 130), "13.79");
+        assert_eq!(super::percent_of(82, 12.0), 121);
+    }
 }

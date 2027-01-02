@@ -60,6 +60,7 @@ use note_area::{
 };
 use page_end::LineStart;
 pub use paged::{CaretFormat, PagedLayout};
+pub(crate) use paged::caret_from_lines;
 pub use printed::OutputDevice;
 use style_end::OpenStyle;
 use measure::{
@@ -239,6 +240,12 @@ pub struct FontStyle {
     pub italic: bool,
     /// Font size in 1/50th points (`600` = `12.0 pt`).
     pub size_50pt: u32,
+}
+
+/// Width in WPU of the average letter and of the space of a font, which WP's Letterspacing and Word Spacing count
+/// from: their Set Pitch is 1200 divided by the width.
+pub fn optimal_widths(metrics: &dyn FontMetricsProvider, style: &FontStyle) -> (i32, i32) {
+    (measure::average_advance_wpu(metrics, style), (measure::space_sub(metrics, style) / SUB_WPU_PER_WPU) as i32)
 }
 
 impl Default for FontStyle {
@@ -727,6 +734,10 @@ pub struct MarkPlace {
     pub total: String,
     /// The page number format of the document at this place (`U+F920` stands for the number).
     pub format: Option<String>,
+    /// The token of the mark.
+    pub at: usize,
+    /// Number of the link that Generate makes of the page number.
+    pub link: Option<u32>,
 }
 
 /// Collected TOC mark emitted during `collect_layout_index()`.
@@ -806,6 +817,11 @@ pub struct CrossRefTargetValue {
     /// The number of the last box before the target as its caption writes it ("Figure 2").
     #[serde(skip)]
     pub box_number: Vec<Token>,
+    /// The token of the target.
+    #[serde(skip)]
+    pub at: usize,
+    #[serde(skip)]
+    pub link: Option<u32>,
 }
 
 /// Aggregate index data collected during `collect_layout_index()`.
@@ -1263,7 +1279,7 @@ impl PageLayout {
         (y_start, y_end)
     }
 
-    fn document_cursor(&self, cursor: LayoutCursor) -> DocumentCursor {
+    pub(crate) fn document_cursor(&self, cursor: LayoutCursor) -> DocumentCursor {
         DocumentCursor {
             page_index: self.page_index,
             displayed_page_number: self.displayed_page_number,
@@ -9911,6 +9927,19 @@ fn layout_single_page(
                 last_break_footnotes_len = page_footnotes.len();
                                 y_top_wpu = lines.last().map_or(y_top_wpu, |l| l.y_top_wpu);
                             }
+                            // In front of the code the caret stands where the line was (live WP 8.1).
+                            if cursor_pos.is_none() && cursor_tok.is_some_and(|c| (line_start_tok..=idx).contains(&c)) {
+                                let fb = default_metrics_for(&state, metrics);
+                                let (height, baseline, _) = compute_line_height_and_baseline(&current, line_spacing_fp16, fb);
+                                cursor_pos = Some(LayoutCursor {
+                                    token_index: cursor_tok.unwrap_or(idx),
+                                    line_index: lines.len(),
+                                    x_wpu: line_margin_left,
+                                    y_top_wpu,
+                                    baseline_y_wpu: y_top_wpu + baseline,
+                                    line_height_wpu: height,
+                                });
+                            }
                             let paper = (advance::edges_wpu()[2], page_height_wpu - advance::edges_wpu()[3]);
                             y_top_wpu = advance::vertical(adv_kind, amt_wpu, y_top_wpu, paper, chrome.body_bottom_wpu, 0);
                             if text_end_sub != 0 {
@@ -11720,6 +11749,8 @@ pub fn layout_index_of(doc: &Document, layout: &DocumentLayout) -> LayoutIndexDa
                 parts: PartNumber::ALL.map(|p| part_numbers.text(p)),
                 total: part_numbers.total_pages_text(layout.pages.len()),
                 format: page_format.clone(),
+                at: idx,
+                link: None,
             };
             if let Some((counter, caption)) = doc.wpd_prefix().and_then(|p| crate::native_graphics::numbered_caption(p, rv)) {
                 boxes[usize::from(counter - 0x81)] += 1;
@@ -11833,6 +11864,8 @@ pub fn layout_index_of(doc: &Document, layout: &DocumentLayout) -> LayoutIndexDa
                             paragraph_number: last_outline_marker.clone(),
                             counter_values,
                             box_number: box_number.clone(),
+                            at: idx,
+                            link: None,
                         },
                     );
                     continue;

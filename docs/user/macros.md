@@ -7,8 +7,10 @@ A macro is a list of commands that the program carries out for you. wordexact pl
 <!-- index: record a macro; play a macro -->
 
 1. Press Ctrl+F10 and give the macro a name.
-2. Do what it shall do: type, move with the keys, format.
+2. Do what it shall do: type, move with the keys, format. Clicks into the text do nothing meanwhile, because a macro could not repeat them.
 3. Press Ctrl+F10 again.
+
+Tables, notes, headers, boxes, pictures, equations and charts are written down too. Shapes you draw are not: the macro gets a remark in their place, because the macro language has no command for them.
 
 Press Alt+F10 and choose the file to play it. Ctrl+Z takes back what it did.
 
@@ -42,6 +44,7 @@ EndFor
 - `Switch (value) CaseOf 1: ... CaseOf 2: ... Default: ... EndSwitch`
 - `Label (Name@) ... Return`, with `Call (Name@)` and `Go (Name@)`
 - `Quit` ends the macro.
+- `Run ("name")` plays another macro and goes on behind it; `Chain ("name")` plays one when this macro has ended.
 
 ## Commands that are not known
 <!-- index: unknown commands -->

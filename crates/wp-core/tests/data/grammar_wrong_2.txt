@@ -1,0 +1,49 @@
+# A second list, written after the rules and not used to change them: class | place | sentence
+agree | are | The box of old letters are in the attic.
+agree | was | The flowers on the table was from my neighbor.
+agree | have | Every member of the club have a key.
+agree | has | The pages of this book has yellow edges.
+agree | is | The shoes near the door is mine.
+agree | don't | The teacher don't like noise.
+agree | were | The sound of the bells were heard in the village.
+agree | wants | The workers wants a longer break.
+agree | is | There is three ways to solve the problem.
+agree | was | My parents was born in Spain.
+agree | make | This machine make a strange noise.
+agree | has | Many people has read the article.
+agree | are | The cost of these repairs are high.
+agree | do | He never do his homework.
+agree | seem | The answer to both questions seem simple.
+agree | were | Nobody in the village were awake.
+splice | sun | The sun was hot, we looked for a tree.
+splice | phone | The phone rang, she did not answer it.
+splice | dog | My dog is small, he is not afraid of anything.
+splice | money | We have no money, we cannot buy the house.
+splice | however | The team played well, however they lost the game.
+splice | museum | We visited the museum, it was full of tourists.
+splice | room | He left the room, nobody noticed it.
+splice | key | I lost my key, my wife has another one.
+runon | It rained | It rained all day and we stayed in the hotel and we played cards and we drank tea and it was very boring.
+runon | He took | He took the bus to the city and he met his friend and they had lunch and they talked about old times.
+part | Because | Because the store was closed.
+part | When | When the phone rang in the middle of the night.
+part | Looking | Looking at the old pictures on the wall.
+part | The woman | The woman with the red hat at the corner of the street.
+part | If | If the weather is good.
+part | Although | Although nobody had asked him.
+part | Which | Which is why we left early.
+tense | see | Last night I see a good film.
+tense | has | Yesterday the boss has a meeting with us.
+tense | walked | He takes his hat and walked out of the house.
+tense | takes | They opened the box and takes out the papers.
+tense | goes | In 1980 he goes to live in Canada.
+noun | dog | Those dog bark every night.
+noun | windows | There is a windows in the kitchen.
+noun | student | Three student failed the exam.
+noun | mistakes | I found another mistakes in the text.
+verb | forgot | I have forgot my umbrella.
+verb | comes | She can comes with us.
+verb | spoke | Nobody has spoke about it.
+verb | made | You should made a list.
+verb | finished | He did not finished the work.
+verb | buy | They are buy a new house.

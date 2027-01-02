@@ -16,7 +16,7 @@ use wp_core::graphics_styles::StyleSort;
 use wp_core::outline::CounterAction;
 use wp_core::style_contents::EditedStyle;
 use wp_core::wpd::{CounterPacketDef, StyleKind};
-use wp_core::{Document, PageNumberMethod};
+use wp_core::{Document, PageNumberMethod, StyleEnter, StyleProperties};
 
 type State = Rc<RefCell<AppState>>;
 
@@ -389,7 +389,7 @@ pub fn styles(state: &State) -> bool {
                         changed = true;
                     }
                 } else if let Some(pid) = own(state) {
-                    state.borrow_mut().apply_m1_edit("Copied a style", |doc, _| _ = doc.copy_style(pid, &name));
+                    state.borrow_mut().apply_m1_edit("Copied a style", |doc, _| _ = doc.duplicate_style(pid, &name));
                     chosen = name;
                     changed = true;
                 }
@@ -398,7 +398,7 @@ pub fn styles(state: &State) -> bool {
                 Place::Library(pid) => {
                     if button_dialog("Delete Style", &format!("Delete {} from the personal library?", row.name), ["&Yes", "&No"]) == Some(0) {
                         let mut all = library(state);
-                        all.delete_style(pid, false);
+                        all.delete_style(pid, true);
                         keep_library(state, &all);
                     }
                 }
@@ -410,8 +410,10 @@ pub fn styles(state: &State) -> bool {
                         let leave = how.chosen() == 1;
                         state.borrow_mut().apply_m1_edit("Deleted a style", |doc, sel| {
                             *sel = None;
-                            doc.delete_style(pid, leave);
+                            doc.delete_style(pid, !leave);
                         });
+                        state.borrow_mut().record_command(format!(
+                            "StyleDelete ({}; {}; CurrentDoc!)", wp_core::macro_record::quoted(&row.name), if leave { "LeavingCodes!" } else { "IncludingCodes!" }));
                         changed = true;
                     }
                 }
@@ -444,6 +446,60 @@ pub fn styles(state: &State) -> bool {
             }
         }
     }
+}
+
+/// Name, description, type and Enter key. `others`: names and packets of the styles the Enter key can go on with.
+pub fn properties(title: &str, now: &StyleProperties, own: bool, others: &[(String, u16)]) -> Option<StyleProperties> {
+    let form = Form::new(title, 400, 214);
+    let mut name = form.text(104, 12, 284, "Style Name:", &now.name);
+    let description = form.text(104, 42, 284, "Description:", &now.description);
+    let mut kind = form.choice(104, 72, 160, "Type:", &["Document (open)", "Character (paired)", "Paragraph (paired)"], now.kind as usize - 1);
+    if !own {
+        name.deactivate();
+        kind.deactivate();
+    }
+    let chains = form.check(12, 106, "Enter Key will Chain to:", now.enter != StyleEnter::HardReturn);
+    let mut names = vec!["<None>".to_string(), "<Same Style>".to_string()];
+    names.extend(others.iter().map(|o| o.0.clone()));
+    let at = match now.enter {
+        StyleEnter::Off => 0,
+        StyleEnter::HardReturn | StyleEnter::Again => 1,
+        StyleEnter::Other(pid) => others.iter().position(|o| o.1 == pid).map_or(1, |i| i + 2),
+    };
+    let to = form.choice(190, 106, 198, "", &names, at);
+    form.note(12, 136, 376, 32, "Without a chain the Enter key ends the line and, in a paragraph style, the style.");
+    if !form.run(170) {
+        return None;
+    }
+    let enter = match (chains.value(), to.value()) {
+        (false, _) => StyleEnter::HardReturn,
+        (true, 0) => StyleEnter::Off,
+        (true, 1) => StyleEnter::Again,
+        (true, i) => others.get(i as usize - 2).map_or(StyleEnter::Again, |o| StyleEnter::Other(o.1)),
+    };
+    let kind = [StyleKind::Open, StyleKind::Character, StyleKind::Paragraph][kind.value().clamp(0, 2) as usize];
+    Some(StyleProperties { name: name.value(), description: description.value(), kind, enter })
+}
+
+/// Ask for the properties of a style and change them. `None` if nothing was changed, otherwise its name now.
+pub fn change_properties(state: &Rc<RefCell<AppState>>, doc_index: usize, pid: u16) -> Option<String> {
+    let (now, own, others) = {
+        let st = state.borrow();
+        let doc = st.document_at(doc_index)?;
+        let all = doc.styles();
+        let now = doc.style_properties(pid)?;
+        let own = all.iter().any(|s| s.pid == pid && s.system_id.is_none());
+        // WP's own styles other than the headings are for notes, lists and the like.
+        let fits = |s: &wp_core::StyleDefinition| s.pid != pid && s.kind == now.kind && s.system_id.is_none_or(|i| (0xC4..=0xC8).contains(&i));
+        let others: Vec<(String, u16)> = all.into_iter().filter(fits).map(|s| (s.name, s.pid)).collect();
+        (now, own, others)
+    };
+    let new = properties("Styles Editor", &now, own, &others).filter(|new| *new != now)?;
+    if state.borrow_mut().set_style_properties_of(doc_index, pid, &new) {
+        return Some(new.name.trim().to_string());
+    }
+    show_error_dialog("There is a style with this name already, or it has no name.");
+    None
 }
 
 // ------------------------------------------------- Options of Format > Graphics Styles
@@ -619,22 +675,24 @@ pub fn counters(state: &State) -> bool {
                 show_error_dialog("There is a counter of this name already.");
                 continue;
             }
-            state.borrow_mut().apply_m1_edit("Created a counter", |doc, _| _ = doc.set_counter_definition(&def));
+            state.borrow_mut().apply_m1_edit("Created a counter", |doc, _| _ = doc.store_counter(None, &def));
             chosen = rows.len();
             changed = true;
         } else if edit.get() {
             let old = state.borrow().document().wpd_prefix().and_then(|p| p.counter_by_name(&name)).map(|c| c.1);
             let old = old.unwrap_or(CounterPacketDef { name: name.clone(), levels: 1, methods: Default::default(), initial_values: [1; 5] });
             let Some(def) = counter_definition("Edit Counter", Some(&old)) else { continue };
-            state.borrow_mut().apply_m1_edit("Edited a counter", |doc, _| _ = doc.set_counter_definition(&def));
+            state.borrow_mut().apply_m1_edit("Edited a counter", |doc, _| _ = doc.store_counter(Some(&def.name), &def));
             changed = true;
         } else if delete.get() {
             if system(at) {
                 show_error_dialog("The system's counters stay.");
-            } else if button_dialog("Delete Counter", &format!("Delete the counter {name} and its codes in the text?"), ["&Yes", "&No"]) == Some(0) {
+            } else if button_dialog("Delete Counter", &format!("Delete the counter {name}? The numbers in the text stay."), ["&Yes", "&No"]) == Some(0) {
                 state.borrow_mut().apply_m1_edit("Deleted a counter", |doc, sel| {
                     *sel = None;
-                    doc.delete_counter(&name);
+                    if let Some((pid, _)) = doc.wpd_prefix().and_then(|p| p.counter_by_name(&name)) {
+                        doc.delete_counter(pid);
+                    }
                 });
                 changed = true;
             }

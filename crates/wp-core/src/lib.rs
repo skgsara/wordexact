@@ -12,6 +12,7 @@ pub mod border_styles;
 pub mod bullets;
 pub mod chart;
 pub mod chart_look;
+mod code_place;
 pub mod codes;
 pub mod compare;
 pub mod convert;
@@ -25,6 +26,9 @@ pub mod equation;
 pub mod exchange;
 pub mod export;
 pub mod filename;
+pub mod find_codes;
+pub mod find_format;
+mod formula_eval;
 pub mod fit;
 pub mod format_codes;
 pub mod font_choice;
@@ -48,12 +52,23 @@ pub mod macro_files;
 mod macro_format;
 mod macro_graphics;
 mod macro_layout;
+pub mod macro_measure;
 mod macro_more;
+mod macro_params;
+mod macro_print;
+mod macro_undo;
+mod macro_wider;
+pub mod macro_record;
+mod macro_record_codes;
+mod macro_nest;
+mod macro_styles;
+mod style_properties;
 mod macro_parts;
 mod macro_refs;
 mod as_you_go;
 mod macro_select;
 mod macro_tables;
+mod macro_variables;
 pub mod merge;
 pub mod merge_codes;
 pub mod merge_engine;
@@ -80,6 +95,7 @@ pub mod web_page;
 mod table_edit;
 pub mod stroke_signs;
 pub mod style_contents;
+mod system_styles;
 pub mod table_formula;
 pub mod sheet;
 pub mod sheet_link;
@@ -139,8 +155,8 @@ pub use graphics::{
 };
 pub use native_table::{CellJustify, ColumnFormat, RowFormat, TableFormat, TablePosition};
 pub use table_formula::{
-    eval_formula, format_cell_number, parse_numeric_cell_text, shift_formula_refs, CalcTable,
-    CellNumberFormat, FormulaEnv, RecalcReport,
+    eval_formula, eval_formula_value, format_cell_number, parse_numeric_cell_text, shift_formula_refs, CalcTable,
+    CellNumberFormat, FormulaClock, FormulaEnv, FormulaValue, RecalcReport,
 };
 pub use compare::{
     compare_documents, remove_compare_markings, CompareGranularity, CompareOptions, CompareSummary,
@@ -166,8 +182,9 @@ pub use document::{
 };
 pub use gap_buffer::GapBuffer;
 pub use selection::{delete_words, space_pasted_words, SelectKind, SelectShape};
-pub use macro_layout::{move_by_character, step_to_letter, MacroLayout};
+pub use macro_layout::{move_by_character, step_to_letter, LayoutMemory, MacroLayout};
 pub use token_buffer::TokenBuffer;
+pub use style_properties::{StyleEnter, StyleProperties};
 pub use undo::{PrefixDelta, TokenPatch, UndoEntry, UndoLog};
 pub use export::{
     Booklet,

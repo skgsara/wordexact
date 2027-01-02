@@ -1,7 +1,9 @@
 //! A checker for English grammar, punctuation and style, for Tools > Grammatik and
 //! Grammar-As-You-Go (docs/re/40-tools-menu.md). The rules and texts are ours; only the names of
-//! the rule classes and of the writing styles are those of WP's dialog. Every rule looks at a few
-//! neighbouring words, and stays silent where such a look cannot decide.
+//! the rule classes and of the writing styles are those of WP's dialog. The rules here look at a few
+//! neighbouring words, those in `structure` at clauses; both stay silent where such a look cannot decide.
+
+mod structure;
 
 use crate::codes::Token;
 use crate::document::Document;
@@ -38,6 +40,11 @@ pub enum RuleClass {
     PossessiveForm,
     PronounCase,
     SubjectVerbAgreement,
+    CommaSplice,
+    IncompleteSentence,
+    NounPhrase,
+    RunOnSentence,
+    TenseShift,
     // Mechanical
     Capitalization,
     DoubledWord,
@@ -57,11 +64,12 @@ pub enum RuleGroup {
 use RuleClass as C;
 
 impl RuleClass {
-    pub const ALL: [RuleClass; 29] = [
+    pub const ALL: [RuleClass; 34] = [
         C::Abbreviation, C::Archaic, C::Cliche, C::Colloquial, C::EndOfSentencePreposition, C::Formalisms,
         C::GenderSpecific, C::LongSentence, C::PassiveVoice, C::Redundant, C::SecondPersonAddress, C::SplitInfinitive,
         C::VagueAdverb, C::Wordy, C::Article, C::Comparative, C::DoubleNegative, C::Homonym, C::IncorrectVerbForm,
-        C::Infinitive, C::PossessiveForm, C::PronounCase, C::SubjectVerbAgreement, C::Capitalization, C::DoubledWord,
+        C::Infinitive, C::PossessiveForm, C::PronounCase, C::SubjectVerbAgreement, C::CommaSplice, C::IncompleteSentence,
+        C::NounPhrase, C::RunOnSentence, C::TenseShift, C::Capitalization, C::DoubledWord,
         C::Punctuation, C::QuestionMark, C::SplitWords, C::Unbalanced,
     ];
 
@@ -91,6 +99,11 @@ impl RuleClass {
             C::PossessiveForm => "Possessive Form",
             C::PronounCase => "Pronoun Case",
             C::SubjectVerbAgreement => "Subject-Verb Agreement",
+            C::CommaSplice => "Comma Splice or Fused Sentence",
+            C::IncompleteSentence => "Incomplete Sentence",
+            C::NounPhrase => "Noun Phrase",
+            C::RunOnSentence => "Run-on Sentence",
+            C::TenseShift => "Tense Shift",
             C::Capitalization => "Capitalization",
             C::DoubledWord => "Doubled Word or Punctuation",
             C::Punctuation => "Punctuation",
@@ -179,7 +192,7 @@ impl GrammarOptions {
         all.off.extend(C::ALL.into_iter().filter(|c| c.group() == RuleGroup::Style));
         // A repeated word has the mark of the spell checker, and a half-typed sentence has open
         // brackets.
-        all.off.extend([C::DoubledWord, C::Unbalanced, C::QuestionMark]);
+        all.off.extend([C::DoubledWord, C::Unbalanced, C::QuestionMark, C::IncompleteSentence]);
         all
     }
 
@@ -421,6 +434,7 @@ impl Finder<'_> {
             self.phrases(p, s, i, &next_to);
         }
         self.whole(p, s, &after);
+        self.structure(p, s);
     }
 
     fn article(&mut self, p: &Paragraph, s: &Sentence, i: usize, neighbour: bool) {

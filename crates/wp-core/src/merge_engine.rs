@@ -46,6 +46,10 @@ pub trait MergeHost {
     fn message(&mut self, _command: u8, _text: &str) -> bool {
         false
     }
+    /// `doc` as it is laid out with the fonts of the program, for the line `SYSTEM(line)` tells.
+    fn lay_out(&self, _doc: &Document) -> Option<crate::layout::DocumentLayout> {
+        None
+    }
     /// Play a macro that the form names or holds, in `doc`: the document made so far, with the
     /// cursor at its end. The error says why it was not played. A form is no program a person has
     /// started, so a host asks first.
@@ -66,7 +70,8 @@ pub enum MergeMacro {
 }
 
 /// Play `what` in `doc`. A file is looked for in `folder` only, like all files a form names.
-pub fn play_merge_macro(folder: &std::path::Path, what: &MergeMacro, doc: &mut Document) -> Result<(), String> {
+/// `printer` gets what the macro prints.
+pub fn play_merge_macro(folder: &std::path::Path, what: &MergeMacro, doc: &mut Document, printer: Option<&mut crate::macro_engine::MacroPrinter>) -> Result<(), String> {
     thread_local! {
         /// How many macros of forms are being played inside one another.
         static DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
@@ -99,6 +104,8 @@ pub fn play_merge_macro(folder: &std::path::Path, what: &MergeMacro, doc: &mut D
         }
     };
     let mut host = crate::macro_engine::HeadlessMacroHost::new(doc);
+    let mut pass = printer.map(|p| move |doc: &Document, options: &crate::PrintJobOptions| p(doc, options));
+    host.printer = pass.as_mut().map(|p| p as &mut crate::macro_engine::MacroPrinter);
     crate::macro_engine::execute_macro(&source, &mut host, 1_000_000).map(|_| ()).map_err(|e| e.to_string())
 }
 
@@ -110,7 +117,7 @@ impl MergeHost for MacroMergeHost {
         self.0.read_document(name)
     }
     fn play_macro(&mut self, what: &MergeMacro, doc: &mut Document) -> Result<(), String> {
-        play_merge_macro(&self.0 .0, what, doc)
+        play_merge_macro(&self.0 .0, what, doc, None)
     }
 }
 
@@ -269,6 +276,51 @@ struct Output {
     sheet: Option<crate::sheet::SheetCode>,
 }
 
+/// Row, column or name of the cell in which `tokens` end, `0` outside of a table.
+fn cell_here(tokens: &[Token], what: &str) -> String {
+    let code = |t: &Token| match t {
+        Token::RawVariable(v) => (v.group, v.subgroup),
+        _ => (0, 0),
+    };
+    let (mut row, mut col) = (0usize, 0usize);
+    for t in tokens {
+        match code(t) {
+            (0xD4, 0x2A) | (0xD0, 0x11) => (row, col) = (0, 0),
+            (0xD0, 0x0B | 0x10) => (row, col) = (row + 1, 1),
+            (0xD0, 0x0A) => col += 1,
+            _ => {}
+        }
+    }
+    match what {
+        _ if row == 0 => "0".into(),
+        "row" => row.to_string(),
+        "column" => col.to_string(),
+        _ => format!("{}{row}", crate::macro_engine::col_idx_to_letters(col - 1)),
+    }
+}
+
+/// Behind the last record the fields of that record still have their values, but for one (live WP 8.1): the last
+/// field of the data file is empty if it is the first one asked for and nothing has read it before.
+#[derive(Default)]
+struct PastEnd {
+    /// Fields read since the last look for a record, and before it.
+    read: BTreeSet<usize>,
+    before: BTreeSet<usize>,
+    /// No field was asked for since then.
+    first: bool,
+}
+
+impl PastEnd {
+    /// Whether `field` has its value.
+    fn reads(&mut self, field: usize, last: bool) -> bool {
+        if std::mem::take(&mut self.first) && last && !self.before.contains(&field) {
+            return false;
+        }
+        self.read.insert(field);
+        true
+    }
+}
+
 struct Merge<'a> {
     host: &'a mut dyn MergeHost,
     prefix: Document,
@@ -290,8 +342,7 @@ struct Merge<'a> {
     made: usize,
     warnings: BTreeSet<String>,
     report: MergeReport,
-    /// A second REPEATROW came after all records were used.
-    only_first_field: bool,
+    past_end: std::cell::RefCell<PastEnd>,
     /// The form has a REPEATROW in a table row, which `run_merge` repeats.
     repeats_row: bool,
 }
@@ -347,7 +398,7 @@ pub fn run_merge(
         warnings: BTreeSet::new(),
         report: MergeReport { total_records, ..MergeReport::default() },
         repeats_row: false,
-        only_first_field: false,
+        past_end: Default::default(),
     };
     let mut program = Program::new(live_tokens(form.tokens().iter().skip(form.min_cursor())));
     let mut out = Output::default();
@@ -370,13 +421,19 @@ pub fn run_merge(
             merge.report.records_merged += 1;
         }
         let mut at = row.end;
-        // A second REPEATROW finds no record left: its row is written once, and from there on
-        // (from the end of the row, if it stands in the same one) only the first field has a
-        // value, that of the last record.
-        if let Some(next) = repeats.next().filter(|_| flow != Flow::Stop) {
-            flow = merge.run(&program, at..next.start.max(at), &mut out, 0);
-            at = next.start.max(at);
-            merge.only_first_field = true;
+        // Every later REPEATROW looks for a record as well, in front of its row and behind it, and finds none:
+        // its row is written once.
+        merge.no_record_left();
+        for next in repeats {
+            if next.start >= at && flow != Flow::Stop {
+                flow = merge.run(&program, at..next.start, &mut out, 0);
+                merge.no_record_left();
+                if flow != Flow::Stop {
+                    flow = merge.run(&program, next.clone(), &mut out, 0);
+                }
+                at = next.end;
+            }
+            merge.no_record_left();
         }
         if flow != Flow::Stop {
             merge.run(&program, at..program.tokens.len(), &mut out, 0);
@@ -479,6 +536,32 @@ impl Merge<'_> {
         let mut doc = self.prefix.clone();
         doc.insert_tokens(&crate::document::nested_tables_as_text(out.tokens.clone()));
         doc
+    }
+
+    /// The page where the text now ends, or the distance of its line from the top of the paper in inches, as WP's
+    /// status bar has it.
+    fn place(&self, out: &Output, line: bool) -> String {
+        let mut doc = self.so_far(out);
+        if cell_here(&out.tokens, "row") != "0" {
+            doc.insert_token(Token::RawVariable(crate::codes::RawVariableFunction::table_off()));
+            doc.set_cursor(doc.tokens().len() - 1);
+        }
+        let layout = self.host.lay_out(&doc).unwrap_or_else(|| {
+            crate::layout::layout_document_pages(&doc, &crate::layout::FallbackMetrics, &crate::layout::LayoutOptions::default())
+        });
+        let Some(at) = layout.cursor else { return String::new() };
+        if !line {
+            return (at.page_index + 1).to_string();
+        }
+        let text = format!("{:.4}", crate::units::Wpu(at.cursor.y_top_wpu).to_inches());
+        let text = text.trim_end_matches('0');
+        if text.ends_with('.') { format!("{text}0") } else { text.to_string() }
+    }
+
+    /// A REPEATROW has looked for another record of the data file, and there was none.
+    fn no_record_left(&mut self) {
+        let end = self.past_end.get_mut();
+        (end.before, end.first) = (std::mem::take(&mut end.read), true);
     }
 
     /// Go on with `doc`, which a macro has changed.
@@ -618,8 +701,12 @@ impl Merge<'_> {
         let name = name.trim();
         let name = name.strip_suffix('?').unwrap_or(name).trim_end();
         let Some(source) = self.sources.last() else { return &[] };
-        if self.only_first_field && self.sources.len() == 1 && source.data.field_index(name) != Some(0) {
-            return &[];
+        if self.repeats_row && self.sources.len() == 1 {
+            if let Some(field) = source.data.field_index(name) {
+                if !self.past_end.borrow_mut().reads(field, field + 1 == source.data.field_names.len()) {
+                    return &[];
+                }
+            }
         }
         source.record().map_or(&[], |record| source.data.get_tokens(record, name))
     }
@@ -729,8 +816,11 @@ impl Merge<'_> {
                     let name = plain(&self.params(prog, on, depth));
                     let value = self.field(&name).to_vec();
                     self.report.fields_substituted += 1;
+                    // The last field of a line tells: one that the data file does not have keeps the line (live WP 8.1).
+                    let plain_name = name.trim().strip_suffix('?').unwrap_or(name.trim()).trim_end();
+                    let known = self.sources.last().is_some_and(|s| s.data.field_index(plain_name).is_some());
                     let is_blank = plain(&value).trim().is_empty();
-                    out.blank_field |= is_blank;
+                    out.blank_field = known && (out.blank_field || is_blank);
                     self.push_all(out, value);
                 }
                 cmd::DATE => {
@@ -1034,14 +1124,14 @@ impl Merge<'_> {
                 cmd::SYSTEM => {
                     let name = plain(&self.params(prog, on, depth)).trim().to_ascii_lowercase();
                     let value = match name.as_str() {
-                        "page" => (1 + out.tokens.iter().filter(|t| matches!(t, Token::HardPage)).count()).to_string(),
                         // The result has no name yet.
                         "name" | "path" => String::new(),
-                        "column" | "row" | "cell" | "endnote" | "footnote" => "0".to_string(),
-                        "line" => {
-                            self.warn(command, "(line) is left empty: lines are not known while merging");
-                            String::new()
+                        "row" | "column" | "cell" => cell_here(&out.tokens, &name),
+                        "footnote" | "endnote" => {
+                            let sub = if name == "footnote" { 0x00 } else { 0x02 };
+                            out.tokens.iter().filter(|t| matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (0xD7, sub))).count().to_string()
                         }
+                        "page" | "line" => self.place(out, name == "line"),
                         _ => {
                             // WP ends the merge at a name it does not know.
                             self.warn(command, "names something unknown; the merge ended there");

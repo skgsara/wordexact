@@ -3,7 +3,7 @@
 //! commands after `FootnoteCreate ()` type into the note until `SubstructureExit ()`, and those
 //! between `StyleEditBegin` and `StyleEditEnd` change the style (docs/re/40-tools-menu.md).
 
-use crate::codes::{HeaderFooterKind, HeaderFooterOccurrence, NoteKind};
+use crate::codes::{HeaderFooterKind, HeaderFooterOccurrence, NoteKind, Token};
 use crate::document::Document;
 use crate::macro_engine::{MacroHost, MacroValue};
 use crate::macro_format::Args;
@@ -13,7 +13,12 @@ enum Place {
     /// The code at this token.
     Code(usize),
     Style(EditedStyle),
+    /// The text of the box that is being made, or its caption.
+    Box { caption: bool },
 }
+
+/// The text of a box that the macro has left, and whether it is the caption.
+pub(crate) type BoxText = (bool, Vec<Token>);
 
 /// The document that waits while the macro works in a part of it.
 pub(crate) struct Part {
@@ -22,29 +27,76 @@ pub(crate) struct Part {
     place: Place,
 }
 
+impl Part {
+    /// The kind and the number of the note this part is.
+    pub(crate) fn note(&self) -> Option<(NoteKind, u32)> {
+        let Place::Code(at) = self.place else { return None };
+        let kind = |t: &Token| match t {
+            Token::RawVariable(v) => v.note_on().map(|n| n.0),
+            _ => None,
+        };
+        let this = self.outer.tokens().get(at).and_then(|t| kind(&t))?;
+        let all = self.outer.tokens().iter_range(self.outer.min_cursor().min(at)..at + 1);
+        Some((this, all.filter(|t| kind(t) == Some(this)).count() as u32))
+    }
+}
+
 fn enter(parts: &mut Vec<Part>, host: &mut dyn MacroHost, place: Place) -> bool {
     let inner = match &place {
         Place::Code(at) => host.document().part_document(*at, false).map(|p| p.2),
         Place::Style(style) => host.document().style_document(*style),
+        Place::Box { .. } => None,
     };
     let Some(mut inner) = inner else { return false };
-    // Behind the number of a note, and behind the codes of a style.
-    inner.move_cursor_doc_end();
+    // In front of the text of a note but behind its number, and in front of the codes of a style.
+    match &place {
+        Place::Code(at) => {
+            let numbered = matches!(host.document().tokens().get(*at).as_deref(), Some(Token::RawVariable(v)) if v.note_on().is_some());
+            inner.move_cursor_text_start(numbered);
+        }
+        Place::Box { .. } => inner.move_cursor_doc_end(),
+        Place::Style(_) => _ = inner.set_cursor(0),
+    }
+    enter_document(parts, host, place, inner);
+    true
+}
+
+fn enter_document(parts: &mut Vec<Part>, host: &mut dyn MacroHost, place: Place, inner: Document) {
     let anchor = host.selection_anchor();
     host.set_selection_anchor(None);
     let outer = std::mem::replace(host.document_mut(), inner);
     parts.push(Part { outer, anchor, place });
-    true
+}
+
+/// Go into the text of a box or its caption, which now is `text`.
+pub(crate) fn enter_box(parts: &mut Vec<Part>, host: &mut dyn MacroHost, caption: bool, text: Vec<Token>) {
+    let doc = host.document();
+    let inner = Document::of_part(doc.wpd_prefix().cloned(), text, *doc.page());
+    enter_document(parts, host, Place::Box { caption }, inner);
+}
+
+pub(crate) fn in_box(parts: &[Part]) -> bool {
+    matches!(parts.last(), Some(Part { place: Place::Box { .. }, .. }))
 }
 
 /// Go back to the text, with or without the changes.
-pub(crate) fn leave(parts: &mut Vec<Part>, host: &mut dyn MacroHost, keep: bool) -> bool {
+pub(crate) fn leave(parts: &mut Vec<Part>, host: &mut dyn MacroHost, keep: bool, text: &mut Option<BoxText>) -> bool {
     let Some(part) = parts.pop() else { return false };
     let inner = std::mem::replace(host.document_mut(), part.outer);
     host.set_selection_anchor(part.anchor);
     if keep {
         match part.place {
             Place::Code(at) => drop(host.document_mut().set_part_document(at, false, &inner)),
+            Place::Box { caption } => {
+                let mut tokens: Vec<Token> = inner.tokens().iter().cloned().collect();
+                let held = |p: &crate::wpd::prefix::WpdPrefix| inner.wpd_prefix().is_none_or(|e| p.holds_packets_of(e, &tokens));
+                if !host.document().wpd_prefix().is_some_and(held) {
+                    if let Some(source) = inner.wpd_prefix() {
+                        host.document_mut().wpd_prefix_for_edit().adopt_packets(source, &mut tokens);
+                    }
+                }
+                *text = Some((caption, tokens));
+            }
             Place::Style(style) => {
                 // The codes of the document's own style stand in front of the text.
                 let behind = host.document().tokens().len() - host.document().cursor();
@@ -62,8 +114,8 @@ fn code_before_cursor(doc: &Document) -> Option<usize> {
     (0..doc.cursor()).rev().take(64).find(|&at| doc.part_at(at, false).is_some())
 }
 
-/// The note with this number, counted from the start of the text; without a number the next one
-/// behind the cursor.
+/// The note with this number, counted from the start of the text; without a number the last one in
+/// front of the cursor, as in live WP 8.1.
 fn find_note(doc: &Document, kind: NoteKind, number: &str) -> Option<usize> {
     use crate::part_text::PartKind;
     let wanted = match kind {
@@ -72,7 +124,7 @@ fn find_note(doc: &Document, kind: NoteKind, number: &str) -> Option<usize> {
     };
     let notes: Vec<usize> = (doc.min_cursor()..doc.tokens().len()).filter(|&i| doc.part_at(i, false).is_some_and(|p| p.0 == wanted)).collect();
     if number.trim().is_empty() {
-        return notes.iter().copied().find(|&i| i >= doc.cursor());
+        return notes.iter().copied().rfind(|&i| i < doc.cursor());
     }
     notes.get(number.trim().parse::<usize>().ok()?.checked_sub(1)?).copied()
 }
@@ -84,13 +136,14 @@ pub(crate) fn run(
     name: &str,
     args: &[(Option<String>, MacroValue)],
     host: &mut dyn MacroHost,
+    text: &mut Option<BoxText>,
 ) -> Option<bool> {
     let args = Args(args);
     let word = |at: usize| args.0.get(at).map(|a| a.1.as_string().to_ascii_lowercase()).unwrap_or_default();
     let word = |at: usize| word(at).trim_end_matches('!').to_string();
     let text_given = args.0.iter().any(|(n, v)| n.as_deref() == Some("text") || matches!(v, MacroValue::Str(s) if !s.is_empty()));
     Some(match name {
-        "substructureexit" if !parts.is_empty() => leave(parts, host, true),
+        "substructureexit" if !parts.is_empty() => leave(parts, host, true, text),
         "footnotecreate" | "endnotecreate" | "commentcreate" if !text_given => {
             let doc = host.document_mut();
             match name {
@@ -105,11 +158,6 @@ pub(crate) fn run(
             let kind = if name == "footnoteedit" { NoteKind::Footnote } else { NoteKind::Endnote };
             let number = args.0.first().map(|a| a.1.as_string()).unwrap_or_default();
             let Some(at) = find_note(host.document(), kind, &number) else { return Some(false) };
-            if number.trim().is_empty() {
-                // The next command without a number means the note after this one.
-                let off = (at..host.document().tokens().len()).find(|&i| matches!(host.document().tokens().get(i), Some(crate::codes::Token::RawVariable(v)) if v.group == 0xD7 && v.subgroup % 2 == 1));
-                host.document_mut().set_cursor(off.unwrap_or(at) + 1);
-            }
             enter(parts, host, Place::Code(at))
         }
         // WP: HeaderA (Create!), HeaderA (Edit!); ours: HeaderA (Every!; "text").
@@ -120,17 +168,21 @@ pub(crate) fn run(
             // WP puts these codes at the start of the paragraph, and the cursor stays.
             let behind = doc.tokens().len() - doc.cursor();
             if create {
-                let start = doc.paragraph_start_at(doc.cursor());
+                let start = doc.place_of_code(0xD6, subgroup, None);
                 doc.set_cursor(start);
-                match name {
-                    "headera" => drop(doc.insert_header_footer(HeaderFooterKind::HeaderA, HeaderFooterOccurrence::Every, &[])),
-                    "headerb" => drop(doc.insert_header_footer(HeaderFooterKind::HeaderB, HeaderFooterOccurrence::Every, &[])),
-                    "footera" => drop(doc.insert_header_footer(HeaderFooterKind::FooterA, HeaderFooterOccurrence::Every, &[])),
-                    "footerb" => drop(doc.insert_header_footer(HeaderFooterKind::FooterB, HeaderFooterOccurrence::Every, &[])),
-                    _ => {
-                        let kind = if name == "watermarka" { crate::codes::WatermarkKind::WatermarkA } else { crate::codes::WatermarkKind::WatermarkB };
-                        doc.insert_watermark(kind, HeaderFooterOccurrence::Every, &[], Some(25));
-                    }
+                let content = doc.header_start(subgroup);
+                let pages = match &word(1)[..] {
+                    "oddpages" | "1" => HeaderFooterOccurrence::Odd,
+                    "evenpages" | "2" => HeaderFooterOccurrence::Even,
+                    _ => HeaderFooterOccurrence::Every,
+                };
+                // It takes the place of one of its kind that stands there already.
+                doc.remove_codes_beside(0xD6, subgroup);
+                let header = HeaderFooterKind::from_wpd_subgroup(subgroup);
+                match (header, crate::codes::WatermarkKind::from_wpd_subgroup(subgroup)) {
+                    (Some(kind), _) => drop(doc.insert_header_footer(kind, pages, &content)),
+                    (None, Some(kind)) => drop(doc.insert_watermark(kind, pages, &content, None)),
+                    _ => {}
                 }
             }
             let at = doc.header_code_near(doc.cursor(), subgroup);
@@ -139,31 +191,17 @@ pub(crate) fn run(
             let Some(at) = at else { return Some(false) };
             enter(parts, host, Place::Code(at))
         }
-        "styleeditbegin" => {
-            let style = word(0);
-            let doc = host.document_mut();
-            let edited = match &style[..] {
-                "doc" | "docstyle" | "documentstyle" => Some(EditedStyle::Document),
-                _ => {
-                    let wanted = args.0.first().map(|a| a.1.as_string()).unwrap_or_default();
-                    let plain = style.strip_suffix("style").unwrap_or(&style).to_string();
-                    let known = doc.styles().into_iter().find(|s| s.name.eq_ignore_ascii_case(&wanted) || s.name.to_lowercase().replace(' ', "") == plain);
-                    known.map(|s| EditedStyle::Style(s.pid))
-                }
-            };
-            edited.is_some_and(|e| enter(parts, host, Place::Style(e)))
-        }
-        "styleeditend" => {
-            let keep = word(0) != "cancel";
-            if !matches!(parts.last(), Some(Part { place: Place::Style(_), .. })) {
-                return Some(true);
-            }
-            leave(parts, host, keep)
-        }
-        // Which half of the codes is shown; ours are both in the same text.
-        "stylecodes" => true,
         _ => return None,
     })
+}
+
+/// Go into the codes of a style.
+pub(crate) fn enter_style(parts: &mut Vec<Part>, host: &mut dyn MacroHost, style: EditedStyle) -> bool {
+    enter(parts, host, Place::Style(style))
+}
+
+pub(crate) fn in_style(parts: &[Part]) -> bool {
+    matches!(parts.last(), Some(Part { place: Place::Style(_), .. }))
 }
 
 /// Enter the full form that was just marked.

@@ -118,6 +118,12 @@ fn with_text(tokens: &[Token], numbered: bool, text: &str) -> Option<Vec<Token>>
 }
 
 impl Document {
+    /// To the first letter of a note, a header and the like: behind the styles and the number they begin with.
+    pub(crate) fn move_cursor_text_start(&mut self, numbered: bool) {
+        let tokens: Vec<Token> = self.tokens().iter().cloned().collect();
+        self.set_cursor(text_start(&tokens, numbered).max(self.min_cursor()));
+    }
+
     /// Kind and text packet of the part that the code at `at` shows.
     fn part_packet(&self, at: usize, caption: bool) -> Option<(PartKind, u16)> {
         let token = self.tokens().get(at)?;

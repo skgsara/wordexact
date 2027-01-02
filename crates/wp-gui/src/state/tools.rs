@@ -310,6 +310,66 @@ impl AppState {
         true
     }
 
+    /// The place of the document a style belongs to, and the style, if the editor of one is in front.
+    pub fn style_in_front(&self) -> Option<(usize, EditedStyle)> {
+        let part = self.active().part.as_ref()?;
+        let index = self.sessions.iter().position(|s| s.document.doc_id() == part.parent)?;
+        Some((index, part.style?))
+    }
+
+    pub fn document_at(&self, index: usize) -> Option<&Document> {
+        self.sessions.get(index).map(|s| &s.document)
+    }
+
+    /// Change name, type and the like of a style of the document at `index`.
+    pub fn set_style_properties_of(&mut self, index: usize, pid: u16, new: &wp_core::StyleProperties) -> bool {
+        let back = std::mem::replace(&mut self.active_session, index);
+        let mut done = false;
+        self.apply_m1_edit("Style", |doc, _| done = doc.set_style_properties(pid, new));
+        self.active_session = back;
+        self.re_render();
+        done
+    }
+
+    /// Where the style of new documents is kept, beside the preferences.
+    fn initial_style_path(&self) -> PathBuf {
+        let prefs = self.prefs_path.clone().unwrap_or_else(Self::default_prefs_path);
+        prefs.with_file_name("initialstyle.wpd")
+    }
+
+    /// Use as Default: the codes in the editor are those of every new document from now on.
+    pub fn use_style_as_default(&mut self) -> Result<(), String> {
+        let codes: Vec<wp_core::Token> = {
+            let doc = self.document();
+            doc.tokens().iter_range(doc.min_cursor()..doc.tokens().len()).cloned().collect()
+        };
+        let path = self.initial_style_path();
+        if codes.is_empty() {
+            return match fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", path.display())),
+                _ => Ok(()),
+            };
+        }
+        let mut new = Document::new();
+        new.set_style_document(EditedStyle::Document, self.document());
+        if let Some(folder) = path.parent() {
+            fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        }
+        wp_core::atomic_write(&path, &new.to_wpd_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// A new document, with the style that was made the default.
+    pub fn new_document_with_default_style(&self) -> Document {
+        // Without preferences, as in captures, nothing depends on who runs the program.
+        let read = self.prefs_path.as_ref().and_then(|_| fs::read(self.initial_style_path()).ok()).and_then(|b| Document::from_wpd_bytes(&b).ok());
+        let mut doc = Document::new();
+        if let Some(style) = read.and_then(|d| d.style_document(EditedStyle::Document)) {
+            doc.set_style_document(EditedStyle::Document, &style);
+            doc.move_cursor_doc_start();
+        }
+        doc
+    }
+
     fn show_new_session(&mut self, session: DocumentSession) {
         self.sessions.push(session);
         self.active_session = self.sessions.len() - 1;
@@ -325,51 +385,39 @@ impl AppState {
     pub fn close_style_view_as(&mut self, keep: bool, names: Option<(String, String)>, default: bool) -> Option<String> {
         let part = self.active().part.as_ref()?;
         let (style, parent) = (part.style?, part.parent);
+        if keep && default {
+            if let Err(e) = self.use_style_as_default() {
+                return Some(e);
+            }
+        }
         let problem = self.close_style_view(keep);
         if problem.is_some() || !keep {
             return problem;
         }
-        let Some(at) = self.sessions.iter().position(|s| s.document.doc_id() == parent) else { return None };
+        let at = self.sessions.iter().position(|s| s.document.doc_id() == parent)?;
         self.switch_document(at);
-        if let (EditedStyle::Style(pid), Some((name, about))) = (style, names) {
-            let doc = self.document();
-            if doc.style_name_by_pid(pid).as_deref() != Some(name.trim()) || doc.style_description(pid) != about {
-                let mut done = false;
-                self.apply_m1_edit("Style", |doc, _| done = doc.set_style_names(pid, &name, &about));
-                if !done {
-                    return Some("The style keeps its name: another style has the new one, or it is empty.".into());
-                }
-            }
+        match style {
+            EditedStyle::Style(pid) => self.name_style(at, pid, names),
+            _ => None,
         }
-        if default {
-            let mut plain = Document::new();
-            if let Some(from) = self.document().style_document(EditedStyle::Document) {
-                plain.set_style_document(EditedStyle::Document, &from);
-            }
-            let path = self.default_style_path()?;
-            if let Err(e) = wp_core::atomic_write(&path, &plain.to_wpd_bytes()) {
-                return Some(format!("{}: {e}", path.display()));
-            }
-        }
-        None
     }
 
-    /// The document with the initial style of new documents.
-    fn default_style_path(&self) -> Option<PathBuf> {
-        Some(self.prefs_path.as_ref()?.with_file_name("initial.wpd"))
-    }
-
-    /// A new document, with the initial style that was made the default one.
-    pub(crate) fn blank_document(&self) -> Document {
-        let kept = self.default_style_path().and_then(|p| fs::read(p).ok());
-        kept.and_then(|b| Document::from_wpd_bytes(&b).ok()).unwrap_or_default()
+    /// Give style `pid` of the document at `index` the name and description of its bar. Returns what went wrong.
+    pub fn name_style(&mut self, index: usize, pid: u16, names: Option<(String, String)>) -> Option<String> {
+        let (name, description) = names?;
+        let now = self.document_at(index)?.style_properties(pid)?;
+        let new = wp_core::StyleProperties { name: name.trim().into(), description, ..now.clone() };
+        if new == now || self.set_style_properties_of(index, pid, &new) {
+            return None;
+        }
+        Some("The style keeps its name: another style has the new one, or it is empty.".into())
     }
 
     /// At the start of the program: the empty document that is open gets that style too.
     pub fn use_default_style(&mut self) {
         let s = &self.sessions[0];
-        if s.file_path.is_none() && s.document.tokens().len() <= s.document.min_cursor() && self.default_style_path().is_some_and(|p| p.exists()) {
-            self.sessions[0].document = self.blank_document();
+        if s.file_path.is_none() && s.document.tokens().len() <= s.document.min_cursor() && self.prefs_path.is_some() && self.initial_style_path().exists() {
+            self.sessions[0].document = self.new_document_with_default_style();
             self.re_render();
         }
     }
@@ -454,15 +502,15 @@ impl AppState {
         self.tools.edit_after.take().filter(|p| p.is_file())
     }
 
-    /// Play the macro in the window in the document used before it, or in a new one.
-    pub fn play_macro_window(&mut self, source: &str) -> Result<MacroRunResult, String> {
+    /// Go from the window of the macro `source` to the document used before it, or to a new one, to play it there.
+    pub fn leave_macro_window(&mut self, source: &str) -> Result<(), String> {
         wp_core::parse_macro(source).map_err(|e| e.to_string())?;
         let target = (0..self.sessions.len()).rev().find(|&i| self.sessions[i].macro_window.is_none() && self.sessions[i].part.is_none());
         match target {
             Some(i) => drop(self.switch_document(i)),
             None => drop(self.new_document_tab()),
         }
-        self.play_macro_source(source)
+        Ok(())
     }
 
     /// Run `make` on the document as Tools > Generate does: one step for Undo, all pages laid out again.

@@ -30,6 +30,11 @@ pub(crate) struct BoxDraft {
     spec: BoxSpec,
     /// Where the box is in the document, if it is being edited.
     at: Option<usize>,
+    /// The style belongs to a paragraph or a page: the code stands at the start of the paragraph, and the
+    /// cursor goes there, even if the macro attaches the box to something else (live WP 8.1).
+    in_front: bool,
+    /// Made by `TextBoxCreate`: the box is complete when its text is left.
+    whole: bool,
     /// Names of the style, border and fill that were asked for. An empty name is none.
     style: Option<String>,
     border: Option<Option<String>>,
@@ -43,8 +48,51 @@ pub(crate) struct BoxDraft {
     on_disk: Option<String>,
     content: Vec<Token>,
     caption: Vec<Token>,
-    /// Where the text that is being edited starts in the document, and whether it is the caption.
-    editing: Option<(usize, bool)>,
+    /// Colors of the fill, in front and behind.
+    fill_colors: Option<[[u8; 4]; 2]>,
+}
+
+/// The place of the box that is being edited, if it is in the document already.
+pub(crate) fn edited_box(draft: &Option<Draft>) -> Option<usize> {
+    match draft {
+        Some(Draft::Box(b)) => b.at,
+        _ => None,
+    }
+}
+
+/// For the commands that edit the text of a box: whether it is the caption, and the text there is.
+pub(crate) fn text_to_edit(draft: &mut Option<Draft>, name: &str, doc: &mut Document) -> Option<(bool, Vec<Token>)> {
+    let Some(Draft::Box(b)) = draft else { return None };
+    let caption = match name {
+        "boxtextedit" | "boxcontentedit" => false,
+        "boxcaptionedit" => true,
+        _ => return None,
+    };
+    if name == "boxtextedit" {
+        b.spec.content = CONTENT_TEXT;
+    }
+    let now = if caption { &b.caption } else { &b.content };
+    if !now.is_empty() {
+        return Some((caption, now.clone()));
+    }
+    let pid = if caption { b.spec.caption_pid } else { b.spec.text_pid };
+    if let Some(text) = Some(pid).filter(|p| *p != 0).and_then(|p| doc.subdocument_tokens(p)) {
+        return Some((caption, text));
+    }
+    // A caption is written with the number and style of its kind; its text alone is made here.
+    let text = if caption || b.spec.content == CONTENT_EQUATION { Vec::new() } else { doc.style_start(34) };
+    Some((caption, text))
+}
+
+/// Whether the box is complete now that its text was left.
+pub(crate) fn box_is_whole(draft: &Option<Draft>) -> bool {
+    matches!(draft, Some(Draft::Box(b)) if b.whole)
+}
+
+pub(crate) fn take_text(draft: &mut Option<Draft>, text: Option<(bool, Vec<Token>)>) {
+    if let (Some(Draft::Box(b)), Some((caption, tokens))) = (draft, text) {
+        *(if caption { &mut b.caption } else { &mut b.content }) = tokens;
+    }
 }
 
 /// Lower-case text of an argument, without the `!` of an enumeration.
@@ -175,7 +223,17 @@ pub(crate) fn run(draft: &mut Option<Draft>, name: &str, args: &Args, doc: &mut 
             let style = box_style(&word(args, 0));
             let look = box_style_name(style).and_then(|name| doc.box_style_look(name));
             let spec = look.unwrap_or_else(|| BoxSpec::system(style));
-            *draft = Some(Draft::Box(Box::new(BoxDraft { spec, ..BoxDraft::default() })));
+            let in_front = spec.general & 7 != 2;
+            *draft = Some(Draft::Box(Box::new(BoxDraft { spec, in_front, ..BoxDraft::default() })));
+        }
+        // Their text follows; see `text_of_new_box`.
+        "textboxcreate" | "equationcreate" if args.is_empty() => {
+            let (kind, content) = if name == "textboxcreate" { ("Text", CONTENT_TEXT) } else { ("InlineEquation", CONTENT_EQUATION) };
+            run(draft, "boxcreate", &[(None, MacroValue::Str(kind.into()))], doc);
+            if let Some(Draft::Box(b)) = draft {
+                b.spec.content = content;
+                b.whole = name == "textboxcreate";
+            }
         }
         "boxedit" | "boxeditnext" | "boxeditprevious" => {
             let found = find_code(doc, name, args, |doc, i| doc.box_at(i).is_some());
@@ -191,8 +249,7 @@ pub(crate) fn run(draft: &mut Option<Draft>, name: &str, args: &Args, doc: &mut 
         }
         _ if name.contains("style") && style_command(draft, name, args, doc) => {}
         "boxend" => {
-            if let Some(Draft::Box(mut b)) = draft.take_if(|d| matches!(d, Draft::Box(_))) {
-                b.end_edit(doc);
+            if let Some(Draft::Box(b)) = draft.take_if(|d| matches!(d, Draft::Box(_))) {
                 if word(args, 0) != "cancel" {
                     match b.at {
                         Some(at) => b.replace(doc, at),
@@ -208,7 +265,6 @@ pub(crate) fn run(draft: &mut Option<Draft>, name: &str, args: &Args, doc: &mut 
             }
         }
         _ if name.starts_with("box")
-            || name == "substructureexit"
             || (matches!(name, "bordersetspacing" | "borderinsidespacing" | "borderoutsidespacing") && matches!(draft, Some(Draft::Box(_) | Draft::BoxStyle(..)))) =>
         {
             if let Some(Draft::Box(b) | Draft::BoxStyle(_, b)) = draft {
@@ -223,6 +279,11 @@ pub(crate) fn run(draft: &mut Option<Draft>, name: &str, args: &Args, doc: &mut 
         _ if name.starts_with("border") && matches!(draft, Some(Draft::BorderStyle(..))) => {
             if let Some(Draft::BorderStyle(_, b)) = draft {
                 border_command(b, &name["border".len()..], args, doc);
+            }
+        }
+        "fillcolors" if matches!(draft, Some(Draft::Box(_) | Draft::BoxStyle(..))) => {
+            if let Some(Draft::Box(b) | Draft::BoxStyle(_, b)) = draft {
+                b.fill_colors = Some([color(args, 0), color(args, 5)]);
             }
         }
         _ if name.starts_with("fill") && matches!(draft, Some(Draft::FillStyle(..))) => {
@@ -433,7 +494,13 @@ fn line_command(l: &mut LineSpec, name: &str, args: &Args) {
         "type" => {
             let vertical = first == "vertical";
             if vertical != l.vertical {
+                // Live WP 8.1 begins with a horizontal line: its length stays, and the line gets an eighth of an
+                // inch of space and stands at the top margin.
+                let length = l.length;
                 *l = if vertical { LineSpec::vertical() } else { LineSpec::horizontal() };
+                if vertical {
+                    (l.length, l.space, l.v_flags) = (length, [150, 0], 1);
+                }
             }
         }
         "horizontalposition" => match side(&first) {
@@ -479,17 +546,6 @@ fn line_command(l: &mut LineSpec, name: &str, args: &Args) {
 }
 
 impl BoxDraft {
-    fn end_edit(&mut self, doc: &mut Document) {
-        let Some((start, caption)) = self.editing.take() else { return };
-        let end = doc.cursor();
-        if start >= end {
-            return;
-        }
-        let tokens = (start..end).filter_map(|i| doc.tokens().get(i).cloned()).collect();
-        doc.delete_range(start, end);
-        *(if caption { &mut self.caption } else { &mut self.content }) = tokens;
-    }
-
     fn insert(self, doc: &mut Document) {
         let mut spec = self.spec;
         let equation: String;
@@ -511,6 +567,14 @@ impl BoxDraft {
             spec.width.0 = 1;
         }
         Self::named_looks(&self.border, &self.fill, &mut spec, doc);
+        spec.fill_colors = self.fill_colors.or(spec.fill_colors);
+        if self.in_front {
+            // Behind the boxes that are there already.
+            let is_box = |i: usize| matches!(&doc.tokens()[i], Token::RawVariable(v) if v.group == 0xDF && v.subgroup < 3) || doc.tokens()[i].is_unseen_mark();
+            let (start, end) = doc.line_token_bounds(doc.cursor());
+            let place = (start..end).find(|&i| !is_box(i)).unwrap_or(end);
+            doc.set_cursor(place);
+        }
         doc.insert_box_spec(spec, content, &self.caption);
         if let Some(file) = &self.on_disk {
             let at = (0..doc.cursor()).rev().find(|&i| doc.box_at(i).is_some());
@@ -539,6 +603,7 @@ impl BoxDraft {
         }
         if let Some(mut spec) = doc.box_at(at) {
             Self::named_looks(&self.border, &self.fill, &mut spec, doc);
+            spec.fill_colors = self.fill_colors.or(spec.fill_colors);
             doc.change_box(at, |b| *b = spec);
         }
         if !self.image.is_empty() {
@@ -586,18 +651,8 @@ impl BoxDraft {
         let s = &mut self.spec;
         let first = word(args, 0);
         match name {
-            "boxtextedit" | "boxcontentedit" => {
-                if name == "boxtextedit" {
-                    s.content = CONTENT_TEXT;
-                }
-                self.end_edit(doc);
-                self.editing = Some((doc.cursor(), false));
-            }
-            "boxcaptionedit" => {
-                self.end_edit(doc);
-                self.editing = Some((doc.cursor(), true));
-            }
-            "boxtexteditend" | "boxcaptioneditend" | "boxcontenteditend" | "substructureexit" => self.end_edit(doc),
+            // The text is taken over by `take_text`.
+            "boxtexteditend" | "boxcaptioneditend" | "boxcontenteditend" => {}
             "boxcontenttype" => {
                 s.content = match first.as_str() {
                     "text" => CONTENT_TEXT,
@@ -733,6 +788,11 @@ impl BoxDraft {
                     plain == bare || format!("{plain}border") == bare || format!("{plain}fill") == bare
                 };
                 let found = by_number.map(str::to_string).or_else(|| names.iter().find(same).cloned());
+                // Live WP 8.1 ties a figure box to the paragraph again here, when its look changes.
+                let same = border && found.as_deref() == Some("Single");
+                if s.style == STYLE_FIGURE && s.general & 7 == 0 && !same {
+                    s.general |= 1;
+                }
                 *(if border { &mut self.border } else { &mut self.fill }) = Some(found);
             }
             "boxchangestyle" => {

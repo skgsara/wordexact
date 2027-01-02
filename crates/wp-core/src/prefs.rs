@@ -477,8 +477,18 @@ pub struct FileMenuPrefs {
     pub style_library: bool,
     /// How many actions Undo can take back.
     pub undo_items: u32,
+    /// Outline Define > Options > Setup: whether definitions of the document, the personal library and WP's own are
+    /// listed, and whether new ones go to the personal library.
+    #[serde(default = "all_outlines")]
+    pub outlines_shown: [bool; 3],
+    #[serde(default)]
+    pub outlines_personal: bool,
     /// Personal Info of ExpressDocs: name, title, company, address, city, phone, fax.
     pub personal: [String; 7],
+}
+
+fn all_outlines() -> [bool; 3] {
+    [true; 3]
 }
 
 impl Default for FileMenuPrefs {
@@ -502,6 +512,8 @@ impl Default for FileMenuPrefs {
             labels: String::new(),
             style_library: true,
             undo_items: 256,
+            outlines_shown: [true; 3],
+            outlines_personal: false,
             personal: Default::default(),
         }
     }
@@ -530,6 +542,8 @@ impl FileMenuPrefs {
             ("labels".into(), self.labels.clone()),
             ("style_library".into(), self.style_library.to_string()),
             ("undo_items".into(), self.undo_items.to_string()),
+            ("outlines_shown".into(), self.outlines_shown.map(|on| if on { "1" } else { "0" }).concat()),
+            ("outlines_personal".into(), self.outlines_personal.to_string()),
         ];
         out.extend(Self::PERSONAL.iter().zip(&self.personal).map(|(k, v)| (format!("personal_{k}"), v.clone())));
         out
@@ -555,6 +569,11 @@ impl FileMenuPrefs {
             "labels" => self.labels = val.into(),
             "style_library" => self.style_library = parse_bool_val(val)?,
             "undo_items" => self.undo_items = val.parse::<u32>().ok()?.clamp(1, 9999),
+            "outlines_shown" => {
+                let shown: Vec<bool> = val.chars().map(|c| c != '0').collect();
+                self.outlines_shown = shown.try_into().ok()?;
+            }
+            "outlines_personal" => self.outlines_personal = parse_bool_val(val)?,
             "link_icons" => self.link_icons = parse_bool_val(val)?,
             _ => {
                 let at = key.strip_prefix("personal_").and_then(|k| Self::PERSONAL.iter().position(|p| *p == k));
@@ -807,7 +826,7 @@ impl ProofingPrefs {
     /// Keep the words in which the list of `engine` differs from the one the program brings along.
     pub fn set_quick_correct_words(&mut self, engine: &crate::QuickCorrectEngine) {
         let builtin = crate::QuickCorrectEngine::new();
-        let (now, then) = (engine.entries(), builtin.entries());
+        let (now, then) = (engine.all_lists(), builtin.all_lists());
         let gone = then.keys().filter(|w| !now.contains_key(*w)).map(|w| (w.clone(), None));
         let new = now.iter().filter(|(w, with)| then.get(*w) != Some(with)).map(|(w, with)| (w.clone(), Some(with.clone())));
         self.quick_correct_words = gone.chain(new).collect();
@@ -816,10 +835,7 @@ impl ProofingPrefs {
     /// Put the words of the user into the list of `engine`.
     pub fn apply_quick_correct_words(&self, engine: &mut crate::QuickCorrectEngine) {
         for (word, with) in &self.quick_correct_words {
-            match with {
-                Some(with) => engine.add_entry(word, with),
-                None => _ = engine.remove_entry(word),
-            }
+            engine.change_list(word, with.as_deref());
         }
     }
 

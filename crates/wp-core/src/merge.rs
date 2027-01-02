@@ -1039,6 +1039,8 @@ pub fn sort_document(doc: &mut Document, opts: &SortOptions) -> Result<usize, Me
                     cur.push(t);
                 }
             }
+            // The line end of the last line stays at the end.
+            let ends = cur.is_empty() && !records.is_empty();
             if !cur.is_empty() {
                 records.push(cur);
             }
@@ -1049,6 +1051,9 @@ pub fn sort_document(doc: &mut Document, opts: &SortOptions) -> Result<usize, Me
                     rebuilt.push(Token::HardReturn);
                 }
                 rebuilt.extend(rec);
+            }
+            if ends {
+                rebuilt.push(Token::HardReturn);
             }
             let end_len = doc.tokens().len();
             doc.replace_range_with_tokens(min_c, end_len, &rebuilt);
@@ -1076,6 +1081,11 @@ pub fn sort_document(doc: &mut Document, opts: &SortOptions) -> Result<usize, Me
                     cur.push(t);
                 }
             }
+            // Line ends behind the last paragraph stay at the end.
+            let mut behind = Vec::new();
+            while cur.last() == Some(&Token::HardReturn) {
+                behind.extend(cur.pop());
+            }
             if !cur.is_empty() {
                 records.push(cur);
             }
@@ -1088,6 +1098,7 @@ pub fn sort_document(doc: &mut Document, opts: &SortOptions) -> Result<usize, Me
                 }
                 rebuilt.extend(rec);
             }
+            rebuilt.extend(behind);
             let end_len = doc.tokens().len();
             doc.replace_range_with_tokens(min_c, end_len, &rebuilt);
             doc.move_cursor_doc_start();

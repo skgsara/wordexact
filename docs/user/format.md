@@ -71,7 +71,7 @@ A setting from this menu holds from the cursor on, to the next setting of its ki
 <!-- index: Overstrike; Manual Kerning; Printer Command; Advance; Word Spacing and Letterspacing; spacing between words; spacing between letters -->
 
 - **Typesetting > Advance...** moves the text that follows up, down, left, right, or to an exact place on the page.
-- **Typesetting > Word/Letter Spacing...** sets the space between words and between letters.
+- **Typesetting > Word/Letter Spacing...** sets the space between words and between letters, as a part of the usual space or with Set Pitch as letters to the inch. The two fields follow each other.
 - **Typesetting > Overstrike...** prints several characters in the same place.
 - **Typesetting > Manual Kerning...** moves two letters closer together or further apart.
 - **Typesetting > Printer Command...** sends a command to a PostScript printer. Use it only if you know the printer's language.
@@ -93,9 +93,14 @@ These commands are in the Format menu while **View > Web Page** is on.
 - **Text/Background Colors...** sets the colors of the page and of its links. The window shows the background.
 
 ## Styles
-<!-- index: Styles; Create Style; styles; headings; Style List -->
+<!-- index: Styles; Create Style; Styles Editor; Copy Style; Delete Styles; styles; headings; Style List; Enter key in a style -->
 
-**Styles...** keeps formatting under a name (Alt+F8). **Edit...** opens the codes of a style in a window of their own; OK on the bar keeps them, and all text that uses the style changes. Five heading levels are there from the start, and they are in the property bar too.
+**Styles...** keeps formatting under a name (Alt+F8). Choose a style and press Apply; `<None>` takes the style of the paragraph away. Five heading levels are there from the start, and they are in the property bar too.
+
+- **Create...** makes a style.
+- **Edit...** opens the codes of a style in a window of their own. OK on the bar keeps them, and all text that uses the style changes. Off Codes shows the codes at its end.
+- **Properties...** has the name, a description, the type, and what Enter does in the style: with Enter Key will Chain to it goes on with the same style, with another one, or ends the style.
+- **Options** copies and deletes a style, takes the styles of another document over (Retrieve...), and writes yours into a file (Save As...). Delete asks whether the formatting stays in the text.
 
 ## Graphics styles
 <!-- index: Graphics Styles; Create Graphics Style; Edit Box Style; Edit Line Style; Edit Border Style; Edit Fill Style; round corners; shadow -->
@@ -110,7 +115,7 @@ These commands work on the table, or the cell, the cursor is in.
 - **Table > Insert Row**, **Table > Delete Row**, **Table > Insert Column** and **Table > Delete Column** change its size.
 - **Table > Join Cells** joins the cell with the one beside it, **Table > Split Cell** divides it.
 - **Table > Header Row** repeats the row at the top of every page the table runs onto.
-- **Table > Format...** has the alignment, margins, number format and size of cells, columns and the table.
+- **Table > Format...** has the alignment, margins, number format and size of cells, columns and the table. A number you type gets the chosen form when the cursor leaves its cell.
 - **Table > SpeedFormat...** gives the whole table one of 40 ready looks: lines, fills and a joined first row. **Insert > Table...** has the same list for a new table.
 - **Table > Borders/Fill...** has its lines and shades.
 - **Table > Formula...** puts a formula into the cell, such as `A1+B1` or `SUM(A1:A5)`.

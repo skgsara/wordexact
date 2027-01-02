@@ -574,7 +574,7 @@ impl Builder {
         }
         let whole = name.to_string();
         let name: String = name.chars().take(60).collect();
-        let data = BookmarkPacketData { name, is_quickmark: false, is_selected: true, is_selected_end: false };
+        let data = BookmarkPacketData { name, is_quickmark: false, is_selected: true, is_selected_end: false, generated: false };
         let pid = self.prefix().add_bookmark_packet(&data);
         s.bookmarks.push((whole, pid));
         s.out.push(code(RawVariableFunction::bookmark_around(pid, false)));

@@ -212,7 +212,7 @@ pub(crate) fn run(
             let toa = name.starts_with("toa");
             let d = definition(doc, &if toa { text("sectionname", 0) } else { text("listname", 0) }, toa);
             if !doc.delete_definition(&d.definition) {
-                host.log_message(&format!("{name}: {} is used in the text and stays", d.name()));
+                host.log_message(&format!("{name}: there is no definition {}", d.name()));
             }
         }
         "listdefinitionretrieve" | "toadefinitionretrieve" => {
@@ -356,7 +356,16 @@ fn outline(draft: &mut Option<OutlineDraft>, name: &str, args: &Args, host: &mut
             if doc.outline_item_level().is_some() {
                 doc.insert_token(Token::HardReturn);
             }
+            // Text that is there keeps its place: the code goes to the start of the paragraph.
+            let behind = doc.tokens().len() - doc.cursor();
+            if name == "outlinestyleselect" {
+                let start = doc.line_token_bounds(doc.cursor()).0;
+                doc.set_cursor(start);
+            }
             doc.begin_outline(pid, true);
+            if name == "outlinestyleselect" {
+                doc.set_cursor(doc.tokens().len() - behind);
+            }
             // The paragraph becomes the first item.
             if name == "outlinebeginnew" {
                 doc.insert_outline_item(1, false, "");

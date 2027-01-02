@@ -1196,8 +1196,8 @@ fn has_irregular_two_caps(word: &str) -> bool {
     chars[0].is_ascii_uppercase()
         && chars[1].is_ascii_uppercase()
         && chars[2..].iter().all(|c| c.is_ascii_lowercase())
-        // PCs, TVs, IDs and similar are correct as written.
-        && !is_acronym_plural(word)
+        // Of 25 such words live WP 8.1 leaves these alone; `IDs` and `DJs` become `Ids` and `Djs`.
+        && !matches!(word, "CDs" | "PCs" | "TVs" | "RVs")
         && !lexicon::has_exact_case(word)
 }
 
@@ -1609,6 +1609,10 @@ pub struct QuickCorrectEvent {
 #[derive(Debug, Clone)]
 pub struct QuickCorrectEngine {
     entries: BTreeMap<String, String>,
+    /// Words that become links when they are typed behind `@`, and where they lead.
+    links: BTreeMap<String, String>,
+    /// Abbreviations after which a sentence goes on, without their full stop.
+    exceptions: BTreeSet<String>,
     pub options: QuickCorrectOptions,
 }
 
@@ -1626,7 +1630,52 @@ impl QuickCorrectEngine {
         }
         Self {
             entries,
+            links: LINK_WORDS.iter().map(|(w, to)| (w.to_string(), to.to_string())).collect(),
+            exceptions: EXCEPTIONS.split_whitespace().map(str::to_string).collect(),
             options: QuickCorrectOptions::default(),
+        }
+    }
+
+    pub fn links(&self) -> &BTreeMap<String, String> {
+        &self.links
+    }
+
+    pub fn set_links(&mut self, links: BTreeMap<String, String>) {
+        self.links = links;
+    }
+
+    pub fn exceptions(&self) -> &BTreeSet<String> {
+        &self.exceptions
+    }
+
+    pub fn set_exceptions(&mut self, exceptions: BTreeSet<String>) {
+        self.exceptions = exceptions;
+    }
+
+    /// Everything the lists hold, under names that tell them apart.
+    pub(crate) fn all_lists(&self) -> BTreeMap<String, String> {
+        let links = self.links.iter().map(|(w, to)| (format!("{LINK}{w}"), to.clone()));
+        let exceptions = self.exceptions.iter().map(|w| (format!("{EXCEPTION}{w}"), "yes".to_string()));
+        self.entries.clone().into_iter().chain(links).chain(exceptions).collect()
+    }
+
+    /// Put one line of [`Self::all_lists`] in, or take it out.
+    pub(crate) fn change_list(&mut self, word: &str, with: Option<&str>) {
+        if let Some(link) = word.strip_prefix(LINK) {
+            match with {
+                Some(to) => _ = self.links.insert(link.to_string(), to.to_string()),
+                None => _ = self.links.remove(link),
+            }
+        } else if let Some(stop) = word.strip_prefix(EXCEPTION) {
+            match with {
+                Some(_) => _ = self.exceptions.insert(stop.to_string()),
+                None => _ = self.exceptions.remove(stop),
+            }
+        } else {
+            match with {
+                Some(with) => self.add_entry(word, with),
+                None => _ = self.remove_entry(word),
+            }
         }
     }
 
@@ -1703,7 +1752,7 @@ impl QuickCorrectEngine {
         } else if self.options.correct_two_caps && has_irregular_two_caps(&raw_word) {
             fix_two_caps(&raw_word)
         } else if self.options.capitalize_sentence
-            && is_sentence_start(doc, min_c, word_start)
+            && is_sentence_start(doc, min_c, word_start, &self.exceptions)
             && raw_word
                 .chars()
                 .next()
@@ -1715,7 +1764,7 @@ impl QuickCorrectEngine {
         };
 
         if self.options.capitalize_sentence
-            && is_sentence_start(doc, min_c, word_start)
+            && is_sentence_start(doc, min_c, word_start, &self.exceptions)
             && lower.chars().any(|c| c.is_ascii_alphabetic())
             && replacement
                 .chars()
@@ -1777,40 +1826,43 @@ impl QuickCorrectEngine {
     }
 }
 
-/// Abbreviations (lowercase, without the full stop) that are usually followed by more of the
-/// same sentence. WP 8.1 has such a list too: it leaves the word after `vs.`, `dr.`, `etc.` and
-/// `approx.` alone, although not the word after `mr.` or `vol.`.
-const ABBREVIATIONS: &[&str] = &[
-    "al", "approx", "apr", "aug", "ave", "blvd", "bros", "ca", "capt", "cf", "ch", "cir",
-    "co", "col", "corp", "ct", "dec", "dept", "dr", "ed", "eds", "est", "etc", "ext", "feb", "fig",
-    "figs", "ft", "gen", "gov", "hon", "hr", "hrs", "inc", "jan", "jr", "jul", "jun", "lb",
-    "lbs", "lt", "ltd", "messrs", "min", "misc", "mr", "mrs", "ms", "mt", "no", "nos", "nov",
-    "oct", "oz", "para", "pl", "pp", "pres", "prof", "pt", "rd", "ref", "rep", "rev", "sec", "sen",
-    "sept", "seq", "sgt", "sr", "st", "supp", "tel", "thu", "tue", "univ", "viz", "vol", "vols",
-    "vs", "yr", "yrs",
-];
+/// Words that a full stop shortens, so that the next word gets no capital. Measured: of 474 abbreviations typed into
+/// live WP 8.1 it takes these for exceptions. The list can be changed in the dialog, as in WP.
+const EXCEPTIONS: &str =
+    "a acct approx appt apr apt assoc asst aug ave avg b bu c co cont corp ct cu d dec dept dr e esp est etc ext \
+     f feb fri ft g gal gov govt h hr hrs ib ibid inc int is j jan jr jul k l lit ln m mar max mfg mi min misc \
+     mon n nat natl neg no nos nov o obj oct orig p pl pos prev psi pt q qt qty r rd rec rel rev s sat sci sep \
+     sept spec specif sq sr st subj sun t temp thurs tot tues u univ v var vs w wed x y yd z";
+
+/// Words behind `@` that become links, seen in live WP 8.1.
+const LINK_WORDS: [(&str, &str); 2] = [("corel", "http://www.corel.com"), ("yahoo", "http://www.yahoo.com")];
+
+/// How links and exceptions stand among the changed words in the preferences.
+const LINK: &str = "link:";
+const EXCEPTION: &str = "exception:";
 
 /// `true` if the full stop at `dot` belongs to an abbreviation: a listed one, a single letter
 /// (`v.`, `J.`) or letters with stops between them (`e.g.`, `p.m.`, also `...`).
-fn is_abbreviation_stop(doc: &Document, min_c: usize, dot: usize) -> bool {
+fn is_abbreviation_stop(doc: &Document, min_c: usize, dot: usize, exceptions: &BTreeSet<String>) -> bool {
     use crate::codes::Token;
     let mut letters = String::new();
     let mut i = dot;
     while i > min_c {
         i -= 1;
         match doc.tokens().get(i) {
-            Some(Token::Char('.')) => return letters.chars().count() <= 1,
+            // The letters behind the last stop count: `e.g.`, `p.m.`.
+            Some(Token::Char('.')) if letters.is_empty() => return true,
+            Some(Token::Char('.')) => break,
             Some(Token::Char(c)) if c.is_alphabetic() => letters.insert(0, *c),
             Some(Token::Char(c)) if c.is_ascii_digit() => return false,
             Some(Token::AttrOn(_)) | Some(Token::AttrOff(_)) => {}
             _ => break,
         }
     }
-    let lower = letters.to_lowercase();
-    (letters.chars().count() == 1 && lower != "i") || ABBREVIATIONS.contains(&lower.as_str())
+    exceptions.contains(&letters.to_lowercase())
 }
 
-pub(crate) fn is_sentence_start(doc: &Document, min_c: usize, word_start: usize) -> bool {
+pub(crate) fn is_sentence_start(doc: &Document, min_c: usize, word_start: usize, exceptions: &BTreeSet<String>) -> bool {
     use crate::codes::Token;
     let mut i = word_start;
     let mut saw_space = false;
@@ -1828,7 +1880,7 @@ pub(crate) fn is_sentence_start(doc: &Document, min_c: usize, word_start: usize)
             // Marks that open a quotation or a remark.
             Some(Token::Char('(' | '[' | '"' | '\'' | '\u{201C}' | '\u{2018}')) if !saw_space => {}
             Some(Token::Char('.')) => {
-                return saw_space && !is_abbreviation_stop(doc, min_c, i);
+                return saw_space && !is_abbreviation_stop(doc, min_c, i, exceptions);
             }
             Some(Token::Char('!' | '?')) => return saw_space,
             Some(_) => return false,
@@ -2776,11 +2828,20 @@ mod tests {
             "X nw si ehr nad ot fo yr NAD OT FO YR CNA Nw Si Ehr Nad Ot Fo Yr cna ",
             "X fruit, e.g. apples, i.e. the usual, etc. and so on, 5 p.m. on the corner, U.S. senator ",
             "X Dr. van Berg, no. seven, Inc. and Co. or approx. five, J. smith ",
-            // WP 8.1 writes `Mr. De` and `vol. Ii`; that is not worth copying.
-            "X Mr. de Gaulle, vol. ii, fig. four, Ltd. entities ",
         ] {
             assert_eq!(quick_typed(text), text);
         }
+        // These are no exceptions in WP 8.1's list, and wordexact does as WP does.
+        assert_eq!(quick_typed("X Mr. de Gaulle, vol. two, Ltd. entities "), "X Mr. De Gaulle, vol. Two, Ltd. Entities ");
+        let mut engine = QuickCorrectEngine::new();
+        engine.change_list("exception:mr", Some("yes"));
+        engine.change_list("exception:dr", None);
+        let mut doc = Document::new();
+        for c in "X Mr. de Gaulle, Dr. van Berg ".chars() {
+            doc.insert_char(c);
+            engine.after_typing(&mut doc, c);
+        }
+        assert_eq!(doc.plain_text(), "X Mr. de Gaulle, Dr. Van Berg ");
         assert_eq!(quick_typed("x TEH ADN. test. the end! he said? she "), "X THE AND. Test. The end! He said? She ");
         assert_eq!(quick_typed("X so do I. the end of 1999. the "), "X so do I. The end of 1999. The ");
 

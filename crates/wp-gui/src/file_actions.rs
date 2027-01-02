@@ -167,7 +167,7 @@ pub fn print_as_asked(
         PrintWhat::Summary => st.print_document_with(&whole()?, opts, no_graphics),
         PrintWhat::SelectedText => {
             let (a, b) = st.normalized_selection().ok_or("No text is selected")?;
-            st.print_document_with(&only_selection(doc, a, b), opts, no_graphics)
+            st.print_document_with(&doc.only_range(a, b), opts, no_graphics)
         }
         PrintWhat::File(path) => {
             let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -230,22 +230,6 @@ pub(crate) fn summary_page(s: &wp_core::DocumentSummary) -> Document {
     doc
 }
 
-/// The selected text alone, with the formatting that holds where it begins.
-fn only_selection(doc: &Document, a: usize, b: usize) -> Document {
-    use wp_core::Token;
-    let text = |t: &Token| {
-        t.is_paragraph_end()
-            || t.to_plain_text().is_some()
-            || matches!(t, Token::RawVariable(f) if matches!(f.group, 0xD0 | 0xD7 | 0xDF | 0xE0) || (f.group == 0xD4 && (0x2A..=0x2C).contains(&f.subgroup)))
-    };
-    let first = doc.min_cursor();
-    let tokens: Vec<Token> =
-        doc.tokens().iter().enumerate().take(b).skip(first).filter(|(i, t)| *i >= a || !text(t)).map(|(_, t)| t.clone()).collect();
-    let mut out = doc.clone();
-    out.replace_body_tokens_preserving_prefix(tokens);
-    out
-}
-
 /// Files > Print File(s): a file that stays closed.
 fn print_file(state: &State, path: &Path) {
     let doc = std::fs::read(path)
@@ -258,7 +242,7 @@ fn print_file(state: &State, path: &Path) {
     told(state, result);
 }
 
-fn print_options(title: String, duplex: wp_core::DuplexMode) -> wp_core::PrintJobOptions {
+pub fn print_options(title: String, duplex: wp_core::DuplexMode) -> wp_core::PrintJobOptions {
     wp_core::PrintJobOptions {
         job_title: title,
         duplex,
@@ -949,7 +933,7 @@ mod tests {
         doc.insert_font_size(900);
         doc.insert_str("two three");
         let n = doc.tokens().len();
-        let out = only_selection(&doc, n - 9, n - 6);
+        let out = doc.only_range(n - 9, n - 6);
         assert_eq!(out.plain_text(), "two");
         assert!(out.reveal_codes_string().contains("[Font Size:18pt]two"), "{}", out.reveal_codes_string());
     }

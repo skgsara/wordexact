@@ -2,15 +2,14 @@
 //! and recorded as WP's macro commands (docs/re/40-tools-menu.md).
 
 use crate::dialogs;
-use crate::reference_forms::{self as forms, ListAnswer, OutlineAnswer};
+use crate::reference_forms::{self as forms, ListAnswer};
 use crate::state::AppState;
 use crate::tool_bar::{BarKind, BarNames};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wp_core::codes::{CrossRefKind, TocPageFormat};
-use wp_core::generate::{CondenseOptions, GenerateReport, MasterDocReport};
-use wp_core::outline::{OutlinePreset, OutlineStylePacket};
+use wp_core::generate::{CondenseOptions, GenerateOptions, GenerateReport, MasterDocReport};
 use wp_core::reference_tools::{page_format_with_names, StoredDefinition};
 use wp_core::refs::{DefinitionOptions, RefDefinition};
 use wp_core::style_contents::EditedStyle;
@@ -43,6 +42,10 @@ pub enum ToolsAction {
     /// Close the window of a style, keeping the changes or not.
     CloseStyle { keep: bool, names: Option<(String, String)>, default: bool },
     EditStyle(EditedStyle),
+    /// For the style whose editor is in front.
+    /// What the bar says for name and description goes into the style first.
+    StyleProperties(Option<(String, String)>),
+    StyleOffCodes(Option<(String, String)>),
     Generate,
     IncludeSubdocument,
     ExpandMaster,
@@ -76,23 +79,166 @@ impl ToolsAction {
 /// The dialog a macro command such as `FontDlg` opens.
 pub fn dialog_for_command(name: &str) -> Option<crate::canvas::UiAction> {
     use crate::canvas::UiAction as A;
-    Some(match name {
-        "fontdlg" => A::ShowFontDialog,
-        "printdlg" => A::ShowPrintExportDialog,
-        "formatmarginsdlg" | "marginsdlg" => A::ShowMarginsDialog,
-        "linespacingdlg" => A::ShowLineSpacingDialog,
-        "pagenumberingdlg" => A::ShowPageNumberingDialog,
-        "languagedlg" => A::Tools(ToolsAction::Language),
-        "charmappingdlg" => A::Tools(ToolsAction::CharacterMap),
-        "mergedlg" => A::Tools(ToolsAction::Merge(crate::merge_actions::MergeAction::Start)),
-        "mergecodesdlg" => A::Tools(ToolsAction::Merge(crate::merge_actions::MergeAction::Codes)),
-        "outlinedefinedlg" => A::Tools(ToolsAction::DefineOutline),
-        "spelldlg" | "spellcheckdlg" => A::ShowSpellCheckerDialog,
+    use crate::file_actions::FileAction as F;
+    use crate::format_actions::FormatAction as Fm;
+    use crate::graphics_actions::GraphicsAction as G;
+    use crate::merge_actions::MergeAction as M;
+    use wp_core::NoteKind;
+    Some(match name.strip_suffix("dlg").unwrap_or(name) {
+        "graphiccreatechart" => A::ShowChartDialog,
+        "wpdraw" => A::ShowVectorDrawDialog,
+        "graphiccreatebox" => A::Graphics(G::CustomBox),
+        "wpspeller" => A::ShowSpellCheckerDialog,
+        "wpthesaurus" => A::ShowThesaurusDialog,
+        "wpgrammatik" => A::Tools(ToolsAction::Grammatik),
+        "helpcontents" => A::ShowHelpContents,
+        "helpmacromanual" => A::ShowMacroHelp,
+        // Files.
+        "fileopen" | "fileopendoc" => A::OpenDoc,
+        "filesaveas" => A::SaveDocAs,
+        "fileinsert" | "fileretrieve" => A::InsertFile,
+        "print" => A::ShowPrintExportDialog,
+        "printercontrol" => A::File(F::PrinterControl),
+        "docsummary" => A::ShowDocumentSummaryDialog,
+        "expressdocs" | "template" => A::File(F::ExpressDocs),
+        "corelversionarchivecurrent" => A::File(F::VersionSave),
+        "corelversionretrievecurrent" => A::File(F::VersionRetrieve),
+        "corelversionretrievedocument" => A::File(F::VersionRetrieveDocument),
+        "corelversionsettings" => A::File(F::VersionPreferences),
+        "internetpublisher" => A::File(F::InternetPublisher),
+        "remoteopen" => A::File(F::RemoteOpen),
+        "remotesave" => A::File(F::RemoteSave),
+        "settings" | "prefdisplay" => A::ShowPreferencesDialog,
+        "spreadsheetimport" => A::File(F::SheetImport),
+        "spreadsheetlinkcreate" => A::File(F::SheetLink),
+        "spreadsheetlinkedit" => A::File(F::SheetEdit),
+        "spreadsheetlinkoptions" => A::File(F::SheetOptions),
+        // Edit and View.
+        "find" | "search" | "searchreplace" | "replace" => A::ShowFindReplaceDialog,
+        "posgoto" => A::ShowGoToDialog,
+        "editpastespecial" => A::ShowPasteSpecialDialog,
+        "undoredo" => A::ShowUndoHistoryDialog,
+        "repeat" => A::ShowRepeatDialog,
+        "zoom" => A::ShowZoomDialog,
+        "viewtoolbars" => A::ShowToolbarsDialog,
+        "guidelines" => A::Format(Fm::Guidelines),
+        "wordcount" | "docinfosummary" => A::ShowDocumentInfo,
+        "about" => A::ShowAboutDialog,
+        // Format.
+        "font" => A::ShowFontDialog,
+        "docinitialfont" => A::Format(Fm::DefaultFont),
+        "docredlinemethod" => A::Format(Fm::RedlineMethod),
+        "formatmargins" | "margins" | "pagemargins" => A::ShowMarginsDialog,
+        "linespacing" => A::ShowLineSpacingDialog,
+        "lineheight" => A::ShowLineHeightDialog,
+        "linenumbering" => A::Format(Fm::LineNumbering),
+        "linehyphenation" => A::ShowHyphenationDialog,
+        "tabset" => A::ShowTabSetDialog,
+        "paragraphformat" => A::ShowParagraphFormatDialog,
+        "paragraphborder" | "pageborder" => A::Format(Fm::Border { page: name == "pageborderdlg" }),
+        "dropcapsize" | "dropcapfont" | "dropcapadjust" | "dropcapborderfill" | "dropcappositionother" => A::Format(Fm::DropCap),
+        "pagenumbering" => A::ShowPageNumberingDialog,
+        "pagesuppress" => A::ShowSuppressDialog,
+        "delaycodes" => A::ShowDelayCodesDialog,
+        "forcepage" => A::ShowForcePageDialog,
+        "centerpage" => A::ShowCenterPageDialog,
+        "keeptexttogether" => A::ShowKeepTogetherDialog,
+        "papersize" | "pagesetup" => A::ShowPageSizeDialog,
+        "subdividepage" => A::ShowSubdivideDialog,
+        "labels" => A::ShowLabelsDialog,
+        "printtwosideddoccodes" | "bindingoptions" => A::Format(Fm::TwoSided),
+        "headerfooter" | "header" | "footer" => A::ShowHeaderFooterDialog,
+        "watermark" => A::ShowWatermarkDialog,
+        "columndefine" => A::ShowColumnsDialog,
+        "styles" | "styleslist" => A::ShowStylesDialog,
+        "quickformat" => A::Format(Fm::QuickFormat),
+        "makeitfit" => A::ShowMakeItFitDialog,
+        "envelope" => A::ShowEnvelopeDialog,
+        "advance" => A::ShowAdvanceDialog,
+        "overstrikecreate" => A::Format(Fm::Overstrike),
+        "printercommand" => A::Format(Fm::PrinterCommand),
+        "wordletterspace" => A::Format(Fm::WordLetterSpacing),
+        "typesetmanualkerning" => A::Format(Fm::ManualKerning),
+        "highlightcolor" => A::ShowHighlightColorDialog,
+        // Insert.
+        "dateformat" => A::ShowDateDialog,
+        "insertothercodes" | "insertspecialcodes" => A::ShowOtherCodesDialog,
+        "wpcharacters" => A::ShowWpCharsDialog,
+        "footnoteendnote" | "footnoteedit" => A::ShowFootnoteDialog,
+        "endnoteedit" => A::ShowEndnoteDialog,
+        "footnotenewnumber" => A::Format(Fm::NoteNumber(NoteKind::Footnote)),
+        "endnotenewnumber" | "endnotesetnumber" => A::Format(Fm::NoteNumber(NoteKind::Endnote)),
+        "footnoteoptions" => A::Format(Fm::NoteOptions(NoteKind::Footnote)),
+        "endnoteoptions" => A::Format(Fm::NoteOptions(NoteKind::Endnote)),
+        "endnoteplacement" => A::InsertEndnotePlacement,
+        "commentcreate" => A::ShowCommentDialog,
+        "commentedit" => A::EditCommentNear,
+        "bookmark" | "bookmarkinsert" => A::ShowBookmarkDialog,
+        "hypertextcreate" | "hypertextedit" => A::ShowHyperlinkDialog,
+        "bullet" | "numberingoption" | "paragraphnumbering" => A::ShowOutlineBulletsDialog,
+        "outlinedefine" => A::Tools(ToolsAction::DefineOutline),
+        "counter" => A::ShowCounterDialog,
+        "barcode" => A::Graphics(G::BarCode),
+        // Tables and graphics.
+        "tablecreate" | "tablecreatenew" => A::ShowCreateTableDialog,
+        "tableformat" | "tablecell" | "tablecolumn" | "tablerow" => A::ShowTableFormatDialog,
+        "tableline" | "tablelinefill" => A::ShowTableBordersShadingDialog,
+        "tableformula" => A::ShowTableFormulaDialog,
+        "figurecreate" | "clipartretrieve" => A::ShowInsertImageBoxDialog,
+        "textboxcreate" => A::ShowTextBoxDialog,
+        "custombox" => A::Graphics(G::CustomBox),
+        "graphicsboxfind" => A::Graphics(G::FindBox),
+        "graphicsstyles" => A::Graphics(G::Styles),
+        "editbox" => A::EditBox(None),
+        "equationcreate" => A::ShowEquationDialog,
+        "linecreate" | "horizlinecreate" | "vertlinecreate" => A::Graphics(G::CustomLine),
+        "lineedit" | "horizlineedit" | "vertlineedit" => A::Graphics(G::EditLine),
+        // Tools.
+        "spell" | "spellcheck" => A::ShowSpellCheckerDialog,
+        "quickcorrect" | "quickwords" => A::ShowQuickCorrectDialog,
+        "language" => A::Tools(ToolsAction::Language),
+        "charmapping" => A::Tools(ToolsAction::CharacterMap),
+        "addressbook" => A::Tools(ToolsAction::AddressBook),
+        "sort" => A::ShowSortDialog,
+        "columnborder" => A::Format(Fm::Border { page: false }),
+        "boxborder" => A::Graphics(G::Box(crate::graphics_actions::BoxCommand::BorderFill)),
+        "graphicsboxcaption" => A::Graphics(G::Box(crate::graphics_actions::BoxCommand::Caption)),
+        "graphicsboxcontent" => A::Graphics(G::Box(crate::graphics_actions::BoxCommand::Content)),
+        "graphicsboxsize" => A::Graphics(G::Box(crate::graphics_actions::BoxCommand::Size)),
+        "boxpos" => A::Graphics(G::Box(crate::graphics_actions::BoxCommand::Position)),
+        "boxwrap" => A::Graphics(G::Box(crate::graphics_actions::BoxCommand::Wrap)),
+        "figureretrieve" => A::ShowInsertImageBoxDialog,
+        "pagenumbersettings" => A::ShowNumberValuesDialog,
+        "outlinenumber" | "paragraphnumberdef" => A::Tools(ToolsAction::DefineOutline),
+        "mergefiles" => A::Tools(ToolsAction::Merge(M::Perform)),
+        "tablenumbertype" => A::ShowTableFormatDialog,
+        "headerfooterdistance" => A::ShowHeaderFooterDialog,
+        "keyboardselect" | "prefbackup" | "prefdocsummary" | "prefenvsettings" | "preffont" | "preflocation" | "prefrevealcodes" | "prefprintsettings" => {
+            A::ShowPreferencesDialog
+        }
+        "import" => A::File(F::SheetImport),
+        "importcreate" => A::File(F::SheetLink),
+        "importedit" => A::File(F::SheetEdit),
+        "importoptions" => A::File(F::SheetOptions),
+        "merge" => A::Tools(ToolsAction::Merge(M::Start)),
+        "mergecodes" => A::Tools(ToolsAction::Merge(M::Codes)),
+        "generate" => A::Tools(ToolsAction::Generate),
+        "listdefine" => A::Tools(ToolsAction::DefineLists),
+        "indexdefine" => A::Tools(ToolsAction::DefineIndex),
+        "tocdefine" => A::Tools(ToolsAction::DefineContents),
+        "toadefine" => A::Tools(ToolsAction::DefineAuthorities),
+        "toacreatefullform" | "toacreate" => A::Tools(ToolsAction::CreateFullForm),
+        "toaeditfullform" => A::Tools(ToolsAction::EditFullForm),
+        "masterdoccondense" => A::Tools(ToolsAction::CondenseMaster),
+        "expand" => A::Tools(ToolsAction::ExpandMaster),
+        "masterdocsubdoc" => A::Tools(ToolsAction::IncludeSubdocument),
+        "doccompareaddmarkings" => A::ShowCompareDialog,
+        "macroplay" => A::ShowMacroPlayDialog,
         _ => return None,
     })
 }
 
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     format!("\"{}\"", text.replace('"', "\"\""))
 }
 
@@ -209,12 +355,13 @@ impl AppState {
 
 
     /// Tools > Reference > Generate; the files of concordances that were not found.
-    pub fn generate_document_now(&mut self) -> (GenerateReport, Vec<String>) {
+    pub fn generate_document_now(&mut self, how: GenerateOptions) -> (GenerateReport, Vec<String>) {
         let folder = self.folder_of_document();
         let (report, missing) = self.generate_with(|doc, catalog, options| {
-            wp_core::generate::generate_document_in(doc, catalog, options, folder.as_deref())
+            wp_core::generate::generate_document_as(doc, catalog, options, folder.as_deref(), how)
         });
-        self.record_command("GenerateDoc (SaveSubdocs: DontSave!; Action: NoUndo!)".into());
+        // WP's recorder writes the first option only: its macros cannot ask for links.
+        self.record_command(format!("GenerateDoc (SaveSubdocs: {}; Action: NoUndo!)", if how.save_subdocuments { "Save!" } else { "DontSave!" }));
         (report, missing)
     }
 
@@ -281,11 +428,7 @@ fn define_named(toa: bool, state: &Rc<RefCell<AppState>>) -> bool {
             }
             ListAnswer::Delete(at) => {
                 let Some(d) = all.get(at) else { continue };
-                let mut gone = true;
-                state.borrow_mut().apply_m1_edit("Deleted a definition", |doc, _| gone = doc.delete_definition(&d.definition));
-                if !gone {
-                    dialogs::show_error_dialog("The document uses this definition. Delete its code [Def Mark] in the text first.");
-                }
+                state.borrow_mut().apply_m1_edit("Deleted a definition", |doc, _| _ = doc.delete_definition(&d.definition));
                 chosen = at.saturating_sub(1);
                 changed = true;
             }
@@ -309,7 +452,7 @@ fn index_after(state: &Rc<RefCell<AppState>>, toa: bool, name: &str) -> usize {
 }
 
 /// Another document for Retrieve.
-fn open_other(state: &Rc<RefCell<AppState>>) -> Option<Document> {
+pub(crate) fn open_other(state: &Rc<RefCell<AppState>>) -> Option<Document> {
     let folder = state.borrow().folder_of_document();
     let path = crate::file_dialog::choose_file(folder.as_deref())?;
     let read = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| {
@@ -335,120 +478,6 @@ fn style_list(doc: &Document) -> Vec<String> {
     names.sort();
     names.dedup();
     names
-}
-
-fn define_outline(state: &Rc<RefCell<AppState>>) -> bool {
-    const PRESETS: [OutlinePreset; 7] = [
-        OutlinePreset::Bullets, OutlinePreset::Headings, OutlinePreset::Legal2, OutlinePreset::Legal, OutlinePreset::Numbers,
-        OutlinePreset::Outline, OutlinePreset::Paragraph,
-    ];
-    let mut chosen_name = "Paragraph".to_string();
-    let mut changed = false;
-    loop {
-        let stored = state.borrow().document().outline_definitions();
-        let mut all: Vec<(Option<u16>, OutlineStylePacket)> = stored.into_iter().map(|(pid, d)| (Some(pid), d)).collect();
-        for preset in PRESETS {
-            if !all.iter().any(|(_, d)| d.name.eq_ignore_ascii_case(preset.display_name())) {
-                all.push((None, OutlineStylePacket::of_wp(preset)));
-            }
-        }
-        all.sort_by_key(|(_, d)| d.name.to_lowercase());
-        let shown: Vec<OutlineStylePacket> = all.iter().map(|(_, d)| d.clone()).collect();
-        let chosen = shown.iter().position(|d| d.name.eq_ignore_ascii_case(&chosen_name)).unwrap_or(0);
-        let store = |def: &OutlineStylePacket, old: Option<u16>| {
-            state.borrow_mut().apply_m1_edit("Outline definition", |doc, _| {
-                doc.store_outline_definition(def, old);
-            });
-        };
-        let taken = |name: &str| shown.iter().any(|d| d.name.eq_ignore_ascii_case(name.trim()));
-        let refuse = |name: &str| dialogs::show_error_dialog(&format!("There is a definition with the name \"{name}\" already."));
-        match forms::define_outline(&shown, chosen, true) {
-            OutlineAnswer::Close => return changed,
-            OutlineAnswer::Use { at, restart } => {
-                let Some((pid, def)) = all.into_iter().nth(at) else { return changed };
-                let name = def.name.clone();
-                state.borrow_mut().apply_m1_edit("Define Outline", |doc, _| {
-                    let pid = pid.unwrap_or_else(|| doc.store_outline_definition(&def, None));
-                    doc.begin_outline(pid, restart);
-                });
-                state.borrow_mut().record_command(format!("OutlineStyleSelect (Style: {})", quoted(&name)));
-                return true;
-            }
-            OutlineAnswer::Create => {
-                let start = OutlineStylePacket::custom("", "", &OutlineStylePacket::from_preset(OutlinePreset::Paragraph, "").templates, true);
-                let Some(def) = forms::edit_outline(&start, true) else { continue };
-                if taken(&def.name) {
-                    refuse(&def.name);
-                    continue;
-                }
-                store(&def, None);
-                chosen_name = def.name;
-                changed = true;
-            }
-            OutlineAnswer::Edit(at) => {
-                let Some((pid, now)) = all.get(at) else { continue };
-                chosen_name = now.name.clone();
-                let Some(mut def) = forms::edit_outline(now, false) else { continue };
-                if !def.name.eq_ignore_ascii_case(&now.name) && taken(&def.name) {
-                    refuse(&def.name);
-                    continue;
-                }
-                if now.is_system() {
-                    // A changed definition of WP's own keeps its kind.
-                    let styled = if now.uses_level_styles() { now.flags } else { 0x23 };
-                    (def.name, def.flags) = (now.name.clone(), if def.uses_level_styles() { styled } else { 0x27 });
-                }
-                store(&def, *pid);
-                chosen_name = def.name;
-                changed = true;
-            }
-            OutlineAnswer::Copy(at) => {
-                let Some((_, now)) = all.get(at) else { continue };
-                let Some(name) = forms::ask_name("Copy Outline Definition", "Name of the copy:", "") else { continue };
-                if taken(&name) {
-                    refuse(&name);
-                    continue;
-                }
-                let mut def = OutlineStylePacket::custom(&name, &now.description, &now.templates, now.uses_level_styles());
-                def.styles = now.styles;
-                store(&def, None);
-                chosen_name = name;
-                changed = true;
-            }
-            OutlineAnswer::Delete(at) => {
-                let Some((pid, now)) = all.get(at) else { continue };
-                let Some(pid) = pid.filter(|_| !now.is_system()) else {
-                    dialogs::show_error_dialog("The definitions that wordexact has by itself stay.");
-                    continue;
-                };
-                let mut gone = true;
-                state.borrow_mut().apply_m1_edit("Deleted a definition", |doc, _| gone = doc.delete_outline_definition(pid));
-                if !gone {
-                    dialogs::show_error_dialog("The document uses this definition. Delete its code [Outline] in the text first.");
-                }
-                changed = true;
-            }
-            OutlineAnswer::Retrieve => {
-                let Some(from) = open_other(state) else { continue };
-                let mut names = Vec::new();
-                state.borrow_mut().apply_m1_edit("Retrieved definitions", |doc, _| names = doc.retrieve_outline_definitions(&from));
-                match names.first() {
-                    Some(name) => chosen_name = name.clone(),
-                    None => dialogs::show_error_dialog("That document has no outline definitions of its own."),
-                }
-                changed = true;
-            }
-            OutlineAnswer::SaveAs => {
-                let folder = state.borrow().folder_of_document();
-                let Some(path) = crate::file_dialog::choose_target(folder.map(|f| f.join("outlines.wpd")).as_deref()) else { continue };
-                let mut out = Document::new();
-                out.retrieve_outline_definitions(state.borrow().document());
-                if let Err(e) = crate::file_lock::write_unopened(&path, &out.to_wpd_bytes()) {
-                    dialogs::show_error_dialog(&e);
-                }
-            }
-        }
-    }
 }
 
 fn condense(state: &Rc<RefCell<AppState>>) -> bool {
@@ -628,6 +657,23 @@ pub fn run(action: ToolsAction, state: &Rc<RefCell<AppState>>) -> bool {
                 dialogs::show_error_dialog("This style cannot be edited here.");
             }
         }
+        T::StyleProperties(names) => {
+            let Some((index, EditedStyle::Style(pid))) = state.borrow().style_in_front() else { return false };
+            let problem = state.borrow_mut().name_style(index, pid, names);
+            if let Some(problem) = problem {
+                dialogs::show_error_dialog(&problem);
+            }
+            return crate::style_forms::change_properties(state, index, pid).is_some();
+        }
+        T::StyleOffCodes(names) => {
+            let Some((_, EditedStyle::Style(pid))) = state.borrow().style_in_front() else { return false };
+            let problem = state.borrow_mut().close_style_view_as(true, names, false);
+            if let Some(problem) = problem {
+                dialogs::show_error_dialog(&problem);
+            } else if !state.borrow_mut().open_style_view(EditedStyle::End(pid)) {
+                dialogs::show_error_dialog("An open style is never switched off: it has no codes that end it.");
+            }
+        }
         T::CloseStyle { keep, names, default } => {
             let problem = state.borrow_mut().close_style_view_as(keep, names, default);
             if let Some(problem) = problem {
@@ -635,12 +681,10 @@ pub fn run(action: ToolsAction, state: &Rc<RefCell<AppState>>) -> bool {
             }
         }
         T::Generate => {
-            if !forms::generate() {
-                return false;
-            }
-            let (_, missing) = state.borrow_mut().generate_document_now();
+            let Some(how) = forms::generate() else { return false };
+            let (_, missing) = state.borrow_mut().generate_document_now(how);
             if !missing.is_empty() {
-                dialogs::show_error_dialog(&format!("This concordance was not found: {}\nThe words marked before stay marked.", missing.join(", ")));
+                dialogs::show_error_dialog(&format!("This concordance or subdocument was not found: {}\nThe words marked before stay marked.", missing.join(", ")));
             }
         }
         T::IncludeSubdocument => {
@@ -711,10 +755,11 @@ pub fn run(action: ToolsAction, state: &Rc<RefCell<AppState>>) -> bool {
         }
         T::Merge(action) => return crate::merge_actions::run(action, state),
         T::CondenseMaster => return condense(state),
-        T::DefineOutline => return define_outline(state),
+        T::DefineOutline => return crate::outline_definitions::run(state),
         T::PlayWindow => {
             let source = state.borrow().document().plain_text();
-            let res = state.borrow_mut().play_macro_window(&source);
+            let res = state.borrow_mut().leave_macro_window(&source);
+            let res = res.and_then(|()| crate::state::macro_play::play_with_dialogs(state, &source));
             let warning = state.borrow_mut().take_save_warning();
             for message in [warning, res.err()].into_iter().flatten() {
                 dialogs::show_error_dialog(&message);

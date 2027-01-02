@@ -33,6 +33,13 @@ fn rgb_at(args: Args, i: usize) -> Option<[u8; 3]> {
 }
 
 /// `None` for a line style that is not known here.
+/// WP's word for a line, the other way round.
+pub(crate) fn line_word(edge: &BorderEdgeStyle) -> &'static str {
+    let words = ["SingleLine!", "DoubleLine!", "DashedLine!", "DottedLine!", "ThickLine!", "ExtraThickLine!", "ThinThickLine!", "ThickThinLine!", "NoLine!"];
+    let same = |w: &&&str| line_style(&w.trim_end_matches('!').to_ascii_lowercase()).is_some_and(|l| l.style == edge.style && (l.style != BorderLineStyle::Thick || l.thickness_wpu == edge.thickness_wpu));
+    words.iter().find(same).copied().unwrap_or("SingleLine!")
+}
+
 fn line_style(name: &str) -> Option<BorderEdgeStyle> {
     let style = match name {
         "noline" => return Some(BorderEdgeStyle::none()),
@@ -80,19 +87,6 @@ pub(crate) fn number_format(name: &str) -> Option<CellNumberFormat> {
         "text" | "textformat" => CellNumberFormat::Text,
         _ => return None,
     })
-}
-
-fn with_decimals(format: CellNumberFormat, d: u8) -> CellNumberFormat {
-    use CellNumberFormat::*;
-    match format {
-        General | Fixed(_) => Fixed(d),
-        Percent(_) => Percent(d),
-        Currency(_) => Currency(d),
-        Accounting(_) => Accounting(d),
-        Commas(_) => Commas(d),
-        Scientific(_) => Scientific(d),
-        other => other,
-    }
 }
 
 fn fill_percent(name: &str) -> Option<u8> {
@@ -198,15 +192,12 @@ pub(crate) fn run(
             });
         }
         "tablecellignorecalculation" => cell(doc, &mut |s| s.ignore_calc = is_on(args)),
-        "tablecelllock" => cell(doc, &mut |s| s.locked = is_on(args)),
-        "tablecellnumberformat" => {
-            if let Some(f) = number_format(&word_at(args, 0)) {
-                cell(doc, &mut |s| s.num_format = f);
+        "tablecelllock" => {
+            cell(doc, &mut |s| s.locked = is_on(args));
+            if is_on(args) {
+                // No cursor stays in a locked cell.
+                doc.table_move_next_cell(false);
             }
-        }
-        "tablecellnumberdecimaldigits" => {
-            let digits = args.first().map_or(2, |(_, v)| v.as_i64().clamp(0, 15) as u8);
-            cell(doc, &mut |s| s.num_format = with_decimals(s.num_format, digits));
         }
         "tableformula" => {
             let formula = args.first().map(|(_, v)| v.as_string()).unwrap_or_default();
@@ -256,15 +247,6 @@ pub(crate) fn run(
             column(doc, &mut |f| (f.decimal_digits, f.decimal_distance_wpu) = (digits, None));
         }
         "tablecolumndecimalaligndist" => column(doc, &mut |f| f.decimal_distance_wpu = wpu_at(args, 0)),
-        "tablecolumnnumberformat" => {
-            if let Some(n) = number_format(&word_at(args, 0)) {
-                column(doc, &mut |f| f.num_format = n);
-            }
-        }
-        "tablecolumnnumberdecimaldigits" => {
-            let digits = args.first().map_or(2, |(_, v)| v.as_i64().clamp(0, 15) as u8);
-            column(doc, &mut |f| f.num_format = with_decimals(f.num_format, digits));
-        }
         "tabledefaultline" => {
             let default_line = line_style(&word_at(args, 0));
             doc.set_table_format(&TableFormat { default_line, ..TableFormat::default() });
@@ -292,6 +274,12 @@ pub(crate) fn run(
             let name = args.last().map(|(_, v)| v.as_string());
             doc.set_table_format(&TableFormat { name, ..TableFormat::default() });
         }
+        "tablesplit" => drop(doc.split_table()),
+        "tablecellcopy" | "tablecopyformula" | "tabledatafill" => {
+            let count = args.iter().find_map(|(_, v)| matches!(v, MacroValue::Int(_)).then(|| v.as_i64())).unwrap_or(1).clamp(1, 255);
+            doc.copy_table_cell(word_at(args, 0) != "right", count as usize, command != "tablecellcopy");
+        }
+        _ if number_option(command, args, doc) || whole_table(command, args, doc, parse_attribute) => {}
         "floatingcellformula" => {
             let formula = args.first().map(|(_, v)| v.as_string()).unwrap_or_default();
             doc.edit_floating_cell_at_cursor(|def| def.formula = formula);
@@ -302,6 +290,97 @@ pub(crate) fn run(
             }
         }
         _ => return false,
+    }
+    true
+}
+
+/// `TableCellNumberUseCommas` and the like, with the same names for a column (`TableColumn...`), all columns
+/// (`Table...`) and a floating cell.
+fn number_option(command: &str, args: Args, doc: &mut Document) -> bool {
+    use crate::document::NumbersOf;
+    let (of, what) = if let Some(what) = command.strip_prefix("tablecellnumber") {
+        (Some(NumbersOf::Cell), what)
+    } else if let Some(what) = command.strip_prefix("tablecolumnnumber") {
+        (Some(NumbersOf::Column), what)
+    } else if let Some(what) = command.strip_prefix("tablenumber") {
+        (Some(NumbersOf::Table), what)
+    } else if let Some(what) = command.strip_prefix("floatingcellnumber").or(command.strip_prefix("floatingcellnum")) {
+        (None, what)
+    } else {
+        return false;
+    };
+    let on = is_on(args);
+    let number = args.first().map_or(0, |(_, v)| v.as_i64());
+    let format = number_format(&word_at(args, 0));
+    let set = |byte: &mut u8, bits: u8, on: bool| *byte = *byte & !bits | if on { bits } else { 0 };
+    let change = |n: &mut crate::native_table::NumberType| {
+        let [flags, kind, currency] = &mut n.0;
+        match what {
+            "format" => {
+                if let Some(f) = format {
+                    *n = crate::native_table::NumberType::encode(f);
+                }
+            }
+            "decimaldigits" | "decdigits" if *kind & 0x0F != 0 => *flags = *flags & 0xF0 | number.clamp(0, 15) as u8,
+            "usecommas" => set(flags, 0x10, on),
+            "round" => set(flags, 0x20, on),
+            "negativenumber" | "negnumber" => {
+                let way = match word_at(args, 0).as_str() {
+                    "parentheses" | "1" => 0x40,
+                    "crdr" | "2" => 0x80,
+                    _ => 0,
+                };
+                *flags = *flags & 0x3F | way;
+            }
+            "usecurrency" => set(kind, 0x20, on),
+            "aligncurrency" => set(currency, 0x80, on),
+            "selectcurrency" | "selcurrency" => *currency = *currency & 0x80 | currency_number(&word_at(args, 0)),
+            _ => {}
+        }
+    };
+    if !matches!(
+        what,
+        "format" | "decimaldigits" | "decdigits" | "usecommas" | "round" | "negativenumber" | "negnumber" | "usecurrency" | "aligncurrency" | "selectcurrency"
+            | "selcurrency" | "dateformat"
+    ) {
+        return false;
+    }
+    match of {
+        // WP writes the number type again without a change.
+        _ if what == "dateformat" => {}
+        Some(of) => drop(doc.change_number_type(of, change)),
+        None => drop(doc.change_floating_number(change)),
+    }
+    true
+}
+
+/// WP's numbers of the currencies.
+fn currency_number(name: &str) -> u8 {
+    const NAMES: &str = "defaultcurrency dollar peso frenchcanada canada brazil denmark peseta croatia czechrepublic slovakrepublic finland \
+        finlandintl france germany greece hungary iceland italy japan netherlands norway norwayintl ruble russianruble southafrica sweden \
+        turkey unitedkingdom switzerland austria belgium ecuador elsalvador guatemala honduras paraguay venezuela poland slovenia";
+    name.parse().ok().or_else(|| NAMES.split_whitespace().position(|n| n == name).map(|n| n as u8)).unwrap_or(0) & 0x7F
+}
+
+/// The commands that change every column of the table.
+fn whole_table(command: &str, args: Args, doc: &mut Document, parse: fn(&MacroValue) -> Option<Attribute>) -> bool {
+    let change: &dyn Fn(&mut ColumnFormat) = match command {
+        "tablemarginleft" => &|f| f.margin_left_wpu = wpu_at(args, 0).unwrap_or(f.margin_left_wpu),
+        "tablemarginright" => &|f| f.margin_right_wpu = wpu_at(args, 0).unwrap_or(f.margin_right_wpu),
+        "tableformatwidths" => &|f| f.width_wpu = wpu_at(args, 0).unwrap_or(f.width_wpu),
+        "tableformatjustification" => &|f| f.justify = justification(&word_at(args, 0)).unwrap_or(f.justify),
+        "tabledecimalalignmentdigits" => &|f| {
+            (f.decimal_digits, f.decimal_distance_wpu) = (args.first().map_or(2, |(_, v)| v.as_i64().clamp(0, 15) as u8), None);
+        },
+        "tabledecimalalignmentdistance" => &|f| f.decimal_distance_wpu = wpu_at(args, 0),
+        "tableattributeon" => &|f| change_attributes(&mut f.attributes, args, true, parse),
+        "tableattributeoff" => &|f| change_attributes(&mut f.attributes, args, false, parse),
+        _ => return false,
+    };
+    for col in 0.. {
+        let Some(mut format) = doc.table_column_format(Some(col)) else { break };
+        change(&mut format);
+        doc.set_table_column_format(Some(col), &format);
     }
     true
 }
@@ -323,6 +402,13 @@ pub(crate) fn run_grid(name: &str, args: Args, host: &mut dyn MacroHost) -> bool
         }
         ("tableinsertcolumn", Some(before)) => {
             let _ = (0..count).all(|_| host.document_mut().insert_table_col(before));
+        }
+        ("tableinsertonerow", _) => {
+            // In front of the cursor's row; the cursor stays in the new one.
+            host.document_mut().insert_table_row(true);
+        }
+        ("tableappendrow", _) => {
+            host.document_mut().insert_table_row(false);
         }
         ("tabledeleterow", _) => {
             let _ = (0..count).all(|_| host.document_mut().delete_table_row());

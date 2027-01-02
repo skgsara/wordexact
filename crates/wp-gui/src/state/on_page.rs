@@ -128,6 +128,7 @@ impl AppState {
             return false;
         }
         self.keep_part();
+        self.record_leaving();
         let index = self.active_session;
         let parent = self.page_session();
         let part = self.sessions.remove(index);
@@ -173,12 +174,15 @@ impl AppState {
     pub fn suspend_part(&mut self) -> Option<(usize, bool, usize)> {
         let link = self.active().part.as_ref().filter(|p| p.live.is_some())?;
         let place = (link.at, link.caption, self.document().cursor());
+        self.part_waits = true;
         self.leave_part();
         Some(place)
     }
 
     pub fn resume_part(&mut self, (at, caption, cursor): (usize, bool, usize)) {
-        if self.open_part_view(at, caption) {
+        let open = self.open_part_view(at, caption);
+        self.part_waits = false;
+        if open {
             self.active_mut().document.set_cursor(cursor);
             self.re_render_at_caret();
         }
@@ -424,5 +428,138 @@ mod tests {
         s.leave_part();
         assert_eq!(s.document_count(), 1);
         assert!(s.document().plain_text().contains("Line two"));
+    }
+
+    #[test]
+    fn the_recorder_writes_what_is_done_to_parts_and_tables() {
+        let mut s = AppState::new(Document::new(), wp_render::RenderConfig::default());
+        s.start_macro_recording(None);
+        s.insert_text("Q one");
+        s.insert_footnote("");
+        assert!(s.open_part_before_cursor());
+        s.insert_text("note");
+        s.leave_part();
+        s.create_text_box();
+        s.insert_text("in it");
+        // Opening a dialog leaves the part for a moment; nothing of that is recorded.
+        let place = s.suspend_part().unwrap();
+        s.resume_part(place);
+        s.leave_part();
+        s.insert_text("\n");
+        s.insert_table(3, 1);
+        s.insert_text("a");
+        s.table_next_cell();
+        s.table_insert_row(false);
+        // Going into the box again.
+        let at = (0..s.document().tokens().len()).find(|&i| s.document().box_at(i).is_some()).unwrap();
+        assert!(s.open_part_view(at, false));
+        s.insert_text("x");
+        s.leave_part();
+        let source = s.macro_recorder.to_source();
+        let lines: Vec<&str> = source.lines().skip(1).collect();
+        assert_eq!(
+            lines,
+            [
+                "Type ({Text: \"Q one\"})",
+                "FootnoteCreate ()",
+                "Type ({Text: \"note\"})",
+                "Close ()",
+                "TextBoxCreate ()",
+                "Type ({Text: \"in it\"})",
+                "Close ()",
+                "HardReturn ()",
+                "TableCreate (Columns: 3; Rows: 1)",
+                "TablePosition (PositionVal: AlignFull!)",
+                "Type ({Text: \"a\"})",
+                "PosTableTopCellNext ()",
+                "TableInsertRow (NumberOfRows: 1; InsertPosition: After!)",
+                "BoxEdit (BoxNumber: 1)",
+                "BoxContentEdit ()",
+                "Type ({Text: \"x\"})",
+                "Close ()",
+                "BoxEnd (State: Save!)",
+            ]
+        );
+    }
+
+    /// Each of these was played in live WP 8.1 and gave the codes of the window.
+    #[test]
+    fn the_recorder_writes_moves_and_codes_as_wp_does() {
+        let recorded = |edit: &dyn Fn(&mut AppState)| {
+            let mut s = AppState::new(Document::new(), wp_render::RenderConfig::default());
+            s.start_macro_recording(None);
+            edit(&mut s);
+            s.macro_recorder.to_source().lines().skip(1).map(str::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            recorded(&|s| {
+                s.insert_text("Qa bb");
+                s.move_word_left(true);
+                s.toggle_attribute(wp_core::Attribute::Italic);
+                s.move_doc_end(false);
+                s.move_left(false);
+                s.toggle_select_mode();
+                s.move_up(false);
+                s.toggle_select_mode();
+                s.insert_tab_or_indent();
+                s.set_font_size_only(20.0);
+                s.insert_margins(1.5, 1.0, 1.0, 1.0);
+            }),
+            [
+                "Type ({Text: \"Qa bb\"})",
+                "SelectWordPrevious ()",
+                "AttributeAppearanceToggle ({Attrib: Italics!})",
+                "PosDocBottom ()",
+                "PosCharPrevious ()",
+                "SelectMode (State: On!)",
+                "PosLineUp ()",
+                "SelectMode (State: Off!)",
+                "Tab ()",
+                "FontSize (FontSize: 20.0p)",
+                "MarginLeft (MarginWidth: 1.50\")",
+            ]
+        );
+        assert_eq!(
+            recorded(&|s| {
+                s.insert_outline_item(1, false, "");
+                s.demote_outline();
+                s.promote_outline();
+                s.insert_token(wp_core::Token::HardReturn);
+            }),
+            ["OutlineParagraphNumber (Level: 1)", "OutlineParagraphDemote ()", "OutlineParagraphPromote ()", "HardReturn ()"]
+        );
+        assert_eq!(
+            recorded(&|s| {
+                s.insert_force_page(wp_core::codes::ForcedPage::Odd);
+                s.insert_widow_orphan(true);
+                s.insert_center_page(wp_core::codes::CenterPageMode::CurrentOn);
+                s.insert_hanging_indent();
+                s.set_columns(wp_core::ColumnType::Newspaper, 2, 0.5);
+                s.discontinue_columns();
+            }),
+            [
+                "ForcePage (EvenOddNew: Odd!)",
+                "WidowOrphan (State: On!)",
+                "CenterCurrentPage (State: On!)",
+                "ParagraphHangingIndent ()",
+                "ColumnsDefinition (ColumnsType: Newspaper!; VerticalSpacing: 1.00; {Spacing: 0.5000; SpacingDef: NotFixed!; Spacing: 0.5\"; SpacingDef: Fixed!; Spacing: 0.5000; SpacingDef: NotFixed!})",
+                "ColumnsOff ()",
+            ]
+        );
+    }
+
+    /// Live WP 8.1 centers the paragraph wherever the cursor is in it.
+    #[test]
+    fn codes_of_a_paragraph_stand_in_front_of_its_text() {
+        let mut s = AppState::new(Document::new(), wp_render::RenderConfig::default());
+        s.insert_text("one\ntwo three");
+        s.insert_justification(wp_core::Justification::Center);
+        s.insert_line_spacing(2.0);
+        s.insert_justification(wp_core::Justification::Right);
+        assert_eq!(s.document().reveal_codes_string().split("[HRt]").nth(1).unwrap(), "[Ln Spacing:2.00][Just:Right]two three");
+        for _ in 0..3 {
+            assert!(s.undo());
+        }
+        assert!(!s.document().reveal_codes_string().contains("[Just"));
     }
 }

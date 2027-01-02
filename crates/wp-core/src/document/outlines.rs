@@ -51,6 +51,19 @@ impl Document {
         pid
     }
 
+    /// [`Self::store_outline_definition`] with Associated Style: the names of paragraph styles for the levels, where a
+    /// heading of WP's own is made if need be.
+    pub fn store_outline_with_styles(&mut self, def: &OutlineStylePacket, styles: &[Option<String>], old: Option<u16>) -> u16 {
+        let mut def = def.clone();
+        for (slot, name) in def.styles.iter_mut().zip(styles) {
+            let Some(name) = name else { continue };
+            let known = self.styles().into_iter().find(|s| s.name.eq_ignore_ascii_case(name)).map(|s| s.pid);
+            let level = name.strip_prefix("Heading ").and_then(|l| l.parse().ok()).filter(|l| (1..=5).contains(l));
+            *slot = known.or_else(|| level.map(|l| self.ensure_builtin_heading_style(l))).unwrap_or(0);
+        }
+        self.store_outline_definition(&def, old)
+    }
+
     /// Start an outline with a stored definition at the cursor; `restart` begins at 1 again. WP
     /// writes the code for that only where an item has been counted.
     pub fn begin_outline(&mut self, pid: u16, restart: bool) -> bool {
@@ -61,23 +74,42 @@ impl Document {
         true
     }
 
+    /// Start an outline of WP's own as `OutlineStyleSelect` and Insert > Outline/Bullets & Numbering do: the code of
+    /// the definition at the start of the paragraph, and no item yet.
+    pub fn select_outline(&mut self, preset: OutlinePreset) -> u16 {
+        let def = OutlineStylePacket::of_wp(preset);
+        let known = self.outline_definitions().into_iter().find(|(_, d)| d.name.eq_ignore_ascii_case(&def.name));
+        let pid = known.map_or_else(|| self.store_outline_definition(&def, None), |(pid, _)| pid);
+        self.ensure_initial_codes();
+        let behind = self.tokens.len() - self.cursor;
+        let start = self.line_token_bounds(self.cursor).0;
+        self.set_cursor(start);
+        self.begin_outline(pid, false);
+        self.set_cursor(self.tokens.len() - behind);
+        pid
+    }
+
     /// The definition of the outline at the cursor.
     pub(crate) fn outline_pid_at_cursor(&self) -> Option<u16> {
         self.outline_state_at(self.cursor).pid
     }
 
-    /// Remove a definition no code uses.
-    pub fn delete_outline_definition(&mut self, pid: u16) -> bool {
-        let used = |t: &Token| matches!(t, Token::RawVariable(v) if v.outline_define().is_some_and(|d| d.0 == Some(pid)));
-        if self.tokens.iter().any(used) {
-            return false;
-        }
-        if let Some(p) = self.wpd_prefix_for_edit().packets.iter_mut().find(|p| p.id == pid) {
-            (p.packet_type, p.flags) = (0, 0);
-            p.data.clear();
+    /// Remove a definition. Where a code of the text used it, WP 8.1 takes that code out and keeps the packet as type
+    /// `0x2E`; the items go on with the outline before it or with WP's Paragraph.
+    pub fn delete_outline_definition(&mut self, pid: u16) {
+        let uses = |t: &Token| matches!(t, Token::RawVariable(v) if v.outline_define().is_some_and(|d| d.0 == Some(pid)));
+        let used: Vec<usize> = self.tokens.iter().enumerate().filter(|(_, t)| uses(t)).map(|(i, _)| i).collect();
+        let prefix = self.wpd_prefix_for_edit();
+        let gone = prefix.outline_style_by_pid(pid).map(|d| d.hash);
+        prefix.drop_definition(pid, !used.is_empty());
+        for i in used.iter().rev() {
+            self.splice_tokens_raw(*i, *i + 1, Vec::new());
+            self.cursor -= usize::from(self.cursor > *i);
         }
         self.note_prefix_mutated();
-        true
+        if !used.is_empty() {
+            self.renumber_items_of(gone);
+        }
     }
 
     /// Take the user's outline definitions of another document over; the names that came.
@@ -169,6 +201,18 @@ impl Document {
     /// numbers only: live WP 8.1 goes on from the last item.
     pub(super) fn next_plain_level(&self, delta: i8) -> Option<u8> {
         let (state, def) = self.outline_in_force(self.cursor)?;
+        if def.is_headings() {
+            // Headings are not counted: the last one tells the level.
+            let prefix = self.wpd_prefix()?;
+            let level = |i: usize| {
+                let Token::RawVariable(v) = &self.tokens[i] else { return None };
+                let (StyleMarkerKind::ParaBeginOn1, pid) = v.style_marker()? else { return None };
+                let id = prefix.packet_by_id(pid?)?.parse_style_data()?.system_id?;
+                id.checked_sub(HEADING_1).filter(|n| *n < 8).map(|n| n as u8 + 1)
+            };
+            let last = (0..self.cursor).rev().find_map(level)?;
+            return Some(if delta > 0 { (last + 1).min(8) } else { last });
+        }
         let last = state.counts.iter().rposition(|n| *n > 0)? as u8 + 1;
         def.is_numbers_only().then(|| if delta > 0 { (last + 1).min(8) } else { last })
     }
@@ -189,7 +233,13 @@ impl Document {
     fn level_style_codes_here(&self) -> Option<(std::ops::Range<usize>, u8)> {
         let start = self.open_paragraph_style(self.cursor)?;
         let Token::RawVariable(v) = &self.tokens[start] else { return None };
-        let id = self.wpd_prefix()?.packet_by_id(v.style_marker()?.1?)?.parse_style_data()?.system_id?;
+        let pid = v.style_marker()?.1?;
+        // A style that the definition names for a level (Associated Style) makes an item of that level.
+        let named = self.outline_in_force(self.cursor).and_then(|(_, d)| d.styles.iter().position(|s| *s == pid));
+        if let Some(at) = named {
+            return Some((start..self.para_style_codes_end(start)?, at as u8 + 1));
+        }
+        let id = self.wpd_prefix()?.packet_by_id(pid)?.parse_style_data()?.system_id?;
         let level = [LEVEL_1, LEGAL_1, HEADING_1].into_iter().find_map(|first| id.checked_sub(first).filter(|n| *n < 8))? as u8 + 1;
         // A heading is an item only in the outline Headings.
         if id >= HEADING_1 && !self.outline_in_force(self.cursor).is_some_and(|(_, d)| d.is_headings()) {
@@ -203,6 +253,24 @@ impl Document {
         self.level_style_codes_here().map(|(_, level)| level)
     }
 
+    /// Give the item at the cursor these numbers, from the first level on, or its own level if there is only
+    /// one: the code stands in front of the item with the numbers used before (live WP 8.1).
+    pub fn set_outline_numbers(&mut self, numbers: &[u32]) -> bool {
+        let Some((codes, level)) = self.level_style_codes_here().filter(|_| !numbers.is_empty()) else { return false };
+        let numbers = &numbers[..numbers.len().min(8)];
+        let first = if numbers.len() == 1 { level - 1 } else { 0 };
+        let mut nd = vec![numbers.len() as u8, first];
+        for (i, n) in numbers.iter().enumerate() {
+            let used = if i + 1 == numbers.len() { n.saturating_sub(1) } else { *n };
+            nd.extend((used.min(0xFFFF) as u16).to_le_bytes());
+        }
+        let code = RawVariableFunction::from_nd(0xD8, 0x06, &nd);
+        self.splice_tokens_raw(codes.start, codes.start, vec![Token::RawVariable(code)]);
+        self.cursor += 1;
+        self.renumber_outline_items();
+        true
+    }
+
     /// Whether the cursor stands at the start of an item's text.
     pub fn is_at_item_start(&self) -> bool {
         let shown = |r: std::ops::Range<usize>| self.tokens.iter_range(r).any(|t| t.to_plain_text().is_some());
@@ -212,7 +280,14 @@ impl Document {
     /// The Enter key. In an item WP 8.1 makes the next item of the same level; in an item without
     /// text it moves the item down and leaves an empty line in front of it.
     pub fn press_enter_key(&mut self) {
-        let Some((codes, level)) = self.level_style_codes_here() else {
+        // A heading without a number is left as anywhere else: the next paragraph is plain (live WP 8.1).
+        let item = self.level_style_codes_here().filter(|(_, level)| {
+            *level > 5 || !self.outline_in_force(self.cursor).is_some_and(|(_, d)| d.is_headings())
+        });
+        let Some((codes, level)) = item else {
+            if self.enter_key_of_style() {
+                return;
+            }
             return self.insert_token(Token::HardReturn);
         };
         let end = (codes.end..self.tokens.len())
@@ -260,6 +335,11 @@ impl Document {
 
     /// Write the numbers of all items as they are now.
     pub(super) fn renumber_outline_items(&mut self) {
+        self.renumber_items_of(None);
+    }
+
+    /// The same when the definition with the identity `gone` has been deleted: its items are WP's Paragraph now.
+    fn renumber_items_of(&mut self, gone: Option<u16>) {
         let Some(prefix) = self.wpd_prefix() else { return };
         let definitions: std::collections::BTreeMap<u16, OutlineStylePacket> =
             prefix.packets.iter().filter_map(|p| Some((p.id, p.parse_outline_style()?))).collect();
@@ -274,7 +354,7 @@ impl Document {
             }
             let def = match state.pid {
                 Some(pid) => definitions.get(&pid),
-                None => Some(&standard).filter(|d| v.outline_item_hash() == Some(d.hash)),
+                None => Some(&standard).filter(|d| v.outline_item_hash().is_some_and(|h| h == d.hash || Some(h) == gone)),
             };
             let (Some(level), Some(def)) = (level, def) else { continue };
             let off = |t: &Token| matches!(t, Token::RawVariable(v) if v.is_outline_item_off());

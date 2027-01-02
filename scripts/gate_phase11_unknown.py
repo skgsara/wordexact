@@ -522,6 +522,139 @@ ToCDefine (Yes!; ; {ToC1Style!; DefNone!; ToC2Style!; DefLeader!})
 GenerateDoc (DontSave!; NoUndo!)""")
 
 
+def style_settings(s):
+    """Styles with a description, an Enter key that goes on with another style, codes at the end, and deleted ones."""
+    s.send(cmd="play_macro", source="""StyleCreate ("Next"; ParagraphStyle!)
+StyleCreate ("First"; ParagraphStyle!)
+StyleEditBegin ("First"; CurrentDoc!)
+StyleDescription ("goes on with Next")
+StyleEnterKeySetting (LinkToStyle!)
+StyleLinkTo ("Next")
+StyleCodes (WithoutOffCodes!; CurrentDoc!)
+AttributeAppearanceOn (Bold!)
+SubstructureExit ()
+StyleEditEnd (Save!)
+StyleOn ("First")
+Type ("one")
+HardReturn ()
+Type ("two")
+HardReturn ()
+StyleOff ()
+StyleCreate ("Gone"; CharacterStyle!)
+StyleEditBegin ("Gone"; CurrentDoc!)
+StyleCodes (WithoutOffCodes!; CurrentDoc!)
+AttributeAppearanceOn (Italics!)
+SubstructureExit ()
+StyleEditEnd (Save!)
+StyleOn ("Gone")
+Type ("three")
+StyleDelete ("Gone"; LeavingCodes!; CurrentDoc!)""")
+
+
+def page_links(s):
+    """Generate with Build Hypertext Links: numbered bookmarks and links in lists, an index and a reference."""
+    s.send(cmd="play_macro", source="""ToCDefine (No!; ; {ToC1Style!; DefLeader!})
+ListDefinition ("LL"; ListStyle!; DefFlushRight!; NoBox!)
+IndexDefinition (Heading: Index1Style!; Subheading: Index2Style!; NumMode: DefFollows!; PGCombine: Combine!)
+HardPageBreak ()
+Type ("Chapter one")
+PosLineBegin ()
+SelectLineEnd ()
+ToCMark (1)
+PosDocBottom ()
+HardReturn ()
+Type ("Listed")
+PosLineBegin ()
+SelectLineEnd ()
+ListMark ("LL")
+PosDocBottom ()
+IndexMark ("head"; "sub")
+CrossRefMarkTarget ("tt")
+Type (" see ")
+CrossRefMarkReference ("tt"; RefPage!)
+HardPageBreak ()
+IndexMark ("head"; "")
+Type ("end")""")
+    s.send(cmd="generate", links=True)
+
+
+def counters(s):
+    """A counter with three levels, its values and methods changed in the text. (WP drops the codes of a deleted
+    counter when it opens the file again, also in a file of its own, so none is deleted here.)"""
+    s.send(cmd="play_macro", source="""CounterCreate ("Mine"; Numbers!)
+CounterEditLevel ("Mine"; 3)
+CounterEditLevelMethod ("Mine"; 2; LowLetter!)
+CounterDisplay ("Mine"; 1)
+CounterSetValue ("Mine"; 4; 2)
+CounterSetMethod ("Mine"; 1; UpperRoman!)
+CounterIncrement ("Mine"; 1)
+CounterDisplay ("Mine"; 1)
+Type (" text")""")
+
+
+def style_values(s):
+    """Styles that change font, size, margins and spacing, and bring the old values back at their end."""
+    s.send(cmd="play_macro", source="""StyleCreate ("Big"; ParagraphStyle!)
+StyleEditBegin ("Big"; CurrentDoc!)
+StyleCodes ()
+Font ("Courier 10 Pitch")
+FontSize (20p)
+MarginLeft (2.0")
+JustifyCenter ()
+LineSpacing (1.5)
+ParagraphSpacing (1.5)
+TabAdd (2.25"; TabRight!)
+SubstructureExit ()
+StyleEditEnd (Save!)
+StyleCreate ("Red"; CharacterStyle!)
+StyleEditBegin ("Red"; CurrentDoc!)
+StyleCodes ()
+FontSize (16p)
+TextColor ("Red"; 200; 0; 0)
+Language ("DE")
+SubstructureExit ()
+StyleEditEnd (Save!)
+StyleCreate ("A"; CharacterStyle!)
+StyleEditBegin ("A"; CurrentDoc!)
+StyleCodes ()
+AttributeAppearanceOn (Bold!)
+SubstructureExit ()
+StyleEditEnd (Save!)
+Type ("one")
+StyleOn ("Big")
+HardReturn ()
+HardReturn ()
+StyleOff ()
+Type ("two ")
+StyleOn ("Red")
+Type ("three")
+StyleOff ()
+Type (" four ")
+StyleOn ("A")
+Type ("five")""")
+
+
+def associated_styles(s):
+    """An outline whose first level has a style of the document, and one that is deleted while it is used."""
+    s.send(cmd="store_outline", name="Gone", levels=["I-", "a", "(1)", "1.", "a.", "i.", "0", "1"], with_styles=True)
+    s.send(cmd="begin_outline", name="Gone")
+    s.send(cmd="insert_outline_item", level=1)
+    s.text("one")
+    s.enter()
+    s.text("two")
+    s.send(cmd="delete_outline", name="Gone")
+    s.enter()
+    s.send(cmd="play_macro", source='StyleCreate ("Level own"; ParagraphStyle!)')
+    s.send(cmd="store_outline", name="Mine", levels=["1.", "a.", "i.", "(1)", "(a)", "(i)", "1)", "a)"], with_styles=True,
+           level_styles=["Level own", "Heading 2"])
+    s.send(cmd="begin_outline", name="Mine")
+    s.send(cmd="insert_outline_item", level=1)
+    s.text("own style")
+    s.enter()
+    s.send(cmd="demote_outline")
+    s.text("heading")
+
+
 def note_styles(s):
     """The number of a note in the text and in the note, as the Styles Editor changes them."""
     s.text("Text")
@@ -778,7 +911,7 @@ FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
     subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps,
-    format_menu, note_options, shapes, styled_boxes, graphics_styles, drawing, drawing_curves, chart_looks, table_looks, bookmarks, outline_families, blocks, quick_typing, web_page, definitions, own_outlines, wp_outlines, note_styles, language, greek_map, cyrillic_map, macro_parts,
+    format_menu, note_options, shapes, styled_boxes, graphics_styles, drawing, drawing_curves, chart_looks, table_looks, bookmarks, outline_families, blocks, quick_typing, web_page, definitions, own_outlines, wp_outlines, note_styles, language, greek_map, cyrillic_map, macro_parts, style_settings, page_links, counters, associated_styles, style_values,
     sheetlink, sheetmerge, template_forms, template_invoice, template_report,
     template_resume, *map(imported, ("doc", "docx", "rtf", "html")))}
 

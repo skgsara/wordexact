@@ -2691,6 +2691,11 @@ impl RawVariableFunction {
                 nd.extend(values.iter().take(5).flat_map(|v| v.to_le_bytes()));
                 (0xD8, 0x80, nd)
             }
+            CounterCode::Methods(first, methods) => {
+                let mut nd = vec![*first as u8];
+                nd.extend(methods.iter().take(5).map(|m| m.to_wpd_code()));
+                (0xD9, 0x80, nd)
+            }
             CounterCode::Increase(level) => (0xDB, 0x80, level_nd(*level)),
             CounterCode::Decrease(level) => (0xDC, 0x80, level_nd(*level)),
             CounterCode::Display(level) => (0xDA, 0x83, level_nd(*level)),
@@ -2698,18 +2703,25 @@ impl RawVariableFunction {
         let [p0, p1] = pid.to_le_bytes();
         let mut body = vec![flags, 0x01, p0, p1, nd.len() as u8, 0x00];
         body.extend_from_slice(&nd);
+        if group == 0xD9 {
+            body.extend_from_slice(&[5, 0, 0, 0, 0, 0]); // the methods before, which WP fills in
+        }
         RawVariableFunction::new(group, 0x00, body)
     }
 
     /// Decode a Counter code, returning the `0x11` packet PID and the operation.
     pub fn counter_op(&self) -> Option<(u16, CounterCode)> {
-        if self.subgroup != 0x00 || !matches!(self.group, 0xD8 | 0xDA | 0xDB | 0xDC) {
+        if self.subgroup != 0x00 || !matches!(self.group, 0xD8..=0xDC) {
             return None;
         }
         let pid = self.prefix_ids().first().copied().filter(|&p| p != 0)?;
         let op = if self.group == 0xD8 {
             let (first, values) = self.level_values()?;
             CounterCode::Set(first, values)
+        } else if self.group == 0xD9 {
+            let nd = self.non_deletable_and_deletable()?.0;
+            let (first, methods) = nd.split_first()?;
+            CounterCode::Methods(usize::from(*first), methods.iter().map(|m| PageNumberMethod::from_wpd_code(*m).unwrap_or_default()).collect())
         } else {
             let level = self.non_deletable_and_deletable()?.0.first()?.min(&4) + 1;
             match self.group {
@@ -2827,7 +2839,7 @@ impl RawVariableFunction {
         self.group == 0xDB && self.subgroup == 0x86
     }
 
-    fn from_nd(group: u8, subgroup: u8, nd: &[u8]) -> Self {
+    pub(crate) fn from_nd(group: u8, subgroup: u8, nd: &[u8]) -> Self {
         let len = (nd.len().min(u16::MAX as usize)) as u16;
         let [l0, l1] = len.to_le_bytes();
         let mut body = Vec::with_capacity(3 + nd.len());
@@ -2936,6 +2948,8 @@ pub enum CounterCode {
     Increase(u8),
     Decrease(u8),
     Display(u8),
+    /// 0-based first level and new numbering methods for it and the following levels (`0xD9 0x00`).
+    Methods(usize, Vec<PageNumberMethod>),
 }
 
 impl CounterCode {
@@ -2951,6 +2965,7 @@ impl CounterCode {
             Self::Increase(l) => format!("Count Inc:L{l}"),
             Self::Decrease(l) => format!("Count Dec:L{l}"),
             Self::Display(l) => format!("Count Disp:L{l}"),
+            Self::Methods(..) => "Count Meth".to_string(),
         }
     }
 }

@@ -3,7 +3,7 @@
 //! in the note (Footnote Options > Edit Numbering Style). See `docs/re/40-tools-menu.md`.
 
 use crate::codes::{Attribute, NoteKind, RawVariableFunction, StyleMarkerKind, Token};
-use crate::document::Document;
+use crate::document::{closing, is_style_setting, Document};
 use crate::wpd::{StyleKind, PACKET_STYLE_DATA};
 
 /// A style whose contents can be edited.
@@ -13,6 +13,8 @@ pub enum EditedStyle {
     Document,
     /// A style of the document by its packet.
     Style(u16),
+    /// The codes that end a style, WP's Show 'Off Codes'.
+    End(u16),
     /// The number of a note in the text, or at the start of the note itself.
     NoteNumber { kind: NoteKind, in_note: bool },
 }
@@ -46,25 +48,13 @@ fn hash_of(codes: &[Token]) -> u16 {
     bytes.iter().fold(0x1505u16, |h, b| h.rotate_left(3).wrapping_add(u16::from(*b))).max(1)
 }
 
-/// Attributes that `codes` leave on, switched off in the opposite order.
-fn closing(codes: &[Token]) -> Vec<Token> {
-    let mut on: Vec<Attribute> = Vec::new();
-    for t in codes {
-        match t {
-            Token::AttrOn(a) if !on.contains(a) => on.push(*a),
-            Token::AttrOff(a) => on.retain(|b| b != a),
-            _ => {}
-        }
-    }
-    on.into_iter().map(Token::AttrOff).collect()
-}
-
 impl Document {
     /// Name of `style` as WP's Styles Editor shows it.
     pub fn edited_style_name(&self, style: EditedStyle) -> String {
         match style {
             EditedStyle::Document => "InitialStyle".into(),
             EditedStyle::Style(pid) => self.style_name_by_pid(pid).unwrap_or_default(),
+            EditedStyle::End(pid) => format!("{} (off codes)", self.style_name_by_pid(pid).unwrap_or_default()),
             EditedStyle::NoteNumber { kind: NoteKind::Footnote, in_note: false } => "Ftn#inDoc".into(),
             EditedStyle::NoteNumber { kind: NoteKind::Endnote, in_note: false } => "End#inDoc".into(),
             EditedStyle::NoteNumber { kind: NoteKind::Footnote, .. } => "Footnote".into(),
@@ -82,6 +72,10 @@ impl Document {
         Some(match style {
             EditedStyle::Document => self.initial_codes(),
             EditedStyle::Style(pid) => of(self.styles().into_iter().find(|s| s.pid == pid)?),
+            EditedStyle::End(pid) => {
+                let s = self.styles().into_iter().find(|s| s.pid == pid && s.kind != StyleKind::Open)?;
+                [s.off_part1, s.off_part2].concat()
+            }
             EditedStyle::NoteNumber { kind, in_note: false } => {
                 let known = self.system_style(0x80 + u32::from(kind.ref_style_number()));
                 known.map(of).unwrap_or_else(|| {
@@ -112,6 +106,33 @@ impl Document {
     /// Put back what [`Self::style_document`] gave out. Packets that `edited` has gained come along.
     pub fn set_style_document(&mut self, style: EditedStyle, edited: &Document) -> bool {
         let mut tokens: Vec<Token> = edited.tokens().iter().cloned().collect();
+        // The codes around the document's own style, which every new document begins with, are no
+        // part of a style.
+        let is = |t: &Token, f: fn(&crate::codes::RawVariableFunction) -> bool| matches!(t, Token::RawVariable(v) if f(v));
+        if tokens.first().is_some_and(|t| is(t, |v| v.is_open_style_on() && v.open_style_system_number() == Some(0x21))) {
+            if let Some(end) = tokens.iter().position(|t| is(t, |v| v.is_open_style_off())) {
+                tokens.remove(end);
+                tokens.remove(0);
+            }
+        }
+        // An attribute that was switched on in front of other codes holds for the text that gets the style.
+        let mut i = 0;
+        while i < tokens.len() {
+            let Token::AttrOff(a) = tokens[i] else {
+                i += 1;
+                continue;
+            };
+            let on = tokens[..i].iter().rposition(|t| *t == Token::AttrOn(a) || t.to_plain_text().is_some());
+            if !matches!(style, EditedStyle::End(_)) && on.is_some_and(|k| tokens[k] == Token::AttrOn(a)) {
+                tokens.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        // What is still on at the end goes on with the text that gets the style.
+        while !matches!(style, EditedStyle::End(_)) && matches!(tokens.last(), Some(Token::AttrOff(_))) {
+            tokens.pop();
+        }
         let held = |p: &crate::wpd::prefix::WpdPrefix| edited.wpd_prefix().is_none_or(|e| p.holds_packets_of(e, &tokens));
         if !self.wpd_prefix().is_some_and(held) {
             if let Some(source) = edited.wpd_prefix() {
@@ -142,8 +163,14 @@ impl Document {
             EditedStyle::Document => self.set_initial_codes(codes),
             EditedStyle::Style(pid) => {
                 let Some(old) = self.styles().into_iter().find(|s| s.pid == pid) else { return false };
-                if old.kind != StyleKind::Paragraph {
+                if old.kind == StyleKind::Open {
                     return self.update_style(pid, codes, &[]);
+                }
+                if old.kind == StyleKind::Character {
+                    // Text and codes that were put at the end of the style stay there.
+                    let own = [old.off_part1, old.off_part2].concat().into_iter().filter(|t| !matches!(t, Token::AttrOff(_)) && !is_style_setting(t));
+                    let off: Vec<Token> = own.chain(closing(codes)).collect();
+                    return self.update_style_parts(pid, codes, &[], &off);
                 }
                 // WP keeps tabs, indents and text behind the first pair of start codes.
                 let behind = |t: &Token| match t {
@@ -151,9 +178,13 @@ impl Document {
                     t => t.to_plain_text().is_some(),
                 };
                 let split = codes.iter().position(behind).unwrap_or(codes.len());
-                let mut off: Vec<Token> = old.off_part1.iter().filter(|t| matches!(t, Token::RawVariable(_))).cloned().collect();
+                let mut off: Vec<Token> = old.off_part1.iter().filter(|t| matches!(t, Token::RawVariable(_)) && !is_style_setting(t)).cloned().collect();
                 off.extend(closing(codes));
                 self.update_style_parts(pid, &codes[..split], &codes[split..], &off)
+            }
+            EditedStyle::End(pid) => {
+                let Some(old) = self.styles().into_iter().find(|s| s.pid == pid && s.kind != StyleKind::Open) else { return false };
+                self.update_style_parts(pid, &old.on_part1, &old.on_part2, codes)
             }
             EditedStyle::NoteNumber { kind, in_note } => {
                 if !codes.iter().any(|t| is_number_code(t, kind, true)) {

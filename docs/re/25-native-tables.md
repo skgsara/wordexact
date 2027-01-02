@@ -162,6 +162,32 @@ for `SIN`, `COS`, `TAN` and `ATAN`.
 
 A cell marked "ignore when calculating" adds nothing to a sum (measured with `SUM`).
 
+## Functions
+
+Measured on 2027-01-01 and 02 with one formula in each row of a table, the same table calculated in both programs.
+All functions of WP's list are there (`formula_eval.rs`). Of 487 formulas 471 give the same text. The other 16:
+date, time and random values of another day or another run; `RATE` and `IRR` where no rate fits; `CONCAT` and
+`LENGTH` of a cell with an error; a number with 17 digits; `EXP(1000)`.
+
+**Number types.** Two bytes of flags in a cell, column or table: byte 0 has the digits in bits 0 to 3, `10`
+commas, `20` rounding for calculation, `40` negative numbers in parentheses, `80` with CR and DR; byte 1 has `20` for the
+currency sign, and a third byte `80` for its alignment beside the number of the currency.
+
+**Review (2027-01-02, 425 formulas of its own).** 181 of the first 192 gave WP's text, then the rules behind the rest were read
+and built: a value of `VAR` and `STDEV` with one number is empty; `PRODUCT()` is 0; an empty part in `IF` is an error;
+`MID` with a number below 0 leaves so many letters at the end out; the month may be 13 but not more; numbers from
+1e22 on are written as `1.00000000000e+22`; halves go up (`12345678901.25` is `12345678901.3`); `CHAR` from 1 to 31 gives the
+pictures of the IBM PC; `MEDIAN` and `TRUNC` are no functions of WP. Left different: `--5` is -5 in WP, `HOUR` of a number
+below 0, dates from the year 4000 on. A text of a formula ends at 30,000 letters here, so that a few cells cannot fill the memory.
+
+**Typed numbers (live).** When the cursor leaves a cell, a number in it gets the form of the cell: `7` becomes `7.00`, `$7.00`
+or `7.00%`. For per cent `0.256` is 0.26 %. A `%` is a number only in cells for per cent, a `$` only in those for currency and
+accounting. General and Text leave everything alone. wordexact does the same with the keys, with a click and in macros
+(`finish_typed_number`). WP also reads `5 apples` as five o'clock and `+3` as 300 %; that is not copied.
+
+`TableQuickSum` writes `SUM` of the cells above up to the first that is no number; a copied formula moves its
+references; text in columns with tabs becomes a table with one column for each tab (`TabularColumn!`).
+
 ## wordexact's old private codes
 
 `DB 82`..`DB 86` (cell style, formula, header row, floating cell) are converted to the codes above
@@ -171,8 +197,7 @@ when a file is loaded. They are no longer written.
 
 - Rotated cells and skewed rows: no sample was found in the templates or corpus and no probe was
   made. Blocks `8A`, `8D`..`8F` and row flag `10` are kept, not interpreted.
-- Formula token `44`, date values, currencies other than the dollar and text results are kept but
-  not calculated or formatted.
+- Formula token `44`, date values, currencies other than the dollar are kept but not formatted.
 - RTF and HTML conversion does not carry the attributes of cells.
 - `jobapp` and `planday` print on 2 pages instead of 1. Their text wraps because the condensed
   Humanist 521 font is replaced by a wider one; the tables themselves match.

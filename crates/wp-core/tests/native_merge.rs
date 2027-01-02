@@ -611,11 +611,11 @@ fn repeatrow_writes_its_row_once_for_each_record() {
     assert_eq!(merged.plain_text().matches("Top").count(), 3);
 }
 
-/// Merged in live WP 8.1 with three records (docs/re/24): the first REPEATROW uses all of them. A
-/// second one finds none left: its row comes once, and from there on only the first field has a
-/// value, that of the last record. Outside a table row the command changes nothing.
+/// Merged in live WP 8.1 with two and three records (docs/re/24): the first REPEATROW uses all of them. What
+/// follows has the values of the last record, but the last field of the data file is empty if it is asked for
+/// first and the last look for a record comes after it was read. Outside a table row the command changes nothing.
 #[test]
-fn a_second_repeatrow_has_only_the_first_field_left() {
+fn what_follows_a_repeated_row_has_the_last_record() {
     let field = |name: &str| merge_command_from_text(cmd::FIELD, name);
     let with_repeat = |name: &str| {
         let mut cell = field(name);
@@ -648,6 +648,11 @@ fn a_second_repeatrow_has_only_the_first_field_left() {
     // Twice in one row.
     let form = [with_repeat("Name"), with_repeat("City"), text("z"), field("City")];
     assert_eq!(merge(&form, 2), format!("{records}|z|"));
+    // The last field was not read in the repeated row.
+    let form = [with_repeat("Name"), text("-"), field("City"), field("City")];
+    assert_eq!(merge(&form, 2), "Ann|-|Bob|-|Cy|-||Bern");
+    let form = [with_repeat("Name"), text("-"), field("Name"), field("City")];
+    assert_eq!(merge(&form, 2), "Ann|-|Bob|-|Cy|-|Cy|Bern");
     // Outside a table.
     let mut form = Document::new();
     form.insert_merge_field("Name");
@@ -672,9 +677,9 @@ fn a_host_plays_the_macros_of_a_form_and_prints() {
         fn play_macro(&mut self, what: &MergeMacro, doc: &mut Document) -> Result<(), String> {
             let MergeMacro::Source(_) = what else {
                 // A file: stands for one with this text.
-                return play_merge_macro(std::path::Path::new("."), &MergeMacro::Source("Type (\"ZZ\")".into()), doc);
+                return play_merge_macro(std::path::Path::new("."), &MergeMacro::Source("Type (\"ZZ\")".into()), doc, None);
             };
-            if self.allowed { play_merge_macro(std::path::Path::new("."), what, doc) } else { Err("is not allowed".into()) }
+            if self.allowed { play_merge_macro(std::path::Path::new("."), what, doc, None) } else { Err("is not allowed".into()) }
         }
         fn print(&mut self, doc: &Document) -> bool {
             self.printed.push(doc.plain_text());
@@ -723,9 +728,9 @@ fn a_form_and_its_macro_cannot_start_each_other_for_ever() {
     let source = format!("MergeRun (FormFile!; \"{0}/form.wpd\"; DataFile!; \"{0}/data.wpd\"; ToNewDoc!)", dir.display());
     std::fs::write(dir.join("again.wcm"), wp_core::encode_wcm_bytes(&source)).unwrap();
     let mut doc = Document::new();
-    play_merge_macro(&dir, &MergeMacro::File("again".into()), &mut doc).unwrap();
-    assert!(play_merge_macro(std::path::Path::new(""), &MergeMacro::File("again".into()), &mut doc).is_err());
-    assert!(play_merge_macro(&dir, &MergeMacro::File("..".into()), &mut doc).is_err());
+    play_merge_macro(&dir, &MergeMacro::File("again".into()), &mut doc, None).unwrap();
+    assert!(play_merge_macro(std::path::Path::new(""), &MergeMacro::File("again".into()), &mut doc, None).is_err());
+    assert!(play_merge_macro(&dir, &MergeMacro::File("..".into()), &mut doc, None).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -742,4 +747,22 @@ fn a_paper_size_ends_labels_unless_it_is_that_of_their_sheet() {
         let page = &out.pages[0];
         assert_eq!((page.sheet.is_some(), page.page_width_wpu), (label, if label { form.label.0 } else { size.0 }));
     }
+}
+
+/// Live WP 8.1: a line with an empty field goes, but not if its last field is one that the data file does not have.
+#[test]
+fn only_fields_of_the_data_file_take_their_line_away() {
+    let form = |fields: &[&str]| {
+        let mut form = Document::new();
+        form.insert_str("a\n");
+        fields.iter().for_each(|f| form.insert_merge_field(f));
+        form.insert_str("\nb");
+        merge(&form, &people(&[["Bob", ""]]))
+    };
+    assert_eq!(form(&["City"]), "a\nb");
+    assert_eq!(form(&["2"]), "a\nb");
+    assert_eq!(form(&["Nobody"]), "a\n\nb");
+    assert_eq!(form(&["Nobody?"]), "a\n\nb");
+    assert_eq!(form(&["City", "Nobody"]), "a\n\nb");
+    assert_eq!(form(&["Nobody", "City"]), "a\nb");
 }

@@ -8,13 +8,18 @@ use fltk::enums::Color;
 use fltk::menu::Choice;
 use fltk::prelude::*;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use wp_core::{QuickCorrectOptions, SentenceSpaces};
+use wp_core::{QuickCorrectEngine, QuickCorrectOptions, SentenceSpaces};
 
 /// What the dialog was left with.
 pub struct Answer {
     pub entries: BTreeMap<String, String>,
+    /// Words that become links behind `@`, and abbreviations after which a sentence goes on.
+    pub links: BTreeMap<String, String>,
+    pub exceptions: BTreeSet<String>,
+    /// A link of the list to put into the text.
+    pub insert_link: Option<(String, String)>,
     pub options: QuickCorrectOptions,
     /// Correct the whole document now.
     pub check_document: bool,
@@ -33,7 +38,69 @@ fn chosen_mark(choice: &Choice, marks: &[(&str, char)]) -> char {
     marks[(choice.value().max(0) as usize).min(marks.len() - 1)].1
 }
 
-pub fn show(entries: &BTreeMap<String, String>, now: &QuickCorrectOptions) -> Option<Answer> {
+/// The list behind `Exceptions...`: words after which the next letter stays small.
+fn change_exceptions(words: &mut BTreeSet<String>) {
+    let form = Form::new("Exceptions", 360, 340);
+    let word = form.text(10, 30, 230, "Do not capitalize next letter after this word:", "");
+    word.clone().set_align(fltk::enums::Align::TopLeft);
+    let mut list = HoldBrowser::new(10, 60, 230, 224, None);
+    list.set_text_size(12);
+    list.set_color(Color::White);
+    let mut add = Button::new(252, 30, 98, 24, "Add Entry");
+    let mut delete = Button::new(252, 60, 98, 24, "Delete Entry");
+    for b in [&mut add, &mut delete] {
+        b.set_label_size(12);
+    }
+    let table = Rc::new(RefCell::new(words.clone()));
+    let fill = {
+        let (table, mut list) = (Rc::clone(&table), list.clone());
+        move |at: &str| {
+            list.clear();
+            for (i, w) in table.borrow().iter().enumerate() {
+                list.add(&format!("{w}."));
+                if w == at {
+                    list.select(i as i32 + 1);
+                }
+            }
+        }
+    };
+    fill.clone()("");
+    {
+        let (table, word, mut fill) = (Rc::clone(&table), word.clone(), fill.clone());
+        add.set_callback(move |_| {
+            let new = word.value().trim().trim_end_matches('.').to_lowercase();
+            if !new.is_empty() {
+                table.borrow_mut().insert(new.clone());
+                fill(&new);
+            }
+        });
+    }
+    let chosen = {
+        let (table, list) = (Rc::clone(&table), list.clone());
+        move || table.borrow().iter().nth(usize::try_from(list.value() - 1).ok()?).cloned()
+    };
+    {
+        let (table, chosen, mut fill) = (Rc::clone(&table), chosen.clone(), fill);
+        delete.set_callback(move |_| {
+            if let Some(w) = chosen() {
+                table.borrow_mut().remove(&w);
+                fill("");
+            }
+        });
+    }
+    let mut word = word;
+    list.set_callback(move |_| {
+        if let Some(w) = chosen() {
+            word.set_value(&w);
+        }
+    });
+    if form.run(296) {
+        words.clone_from(&table.borrow());
+    }
+}
+
+pub fn show(engine: &QuickCorrectEngine, now: &QuickCorrectOptions) -> Option<Answer> {
+    let entries = engine.entries();
     let form = Form::new("QuickCorrect", 530, 466);
     let heads = form.radios(&[(6, 6, PAGES[0]), (104, 6, PAGES[1]), (194, 6, PAGES[2]), (336, 6, PAGES[3])], 0);
     let page = || form.group(0, 34, 530, 382);
@@ -109,13 +176,82 @@ pub fn show(entries: &BTreeMap<String, String>, now: &QuickCorrectOptions) -> Op
     }
 
     let links = page();
-    form.note(10, 44, 500, 40, "Addresses such as www.name.org, http://name.org and me@@name.org become links when a space or Return follows them.");
-    let quick_links = form.check(10, 92, "Format words as hyperlinks when you type them", now.quick_links);
+    let link_word = form.text(10, 62, 164, "Link Word:", "");
+    let place = form.text(182, 62, 246, "Location to link to:", "");
+    for mut f in [link_word.clone(), place.clone()] {
+        f.set_align(fltk::enums::Align::TopLeft);
+    }
+    let mut link_list = HoldBrowser::new(10, 88, 418, 200, None);
+    link_list.set_text_size(12);
+    link_list.set_color(Color::White);
+    link_list.set_column_widths(&[168, 240]);
+    link_list.set_column_char('\t');
+    let mut add_link = Button::new(436, 48, 84, 26, "Add Entry");
+    let mut delete_link = Button::new(436, 82, 84, 22, "Delete Entry");
+    let insert_link = form.end_button(436, 106, 84, "Insert Entry");
+    for b in [&mut add_link, &mut delete_link] {
+        b.set_label_size(12);
+    }
+    let link_table = Rc::new(RefCell::new(engine.links().clone()));
+    let fill_links = {
+        let (table, mut list) = (Rc::clone(&link_table), link_list.clone());
+        move |at: &str| {
+            list.clear();
+            for (i, (k, v)) in table.borrow().iter().enumerate() {
+                list.add(&format!("{k}\t{v}"));
+                if k == at {
+                    list.select(i as i32 + 1);
+                }
+            }
+        }
+    };
+    fill_links.clone()("");
+    let link_at = {
+        let (table, list) = (Rc::clone(&link_table), link_list.clone());
+        move || table.borrow().iter().nth(usize::try_from(list.value() - 1).ok()?).map(|(k, v)| (k.clone(), v.clone()))
+    };
+    {
+        let (table, word, place, mut fill) = (Rc::clone(&link_table), link_word.clone(), place.clone(), fill_links.clone());
+        add_link.set_callback(move |_| {
+            let word = word.value().trim().trim_start_matches('@').to_lowercase();
+            if !word.is_empty() && !place.value().trim().is_empty() {
+                table.borrow_mut().insert(word.clone(), place.value().trim().to_string());
+                fill(&word);
+            }
+        });
+    }
+    {
+        let (table, link_at, mut fill) = (Rc::clone(&link_table), link_at.clone(), fill_links);
+        delete_link.set_callback(move |_| {
+            if let Some((word, _)) = link_at() {
+                table.borrow_mut().remove(&word);
+                fill("");
+            }
+        });
+    }
+    {
+        let (link_at, mut word, mut place) = (link_at.clone(), link_word, place);
+        link_list.set_callback(move |_| {
+            if let Some((w, to)) = link_at() {
+                word.set_value(&w);
+                place.set_value(&to);
+            }
+        });
+    }
+    form.note(10, 322, 500, 40, "Type @@ and a word of this list to make it a link. Addresses such as www.name.org and me@@name.org become links without it.");
+    let quick_links = form.check(10, 294, "Format words as hyperlinks when you type them", now.quick_links);
     links.end();
 
     let format = page();
     form.frame(8, 50, 512, 78, "Sentence Corrections");
     let capital = form.check(12, 56, "Capitalize next letter after end-of-sentence punctuation", now.capitalize_sentence);
+    let mut more = Button::new(424, 56, 90, 22, "Exceptions...");
+    more.set_label_size(12);
+    let exceptions = Rc::new(RefCell::new(engine.exceptions().clone()));
+    {
+        let exceptions = Rc::clone(&exceptions);
+        more.set_callback(move |_| change_exceptions(&mut exceptions.borrow_mut()));
+    }
     let two_caps = form.check(12, 79, "Correct TWo IRregular CApitals (make second letter lower case)", now.correct_two_caps);
     let one_space = form.check(12, 102, "Change two spaces to one space between words", now.double_space_to_single);
     form.frame(8, 144, 512, 74, "End of Sentence Corrections");
@@ -173,8 +309,12 @@ pub fn show(entries: &BTreeMap<String, String>, now: &QuickCorrectOptions) -> Op
 
     let ok = form.run(418);
     let check_document = check.get();
-    (ok || check_document).then(|| Answer {
+    let inserted = insert_link.get().then(link_at).flatten();
+    (ok || check_document || inserted.is_some()).then(|| Answer {
         entries: table.borrow().clone(),
+        links: link_table.borrow().clone(),
+        exceptions: exceptions.borrow().clone(),
+        insert_link: inserted,
         options: QuickCorrectOptions {
             enabled: replace.value(),
             capitalize_sentence: capital.value(),
@@ -207,6 +347,9 @@ impl AppState {
         for (word, with) in new.entries.iter().filter(|(w, with)| old.get(*w) != Some(with)) {
             engine.add_entry(word, with);
         }
+        let engine = self.quick_correct_mut();
+        engine.set_links(new.links.clone());
+        engine.set_exceptions(new.exceptions.clone());
         let mut proofing = self.preferences().proofing.clone();
         proofing.set_quick_correct_options(new.options.clone());
         proofing.set_quick_correct_words(self.quick_correct());
@@ -233,13 +376,27 @@ mod tests {
         entries.insert("teh".into(), "THE".into());
         entries.remove("(c)");
         let options = s.preferences().proofing.quick_correct_options();
-        s.set_quick_correct(&old, &Answer { entries: entries.clone(), options, check_document: false });
+        let mut links = s.quick_correct().links().clone();
+        links.insert("home".into(), "http://www.a.org".into());
+        links.remove("yahoo");
+        let mut exceptions = s.quick_correct().exceptions().clone();
+        exceptions.insert("mr".into());
+        exceptions.remove("dr");
+        s.set_quick_correct(&old, &Answer {
+            entries: entries.clone(),
+            links: links.clone(),
+            exceptions: exceptions.clone(),
+            insert_link: None,
+            options,
+            check_document: false,
+        });
         assert_eq!(s.config().zoom_percent, 150);
         let read = Preferences::from_ini_str(&std::fs::read_to_string(&prefs).unwrap()).unwrap();
         assert_eq!(read, *s.preferences());
         let mut engine = QuickCorrectEngine::new();
         read.proofing.apply_quick_correct_words(&mut engine);
         assert_eq!(*engine.entries(), entries);
+        assert_eq!((engine.links(), engine.exceptions()), (&links, &exceptions));
         std::fs::remove_file(prefs).unwrap();
     }
 }

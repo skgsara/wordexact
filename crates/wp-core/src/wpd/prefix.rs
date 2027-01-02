@@ -495,10 +495,11 @@ impl PrefixPacket {
 
     /// Decode a type-`0x30` Style Data packet. Returns `None` for empty/deleted slots (`02 00 ff ff`).
     pub fn parse_style_data(&self) -> Option<StyleDefinition> {
-        if self.packet_type != PACKET_STYLE_DATA || self.data.len() < 40 {
+        if self.packet_type != PACKET_STYLE_DATA || self.data.len() < 36 {
             return None;
         }
-        if self.data[0..6] != [0x01, 0x00, 0x00, 0x00, 0x04, 0x00] {
+        // Bytes 2 and 3 name the style the Enter key goes on with.
+        if self.data[0..2] != [1, 0] || self.data[4..6] != [4, 0] {
             return None;
         }
         let off_codes = usize::try_from(u32::from_le_bytes(self.data[6..10].try_into().ok()?)).ok()?;
@@ -519,11 +520,10 @@ impl PrefixPacket {
         let kind = StyleKind::from_u8(self.data[26])?;
         let hash = u16::from_le_bytes([self.data[28], self.data[29]]);
         let name_end = u16::from_le_bytes([self.data[30], self.data[31]]) as usize;
-        // The number of a style of WP's own stands in the place of its name and again in that of its
-        // description. A name of one letter is as long.
-        let numbered = name_end == 0x24 && self.data[32..36] == self.data[36..40];
-        let (name, system_id) = if numbered {
-            let sys_id = u32::from_le_bytes(self.data[32..36].try_into().ok()?);
+        // WP's own styles have a number there. A name of one letter ends at the same place, and no letter has such
+        // a number: WP writes those from 0x80 on with their character set.
+        let sys_id = u32::from_le_bytes(self.data[32..36].try_into().ok()?);
+        let (name, system_id) = if name_end == 0x24 && (0x80..0x100).contains(&sys_id) {
             let nm = system_style_name(sys_id)
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Style_0x{sys_id:X}"));
@@ -1821,11 +1821,13 @@ impl PrefixPacket {
         if flag & 0x40 != 0 {
             return Some(BookmarkPacketData { is_quickmark: true, ..Default::default() });
         }
-        let name = crate::refs::take_name(&mut &self.data[4..]);
+        // A generated name is a 1 and a number, and has something else than its length here.
+        let generated = flag & 4 != 0;
+        let name = if generated { crate::refs::bookmark_name(&self.data[4..]) } else { crate::refs::take_name(&mut &self.data[4..]) };
         if name.is_empty() && flag & 0x18 == 0 {
             return None;
         }
-        Some(BookmarkPacketData { name, is_quickmark: false, is_selected: flag & 0x10 != 0, is_selected_end: false })
+        Some(BookmarkPacketData { name, is_quickmark: false, is_selected: flag & 0x10 != 0, is_selected_end: false, generated })
     }
 
     /// Encode a Bookmark (`0x09`) packet matching live WP 8.1 `p_bmk.wpd`.
@@ -2006,6 +2008,9 @@ pub struct BookmarkPacketData {
     pub is_quickmark: bool,
     pub is_selected: bool,
     pub is_selected_end: bool,
+    /// Made by Generate for its links: no bookmark of a person.
+    #[serde(default)]
+    pub generated: bool,
 }
 
 /// Decoded Counters Data (`0x11`) packet definition.
@@ -2022,6 +2027,18 @@ impl WpdPrefix {
     pub fn add_bookmark_packet(&mut self, data: &BookmarkPacketData) -> u16 {
         let payload = PrefixPacket::make_bookmark_data(data);
         self.append_packet(0x00, PACKET_BOOKMARK_DATA, 1, payload)
+    }
+
+    /// Take the definition in packet `pid` away. WP 8.1 turns one that the text used into a packet of type `0x2E`; an
+    /// unused one leaves an empty slot, because numbers of packets must not change.
+    pub(crate) fn drop_definition(&mut self, pid: u16, used: bool) {
+        let Some(p) = self.packets.iter_mut().find(|p| p.id == pid) else { return };
+        if used {
+            p.packet_type = 0x2E;
+        } else {
+            (p.packet_type, p.flags) = (0, 0);
+            p.data.clear();
+        }
     }
 
     /// Look up and decode a Bookmark (`0x09`) packet by PID.

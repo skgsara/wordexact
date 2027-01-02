@@ -68,7 +68,7 @@ A master document holds links to other documents, its subdocuments, such as the 
 <!-- index: Default Font; Current Document Style; Redline Method; font of the document -->
 
 - **Document > Default Font...** sets the font the document starts with. Headers, footers and notes use it too.
-- **Document > Current Document Style...** opens the codes the whole document starts with in a window of its own, the Styles Editor. Choose margins, a font or line spacing in the menus there, and press OK in the bar. Cancel leaves the style as it was.
+- **Document > Current Document Style...** opens the codes the whole document starts with in a window of its own, the Styles Editor. Choose margins, a font or line spacing in the menus there, and press OK in the bar. Cancel leaves the style as it was. **Use as Default** on the bar makes it the start of every new document.
 - **Document > Redline Method...** chooses how redlined text is marked on paper: in the printer's own way, or with a character beside the line.
 
 ## Compare documents

@@ -7,11 +7,11 @@ use crate::codes::{RawVariableFunction, Token};
 use crate::token_buffer::TokenBuffer;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-const MONTHS: [&str; 12] = [
+pub(crate) const MONTHS: [&str; 12] = [
     "January", "February", "March", "April", "May", "June", "July", "August", "September",
     "October", "November", "December",
 ];
-const DAYS: [&str; 7] =
+pub(crate) const DAYS: [&str; 7] =
     ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 
 /// `Month day, year(4)`: the format of a document without a date format code.
@@ -85,6 +85,32 @@ impl DateTime {
         })
     }
 
+    /// The day this number means in a table's formula: 1 is January 1, 1900.
+    pub(crate) fn from_day_number(n: i64) -> Self {
+        // Days since March 1 of the year 0, by eras of 400 years.
+        let z = n + 693_900;
+        let era = z.div_euclid(146_097);
+        let day_of_era = z.rem_euclid(146_097);
+        let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+        let m = (5 * day_of_year + 2) / 153;
+        let month = if m < 10 { m + 3 } else { m - 9 };
+        let year = year_of_era + era * 400 + i64::from(month <= 2);
+        Self { year, month: month as u8, day: (day_of_year - (153 * m + 2) / 5 + 1) as u8, hour: 0, minute: 0, second: 0 }
+    }
+
+    /// The number of this day in a table's formula.
+    pub(crate) fn day_number(&self) -> i64 {
+        let (month, year) = (i64::from(self.month), self.year);
+        let (m, y) = if month > 2 { (month - 3, year) } else { (month + 9, year - 1) };
+        (153 * m + 2) / 5 + i64::from(self.day) + 365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) - 693_901
+    }
+
+    /// The part of the day that has passed.
+    pub(crate) fn day_part(&self) -> f64 {
+        f64::from(u32::from(self.hour) * 3600 + u32::from(self.minute) * 60 + u32::from(self.second)) / 86_400.0
+    }
+
     /// Sunday is 0.
     fn weekday(&self) -> usize {
         let (month, year) = (i64::from(self.month), self.year);
@@ -92,6 +118,10 @@ impl DateTime {
         let day_of_era = (153 * m + 2) / 5 + i64::from(self.day);
         (day_of_era + 365 * y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400) + 2)
             .rem_euclid(7) as usize
+    }
+
+    pub(crate) fn weekday_name(&self) -> &'static str {
+        DAYS[self.weekday()]
     }
 
     /// Write the date in a WP date format: characters and `0xFA..` items.

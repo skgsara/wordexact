@@ -387,14 +387,20 @@ impl ToolBar {
                     c
                 });
                 let own = *own;
+                let names = move || own.then(|| (name.value(), about.value()));
+                let (to_properties, to_off_codes) = (names.clone(), names.clone());
                 row.button("OK", "Keep the codes as the contents of the style", move || {
                     Some(T::CloseStyle {
                         keep: true,
-                        names: own.then(|| (name.value(), about.value())),
+                        names: names(),
                         default: default.as_ref().is_some_and(|d| d.value()),
                     })
                 });
                 row.button("Cancel", "Leave the style as it was", || Some(T::CloseStyle { keep: false, names: None, default: false }));
+                if own {
+                    row.button("Properties...", "Type and Enter key of the style", move || Some(T::StyleProperties(to_properties())));
+                    row.button("Off Codes...", "Edit the codes that end the style", move || Some(T::StyleOffCodes(to_off_codes())));
+                }
             }
             BarKind::Form => {
                 let m = |action: M| move || Some(T::Merge(action.clone()));

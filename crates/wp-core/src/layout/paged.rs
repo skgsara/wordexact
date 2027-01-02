@@ -123,6 +123,49 @@ impl CaretFormat {
     pub fn line_spacing_fp16(&self) -> u32 {
         self.state.line_spacing_fp16
     }
+
+    /// Formatting at the token `tok`, read from the start of the document.
+    pub(crate) fn at(doc: &Document, tok: usize) -> Self {
+        let mut state = Box::new(LayoutState::from_document(doc, &LayoutOptions::default()));
+        for t in doc.tokens().iter_range(0..tok.min(doc.tokens().len())).filter(|t| !matches!(t, Token::Char(_))) {
+            state.apply_page_token(t, &mut 0, doc);
+            state.apply_inline_formatting_token(t, doc);
+        }
+        Self { state }
+    }
+    /// Left, right, top, bottom.
+    pub(crate) fn margins(&self) -> [i32; 4] {
+        let s = &self.state;
+        [s.margin_left_wpu, s.margin_right_wpu, s.margin_top_wpu, s.margin_bottom_wpu]
+    }
+    /// Width and height.
+    pub(crate) fn page_size(&self) -> (i32, i32) {
+        (self.state.page_width_wpu, self.state.page_height_wpu)
+    }
+    pub(crate) fn text_color(&self) -> [u8; 3] {
+        self.state.text_color_rgb
+    }
+    /// Columns of the text, 0 outside of columns.
+    pub(crate) fn column_count(&self) -> u8 {
+        self.state.active_columns.as_ref().map_or(0, |c| c.num_cols)
+    }
+    /// Center Page for the current page, and for it and those after it.
+    pub(crate) fn centers_page(&self) -> (bool, bool) {
+        (self.state.center_current_page, self.state.center_pages)
+    }
+    pub(crate) fn keeps_widows(&self) -> bool {
+        self.state.widow_orphan
+    }
+    pub(crate) fn hyphenates(&self) -> bool {
+        self.state.hyphenation_enabled
+    }
+    /// Header A, header B, footer A, footer B.
+    pub(crate) fn header_occurrence(&self, which: usize) -> Option<crate::codes::HeaderFooterOccurrence> {
+        self.state.headers_footers[which].map(|h| h.0)
+    }
+    pub(crate) fn page_numbers(&self) -> (crate::codes::PageNumberPosition, crate::codes::PageNumberMethod) {
+        (self.state.page_number_pos, self.state.page_number_method)
+    }
 }
 
 impl Default for PagedLayout {

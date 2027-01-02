@@ -663,6 +663,7 @@ pub fn insert_image(st: &Rc<RefCell<AppState>>) -> bool {
         crate::dialogs::show_error_dialog(&format!("{}: {e}", path.display()));
         return false;
     }
+    st.borrow_mut().recorded_picture = Some((path.display().to_string(), on_disk));
     st.borrow_mut().box_edit_at("Insert Image", |doc| {
         let at = doc.insert_box_named("Image")?;
         if on_disk {
@@ -672,15 +673,6 @@ pub fn insert_image(st: &Rc<RefCell<AppState>>) -> bool {
         }
         Some(at)
     });
-    let how = if on_disk { "LeaveExternal!" } else { "MakeInternal!" };
-    for command in [
-        "BoxCreate (BoxType: ImageBox!)".to_string(),
-        "BoxContentType (Image!)".into(),
-        format!("BoxImageRetrieve (Action: {how}; Filename: \"{}\")", path.display()),
-        "BoxEnd (Save!)".into(),
-    ] {
-        st.borrow_mut().record_command(command);
-    }
     true
 }
 

@@ -8,34 +8,59 @@ use crate::layout::OutputDevice;
 use std::cell::RefCell;
 use std::sync::Arc;
 
-/// Lays out the document of a macro when a command asks for it, and keeps the result until the
-/// document changes.
+/// The last layout of the document of a macro, which is used until the document changes.
+#[derive(Default)]
+pub struct LayoutMemory {
+    last: RefCell<Option<(u64, u64, Arc<DocumentLayout>)>>,
+}
+
+/// Lays out the document of a macro when a command asks for it.
 pub struct MacroLayout<'a> {
     make: &'a dyn Fn(&Document, OutputDevice) -> DocumentLayout,
-    last: RefCell<Option<(u64, u64, Arc<DocumentLayout>)>>,
+    memory: LayoutMemory,
+}
+
+impl LayoutMemory {
+    pub fn of(&self, doc: &Document, make: &dyn Fn(&Document, OutputDevice) -> DocumentLayout) -> Arc<DocumentLayout> {
+        let mut last = self.last.borrow_mut();
+        if let Some((id, revision, layout)) = &mut *last {
+            if (*id, *revision) == (doc.doc_id(), doc.revision()) {
+                if layout.cursor.is_some_and(|c| c.cursor.token_index == doc.cursor()) {
+                    return layout.clone();
+                }
+                // Only the cursor has moved.
+                if let Some(cursor) = moved_cursor(layout, doc) {
+                    Arc::make_mut(layout).cursor = Some(cursor);
+                    return layout.clone();
+                }
+            }
+        }
+        let layout = Arc::new(make(doc, OutputDevice::Screen));
+        *last = Some((doc.doc_id(), doc.revision(), layout.clone()));
+        layout
+    }
 }
 
 impl<'a> MacroLayout<'a> {
     pub fn new(make: &'a dyn Fn(&Document, OutputDevice) -> DocumentLayout) -> Self {
-        Self { make, last: RefCell::new(None) }
+        Self { make, memory: LayoutMemory::default() }
     }
 
     pub fn of(&self, doc: &Document) -> Arc<DocumentLayout> {
-        let mut last = self.last.borrow_mut();
-        match &*last {
-            Some((id, revision, layout)) if (*id, *revision) == (doc.doc_id(), doc.revision()) => layout.clone(),
-            _ => {
-                let layout = Arc::new((self.make)(doc, OutputDevice::Screen));
-                *last = Some((doc.doc_id(), doc.revision(), layout.clone()));
-                layout
-            }
-        }
+        self.memory.of(doc, self.make)
     }
 
     /// The document as it is printed, for export and printing.
     pub fn printed(&self, doc: &Document) -> DocumentLayout {
         (self.make)(doc, OutputDevice::PostScriptPrinter)
     }
+}
+
+fn moved_cursor(layout: &DocumentLayout, doc: &Document) -> Option<crate::layout::DocumentCursor> {
+    let at = doc.cursor();
+    let holds = |p: &&Arc<crate::layout::PageLayout>| p.lines.iter().any(|l| l.start_token <= at && at <= l.end_token);
+    let page = layout.pages.iter().find(holds)?;
+    Some(page.document_cursor(crate::layout::caret_from_lines(page, doc.tokens(), at)?))
 }
 
 /// Where a cursor command for lines goes.
@@ -141,4 +166,28 @@ pub fn step_to_letter(doc: &mut Document, forward: bool) -> bool {
 /// The place of the Tab key for `doc`.
 pub(crate) fn tab_key_place(doc: &Document, layout: Option<&DocumentLayout>) -> TabKeyPlace {
     layout.map_or_else(TabKeyPlace::default, |layout| TabKeyPlace::of(doc, layout))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_moved_cursor_is_where_a_new_layout_puts_it() {
+        let mut doc = Document::new();
+        doc.insert_str("One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen.");
+        doc.insert_token(Token::HardReturn);
+        doc.insert_advance(crate::codes::AdvanceKind::Down, 2400);
+        doc.insert_str("Lower");
+        doc.insert_token(Token::HardPage);
+        doc.insert_str("On the next page");
+        let make = |d: &Document, _: OutputDevice| {
+            crate::layout::layout_document_pages(d, &crate::layout::FallbackMetrics, &crate::layout::LayoutOptions::default())
+        };
+        let kept = MacroLayout::new(&make);
+        for at in doc.min_cursor()..=doc.tokens().len() {
+            doc.set_cursor(at);
+            assert_eq!(kept.of(&doc).cursor, make(&doc, OutputDevice::Screen).cursor, "cursor at {at}");
+        }
+    }
 }

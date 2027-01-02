@@ -142,7 +142,9 @@ impl NumberType {
     fn shows(self, value: f64, shown: f64) -> bool {
         let half = 0.500_001;
         let tolerance = match self.decode() {
-            CellNumberFormat::General => value.abs() * 1e-11,
+            CellNumberFormat::General if value.abs() >= 1.0 => value.abs() * 1e-11,
+            // Fewer digits below 1, see `format_cell_number`.
+            CellNumberFormat::General => (value - crate::table_formula::format_cell_number(value, CellNumberFormat::General).parse().unwrap_or(value)).abs() * 1.01 + 1e-15,
             CellNumberFormat::Percent(d) => half / portable_math::pow(10.0, f64::from(d) + 2.0),
             CellNumberFormat::Scientific(d) => value.abs() / portable_math::pow(10.0, d.into()),
             _ => half / portable_math::pow(10.0, (self.0[0] & 0x0F).into()),
@@ -175,6 +177,7 @@ impl NumberType {
         }
         let is_zero = !text.contains(|c: char| ('1'..='9').contains(&c));
         Some(match () {
+            _ if flags & 0x80 != 0 => format!("{text} {}", if value >= 0.0 || is_zero { "CR" } else { "DR" }),
             _ if value >= 0.0 || is_zero => text,
             _ if flags & 0x40 != 0 => format!("({text})"),
             _ => format!("-{text}"),
@@ -603,6 +606,19 @@ impl CellCode {
         self.gate(0x88)?.first_chunk::<3>().map(|b| NumberType(*b))
     }
 
+    pub(crate) fn set_number_type(&mut self, number: NumberType) {
+        let [a, b, c] = number.0;
+        self.set_gate(0x88, Some(vec![a, b, c, 1]));
+    }
+
+    /// The formula or number of another cell; references move along.
+    pub(crate) fn take_content_of(&mut self, other: &Self) {
+        self.set_content(other.content().map(<[u8]>::to_vec));
+        for gate in [0x89, 0x8C] {
+            self.set_gate(gate, other.gate(gate).map(<[u8]>::to_vec));
+        }
+    }
+
     pub fn set_number_format(&mut self, format: CellNumberFormat) {
         if self.number_type().unwrap_or_default().decode() == format {
             return;
@@ -664,10 +680,12 @@ impl CellCode {
         self.gate(0x89)?.first_chunk().map(|b| f64::from_le_bytes(*b))
     }
 
-    /// Store the result of a calculation: a value, or one of WP's error numbers.
-    pub fn set_result(&mut self, result: Result<f64, u16>) {
+    /// Store the result of a calculation: a value, `None` for a text or nothing, or one of WP's error
+    /// numbers.
+    pub fn set_result(&mut self, result: Result<Option<f64>, u16>) {
         let (value, error) = match result {
-            Ok(v) => {
+            Ok(None) => (None, None),
+            Ok(Some(v)) => {
                 let mut p = v.to_le_bytes().to_vec();
                 p.push(0);
                 (Some(p), None)
@@ -699,7 +717,7 @@ impl CellCode {
         }
         self.set_content(shown.map(encode_literal));
         match shown {
-            Some(v) => self.set_result(Ok(v)),
+            Some(v) => self.set_result(Ok(Some(v))),
             None => {
                 self.set_gate(0x89, None);
                 self.set_gate(0x8C, None);
@@ -956,6 +974,12 @@ impl ColumnFormat {
         rv.non_deletable_and_deletable()
             .and_then(|(nd, _)| nd.get(14..17)?.try_into().ok())
             .map_or_else(NumberType::default, NumberType)
+    }
+
+    pub(crate) fn set_number_type(rv: &mut RawVariableFunction, number: NumberType) {
+        if rv.non_deletable_and_deletable().is_some_and(|(nd, _)| nd.len() >= 17) {
+            rv.patch_non_deletable(14, &number.0);
+        }
     }
 
     /// Change `rv` to this format, keeping the details that have no field here.
@@ -1633,9 +1657,9 @@ pub(crate) fn change_floating_cell(
 }
 
 /// Store the result of a calculation in a Floating Cell Begin code.
-pub fn set_floating_result(rv: &mut RawVariableFunction, result: Result<f64, u16>) {
+pub fn set_floating_result(rv: &mut RawVariableFunction, result: Result<Option<f64>, u16>) {
     if let Some(cell) = FloatingCell::parse(rv) {
-        write_floating_cell(rv, cell.number, &cell.tokens, Some(result));
+        write_floating_cell(rv, cell.number, &cell.tokens, result.transpose());
     }
 }
 

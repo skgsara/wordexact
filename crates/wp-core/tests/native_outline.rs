@@ -91,9 +91,9 @@ fn outline_items_are_native_paragraph_numbers() {
 #[test]
 fn numbering_continues_across_definitions_until_reset() {
     let mut doc = Document::new();
+    doc.insert_outline_define(OutlinePreset::Paragraph, None);
     doc.insert_outline_item(1, false, "");
     doc.insert_str("a\n");
-    // Without a definition WP's Paragraph outline is defined first.
     let body = RawVariableFunction::para_number_set_code(&[4, 0, 0, 0, 0, 0, 0, 0])
         .body
         .clone();
@@ -657,6 +657,7 @@ fn a_heading_over_a_selection_styles_each_paragraph() {
     // An outline definition stays in front of the style; WP 8.1 loses text otherwise.
     let mut doc = Document::new();
     doc.insert_token(Token::AttrOn(wp_core::Attribute::Italic));
+    doc.insert_outline_define(OutlinePreset::Paragraph, None);
     doc.insert_outline_item(1, false, "");
     doc.insert_str("Gamma");
     let pid = doc.ensure_builtin_heading_style(1);
@@ -893,4 +894,31 @@ fn typing_leaves_the_numbers_of_a_file_alone() {
     doc.move_cursor_doc_end();
     doc.insert_str(" more");
     assert_eq!(note_numbers(&doc, NoteKind::Footnote).0, ["7"]);
+}
+
+/// Live WP 8.1 (`OutlineOn`, Type, HardReturn): items in the style `Level 1`, and no definition is written.
+#[test]
+fn an_item_without_an_outline_is_one_of_wps_paragraph() {
+    let mut doc = Document::new();
+    doc.insert_outline_item(1, false, "");
+    doc.insert_str("one");
+    doc.press_enter_key();
+    doc.insert_str("two");
+    for doc in [&doc, &reload(&doc)] {
+        assert!(!codes(doc).contains(&(0xD3, 0x0E)));
+        assert_eq!(codes(doc).iter().filter(|c| **c == (0xD4, 0x32)).count(), 2);
+        assert_eq!(styled(doc).iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["Level 1", "Level 1"]);
+    }
+}
+
+/// Live WP 8.1 (`OutlineStyleSelect (BulletsOutlnStyle!)`): the definition goes to the start of the paragraph.
+#[test]
+fn an_outline_is_chosen_at_the_start_of_the_paragraph() {
+    let mut doc = Document::new();
+    doc.insert_str("aa");
+    let pid = doc.select_outline(OutlinePreset::Bullets);
+    doc.insert_str("b");
+    assert_eq!(codes(&doc)[2..], [(0xD3, 0x0E)]);
+    assert_eq!(doc.plain_text(), "aab");
+    assert_eq!(doc.select_outline(OutlinePreset::Bullets), pid, "one definition for each name");
 }

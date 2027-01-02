@@ -244,12 +244,12 @@ impl OutlineStylePacket {
     }
 
     /// Whether the items begin with their number at the margin, as those of Legal and Legal 2 do.
-    pub(crate) fn is_legal(&self) -> bool {
+    pub fn is_legal(&self) -> bool {
         self.flags & LEGAL != 0
     }
 
     /// WP's definition Headings, whose first five levels are its heading styles.
-    pub(crate) fn is_headings(&self) -> bool {
+    pub fn is_headings(&self) -> bool {
         self.flags == HEADINGS
     }
 
@@ -526,7 +526,6 @@ impl CounterState {
             CounterValue::new(def.levels, def.methods, [1; MAX_COUNTER_LEVELS])
         });
         c.levels = def.levels;
-        c.methods = def.methods;
         match op {
             CounterCode::Set(first, values) => {
                 for (slot, v) in c.values.iter_mut().skip(*first).zip(values) {
@@ -535,6 +534,11 @@ impl CounterState {
             }
             CounterCode::Increase(l) => c.increment_level(*l),
             CounterCode::Decrease(l) => c.decrement_level(*l),
+            CounterCode::Methods(first, methods) => {
+                for (slot, m) in c.methods.iter_mut().skip(*first).zip(methods) {
+                    *slot = *m;
+                }
+            }
             CounterCode::Display(_) => {}
         }
     }

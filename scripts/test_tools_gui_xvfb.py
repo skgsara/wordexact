@@ -84,9 +84,22 @@ class Tools(P.Phase14):
         g.key("Return")  # Insert
         g.no_dialog()
         g.key("ctrl+F9")
-        self.answer(g, "Generate", shot="generate")
+        wid = g.dialog("Generate")
+        g.shot("generate")
+        self.click_in(g, wid, 170, 60)  # Options...
+        sub = g.dialog("Generate Options")
+        self.click_in(g, sub, 20, 47)  # Build Hypertext Links
+        g.shot("generate_options")
+        self.click_in(g, sub, 40, 87)  # OK
+        self.answer(g, "Generate")
         time.sleep(0.5)
         codes, _ = self.saved(g, doc)
+        assert codes.count("[Hypertext") == 2 and codes.count("[Bookmark") == 1, codes
+        g.key("ctrl+F9")
+        self.answer(g, "Generate")
+        time.sleep(0.5)
+        codes, _ = self.saved(g, doc)
+        assert "[Hypertext" not in codes and "[Bookmark" not in codes, codes
         assert "First words[" in codes and "First words" in codes.split("[Def Mark", 1)[1], codes
         text = self.state(doc, {"cmd": "list_references"})[0]
         assert text["lists"] == ["Figures"] and text["definitions"][0]["page_format"] == "p. [Pg #]", text
@@ -213,9 +226,19 @@ class Tools(P.Phase14):
         wid = g.dialog("Edit Outline Definition")
         self.fill(g, wid, 200, 18, "Mine")
         self.fill(g, wid, 215, 116, "A)")
+        self.click_in(g, wid, 60, 275)  # Associated Style: the first row, Level 1
+        g.key("Down")  # Heading 1
         g.shot("edit_outline")
-        g.key("Return")
+        self.click_in(g, wid, 40, 434)  # OK
+        wid = g.dialog("Outline Define")
+        self.click_in(g, wid, 252, 87)  # Options
+        g.key("Down", "Return")  # Setup...
+        sub = g.dialog("Outline Define Setup")
+        g.shot("outline_setup")
+        self.click_in(g, sub, 20, 81)  # no System Styles
+        self.click_in(g, sub, 40, 130)  # OK
         g.dialog("Outline Define")
+        g.shot("outline_define_own")
         g.key("Return")
         g.no_dialog()
         g.choose("Insert/Bullets & Numbering...")
@@ -225,6 +248,9 @@ class Tools(P.Phase14):
         mine = [o for o in outlines if o["name"] == "Mine"]
         assert mine and mine[0]["templates"][0] == "A)", outlines
         assert "[Outline" in codes, codes
+        assert any(mine[0].get("styles", [])) or "Heading 1" in json.dumps(self.state(doc, {"cmd": "get_state"})), mine
+        answer = self.state(doc, {"cmd": "delete_outline", "name": "Mine"}, {"cmd": "dump_reveal_codes"})
+        assert "[Outline" not in answer[-1]["reveal_codes"], answer[-1]["reveal_codes"]
         return "OK (definition stored and started)"
 
     def styles(self) -> str:
@@ -261,6 +287,60 @@ class Tools(P.Phase14):
         codes, _ = self.saved(g, doc)
         assert "Ital" in codes, codes
         return "OK (1) in the text, Italic in Heading 1"
+
+    def stylelist(self) -> str:
+        """The list of styles: properties with the Enter key, Copy, off codes, Delete; the default for new documents."""
+        make = ('StyleCreate ("My"; CharacterStyle!)\nStyleEditBegin ("My"; CurrentDoc!)\nStyleCodes (WithoutOffCodes!; CurrentDoc!)\n'
+                'AttributeAppearanceOn (Bold!)\nSubstructureExit ()\nStyleEditEnd (Save!)\nStyleOn ("My")\nType ("Q one")')
+        doc = self.make("my.wpd", {"cmd": "play_macro", "source": make})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+shift+F8")
+        g.dialog("Style List")
+        g.put("Search/Selection", "My")
+        g.shot("styles_list")
+        g.press("Edit...")
+        time.sleep(0.8)
+        g.press("Properties...")
+        g.dialog("Styles Editor")
+        g.put("Description:", "strong words")
+        g.shot("style_properties")
+        g.press("Enter Key will Chain to:")  # no chain
+        g.key("Return")
+        g.no_dialog()
+        g.press("OK")
+        time.sleep(0.5)
+        g.key("ctrl+shift+F8")
+        g.dialog("Style List")
+        g.put("Search/Selection", "My")
+        g.press("Apply")  # to the word of the cursor
+        g.no_dialog()
+        g.key("ctrl+Home", "End", "Left")
+        g.key("Return")
+        codes, _ = self.saved(g, doc)
+        answer = self.state(doc, {"cmd": "play_macro", "source": 'StyleDelete ("My"; IncludingCodes!; CurrentDoc!)'}, {"cmd": "dump_reveal_codes"})
+        assert self.plain(doc).count("\n") == 1, repr(self.plain(doc))
+        assert "Bold" in codes and "Bold" not in answer[-1]["reveal_codes"], (codes, answer[-1]["reveal_codes"])
+        # File > Document > Current Document Style: Use as Default, then a new document.
+        g.choose("File/Document/Current Document Style...")
+        time.sleep(0.8)
+        g.key("ctrl+End", "ctrl+u")
+        g.shot("style_of_document")
+        g.press("Use as Default")
+        g.press("OK")
+        time.sleep(0.4)
+        g.key("ctrl+n")
+        time.sleep(0.6)
+        g.type("x")
+        new = self.tmp / "new.wpd"
+        g.key("F3")
+        wid = g.dialog("Save As")
+        g.run("type", str(new))
+        g.key("Return")
+        g.no_dialog()
+        time.sleep(0.5)
+        codes = self.state(new, {"cmd": "dump_reveal_codes"})[0]["reveal_codes"]
+        assert "Und On" in codes, codes
+        return "OK"
 
     def master(self) -> str:
         """Subdocument, Expand Master and Condense Master with their lists."""
@@ -615,7 +695,76 @@ Type (More)
         assert codes.endswith("Bob101Oneend"), codes
         return "OK (typed, checked, chosen, asked for text)"
 
-CHECKS = ("macrodialog", "addresses", "writing", "merge", "mergemacros", "lists", "index", "crossref", "contents", "authorities", "outlines", "styles", "master", "macros")
+    def quicklinks(self) -> str:
+        """A dialog command in the middle of a macro; QuickLinks and the exceptions to capitals in the dialog it opens."""
+        doc = self.make("links.wpd", {"cmd": "insert_text", "text": ""})
+        source = self.tmp / "mid.wcm"
+        source.write_text('Application (A1; "WordPerfect"; Default; "US")\nType ("Q a")\nQuickCorrectDlg ()\nType ("b ")\n')
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+shift+F10")
+        wid = g.dialog("Play Macro")
+        self.fill(g, wid, 100, 39, str(source))
+        g.key("Return")
+        wid = g.dialog("QuickCorrect")
+        g.shot("quick_correct")
+        g.press("QuickLinks", "Radio")
+        g.put("Link Word:", "home")
+        g.put("Location to link to:", "http://www.a.org")
+        g.press("Add Entry")
+        g.shot("quick_links")
+        g.press("Format-As-You-Go", "Radio")
+        g.press("Exceptions...")
+        g.dialog("Exceptions")
+        g.put("Do not capitalize next letter after this word:", "mr.")
+        g.press("Add Entry")
+        g.shot("quick_exceptions")
+        g.press("OK")
+        time.sleep(0.4)
+        g.shot("quick_format")
+        g.press("OK")
+        g.no_dialog()
+        time.sleep(0.4)
+        g.key("ctrl+End")
+        g.type("@Home mr. x dr. y vol. z ")
+        codes, _ = self.saved(g, doc)
+        text = self.plain(doc)
+        assert text == "Q ab Home mr. x dr. y vol. Z ", repr(text)
+        assert "[Hypertext]Home" in codes, codes
+        return "OK (the macro went on behind the dialog; @Home, mr. and vol.)"
+
+    def recording(self) -> str:
+        """Record a footnote, a table and a row, and play the macro in another document."""
+        doc = self.make("rec.wpd", {"cmd": "insert_text", "text": ""})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+F10")
+        g.dialog("Record Macro")
+        g.run("type", "parts")
+        g.key("Return")
+        g.no_dialog()
+        g.type("Q one")
+        self.menu(g, "i", "f", sub=0)  # Footnote > Create
+        time.sleep(0.5)
+        g.type("my note")
+        g.key("ctrl+F4")
+        time.sleep(0.4)
+        g.key("Return", "F12")
+        g.dialog("Create Table")
+        g.key("Return")
+        g.no_dialog()
+        g.type("a")
+        g.key("Tab")
+        g.type("b")
+        g.key("ctrl+F10")
+        time.sleep(0.6)
+        source = subprocess.check_output([str(self.cli), "inspect-macro", "--macro", str(self.tmp / "parts.wcm")], env=self.env, text=True)
+        lines = json.loads(source)["source"].splitlines()[1:]
+        want = ['Type ({Text: "Q one"})', "FootnoteCreate ()", 'Type ({Text: "my note"})', "Close ()", "HardReturn ()"]
+        assert lines[:5] == want, lines
+        assert lines[5].startswith("TableCreate (Columns: ") and lines[6:] == [
+            "TablePosition (PositionVal: AlignFull!)", 'Type ({Text: "a"})', "PosTableTopCellNext ()", 'Type ({Text: "b"})'], lines
+        return f"OK ({len(lines)} commands)"
+
+CHECKS = ("stylelist", "quicklinks", "recording", "macrodialog", "addresses", "writing", "merge", "mergemacros", "lists", "index", "crossref", "contents", "authorities", "outlines", "styles", "master", "macros")
 
 if __name__ == "__main__":
     sys.exit(P.main(Tools, CHECKS, __doc__, "tools_gui"))

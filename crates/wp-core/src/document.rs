@@ -28,6 +28,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod outlines;
 mod block_edit;
 mod cell_block;
+mod outline_items;
+pub(crate) use outline_items::OutlineItem;
+mod table_cells;
+mod style_ends;
+pub(crate) use style_ends::{closing, is_style_setting};
+pub(crate) use table_cells::NumbersOf;
 pub use cell_block::{CellBlock, CellCopy, CopiedCells, DeleteTable};
 pub(crate) use block_edit::nested_tables_as_text;
 pub use block_edit::DEFAULT_HIGHLIGHT;
@@ -150,6 +156,8 @@ pub struct Document {
     /// in the text were last brought up to date.
     #[serde(skip, default)]
     notes_changed: bool,
+    /// A code that a style can bring back at its end, or a style, was put in or taken out.
+    formats_changed: bool,
     /// Revision and cursor straight after a letter was typed, see `mark_taken_by_typing`.
     #[serde(skip, default)]
     typed_last: Option<(u64, usize)>,
@@ -365,6 +373,7 @@ impl Clone for Document {
             undo_capture: None,
             has_undo_marks: None,
             notes_changed: false,
+            formats_changed: false,
             typed_last: self.typed_last,
             fresh_alignment: self.fresh_alignment,
             kept_numbers: self.kept_numbers.clone(),
@@ -391,7 +400,7 @@ impl Default for Document {
 }
 
 /// Text of a token run, without what WP keeps only for Undo (`0xF1 0x00` .. `0xF1 0x01`).
-fn visible_text<'a>(tokens: impl Iterator<Item = &'a Token>) -> String {
+pub(crate) fn visible_text<'a>(tokens: impl Iterator<Item = &'a Token>) -> String {
     let mut out = String::new();
     let mut undone = 0u32;
     for tok in tokens {
@@ -439,6 +448,7 @@ impl Document {
             undo_capture: None,
             has_undo_marks: None,
             notes_changed: false,
+            formats_changed: false,
             typed_last: None,
             fresh_alignment: false,
             kept_numbers: Default::default(),
@@ -476,6 +486,7 @@ impl Document {
             undo_capture: None,
             has_undo_marks: None,
             notes_changed: false,
+            formats_changed: false,
             typed_last: None,
             fresh_alignment: false,
             kept_numbers: Default::default(),
@@ -932,6 +943,22 @@ impl Document {
         self.note_prefix_mutated();
     }
 
+    /// The tokens, `most` at most, that the edit being captured has put in, with their places now. `None` if it has
+    /// taken anything out or put in more.
+    pub(crate) fn captured_insertions(&self, most: usize) -> Option<Vec<(usize, Token)>> {
+        let patches = &self.undo_capture.as_ref()?.token_patches;
+        let mut out: Vec<(usize, Token)> = Vec::new();
+        for p in patches {
+            if !p.removed.is_empty() || p.inserted.len() > most || out.len() > most {
+                return None;
+            }
+            let count = p.inserted.len();
+            out.iter_mut().filter(|(at, _)| *at >= p.pos).for_each(|(at, _)| *at += count);
+            out.extend(p.inserted.tokens().into_iter().enumerate().map(|(i, t)| (p.pos + i, t)));
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     fn insert_token_raw(&mut self, pos: usize, token: Token) {
         let p = pos.min(self.tokens.len());
         if let Some(cap) = self.undo_capture.as_mut() {
@@ -947,6 +974,7 @@ impl Document {
         }
         self.note_undo_marks(std::slice::from_ref(&token));
         self.notes_changed |= Self::numbers_notes(&token);
+        self.formats_changed |= Self::touches_style_ends(&token);
         self.tokens.insert(p, token.clone());
         self.record_token_edit(p, p, 1);
         self.renumber_captions([&token]);
@@ -963,6 +991,7 @@ impl Document {
         }
         self.record_token_edit(pos, pos + 1, -1);
         self.notes_changed |= Self::numbers_notes(&removed);
+        self.formats_changed |= Self::touches_style_ends(&removed);
         self.renumber_captions([&removed]);
         removed
     }
@@ -979,8 +1008,10 @@ impl Document {
             .cloned()
             .collect();
         self.notes_changed |= replacement.iter().any(Self::numbers_notes);
+        self.formats_changed |= replacement.iter().any(Self::touches_style_ends);
         let removed = self.splice_tokens_only(start, end, replacement);
         self.notes_changed |= removed.iter().any(Self::numbers_notes);
+        self.formats_changed |= removed.iter().any(Self::touches_style_ends);
         self.renumber_captions(boxes.iter().chain(&removed));
         removed
     }
@@ -993,6 +1024,8 @@ impl Document {
         self.note_undo_marks(&replacement);
         self.notes_changed |= replacement.iter().any(Self::numbers_notes)
             || self.tokens.iter_range(lo..hi).any(Self::numbers_notes);
+        self.formats_changed |= replacement.iter().any(Self::touches_style_ends)
+            || self.tokens.iter_range(lo..hi).any(Self::touches_style_ends);
         if let Some(cap) = self.undo_capture.as_mut() {
             cap.token_patches.push(TokenPatch {
                 pos: lo,
@@ -1994,6 +2027,7 @@ impl Document {
         let mut pos = self.seen_backward(self.cursor);
         if pos > min {
             pos = self.due_delay_run_ending_at(pos - 1).map_or(pos - 1, |run| run.start.max(min));
+            pos = self.shown_number_around(pos).map_or(pos, |unit| unit.start.max(min));
         }
         let moved = pos != self.cursor;
         self.cursor = pos;
@@ -2015,11 +2049,18 @@ impl Document {
             return false;
         }
         let mut pos = self.due_delay_run_at(from).map_or(from + 1, |run| run.end);
+        pos = self.shown_number_around(pos).map_or(pos, |unit| unit.end);
         while pos < len && self.tokens[pos].is_unseen_mark() {
             pos += 1;
         }
         self.cursor = pos;
         true
+    }
+
+    /// The note reference, date or number that `pos` lies inside of: one place for the cursor.
+    fn shown_number_around(&self, pos: usize) -> Option<std::ops::Range<usize>> {
+        let unit = self.expansion_containing(pos).filter(|unit| unit.start < pos)?;
+        matches!(self.tokens.get(unit.start), Some(Token::RawVariable(v)) if matches!(v.group, 0xD4 | 0xD5 | 0xD7 | 0xDA)).then_some(unit)
     }
 
     /// The run of delayed codes that have come due (`D1 16` .. `D1 17`) which begins at `pos`.
@@ -2573,7 +2614,11 @@ impl Document {
             self.leave_expansion();
             self.end_paragraph_style_here();
         }
+        let items = tokens.iter().any(|t| matches!(t, Token::RawVariable(v) if v.outline_item_on().is_some()));
         self.insert_owned_tokens(tokens);
+        if items {
+            self.renumber_outline_items();
+        }
     }
 
     /// [`Self::insert_tokens_from`] for text from the clipboard. Plain text with simple codes
@@ -2638,6 +2683,15 @@ impl Document {
         if std::mem::take(&mut self.notes_changed) {
             self.renumber_notes();
             self.notes_changed = false;
+        }
+        self.settle_formats();
+    }
+
+    /// After an edit of codes, write what styles end with anew.
+    fn settle_formats(&mut self) {
+        if std::mem::take(&mut self.formats_changed) {
+            self.settle_style_ends();
+            self.formats_changed = false;
         }
     }
 
@@ -3742,7 +3796,7 @@ impl Document {
         off_tokens: &[Token],
     ) -> u16 {
         let resolved_off: Vec<Token> = if off_tokens.is_empty() && kind != StyleKind::Open {
-            auto_mirror_off_tokens(on_tokens)
+            closing(on_tokens)
         } else {
             off_tokens.to_vec()
         };
@@ -4116,6 +4170,7 @@ impl Document {
             for para in self.paragraphs_in(lo, hi).into_iter().rev() {
                 self.set_paragraph_style(para, &open_seq, &close_seq);
             }
+            self.settle_formats();
             return true;
         }
 
@@ -4137,6 +4192,7 @@ impl Document {
                 self.cursor += open_len;
             }
         }
+        self.settle_formats();
         true
     }
 
@@ -4150,16 +4206,15 @@ impl Document {
         else {
             return false;
         };
-        let sys_num = def
-            .system_id
-            .map(|id| (id.saturating_sub(0x80)) as u8)
-            .unwrap_or(0xFF);
+        // WP writes no system number where a style is switched on in the text.
+        let sys_num = 0xFF;
         let mut seq = Vec::new();
         seq.push(Token::RawVariable(RawVariableFunction::style_open_on(
             pid, def.hash, sys_num,
         )));
-        seq.extend(def.on_part1);
-        seq.extend(def.on_part2);
+        // WP's styles of notes and boxes begin with that of the document; in the text it is left out.
+        let nested = |t: &Token| matches!(t, Token::RawVariable(v) if v.is_open_style_on() || v.is_open_style_off());
+        seq.extend(def.on_part1.into_iter().chain(def.on_part2).filter(|t| !nested(t)));
         seq.push(Token::RawVariable(RawVariableFunction::style_open_off()));
         self.insert_tokens(&seq);
         true
@@ -4182,7 +4237,7 @@ impl Document {
             None => return false,
         };
         let resolved_off: Vec<Token> = if off_tokens.is_empty() && kind != StyleKind::Open {
-            auto_mirror_off_tokens(on_tokens)
+            closing(on_tokens)
         } else {
             off_tokens.to_vec()
         };
@@ -4264,6 +4319,7 @@ impl Document {
             }
         }
         self.cursor = self.cursor.clamp(self.min_cursor(), self.tokens.len());
+        self.settle_formats();
         true
     }
 
@@ -4616,6 +4672,11 @@ impl Document {
         self.insert_str(replacement);
         self.typed_last = None;
         (ins_start, self.cursor)
+    }
+
+    /// The next typed text is not one change with what came before.
+    pub(crate) fn forget_typed(&mut self) {
+        self.typed_last = None;
     }
 
     /// Replace every occurrence matching `needle` according to `opts`, returning replacement count.
@@ -5011,7 +5072,7 @@ impl Document {
                 name: name.to_string(),
                 is_quickmark: false,
                 is_selected: false,
-                is_selected_end: false,
+                is_selected_end: false, generated: false
             });
         self.insert_token(Token::RawVariable(RawVariableFunction::bookmark_ref(pid)));
         pid
@@ -5029,7 +5090,7 @@ impl Document {
             name: name.to_string(),
             is_quickmark: false,
             is_selected: true,
-            is_selected_end: false,
+            is_selected_end: false, generated: false
         });
         self.insert_token_raw(hi, Token::RawVariable(RawVariableFunction::bookmark_around(pid, true)));
         self.insert_token_raw(lo, Token::RawVariable(RawVariableFunction::bookmark_around(pid, false)));
@@ -5061,7 +5122,7 @@ impl Document {
                 name: String::new(),
                 is_quickmark: true,
                 is_selected: false,
-                is_selected_end: false,
+                is_selected_end: false, generated: false
             });
         self.insert_token(Token::RawVariable(RawVariableFunction::bookmark_ref(pid)));
         pid
@@ -5264,7 +5325,9 @@ impl Document {
             return self.insert_bullet_item(level);
         }
         self.leave_expansion();
-        if self.outline_pid_at_cursor().is_some() && self.insert_level_style(level) {
+        // Without an outline it is an item of WP's Paragraph, and no definition is written, as in WP.
+        self.ensure_wpd_prefix_mut();
+        if self.insert_level_style(level) {
             return;
         }
         let pos = self.cursor.max(self.min_cursor());
@@ -5390,6 +5453,33 @@ impl Document {
         pid
     }
 
+    /// Change a counter's definition as WP's Counter > Edit does, or make one. No code goes into the text.
+    pub fn store_counter(&mut self, old: Option<&str>, def: &crate::wpd::CounterPacketDef) -> u16 {
+        self.snapshot_prefix_replace_if_capturing();
+        let data = crate::wpd::PrefixPacket::make_counter_data(def);
+        let known = old.and_then(|name| self.wpd_prefix.as_ref()?.counter_by_name(name)).map(|k| k.0);
+        let prefix = self.ensure_wpd_prefix_mut();
+        let pid = match known {
+            Some(pid) => {
+                if let Some(p) = prefix.packets.iter_mut().find(|p| p.id == pid) {
+                    p.data = data;
+                }
+                pid
+            }
+            None => prefix.add_counter_packet(def),
+        };
+        self.note_prefix_mutated();
+        pid
+    }
+
+    /// Take a counter away. Its codes stay where they are, with the number they show.
+    pub fn delete_counter(&mut self, pid: u16) {
+        let used = self.tokens.iter().any(|t| matches!(t, Token::RawVariable(v) if v.counter_op().is_some_and(|c| c.0 == pid)));
+        self.snapshot_prefix_replace_if_capturing();
+        self.ensure_wpd_prefix_mut().drop_definition(pid, used);
+        self.note_prefix_mutated();
+    }
+
     /// Insert Counter codes (`0xD8`/`0xDB`/`0xDC`/`0xDA` `0x00`), with the current number as
     /// cached text for displaying actions. An unknown counter is defined first.
     pub fn insert_counter_op(
@@ -5454,6 +5544,7 @@ impl Document {
 
     /// Mark `[start, end)` as a Table of Contents entry (`0xD4 0x0A`..`0x0B`).
     pub fn mark_toc_range(&mut self, level: u8, start: usize, end: usize) {
+        let (start, end) = (start.min(end), start.max(end));
         let end = self.before_paragraph_end(start, end);
         self.wrap_range(start, end, |_| crate::refs::toc_mark(level).map(Some));
     }
@@ -5465,6 +5556,7 @@ impl Document {
 
     /// Mark `[start, end)` as an entry of the list `name` (`0xD4 0x0C`..`0x0D`).
     pub fn mark_list_range(&mut self, name: &str, start: usize, end: usize) {
+        let (start, end) = (start.min(end), start.max(end));
         let end = self.before_paragraph_end(start, end);
         self.wrap_range(start, end, |prefix| prefix.list_mark(name).map(Some));
     }
@@ -5968,7 +6060,8 @@ impl Document {
             t.insert_row(at, ctx.row);
             true
         }) && {
-            self.restore_table_cursor(ctx.table_index, at, 0);
+            // The cursor stays in its column (live WP 8.1).
+            self.restore_table_cursor(ctx.table_index, at, ctx.col);
             true
         }
     }
@@ -6283,6 +6376,10 @@ impl Document {
             return false;
         };
         let formula = formula.trim();
+        // A number that is too large for a cell.
+        if formula.parse::<f64>().is_ok_and(f64::is_infinite) && formula.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
+            return false;
+        }
         let done = self.edit_table_at_cursor(|t, ctx, _| {
             let (row, index) = (row.unwrap_or(ctx.row), col.unwrap_or(ctx.col));
             t.edit_cell(row, index, |c, col| {
@@ -6413,8 +6510,13 @@ impl Document {
     ///
     /// A formula that uses something wordexact cannot calculate keeps the result it has.
     pub fn recalculate_tables(&mut self) -> crate::table_formula::RecalcReport {
+        self.recalculate_tables_at(None)
+    }
+
+    /// [`Self::recalculate_tables`] with `now` as the time for `TIME()`, `DATE()` and the like.
+    pub fn recalculate_tables_at(&mut self, now: Option<crate::dates::DateTime>) -> crate::table_formula::RecalcReport {
         use crate::table_formula::{
-            eval_formula, needs_another_pass, CalcTable, FormulaEnv,
+            eval_formula_value, needs_another_pass, wp_error_number, CalcTable, FormulaClock, FormulaEnv, FormulaValue,
             RecalcReport, NOT_CALCULATED,
         };
         use std::collections::{BTreeMap, BTreeSet};
@@ -6431,11 +6533,14 @@ impl Document {
         // Formula cells: table, row, scanned cell and number type.
         let mut cells = Vec::new();
         let mut calc_tables = Vec::with_capacity(scanned.len());
+        let mut clock = FormulaClock { now: now.or_else(|| Some(crate::dates::DateTime::now())), ..FormulaClock::default() };
         for (ti, t) in scanned.iter().enumerate() {
             let cols = t.col_widths.len().max(1);
             let rows = if t.rows.len() * cols > MAX_CELLS { 0 } else { t.rows.len() };
             let mut values = vec![vec![None; cols]; rows];
             let mut formulas = vec![vec![None; cols]; rows];
+            let mut texts = vec![vec![String::new(); cols]; rows];
+            clock.date_formats.push(self.date_format_at(t.table_start));
             let columns = &t.number_types;
             for (r, row) in t.rows.iter().enumerate().take(rows) {
                 for cell in &row.cells {
@@ -6443,6 +6548,7 @@ impl Document {
                     let Some(code) = CellCode::parse(rv).filter(|_| cell.col_idx < cols) else { continue };
                     let c = cell.col_idx;
                     if !code.text_format().ignore_calc {
+                        texts[r][c] = tokens_plain_text_slice(&self.tokens, cell.body_start, cell.end_tok).trim().to_string();
                         values[r][c] = code.value().or_else(|| {
                             let txt = tokens_plain_text_slice(&self.tokens, cell.body_start, cell.end_tok);
                             marks_at(cell.end_tok).read(&txt)
@@ -6456,7 +6562,7 @@ impl Document {
                     }
                 }
             }
-            calc_tables.push(CalcTable { name: self.table_name_at(t.table_start, ti), rows, cols, values, formulas });
+            calc_tables.push(CalcTable { name: self.table_name_at(t.table_start, ti), rows, cols, values, formulas, texts });
         }
 
         let mut floating_map: BTreeMap<String, (Option<String>, Option<f64>)> = BTreeMap::new();
@@ -6486,9 +6592,10 @@ impl Document {
             cur_col: 0,
             visiting: BTreeSet::new(),
             results: BTreeMap::new(),
+            clock: &clock,
             cells_read: 0,
         };
-        let mut results: Vec<Option<Result<f64, String>>> = vec![None; cells.len()];
+        let mut results: Vec<Option<Result<FormulaValue, String>>> = vec![None; cells.len()];
         // Long chains of cells that refer to cells further down need several passes.
         for _ in 0..64 {
             let mut progress = false;
@@ -6503,10 +6610,10 @@ impl Document {
                 env.cur_col = cell.col_idx;
                 env.visiting = BTreeSet::from([key]);
                 let formula = env.tables[*ti].formulas[*r][cell.col_idx].clone().unwrap_or_default();
-                let res = eval_formula(&formula, &mut env);
+                let res = eval_formula_value(&formula, &mut env);
                 env.remember(key, &res);
-                if let Ok(v) = res {
-                    env.tables[*ti].values[*r][cell.col_idx] = Some(v);
+                if let Ok(v) = &res {
+                    env.tables[*ti].values[*r][cell.col_idx] = if let FormulaValue::Number(n) = v { Some(*n) } else { None };
                 }
                 progress |= !needs_another_pass(&res);
                 waiting |= needs_another_pass(&res);
@@ -6536,7 +6643,7 @@ impl Document {
         env.cur_table = None;
         for (begin, end, name, formula, number) in floating {
             env.visiting = BTreeSet::new();
-            let res = eval_formula(&formula, &mut env);
+            let res = eval_formula_value(&formula, &mut env);
             if let Err(e) = &res {
                 report.errors.push(format!("Floating {name}: {e}"));
             }
@@ -6547,15 +6654,13 @@ impl Document {
         changes.sort_by_key(|c| std::cmp::Reverse(c.0));
         for (code_tok, start, end, res, number) in changes {
             let (stored, text) = match res {
-                Ok(v) => (Ok(v), number.format(v)),
-                // WP's error numbers; the names are those of other spreadsheets.
-                Err(e) => match e.as_str() {
-                    "#DIV/0!" => (Err(0x01), Some("??".to_string())),
-                    "#CYCLE!" => (Err(0x19), Some("ERR".to_string())),
-                    "#VALUE!" => (Err(0x16), Some("??".to_string())),
-                    "#ERR!" => (Err(0x1D), Some("??".to_string())),
-                    "#REF!" => (Err(0x0D), Some("??".to_string())),
-                    _ => continue,
+                Ok(FormulaValue::Number(v)) => (Ok(Some(v)), number.format(v)),
+                Ok(FormulaValue::Text(text)) => (Ok(None), Some(text)),
+                Ok(FormulaValue::Nothing) => (Ok(None), Some(String::new())),
+                Err(e) => match wp_error_number(&e) {
+                    Some(0x19) => (Err(0x19), Some("ERR".to_string())),
+                    Some(n) => (Err(n), Some("??".to_string())),
+                    None => continue,
                 },
             };
             // A date or another currency: the text would be wrong, so the cell stays as it is.
@@ -6674,7 +6779,11 @@ impl Document {
 
     /// The date format in force at the cursor.
     pub fn date_format_at_cursor(&self) -> Vec<u16> {
-        let before = (0..self.cursor.min(self.tokens.len())).rev();
+        self.date_format_at(self.cursor)
+    }
+
+    fn date_format_at(&self, pos: usize) -> Vec<u16> {
+        let before = (0..pos.min(self.tokens.len())).rev();
         before
             .filter_map(|i| match &self.tokens[i] {
                 Token::RawVariable(rv) => crate::dates::date_format(rv),
@@ -6890,6 +6999,7 @@ impl Document {
             undo_capture: None,
             has_undo_marks: None,
             notes_changed: false,
+            formats_changed: false,
             typed_last: None,
             fresh_alignment: false,
             kept_numbers: Default::default(),
@@ -7524,20 +7634,6 @@ fn equal_widths(total_wpu: i32, cols: usize) -> Vec<i32> {
     let used = base * (cols as i32 - 1);
     widths[cols - 1] = (total_wpu - used).max(120);
     widths
-}
-
-fn auto_mirror_off_tokens(on_tokens: &[Token]) -> Vec<Token> {
-    let mut off = Vec::new();
-    for tok in on_tokens.iter().rev() {
-        match tok {
-            Token::AttrOn(attr) => off.push(Token::AttrOff(*attr)),
-            Token::RawVariable(v) if v.justification_code().is_some() => {
-                off.push(Token::RawVariable(RawVariableFunction::justification(0)));
-            }
-            _ => {}
-        }
-    }
-    off
 }
 
 #[cfg(test)]

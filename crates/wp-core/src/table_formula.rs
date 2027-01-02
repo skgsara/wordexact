@@ -69,7 +69,7 @@ pub struct RecalcReport {
 /// text and result it has.
 pub(crate) const NOT_CALCULATED: &str = "#N/S";
 /// Result of a formula that needs more nested cells than one pass follows.
-const TOO_DEEP: &str = "#DEPTH";
+pub(crate) const TOO_DEEP: &str = "#DEPTH";
 
 /// Text of `val` the way WP 8.1 shows it, bit-identical across systems. Dates and text have no
 /// number form here and are shown as general numbers.
@@ -79,12 +79,24 @@ pub fn format_cell_number(val: f64, fmt: CellNumberFormat) -> String {
     }
     match fmt {
         CellNumberFormat::General | CellNumberFormat::Date(_) | CellNumberFormat::Text => {
+            if val.abs() >= 1e22 {
+                return format_cell_number(val, CellNumberFormat::Scientific(11));
+            }
             if val.abs() < 1e15 && val == val.trunc() {
                 return format!("{}", val as i64);
             }
-            // Twelve significant digits.
-            let short: f64 = format!("{val:.11e}").parse().unwrap_or(val);
-            format!("{short}")
+            // WP 8.1 has twelve digits. Below 1 every zero behind the point takes one digit more with
+            // it: 1/3 is 0.33333333333, 1/15 is 0.0666666667 and 1/15000 is 0.0000667.
+            let digits = format!("{:.11e}", val.abs());
+            let power: i32 = digits.split_once('e').and_then(|(_, e)| e.parse().ok()).unwrap_or(0);
+            let decimals = if power >= 0 { 11 - power } else { 12 + power };
+            if decimals < 0 || val == val.trunc() {
+                return format!("{val:.0}");
+            }
+            // Halves go up: 12345678901.25 is 12345678901.3.
+            let text = format!("{:.*}", decimals as usize, val + val * 1e-15);
+            let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
+            if text == "-0" { "0".into() } else { text.to_string() }
         }
         CellNumberFormat::Integer => format_fixed_int_scaled(val, 0),
         CellNumberFormat::Fixed(d) => format_fixed_int_scaled(val, d),
@@ -198,6 +210,8 @@ pub struct CalcTable {
     pub cols: usize,
     pub values: Vec<Vec<Option<f64>>>,
     pub formulas: Vec<Vec<Option<String>>>,
+    /// What the cells show; rows and cells that are missing show nothing.
+    pub texts: Vec<Vec<String>>,
 }
 
 impl CalcTable {
@@ -233,6 +247,23 @@ impl CalcTable {
     }
 }
 
+/// The result of a formula.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FormulaValue {
+    Number(f64),
+    Text(String),
+    /// `NA()`: no value.
+    Nothing,
+}
+
+/// The time that `TIME`, `DATE` and the like give, and the date format in force at a table.
+#[derive(Debug, Clone, Default)]
+pub struct FormulaClock {
+    pub now: Option<crate::dates::DateTime>,
+    /// For each table; the usual one for a table that is not named here.
+    pub date_formats: Vec<Vec<u16>>,
+}
+
 /// Evaluation environment holding all tables and named floating cells.
 pub struct FormulaEnv<'a> {
     pub tables: &'a mut [CalcTable],
@@ -242,17 +273,18 @@ pub struct FormulaEnv<'a> {
     pub cur_col: usize,
     pub visiting: BTreeSet<(usize, usize, usize)>,
     /// Results of the formulas calculated so far.
-    pub results: BTreeMap<(usize, usize, usize), Result<f64, String>>,
+    pub results: BTreeMap<(usize, usize, usize), Result<FormulaValue, String>>,
+    pub clock: &'a FormulaClock,
     /// Cells read; bounds the work a damaged file can cause.
     pub cells_read: usize,
 }
 
 /// Most cells one calculation reads, and most cells or parentheses it follows into each other.
 const MAX_CELLS_READ: usize = 20_000_000;
-const MAX_DEPTH: usize = 100;
+pub(crate) const MAX_DEPTH: usize = 100;
 
 impl FormulaEnv<'_> {
-    pub(crate) fn remember(&mut self, key: (usize, usize, usize), res: &Result<f64, String>) {
+    pub(crate) fn remember(&mut self, key: (usize, usize, usize), res: &Result<FormulaValue, String>) {
         // A cycle has to be reported by every cell in it.
         if !matches!(res, Err(e) if e == TOO_DEEP || e == "#CYCLE!") {
             self.results.insert(key, res.clone());
@@ -261,12 +293,21 @@ impl FormulaEnv<'_> {
 }
 
 /// `true` when another pass, with more cells calculated, can still give a result.
-pub(crate) fn needs_another_pass(res: &Result<f64, String>) -> bool {
+pub(crate) fn needs_another_pass(res: &Result<FormulaValue, String>) -> bool {
     matches!(res, Err(e) if e == TOO_DEEP)
 }
 
-/// Evaluate a formula string against `env`. Returns `Ok(number)` or an Excel/WP error code string.
+/// Evaluate a formula that gives a number.
 pub fn eval_formula(formula: &str, env: &mut FormulaEnv<'_>) -> Result<f64, String> {
+    match eval_formula_value(formula, env)? {
+        FormulaValue::Number(n) => Ok(n),
+        _ => Err("#VALUE!".into()),
+    }
+}
+
+/// Evaluate a formula string against `env`. Errors are names like those of other spreadsheets; see
+/// [`wp_error_number`].
+pub fn eval_formula_value(formula: &str, env: &mut FormulaEnv<'_>) -> Result<FormulaValue, String> {
     // `Table A.A1` as WP's users write it is `TABLE_A.A1` here.
     let formula = crate::native_formula::join_names(formula);
     let trimmed = formula.trim();
@@ -274,26 +315,52 @@ pub fn eval_formula(formula: &str, env: &mut FormulaEnv<'_>) -> Result<f64, Stri
         return Err("#ERR!".into());
     }
     // WP column shortcuts: "+", "=", "*"
-    match trimmed {
-        "+" => return eval_wp_subtotal(env, false),
-        "=" => return eval_wp_subtotal(env, true),
-        "*" => return eval_wp_grandtotal(env),
-        _ => {}
+    let total = match trimmed {
+        "+" => Some(eval_wp_subtotal(env, false)),
+        "=" => Some(eval_wp_subtotal(env, true)),
+        "*" => Some(eval_wp_grandtotal(env)),
+        _ => None,
+    };
+    if let Some(total) = total {
+        return total.map(FormulaValue::Number);
     }
     let expr = trimmed.strip_prefix('=').unwrap_or(trimmed).trim();
-    let toks = tokenize_formula(expr)?;
-    let mut parser = FormulaParser { toks, pos: 0, depth: 0 };
-    let val = parser.parse_cmp(env)?;
-    if parser.pos < parser.toks.len() {
-        return Err("#ERR!".into());
+    let value = crate::formula_eval::evaluate(expr, env)?;
+    match value {
+        FormulaValue::Number(n) if !n.is_finite() => Err("#OVER!".into()),
+        value => Ok(value),
     }
-    if !val.is_finite() {
-        return Err("#DIV/0!".into());
-    }
-    Ok(val)
 }
 
-fn eval_wp_subtotal(env: &mut FormulaEnv<'_>, is_total: bool) -> Result<f64, String> {
+/// The number WP stores in a cell for an error, read from cells of live WP 8.1. `None`: the cell stays as it is.
+pub(crate) fn wp_error_number(error: &str) -> Option<u16> {
+    Some(match error {
+        "#DIV/0!" => 0x01,
+        "#OVER!" => 0x02,
+        // A number that the function does not take.
+        "#NUM!" => 0x05,
+        // A number was wanted, and a text was wanted.
+        "#NUMBER!" => 0x06,
+        "#TEXT!" => 0x07,
+        // Too few arguments, and too many.
+        "#FEW!" => 0x08,
+        "#MANY!" => 0x09,
+        "#CONV!" => 0x0A,
+        "#REF!" => 0x0D,
+        "#CELL!" => 0x12,
+        "#INDEX!" => 0x13,
+        "#VALUE!" => 0x16,
+        "#DATE!" => 0x17,
+        "#TIME!" => 0x18,
+        "#CYCLE!" => 0x19,
+        "#ERR!" => 0x1D,
+        "#ARG!" => 0x23,
+        "#RANGE!" => 0x25,
+        _ => return None,
+    })
+}
+
+pub(crate) fn eval_wp_subtotal(env: &mut FormulaEnv<'_>, is_total: bool) -> Result<f64, String> {
     let ti = env.cur_table.ok_or_else(|| "#REF!".to_string())?;
     let col = env.cur_col;
     let mut sum = 0.0;
@@ -322,7 +389,7 @@ fn eval_wp_subtotal(env: &mut FormulaEnv<'_>, is_total: bool) -> Result<f64, Str
     Ok(sum)
 }
 
-fn eval_wp_grandtotal(env: &mut FormulaEnv<'_>) -> Result<f64, String> {
+pub(crate) fn eval_wp_grandtotal(env: &mut FormulaEnv<'_>) -> Result<f64, String> {
     let ti = env.cur_table.ok_or_else(|| "#REF!".to_string())?;
     let col = env.cur_col;
     let mut sum = 0.0;
@@ -341,18 +408,34 @@ fn eval_wp_grandtotal(env: &mut FormulaEnv<'_>) -> Result<f64, String> {
 }
 
 fn eval_table_cell(ti: usize, r: usize, c: usize, env: &mut FormulaEnv<'_>) -> Result<f64, String> {
-    Ok(eval_cell_if_filled(ti, r, c, env)?.unwrap_or(0.0))
+    Ok(match eval_cell(ti, r, c, env)? {
+        CellValue::Number(n, _) => n,
+        _ => 0.0,
+    })
 }
 
-/// The number in a cell, or `None` for a cell that is empty or holds text.
-fn eval_cell_if_filled(ti: usize, r: usize, c: usize, env: &mut FormulaEnv<'_>) -> Result<Option<f64>, String> {
+/// What is in a cell.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CellValue {
+    /// A number, with the text that shows it.
+    Number(f64, String),
+    Text(String),
+    Empty,
+}
+
+pub(crate) fn eval_cell(ti: usize, r: usize, c: usize, env: &mut FormulaEnv<'_>) -> Result<CellValue, String> {
     if ti >= env.tables.len() || r >= env.tables[ti].rows || c >= env.tables[ti].cols {
-        return Err("#REF!".into());
+        return Err("#CELL!".into());
     }
     let key = (ti, r, c);
+    let of_formula = |v: FormulaValue| match v {
+        FormulaValue::Number(n) => CellValue::Number(n, format_cell_number(n, CellNumberFormat::General)),
+        FormulaValue::Text(t) => CellValue::Text(t),
+        FormulaValue::Nothing => CellValue::Empty,
+    };
     if let Some(done) = env.results.get(&key) {
         // WP gives a cell that refers to a cell with an error an error of its own.
-        return done.clone().map(Some).map_err(|e| match e.as_str() {
+        return done.clone().map(of_formula).map_err(|e| match e.as_str() {
             NOT_CALCULATED => e,
             _ => "#VALUE!".into(),
         });
@@ -373,537 +456,26 @@ fn eval_cell_if_filled(ti: usize, r: usize, c: usize, env: &mut FormulaEnv<'_>) 
         env.cur_table = Some(ti);
         env.cur_row = r;
         env.cur_col = c;
-        let res = eval_formula(&formula, env);
+        let res = eval_formula_value(&formula, env);
         env.cur_table = saved.0;
         env.cur_row = saved.1;
         env.cur_col = saved.2;
         env.visiting.remove(&key);
         env.remember(key, &res);
         let v = res?;
-        env.tables[ti].values[r][c] = Some(v);
-        Ok(Some(v))
-    } else {
-        Ok(env.tables[ti].values[r][c])
+        env.tables[ti].values[r][c] = if let FormulaValue::Number(n) = v { Some(n) } else { None };
+        return Ok(of_formula(v));
     }
+    let table = &env.tables[ti];
+    let text = table.texts.get(r).and_then(|row| row.get(c)).cloned().unwrap_or_default();
+    Ok(match table.values[r][c] {
+        Some(n) => CellValue::Number(n, if text.is_empty() { format_cell_number(n, CellNumberFormat::General) } else { text }),
+        None if text.trim().is_empty() => CellValue::Empty,
+        None => CellValue::Text(text),
+    })
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum FTok {
-    Num(f64),
-    Ident(String),
-    Op(String),
-    LParen,
-    RParen,
-    Comma,
-    Colon,
-    Percent,
-}
-
-fn tokenize_formula(src: &str) -> Result<Vec<FTok>, String> {
-    let mut out = Vec::new();
-    // `[A]1`, `A[1]` and `[A1]` mark absolute references; the value is the same.
-    let chars: Vec<char> = src.chars().filter(|c| !matches!(c, '[' | ']')).collect();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '"' {
-            return Err(NOT_CALCULATED.into());
-        }
-        if c.is_whitespace() {
-            i += 1;
-            continue;
-        }
-        if c.is_ascii_digit() || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit()) {
-            let st = i;
-            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
-                if chars[i] == '.' && i + 1 < chars.len() && chars[i + 1] == '.' {
-                    break; // WP range operator `..`
-                }
-                i += 1;
-            }
-            let num: f64 = chars[st..i]
-                .iter()
-                .collect::<String>()
-                .parse()
-                .map_err(|_| "#ERR!".to_string())?;
-            out.push(FTok::Num(num));
-            continue;
-        }
-        if c.is_ascii_alphabetic() || c == '$' || c == '_' {
-            let st = i;
-            while i < chars.len()
-                && (chars[i].is_ascii_alphanumeric()
-                    || chars[i] == '$'
-                    || chars[i] == '_'
-                    || (chars[i] == '.'
-                        && i + 1 < chars.len()
-                        && chars[i + 1] != '.'))
-            {
-                i += 1;
-            }
-            out.push(FTok::Ident(chars[st..i].iter().collect()));
-            continue;
-        }
-        if c == '.' && i + 1 < chars.len() && chars[i + 1] == '.' {
-            out.push(FTok::Colon);
-            i += 2;
-            continue;
-        }
-        match c {
-            '(' => { out.push(FTok::LParen); i += 1; }
-            ')' => { out.push(FTok::RParen); i += 1; }
-            ',' | ';' => { out.push(FTok::Comma); i += 1; }
-            '&' | '|' | '!' if chars.get(i + 1) != Some(&'=') => {
-                out.push(FTok::Op(c.to_string()));
-                i += 1;
-            }
-            ':' => { out.push(FTok::Colon); i += 1; }
-            '%' => { out.push(FTok::Percent); i += 1; }
-            '+' | '-' | '*' | '/' | '^' => { out.push(FTok::Op(c.to_string())); i += 1; }
-            '=' => { out.push(FTok::Op("=".into())); i += 1; }
-            '<' => {
-                if i + 1 < chars.len() && (chars[i + 1] == '=' || chars[i + 1] == '>') {
-                    out.push(FTok::Op(chars[i..i + 2].iter().collect()));
-                    i += 2;
-                } else {
-                    out.push(FTok::Op("<".into()));
-                    i += 1;
-                }
-            }
-            '>' => {
-                if i + 1 < chars.len() && chars[i + 1] == '=' {
-                    out.push(FTok::Op(">=".into()));
-                    i += 2;
-                } else {
-                    out.push(FTok::Op(">".into()));
-                    i += 1;
-                }
-            }
-            '!' if i + 1 < chars.len() && chars[i + 1] == '=' => {
-                out.push(FTok::Op("!=".into()));
-                i += 2;
-            }
-            _ => return Err("#ERR!".into()),
-        }
-    }
-    Ok(out)
-}
-
-struct FormulaParser {
-    toks: Vec<FTok>,
-    pos: usize,
-    depth: usize,
-}
-
-impl FormulaParser {
-    fn peek(&self) -> Option<&FTok> {
-        self.toks.get(self.pos)
-    }
-
-    fn next(&mut self) -> Option<FTok> {
-        if self.pos < self.toks.len() {
-            let t = self.toks[self.pos].clone();
-            self.pos += 1;
-            Some(t)
-        } else {
-            None
-        }
-    }
-
-    fn parse_cmp(&mut self, env: &mut FormulaEnv<'_>) -> Result<f64, String> {
-        if self.depth >= MAX_DEPTH {
-            return Err("#ERR!".into());
-        }
-        self.depth += 1;
-        let mut lhs = self.parse_relation(env)?;
-        while let Some(FTok::Op(op)) = self.peek().cloned() {
-            if op != "&" && op != "|" {
-                break;
-            }
-            self.next();
-            let rhs = self.parse_relation(env)?;
-            let both = if op == "&" { lhs != 0.0 && rhs != 0.0 } else { lhs != 0.0 || rhs != 0.0 };
-            lhs = f64::from(u8::from(both));
-        }
-        self.depth -= 1;
-        Ok(lhs)
-    }
-
-    fn parse_relation(&mut self, env: &mut FormulaEnv<'_>) -> Result<f64, String> {
-        let mut lhs = self.parse_add(env)?;
-        while let Some(FTok::Op(op)) = self.peek().cloned() {
-            if matches!(op.as_str(), "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") {
-                self.next();
-                let rhs = self.parse_add(env)?;
-                let b = match op.as_str() {
-                    "=" => (lhs - rhs).abs() < 1e-12,
-                    "<>" | "!=" => (lhs - rhs).abs() >= 1e-12,
-                    "<" => lhs < rhs,
-                    "<=" => lhs <= rhs,
-                    ">" => lhs > rhs,
-                    ">=" => lhs >= rhs,
-                    _ => false,
-                };
-                lhs = if b { 1.0 } else { 0.0 };
-            } else {
-                break;
-            }
-        }
-        Ok(lhs)
-    }
-
-    fn parse_add(&mut self, env: &mut FormulaEnv<'_>) -> Result<f64, String> {
-        let mut lhs = self.parse_mul(env)?;
-        while let Some(FTok::Op(op)) = self.peek().cloned() {
-            if op == "+" || op == "-" {
-                self.next();
-                let rhs = self.parse_mul(env)?;
-                lhs = if op == "+" { lhs + rhs } else { lhs - rhs };
-            } else {
-                break;
-            }
-        }
-        Ok(lhs)
-    }
-
-    fn parse_mul(&mut self, env: &mut FormulaEnv<'_>) -> Result<f64, String> {
-        let mut lhs = self.parse_pow(env)?;
-        loop {
-            let op = match self.peek() {
-                Some(FTok::Op(op)) => op.clone(),
-                // A `%` that parse_unary left stands between two values: remainder.
-                Some(FTok::Percent) => {
-                    self.next();
-                    let rhs = self.parse_pow(env)?;
-                    if rhs == 0.0 {
-                        return Err("#DIV/0!".into());
-                    }
-                    lhs %= rhs;
-                    continue;
-                }
-                _ => break,
-            };
-            if op == "*" || op == "/" {
-                self.next();
-                let rhs = self.parse_pow(env)?;
-                if op == "/" {
-                    if rhs.abs() == 0.0 {
-                        return Err("#DIV/0!".into());
-                    }
-                    lhs /= rhs;
-                } else {
-                    lhs *= rhs;
-                }
-            } else {
-                break;
-            }
-        }
-        Ok(lhs)
-    }
-
-    fn parse_pow(&mut self, env: &mut FormulaEnv<'_>) -> Result<f64, String> {
-        let base = self.parse_unary(env)?;
-        if matches!(self.peek(), Some(FTok::Op(op)) if op == "^") {
-            self.next();
-            let exp = self.parse_pow(env)?;
-            Ok(portable_math::pow(base, exp))
-        } else {
-            Ok(base)
-        }
-    }
-
-    fn parse_unary(&mut self, env: &mut FormulaEnv<'_>) -> Result<f64, String> {
-        if let Some(FTok::Op(op)) = self.peek().cloned() {
-            if matches!(op.as_str(), "-" | "+" | "!") {
-                if self.depth >= MAX_DEPTH {
-                    return Err("#ERR!".into());
-                }
-                self.next();
-                self.depth += 1;
-                let v = self.parse_unary(env)?;
-                self.depth -= 1;
-                return Ok(match op.as_str() {
-                    "-" => -v,
-                    "+" => v,
-                    _ => f64::from(u8::from(v == 0.0)),
-                });
-            }
-        }
-        let mut val = self.parse_primary(env)?;
-        let before_value = |t: Option<&FTok>| matches!(t, Some(FTok::Num(_) | FTok::Ident(_) | FTok::LParen));
-        while matches!(self.peek(), Some(FTok::Percent)) && !before_value(self.toks.get(self.pos + 1)) {
-            self.next();
-            val /= 100.0;
-        }
-        Ok(val)
-    }
-
-    fn parse_primary(&mut self, env: &mut FormulaEnv<'_>) -> Result<f64, String> {
-        match self.next() {
-            Some(FTok::Num(n)) => Ok(n),
-            Some(FTok::LParen) => {
-                let v = self.parse_cmp(env)?;
-                if !matches!(self.next(), Some(FTok::RParen)) {
-                    return Err("#ERR!".into());
-                }
-                Ok(v)
-            }
-            Some(FTok::Ident(name)) => {
-                if matches!(self.peek(), Some(FTok::LParen)) {
-                    self.next(); // consume '('
-                    self.eval_func(&name.to_ascii_uppercase(), env)
-                } else {
-                    let (ti, r, c) = resolve_ref(&name, env)?;
-                    if ti == usize::MAX {
-                        // Floating cell reference; `FLOATING_CELL_A` is the cell `FLOATING CELL A`.
-                        let name = floating_name(env, &name).unwrap_or(name);
-                        if let Some((Some(f), _)) = env.floating.get(&name) {
-                            // A floating cell can refer to itself.
-                            let key = (usize::MAX, env.visiting.len(), 0);
-                            if env.visiting.len() >= MAX_DEPTH {
-                                return Err("#CYCLE!".into());
-                            }
-                            env.visiting.insert(key);
-                            let res = eval_formula(f, env);
-                            env.visiting.remove(&key);
-                            return res;
-                        }
-                        if let Some((_, Some(v))) = env.floating.get(&name) {
-                            return Ok(*v);
-                        }
-                        return Err("#REF!".into());
-                    }
-                    eval_table_cell(ti, r, c, env)
-                }
-            }
-            _ => Err("#ERR!".into()),
-        }
-    }
-
-    fn read_arg_values(&mut self, env: &mut FormulaEnv<'_>) -> Result<Vec<f64>, String> {
-        let mut vals = Vec::new();
-        if matches!(self.peek(), Some(FTok::RParen)) {
-            self.next();
-            return Ok(vals);
-        }
-        loop {
-            // Check for range `Ref1 : Ref2`
-            if let Some(FTok::Ident(a)) = self.peek().cloned() {
-                if matches!(self.toks.get(self.pos + 1), Some(FTok::Colon)) {
-                    if let Some(FTok::Ident(b)) = self.toks.get(self.pos + 2).cloned() {
-                        self.pos += 3;
-                        let (ti1, r1, c1) = resolve_ref(&a, env)?;
-                        let (_, r2, c2) = resolve_ref(&b, env)?;
-                        if ti1 == usize::MAX {
-                            return Err("#REF!".into());
-                        }
-                        for r in r1.min(r2)..=r1.max(r2) {
-                            for c in c1.min(c2)..=c1.max(c2) {
-                                vals.extend(eval_cell_if_filled(ti1, r, c, env)?);
-                            }
-                        }
-                        if matches!(self.peek(), Some(FTok::Comma)) {
-                            self.next();
-                            continue;
-                        }
-                        if matches!(self.next(), Some(FTok::RParen)) {
-                            return Ok(vals);
-                        }
-                        return Err("#ERR!".into());
-                    }
-                }
-            }
-            vals.push(self.parse_cmp(env)?);
-            match self.next() {
-                Some(FTok::Comma) => continue,
-                Some(FTok::RParen) => break,
-                _ => return Err("#ERR!".into()),
-            }
-        }
-        Ok(vals)
-    }
-
-    fn eval_func(&mut self, name: &str, env: &mut FormulaEnv<'_>) -> Result<f64, String> {
-        if matches!(name, "ISVALUE" | "ISERR") {
-            return self.eval_test(name, env);
-        }
-        let args = self.read_arg_values(env)?;
-        match name {
-            "SUM" => Ok(args.iter().sum()),
-            "AVE" | "AVG" | "AVERAGE" => {
-                if args.is_empty() { Err("#DIV/0!".into()) } else { Ok(args.iter().sum::<f64>() / args.len() as f64) }
-            }
-            "MIN" => args.iter().copied().reduce(f64::min).ok_or_else(|| "#ERR!".into()),
-            "MAX" => args.iter().copied().reduce(f64::max).ok_or_else(|| "#ERR!".into()),
-            "COUNT" => Ok(args.len() as f64),
-            "PRODUCT" => Ok(args.iter().product()),
-            "MEDIAN" => {
-                if args.is_empty() {
-                    return Err("#ERR!".into());
-                }
-                let mut s = args;
-                s.sort_by(|a, b| a.total_cmp(b));
-                let m = s.len() / 2;
-                Ok(if s.len() % 2 == 1 { s[m] } else { (s[m - 1] + s[m]) / 2.0 })
-            }
-            "STDEV" => {
-                if args.len() < 2 {
-                    return Err("#DIV/0!".into());
-                }
-                let mean = args.iter().sum::<f64>() / args.len() as f64;
-                let var = args.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / (args.len() as f64 - 1.0);
-                Ok(var.sqrt())
-            }
-            "ABS" => Ok(args.first().copied().unwrap_or(0.0).abs()),
-            "INT" => Ok(args.first().copied().unwrap_or(0.0).trunc()),
-            "TRUNC" => Ok(args.first().copied().unwrap_or(0.0).trunc()),
-            "ROUND" => {
-                let v = args.first().copied().unwrap_or(0.0);
-                let d = args.get(1).copied().unwrap_or(0.0).clamp(-6.0, 10.0);
-                let p = portable_math::pow(10.0, d);
-                Ok((v * p).round() / p)
-            }
-            "MOD" => {
-                let a = args.first().copied().unwrap_or(0.0);
-                let b = args.get(1).copied().unwrap_or(0.0);
-                if b == 0.0 { Err("#DIV/0!".into()) } else { Ok(a % b) }
-            }
-            "SQRT" => {
-                let v = args.first().copied().unwrap_or(0.0);
-                if v < 0.0 { Err("#ERR!".into()) } else { Ok(v.sqrt()) }
-            }
-            "POWER" => {
-                let a = args.first().copied().unwrap_or(0.0);
-                let b = args.get(1).copied().unwrap_or(1.0);
-                Ok(portable_math::pow(a, b))
-            }
-            "SIGN" => {
-                let v = args.first().copied().unwrap_or(0.0);
-                Ok(if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 })
-            }
-            "PI" => Ok(std::f64::consts::PI),
-            "IF" => {
-                let cond = args.first().copied().unwrap_or(0.0);
-                Ok(if cond != 0.0 {
-                    args.get(1).copied().unwrap_or(0.0)
-                } else {
-                    args.get(2).copied().unwrap_or(0.0)
-                })
-            }
-            "AND" => Ok(if args.iter().all(|&v| v != 0.0) { 1.0 } else { 0.0 }),
-            "OR" => Ok(if args.iter().any(|&v| v != 0.0) { 1.0 } else { 0.0 }),
-            "NOT" => Ok(if args.first().copied().unwrap_or(0.0) == 0.0 { 1.0 } else { 0.0 }),
-            "PMT" | "PV" | "FV" => loan_value(name, &args),
-            "NPV" => {
-                // NPV(cash flows, rate)
-                let Some((rate, flows)) = args.split_last() else {
-                    return Err("#ERR!".into());
-                };
-                let mut factor = 1.0;
-                Ok(flows.iter().fold(0.0, |sum, flow| {
-                    factor /= 1.0 + rate;
-                    sum + flow * factor
-                }))
-            }
-            "MINUS" => Ok(-args.first().copied().unwrap_or(0.0)),
-            "SUBTRACT" | "QUOTIENT" => {
-                let Some((first, rest)) = args.split_first() else {
-                    return Err("#ERR!".into());
-                };
-                if name == "SUBTRACT" {
-                    return Ok(first - rest.iter().sum::<f64>());
-                }
-                if rest.contains(&0.0) {
-                    return Err("#DIV/0!".into());
-                }
-                Ok(rest.iter().fold(*first, |q, v| q / v))
-            }
-            "VAR" => variance(&args, 1.0),
-            "VARP" => variance(&args, 0.0),
-            "STDEVP" => variance(&args, 0.0).map(f64::sqrt),
-            "FACT" => {
-                let n = args.first().copied().unwrap_or(0.0).trunc();
-                if !(0.0..=170.0).contains(&n) {
-                    return Err("#ERR!".into());
-                }
-                Ok((1..=n as u32).map(f64::from).product())
-            }
-            "TRUE" => Ok(1.0),
-            "FALSE" => Ok(0.0),
-            "ROW" => Ok(env.cur_row as f64 + 1.0),
-            "COL" => Ok(env.cur_col as f64 + 1.0),
-            "EXP" => Ok(portable_math::exp(args.first().copied().unwrap_or(0.0))),
-            "LN" | "LOG" => {
-                let v = args.first().copied().unwrap_or(0.0);
-                if v <= 0.0 {
-                    return Err("#ERR!".into());
-                }
-                Ok(match (name, args.get(1)) {
-                    ("LN", _) => portable_math::ln(v),
-                    (_, Some(&base)) => portable_math::log(v, base),
-                    _ => portable_math::log(v, 10.0),
-                })
-            }
-            "SIN" => Ok(portable_math::sin(args.first().copied().unwrap_or(0.0))),
-            "COS" => Ok(portable_math::cos(args.first().copied().unwrap_or(0.0))),
-            "TAN" => Ok(portable_math::tan(args.first().copied().unwrap_or(0.0))),
-            "ATAN" => Ok(portable_math::atan(args.first().copied().unwrap_or(0.0))),
-            "RADIANS" => Ok(args.first().copied().unwrap_or(0.0).to_radians()),
-            "DEGREES" => Ok(args.first().copied().unwrap_or(0.0).to_degrees()),
-            "SLN" => match args[..] {
-                [cost, salvage, life, ..] if life != 0.0 => Ok((cost - salvage) / life),
-                _ => Err("#DIV/0!".into()),
-            },
-            "SYD" => match args[..] {
-                [cost, salvage, life, period, ..] if life > 0.0 => {
-                    Ok((cost - salvage) * (life - period + 1.0) * 2.0 / (life * (life + 1.0)))
-                }
-                _ => Err("#DIV/0!".into()),
-            },
-            "CHOOSE" => {
-                let n = args.first().copied().unwrap_or(0.0);
-                let chosen = (n >= 1.0).then(|| args.get(n as usize)).flatten();
-                chosen.copied().ok_or_else(|| "#ERR!".into())
-            }
-            "NA" => Err("#N/A".into()),
-            "SUBTOTAL" => eval_wp_subtotal(env, false),
-            "TOTAL" => eval_wp_subtotal(env, true),
-            "GRANDTOTAL" => eval_wp_grandtotal(env),
-            _ if crate::native_formula::is_function(name) => Err(NOT_CALCULATED.into()),
-            _ => Err("#ERR!".into()),
-        }
-    }
-
-    /// `ISVALUE(list)`: do all cells hold a number? `ISERR(cell)`: does it hold an error?
-    fn eval_test(&mut self, name: &str, env: &mut FormulaEnv<'_>) -> Result<f64, String> {
-        let is_error = name == "ISERR";
-        let mut all = true;
-        loop {
-            let cell = match self.next() {
-                Some(FTok::Ident(a)) => {
-                    let (ti, r, c) = resolve_ref(&a, env)?;
-                    if ti == usize::MAX {
-                        return Err(NOT_CALCULATED.into());
-                    }
-                    eval_cell_if_filled(ti, r, c, env)
-                }
-                _ => return Err(NOT_CALCULATED.into()),
-            };
-            all &= match cell {
-                Err(e) if e == TOO_DEEP || e == NOT_CALCULATED => return Err(e),
-                Err(_) => is_error,
-                Ok(v) => !is_error && v.is_some(),
-            };
-            match self.next() {
-                Some(FTok::Comma) => continue,
-                Some(FTok::RParen) => return Ok(f64::from(u8::from(all))),
-                _ => return Err(NOT_CALCULATED.into()),
-            }
-        }
-    }
-}
-
-fn variance(args: &[f64], less: f64) -> Result<f64, String> {
+pub(crate) fn variance(args: &[f64], less: f64) -> Result<f64, String> {
     let n = args.len() as f64;
     if n <= less {
         return Err("#DIV/0!".into());
@@ -915,7 +487,7 @@ fn variance(args: &[f64], less: f64) -> Result<f64, String> {
 /// WP's loan functions: `PMT(Rate, PV, Periods, FV)`, `PV(Rate, Payment, Periods, FV)` and
 /// `FV(Rate, PV, Payment, Periods)`, each with an optional type (1 = payment at the start).
 /// Without a type WP gives the size of the amount; with one, also 0, the opposite sign.
-fn loan_value(name: &str, args: &[f64]) -> Result<f64, String> {
+pub(crate) fn loan_value(name: &str, args: &[f64]) -> Result<f64, String> {
     let (rate, a, b, c, kind) = match *args {
         [rate, a, b, c] => (rate, a, b, c, None),
         [rate, a, b, c, kind] => (rate, a, b, c, Some(kind)),
@@ -926,7 +498,7 @@ fn loan_value(name: &str, args: &[f64]) -> Result<f64, String> {
     let at_start = if kind.is_some_and(|k| k != 0.0) { 1.0 + rate } else { 1.0 };
     // Value at the end of all payments of 1.
     let series = at_start * if rate == 0.0 { periods } else { (growth - 1.0) / rate };
-    if series == 0.0 || growth == 0.0 {
+    if growth == 0.0 || series == 0.0 && name != "FV" {
         return Err("#DIV/0!".into());
     }
     let v = match name {
@@ -943,7 +515,7 @@ fn same_table_name(name: &str, in_formula: &str) -> bool {
     plain(name) == plain(in_formula)
 }
 
-fn resolve_ref(raw: &str, env: &FormulaEnv<'_>) -> Result<(usize, usize, usize), String> {
+pub(crate) fn resolve_ref(raw: &str, env: &FormulaEnv<'_>) -> Result<(usize, usize, usize), String> {
     if let Some((tname, cell)) = raw.split_once('.') {
         let ti = env
             .tables
@@ -969,7 +541,7 @@ fn resolve_ref(raw: &str, env: &FormulaEnv<'_>) -> Result<(usize, usize, usize),
 }
 
 /// The floating cell that a formula calls `name`, by the name it has in the document.
-fn floating_name(env: &FormulaEnv<'_>, name: &str) -> Option<String> {
+pub(crate) fn floating_name(env: &FormulaEnv<'_>, name: &str) -> Option<String> {
     if env.floating.contains_key(name) {
         return Some(name.to_string());
     }
@@ -1039,9 +611,12 @@ mod tests {
                 vec![Some("SUM(A1:A2)".into()), Some("AVE(A1:A2)".into())],
                 vec![Some("IF(A3>30, 1, 0)".into()), Some("=PMT(0.05/12, 1000, 12, 0)".into())],
             ],
+            texts: Vec::new(),
         }];
         let floating = BTreeMap::new();
+        let clock = FormulaClock::default();
         let mut env = FormulaEnv {
+            clock: &clock,
             tables: &mut tables,
             floating: &floating,
             cur_table: Some(0),
