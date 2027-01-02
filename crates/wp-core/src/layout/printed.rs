@@ -160,7 +160,7 @@ pub(super) fn active() -> bool {
 const DOT: i64 = 4;
 
 /// Whether the face is one of the printer's own, which are not printed as bitmaps.
-pub(super) fn is_printer_face(family: &str) -> bool {
+fn is_printer_face(family: &str) -> bool {
     family.starts_with("Printer ") || family == crate::font_choice::LINE_PRINTER
 }
 
@@ -218,6 +218,8 @@ pub(super) fn bars(size_50pt: u32) -> (i32, i32, i32) {
 pub(super) struct PrintedLine {
     pub(super) offset: i64,
     pub(super) steps: Vec<i64>,
+    /// How much further left than in the layout the text behind a tab begins, in WPU, by item.
+    pub(super) back: Vec<i64>,
 }
 
 /// Places the items of a line that is `room` WPU wide. `natural` are their widths in the window
@@ -236,6 +238,7 @@ pub(super) fn place(
     // A tab ends at its place on the line, however wide the text before it came out. Aligned
     // text stands around that place with the width it has in print.
     let (mut at, mut printed, mut last) = (0i64, 0i64, 0usize);
+    let mut backs = vec![0; items.len()];
     for i in 0..items.len() {
         if !items[i].is_room() {
             at += natural[i];
@@ -260,6 +263,7 @@ pub(super) fn place(
         };
         at += natural[i];
         steps[i] = at - back - printed;
+        backs[i] = back;
         printed = at - back;
         last = i + 1;
     }
@@ -294,7 +298,7 @@ pub(super) fn place(
             ahead += lost;
         }
     }
-    PrintedLine { offset: offset * SUB_WPU_PER_WPU, steps }
+    PrintedLine { offset: offset * SUB_WPU_PER_WPU, steps, back: backs }
 }
 
 fn take_away(items: &[PendingItem], steps: &mut [i64], from: usize, over: i64) {

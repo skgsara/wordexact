@@ -3111,7 +3111,7 @@ fn finalize_line_core(
             if let Some(ref tm) = it.tab_meta {
                 if tm.dot_leader && tm.dot_step_wpu > 0 {
                     let gap_wpu = div_round_i64(step, SUB_WPU_PER_WPU) as i32;
-                    let end_gx = gx + gap_wpu;
+                    let mut end_gx = gx + gap_wpu;
                     // WP 8.1 sets the dots on a grid that starts at the left edge of the paper:
                     // every place from the end of the text on that has room for a dot.
                     let mut dx = gx + (tm.dot_step_wpu - gx.rem_euclid(tm.dot_step_wpu)) % tm.dot_step_wpu;
@@ -3123,9 +3123,11 @@ fn finalize_line_core(
                         let gaps = div_round_i64(i64::from(tm.dot_step_wpu - tm.dot_adv_wpu), natural);
                         let (dot, space) = printed::leader(&tm.dot_style, i64::from(tm.dot_adv_wpu), natural);
                         dot_step = (dot + gaps * space).max(1) as i32;
-                        // A font of the printer needs a whole step. In others a dot can reach into the one in
-                        // which the text begins.
-                        dot_room = if printed::is_printer_face(&tm.dot_style.family) { dot_step } else { 2 * dot as i32 - 3 };
+                        // Behind every dot there is room for a space, in front of the place where the text begins
+                        // in the layout (2,100 leaders in soft fonts). The margin needs none.
+                        let to_margin = tm.target == TabTarget::MarginRight && items[i + 1..vis_end].iter().all(|it| it.glyph.is_none());
+                        dot_room = tm.dot_adv_wpu + if to_margin { 0 } else { natural as i32 - 1 };
+                        end_gx += in_print.as_ref().and_then(|p| p.back.get(i)).map_or(0, |&back| back as i32);
                         let (zero, gap) = (tm.dot_zero_wpu, if i == 0 { 0 } else { space as i32 });
                         dx = zero + (gx + gap - zero + dot_step - 1).div_euclid(dot_step) * dot_step;
                     }

@@ -513,6 +513,8 @@ def read_ours(path: Path) -> list[dict]:
         # operator for it counts as one letter.
         kept: list[tuple] = []
         for g in p.glyphs:
+            if g[2] in (" ", "\xa0"):  # a hard space; WP's are not read either
+                continue
             if kept and g[2] == kept[-1][2]:
                 dx, dy, off = g[0] - kept[-1][0], g[1] - kept[-1][1], g[3] / 20
                 if abs(dx + off) < 1 and abs(dy + off) < 1:
