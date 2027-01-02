@@ -49,6 +49,7 @@ pub enum SaveNeed {
 }
 
 /// A file's path in full, as a file name code shows it.
+pub mod macro_play;
 mod on_page;
 mod select;
 mod shadow;
@@ -359,7 +360,6 @@ pub struct AppState {
     /// A person sits at the window: macros can show their dialogs.
     pub interactive: bool,
     /// Dialogs of the program that the last macro asked for; they open when it has ended.
-    pub after_macro: Vec<crate::canvas::UiAction>,
     /// The preferences as they were last read or written.
     kept_preferences: Preferences,
     /// The graphics box with handles: document, its revision, and the token of the box.
@@ -438,7 +438,6 @@ impl AppState {
             highlight_color: wp_core::DEFAULT_HIGHLIGHT,
             prefs_path: None,
             interactive: false,
-            after_macro: Vec::new(),
             kept_preferences: Preferences::default(),
             selected_box: None,
             drawing: None,
@@ -4866,111 +4865,6 @@ impl AppState {
         Ok(())
     }
 
-    pub fn play_macro_source(&mut self, source: &str) -> Result<MacroRunResult, String> {
-        let was_recording = self.macro_recorder.is_recording();
-        let was_paused = self.macro_recorder.is_paused();
-        if was_recording && !was_paused {
-            self.macro_recorder.pause();
-        }
-        let mut clip_text = self
-            .internal_clipboard
-            .as_ref()
-            .map(|(t, ..)| t.clone())
-            .unwrap_or_default();
-        let mut messages = Vec::new();
-        let doc_path_str = self
-            .active()
-            .file_path
-            .as_deref()
-            .map(|p| p.to_string_lossy().into_owned());
-        let password = self.active().password.clone();
-        let mut save_warning = None;
-        let after_macro;
-        let mut reveal_flag = self.active().show_reveal_codes;
-        let prefs = &self.preferences;
-        let thesaurus = &self.thesaurus;
-        let quick_correct = &mut self.quick_correct;
-        // The dictionary leaves the renderer, which lays out lines meanwhile.
-        let mut spell_dict = std::mem::take(self.renderer.spell_dictionary_mut());
-        let (renderer, kerning) = (&self.renderer, self.config.enable_kerning);
-        let lay_out = |doc: &Document, device| {
-            let options = LayoutOptions { enable_kerning: kerning, device, ..LayoutOptions::default() };
-            renderer.layout_document_with_options(doc, &options)
-        };
-        let mut spell_ayg = self.config.show_spell_as_you_go;
-        let s = &mut self.sessions[self.active_session];
-        let sel_before = s.selection_anchor;
-        let clean_rev = (!s.dirty).then(|| (s.document.doc_id(), s.document.revision()));
-        s.document.begin_undo_capture();
-        let (res, last, displaced) = {
-            let mut host = GuiMacroHost {
-                doc: &mut s.document,
-                selection_anchor: &mut s.selection_anchor,
-                show_reveal_codes: &mut reveal_flag,
-                show_spell_as_you_go: &mut spell_ayg,
-                spell_dict: &mut spell_dict,
-                quick_correct,
-                thesaurus,
-                prefs,
-                file: MacroFileState {
-                    path: doc_path_str,
-                    password,
-                    format: s.disk_format,
-                    lock: std::mem::take(&mut s.file_lock),
-                    clean_rev,
-                    file_changed: false,
-                },
-                displaced: Vec::new(),
-                clipboard: &mut clip_text,
-                messages: &mut messages,
-                save_warning: &mut save_warning,
-                layout: wp_core::MacroLayout::new(&lay_out),
-                interactive: self.interactive,
-                wanted: Vec::new(),
-            };
-            let res = execute_macro(source, &mut host, DEFAULT_MAX_MACRO_STEPS);
-            after_macro = host.wanted;
-            (res, host.file, host.displaced)
-        };
-        self.after_macro = after_macro;
-        *self.renderer.spell_dictionary_mut() = spell_dict;
-        self.config.show_spell_as_you_go = spell_ayg;
-        s.show_reveal_codes = reveal_flag;
-        self.save_warning = save_warning;
-        self.adopt_macro_documents(sel_before, last, displaced);
-        if was_recording && !was_paused {
-            self.macro_recorder.resume();
-        }
-        match res {
-            Ok(run) => {
-                if !clip_text.is_empty() {
-                    let toks: CopiedText = clip_text.chars().map(Token::Char).collect();
-                    self.internal_clipboard = Some((clip_text, toks, None));
-                    self.clip_shape = None;
-                }
-                self.active_mut().preferred_x_wpu = None;
-                self.note_activity();
-                self.set_status_message(match run.unknown_commands.len() {
-                    0 => format!("Macro ran ({} commands)", run.commands_executed),
-                    n => format!(
-                        "Macro ran ({} commands); {n} unknown skipped: {}",
-                        run.commands_executed,
-                        run.unknown_commands.join(", ")
-                    ),
-                });
-                self.re_render_at_caret();
-                Ok(run)
-            }
-            Err(e) => {
-                // The commands before the failing one did change the document.
-                self.active_mut().preferred_x_wpu = None;
-                self.note_activity();
-                self.re_render_at_caret();
-                Err(format!("Macro error: {e}"))
-            }
-        }
-    }
-
     /// Bring the open documents in line with what a macro did to its document: `FileNew`,
     /// `FileOpen` and the like open a document of their own (as in WP) instead of replacing
     /// the text of the one that was active, and a document that the macro opened or saved and
@@ -5039,7 +4933,8 @@ impl AppState {
         }
     }
 
-    pub fn play_macro_file(&mut self, path: &Path) -> Result<MacroRunResult, String> {
+    /// The source of the macro in a file, which becomes the one that was played last.
+    fn macro_of_file(&mut self, path: &Path) -> Result<String, String> {
         let bytes = fs::read(path)
             .map_err(|e| format!("Failed to read macro {}: {e}", path.display()))?;
         let source = decode_wcm_source(&bytes)
@@ -5048,6 +4943,11 @@ impl AppState {
         if !self.macro_recorder.is_recording() {
             self.last_macro_path = Some(path.to_path_buf());
         }
+        Ok(source)
+    }
+
+    pub fn play_macro_file(&mut self, path: &Path) -> Result<MacroRunResult, String> {
+        let source = self.macro_of_file(path)?;
         self.play_macro_source(&source)
     }
 
@@ -5661,146 +5561,6 @@ impl MacroFileState {
         s.password = self.password;
         s.file_path = self.path.map(PathBuf::from);
         s.disk_format = self.format;
-    }
-}
-
-struct GuiMacroHost<'a> {
-    doc: &'a mut Document,
-    selection_anchor: &'a mut Option<usize>,
-    show_reveal_codes: &'a mut bool,
-    show_spell_as_you_go: &'a mut bool,
-    spell_dict: &'a mut wp_core::SpellDictionary,
-    quick_correct: &'a mut wp_core::QuickCorrectEngine,
-    thesaurus: &'a std::cell::LazyCell<wp_core::Thesaurus>,
-    prefs: &'a Preferences,
-    file: MacroFileState,
-    /// Documents the macro left for another one (`FileNew`, `FileOpen`, ...).
-    displaced: Vec<(Document, MacroFileState)>,
-    clipboard: &'a mut String,
-    messages: &'a mut Vec<String>,
-    save_warning: &'a mut Option<String>,
-    layout: wp_core::MacroLayout<'a>,
-    interactive: bool,
-    wanted: Vec<crate::canvas::UiAction>,
-}
-
-impl MacroHost for GuiMacroHost<'_> {
-    fn show_dialog(&mut self, dialog: &mut wp_core::macro_dialogs::MacroDialog) -> Option<String> {
-        // Tests and captures have no window to show it in.
-        if !self.interactive {
-            return None;
-        }
-        crate::macro_forms::show_dialog(dialog)
-    }
-    fn get_string(&mut self, prompt: &str, title: &str) -> Option<String> {
-        if !self.interactive {
-            return None;
-        }
-        crate::reference_forms::ask_name(if title.is_empty() { "Macro" } else { title }, prompt, "")
-    }
-    fn open_dialog(&mut self, name: &str) -> bool {
-        let action = crate::tools_actions::dialog_for_command(name);
-        let known = action.is_some();
-        self.wanted.extend(action);
-        known
-    }
-    fn laid_out(&self) -> Option<std::sync::Arc<wp_core::DocumentLayout>> {
-        Some(self.layout.of(self.doc))
-    }
-    fn laid_out_for_print(&self) -> Option<wp_core::DocumentLayout> {
-        Some(self.layout.printed(self.doc))
-    }
-    fn document(&self) -> &Document {
-        self.doc
-    }
-    fn document_mut(&mut self) -> &mut Document {
-        self.doc
-    }
-    fn selection_anchor(&self) -> Option<usize> {
-        *self.selection_anchor
-    }
-    fn set_selection_anchor(&mut self, anchor: Option<usize>) {
-        *self.selection_anchor = anchor;
-    }
-    fn show_reveal_codes(&self) -> bool {
-        *self.show_reveal_codes
-    }
-    fn set_show_reveal_codes(&mut self, show: bool) {
-        *self.show_reveal_codes = show;
-    }
-    fn preferences(&self) -> &Preferences {
-        self.prefs
-    }
-    fn doc_path(&self) -> Option<&str> {
-        self.file.path.as_deref()
-    }
-    fn set_doc_path(&mut self, path: Option<String>) {
-        let file = path.as_deref().map(Path::new).filter(|p| p.is_file());
-        self.file.format = file
-            .and_then(|p| Some(wp_core::detect_format(&fs::read(p).ok()?, Some(p))))
-            .unwrap_or(wp_core::DocumentFormat::Wpd68);
-        // What the document had of a file is given back first: it can be the same one.
-        self.file.lock = FileLock::None;
-        self.file.lock = file.map_or(FileLock::None, FileLock::take);
-        self.file.path = path;
-        self.file.file_changed = true;
-        self.file.clean_rev = Some((self.doc.doc_id(), self.doc.revision()));
-    }
-    fn set_doc_password(&mut self, password: Option<String>) {
-        self.file.password = password;
-    }
-    fn doc_password(&self) -> Option<&str> {
-        self.file.password.as_deref()
-    }
-    fn file_in_use(&self, path: &str) -> bool {
-        self.file.lock.refuses(self.file.path.as_deref().map(Path::new), Path::new(path))
-    }
-    fn write_document(&mut self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
-        self.file.lock = FileLock::None;
-        wp_core::atomic_write(path, bytes).inspect_err(|_| {
-            self.file.lock = self.file.path.as_deref().map_or(FileLock::None, |p| FileLock::take(Path::new(p)));
-        })
-    }
-    fn on_save_warning(&mut self, msg: &str) {
-        *self.save_warning = Some(msg.to_string());
-    }
-    fn set_document(&mut self, doc: Document) {
-        let old = std::mem::replace(&mut *self.doc, doc);
-        let untitled = MacroFileState {
-            path: None,
-            password: None,
-            format: wp_core::DocumentFormat::Wpd68,
-            lock: FileLock::None,
-            clean_rev: None,
-            file_changed: true,
-        };
-        let old_file = std::mem::replace(&mut self.file, untitled);
-        self.displaced.push((old, old_file));
-        *self.selection_anchor = None;
-    }
-    fn clipboard_get(&self) -> String {
-        self.clipboard.clone()
-    }
-    fn clipboard_set(&mut self, text: &str) {
-        *self.clipboard = text.to_string();
-    }
-    fn log_message(&mut self, msg: &str) {
-        self.messages.push(msg.to_string());
-    }
-    fn spell_dictionary_mut(&mut self) -> Option<&mut wp_core::SpellDictionary> {
-        Some(self.spell_dict)
-    }
-    fn quick_correct_mut(&mut self) -> Option<&mut wp_core::QuickCorrectEngine> {
-        Some(self.quick_correct)
-    }
-    fn thesaurus(&self) -> Option<&wp_core::Thesaurus> {
-        Some(self.thesaurus)
-    }
-    fn show_spell_as_you_go(&self) -> bool {
-        *self.show_spell_as_you_go
-    }
-    fn set_spell_as_you_go(&mut self, on: bool) {
-        *self.show_spell_as_you_go = on;
     }
 }
 

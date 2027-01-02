@@ -36,7 +36,7 @@ use crate::merge::{
 };
 use crate::outline::{CounterAction, OutlinePreset};
 use crate::prefs::Preferences;
-use crate::print::{print_document_layout, PrintJobOptions, PrintPayloadFormat};
+use crate::print::PrintJobOptions;
 use crate::proofing::{QuickCorrectEngine, SpellDictionary, Thesaurus};
 use crate::table_formula::CellNumberFormat;
 use crate::units::Wpu;
@@ -1564,6 +1564,11 @@ pub trait MacroHost {
     fn get_string(&mut self, _prompt: &str, _title: &str) -> Option<String> {
         None
     }
+    /// Print the document, or `other`, for a macro that asks for it. `Ok(false)` if this host does not print: the
+    /// command then makes a trial run.
+    fn print(&mut self, _other: Option<&Document>, _options: &PrintJobOptions) -> Result<bool, String> {
+        Ok(false)
+    }
     /// One of the commands that open a dialog of the program, such as `fontdlg`. `false` if it
     /// cannot be opened.
     fn open_dialog(&mut self, _name: &str) -> bool {
@@ -1585,6 +1590,9 @@ struct OtherDocument {
 }
 
 /// Self-contained headless `MacroHost` wrapping a `&mut Document`.
+/// See [`MacroHost::print`].
+pub type MacroPrinter<'a> = dyn FnMut(&Document, &PrintJobOptions) -> Result<bool, String> + 'a;
+
 pub struct HeadlessMacroHost<'a> {
     pub doc: &'a mut Document,
     pub selection_anchor: Option<usize>,
@@ -1603,6 +1611,8 @@ pub struct HeadlessMacroHost<'a> {
     pub layout: Option<MacroLayout<'a>>,
     /// Answers for the dialogs of the macro, in their order.
     pub answers: std::collections::VecDeque<crate::macro_dialogs::DialogAnswer>,
+    /// Sends what the macro prints to a printer.
+    pub printer: Option<&'a mut MacroPrinter<'a>>,
     /// Documents that are open behind the current one, the last one used at the end.
     other_documents: Vec<OtherDocument>,
     /// Number of the current document's window, as `SwitchDoc` counts.
@@ -1626,6 +1636,7 @@ impl<'a> HeadlessMacroHost<'a> {
             thesaurus: Thesaurus::new(),
             spell_as_you_go: false,
             fixed_date: None,
+            printer: None,
             layout: None,
             answers: Default::default(),
             other_documents: Vec::new(),
@@ -1681,6 +1692,10 @@ impl MacroHost for HeadlessMacroHost<'_> {
     }
     fn log_message(&mut self, msg: &str) {
         self.messages.push(msg.to_string());
+    }
+    fn print(&mut self, other: Option<&Document>, options: &PrintJobOptions) -> Result<bool, String> {
+        let doc = other.unwrap_or(self.doc);
+        self.printer.as_mut().map_or(Ok(false), |print| print(doc, options))
     }
     fn on_beep(&mut self) {
         self.beeps += 1;
@@ -1827,6 +1842,8 @@ struct Interpreter {
     /// Notes, headers and styles the macro is inside of.
     parts: Vec<crate::macro_parts::Part>,
     box_text: Option<crate::macro_parts::BoxText>,
+    /// What `PrintCopies` has set.
+    copies: u16,
     search: SearchSettings,
     /// The label for a search that finds nothing, and whether it is called.
     on_not_found: Option<(String, bool)>,
@@ -1942,6 +1959,7 @@ impl Interpreter {
             dialogs: Vec::new(),
             parts: Vec::new(),
             box_text: None,
+            copies: 1,
             search: SearchSettings::default(),
             on_not_found: None,
             not_found_off: false,
@@ -5439,30 +5457,10 @@ impl Interpreter {
                     atomic_write(&p, &bytes).map_err(|e| file_error(name, &p, e))?;
                 }
             }
-            "print" => {
-                let printer_name = Self::arg(&args, &["printer"], 0).map(MacroValue::as_string);
-                let copies = Self::arg(&args, &["copies"], 1)
-                    .map(|v| v.as_i64().clamp(1, 999) as u16)
-                    .unwrap_or(1);
-                let dry_run = Self::arg(&args, &["dryrun"], 2)
-                    .map(MacroValue::as_bool)
-                    .unwrap_or(true);
-                let spool_to_file = Self::arg(&args, &["outfile", "spool"], 3)
-                    .map(|v| std::path::PathBuf::from(v.as_string()));
-                let dl = printed_by(host);
-                print_document_layout(
-                    &dl,
-                    None,
-                    &PrintJobOptions {
-                        printer_name,
-                        copies,
-                        dry_run,
-                        spool_to_file,
-                        payload_format: PrintPayloadFormat::PostScript,
-                        ..PrintJobOptions::default()
-                    },
-                )
-                .map_err(|e| MacroError::RuntimeError(format!("Print: {e}")))?;
+            "print" | "printfulldoc" | "printpage" | "printselection" | "printmultiplepages" | "printdocondisk" | "printcopies" => {
+                if !crate::macro_print::run(&lower, &args, &mut self.copies, host)? {
+                    return self.not_found(name);
+                }
             }
             _ if lower.ends_with("dlg") && host.open_dialog(&lower) => {}
             _ => {
@@ -5484,7 +5482,7 @@ impl Interpreter {
 }
 
 /// The document of `host` as it is printed with its own fonts, or with rough widths if it has none.
-fn printed_by(host: &dyn MacroHost) -> crate::layout::DocumentLayout {
+pub(crate) fn printed_by(host: &dyn MacroHost) -> crate::layout::DocumentLayout {
     host.laid_out_for_print().unwrap_or_else(|| {
         let options = LayoutOptions { device: crate::OutputDevice::PostScriptPrinter, ..LayoutOptions::default() };
         layout_document_pages(host.document(), &FallbackMetrics, &options)

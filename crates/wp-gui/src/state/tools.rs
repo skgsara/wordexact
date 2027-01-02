@@ -356,15 +356,15 @@ impl AppState {
         self.tools.edit_after.take().filter(|p| p.is_file())
     }
 
-    /// Play the macro in the window in the document used before it, or in a new one.
-    pub fn play_macro_window(&mut self, source: &str) -> Result<MacroRunResult, String> {
+    /// Go from the window of the macro `source` to the document used before it, or to a new one, to play it there.
+    pub fn leave_macro_window(&mut self, source: &str) -> Result<(), String> {
         wp_core::parse_macro(source).map_err(|e| e.to_string())?;
         let target = (0..self.sessions.len()).rev().find(|&i| self.sessions[i].macro_window.is_none() && self.sessions[i].part.is_none());
         match target {
             Some(i) => drop(self.switch_document(i)),
             None => drop(self.new_document_tab()),
         }
-        self.play_macro_source(source)
+        Ok(())
     }
 
     /// Run `make` on the document as Tools > Generate does: one step for Undo, all pages laid out again.

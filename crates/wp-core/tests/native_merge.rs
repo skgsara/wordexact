@@ -667,9 +667,9 @@ fn a_host_plays_the_macros_of_a_form_and_prints() {
         fn play_macro(&mut self, what: &MergeMacro, doc: &mut Document) -> Result<(), String> {
             let MergeMacro::Source(_) = what else {
                 // A file: stands for one with this text.
-                return play_merge_macro(std::path::Path::new("."), &MergeMacro::Source("Type (\"ZZ\")".into()), doc);
+                return play_merge_macro(std::path::Path::new("."), &MergeMacro::Source("Type (\"ZZ\")".into()), doc, None);
             };
-            if self.allowed { play_merge_macro(std::path::Path::new("."), what, doc) } else { Err("is not allowed".into()) }
+            if self.allowed { play_merge_macro(std::path::Path::new("."), what, doc, None) } else { Err("is not allowed".into()) }
         }
         fn print(&mut self, doc: &Document) -> bool {
             self.printed.push(doc.plain_text());
@@ -718,9 +718,9 @@ fn a_form_and_its_macro_cannot_start_each_other_for_ever() {
     let source = format!("MergeRun (FormFile!; \"{0}/form.wpd\"; DataFile!; \"{0}/data.wpd\"; ToNewDoc!)", dir.display());
     std::fs::write(dir.join("again.wcm"), wp_core::encode_wcm_bytes(&source)).unwrap();
     let mut doc = Document::new();
-    play_merge_macro(&dir, &MergeMacro::File("again".into()), &mut doc).unwrap();
-    assert!(play_merge_macro(std::path::Path::new(""), &MergeMacro::File("again".into()), &mut doc).is_err());
-    assert!(play_merge_macro(&dir, &MergeMacro::File("..".into()), &mut doc).is_err());
+    play_merge_macro(&dir, &MergeMacro::File("again".into()), &mut doc, None).unwrap();
+    assert!(play_merge_macro(std::path::Path::new(""), &MergeMacro::File("again".into()), &mut doc, None).is_err());
+    assert!(play_merge_macro(&dir, &MergeMacro::File("..".into()), &mut doc, None).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

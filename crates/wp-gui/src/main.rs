@@ -920,11 +920,6 @@ impl ChromeHandles {
         };
 
         self.follow_prompt(shared_state);
-        let wanted = shared_state.try_borrow_mut().map(|mut st| std::mem::take(&mut st.after_macro)).unwrap_or_default();
-        if !wanted.is_empty() {
-            let dispatch = Rc::clone(&self.dispatch);
-            app::add_timeout3(0.0, move |_| wanted.iter().for_each(|a| dispatch(a.clone())));
-        }
         let (_, _, vis_rl, _) = self.bar_vis.get();
         let bar = shared_state.try_borrow_mut().ok().map(|mut st| st.tool_bar());
         if let Some(bar) = bar {
@@ -3075,7 +3070,7 @@ fn main() {
                 UiAction::ShowMacroPlayDialog => {
                     let folder = st_rc.borrow().macro_folder();
                     if let Some(path) = macro_forms::choose_macro("Play Macro", "Play", &folder) {
-                        let res = st_rc.borrow_mut().play_macro_file(&path);
+                        let res = state::macro_play::play_file_with_dialogs(&st_rc, &path);
                         report_macro_problems(&st_rc, res.err());
                         need_full_redraw = true;
                     }
@@ -3487,6 +3482,7 @@ fn main() {
             }
         })
     };
+    state::macro_play::set_dispatch(Rc::clone(&dispatch));
 
     let mut wind = DoubleWindow::default()
         .with_size(win_w, win_h)

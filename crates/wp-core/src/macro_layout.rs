@@ -8,19 +8,20 @@ use crate::layout::OutputDevice;
 use std::cell::RefCell;
 use std::sync::Arc;
 
-/// Lays out the document of a macro when a command asks for it, and keeps the result until the
-/// document changes.
-pub struct MacroLayout<'a> {
-    make: &'a dyn Fn(&Document, OutputDevice) -> DocumentLayout,
+/// The last layout of the document of a macro, which is used until the document changes.
+#[derive(Default)]
+pub struct LayoutMemory {
     last: RefCell<Option<(u64, u64, Arc<DocumentLayout>)>>,
 }
 
-impl<'a> MacroLayout<'a> {
-    pub fn new(make: &'a dyn Fn(&Document, OutputDevice) -> DocumentLayout) -> Self {
-        Self { make, last: RefCell::new(None) }
-    }
+/// Lays out the document of a macro when a command asks for it.
+pub struct MacroLayout<'a> {
+    make: &'a dyn Fn(&Document, OutputDevice) -> DocumentLayout,
+    memory: LayoutMemory,
+}
 
-    pub fn of(&self, doc: &Document) -> Arc<DocumentLayout> {
+impl LayoutMemory {
+    pub fn of(&self, doc: &Document, make: &dyn Fn(&Document, OutputDevice) -> DocumentLayout) -> Arc<DocumentLayout> {
         let mut last = self.last.borrow_mut();
         if let Some((id, revision, layout)) = &mut *last {
             if (*id, *revision) == (doc.doc_id(), doc.revision()) {
@@ -34,9 +35,19 @@ impl<'a> MacroLayout<'a> {
                 }
             }
         }
-        let layout = Arc::new((self.make)(doc, OutputDevice::Screen));
+        let layout = Arc::new(make(doc, OutputDevice::Screen));
         *last = Some((doc.doc_id(), doc.revision(), layout.clone()));
         layout
+    }
+}
+
+impl<'a> MacroLayout<'a> {
+    pub fn new(make: &'a dyn Fn(&Document, OutputDevice) -> DocumentLayout) -> Self {
+        Self { make, memory: LayoutMemory::default() }
+    }
+
+    pub fn of(&self, doc: &Document) -> Arc<DocumentLayout> {
+        self.memory.of(doc, self.make)
     }
 
     /// The document as it is printed, for export and printing.

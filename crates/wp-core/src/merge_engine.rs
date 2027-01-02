@@ -66,7 +66,8 @@ pub enum MergeMacro {
 }
 
 /// Play `what` in `doc`. A file is looked for in `folder` only, like all files a form names.
-pub fn play_merge_macro(folder: &std::path::Path, what: &MergeMacro, doc: &mut Document) -> Result<(), String> {
+/// `printer` gets what the macro prints.
+pub fn play_merge_macro(folder: &std::path::Path, what: &MergeMacro, doc: &mut Document, printer: Option<&mut crate::macro_engine::MacroPrinter>) -> Result<(), String> {
     thread_local! {
         /// How many macros of forms are being played inside one another.
         static DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
@@ -99,6 +100,8 @@ pub fn play_merge_macro(folder: &std::path::Path, what: &MergeMacro, doc: &mut D
         }
     };
     let mut host = crate::macro_engine::HeadlessMacroHost::new(doc);
+    let mut pass = printer.map(|p| move |doc: &Document, options: &crate::PrintJobOptions| p(doc, options));
+    host.printer = pass.as_mut().map(|p| p as &mut crate::macro_engine::MacroPrinter);
     crate::macro_engine::execute_macro(&source, &mut host, 1_000_000).map(|_| ()).map_err(|e| e.to_string())
 }
 
@@ -110,7 +113,7 @@ impl MergeHost for MacroMergeHost {
         self.0.read_document(name)
     }
     fn play_macro(&mut self, what: &MergeMacro, doc: &mut Document) -> Result<(), String> {
-        play_merge_macro(&self.0 .0, what, doc)
+        play_merge_macro(&self.0 .0, what, doc, None)
     }
 }
 

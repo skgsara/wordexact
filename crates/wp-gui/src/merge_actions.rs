@@ -47,6 +47,10 @@ fn agree(title: &str, text: &str, yes: &str) -> bool {
     dialogs::button_dialog(title, text, [yes, "&No"]) == Some(0)
 }
 
+fn may_print(asked: &mut Option<bool>) -> bool {
+    *asked.get_or_insert_with(|| agree("Merge", "This form sends what it makes to the printer. Print?", "&Print"))
+}
+
 impl MergeHost for DialogHost<'_> {
     fn read_document(&mut self, name: &str) -> Option<Document> {
         self.files.read_document(name)
@@ -84,13 +88,22 @@ impl MergeHost for DialogHost<'_> {
         if !allowed {
             return Err("is not run: macros were not allowed".into());
         }
-        wp_core::merge_engine::play_merge_macro(&self.files.0, what, doc)
+        // What the macro prints needs the same answer as PRINT in the form.
+        let (state, asked) = (self.state, &mut self.print);
+        let mut printer = |doc: &Document, options: &wp_core::PrintJobOptions| {
+            if !may_print(asked) {
+                return Ok(false);
+            }
+            let mut job = crate::file_actions::print_options("Merge".into(), doc.duplex());
+            (job.copies, job.printer_name) = (options.copies, options.printer_name.clone());
+            job.export_options.page_subset = options.export_options.page_subset.clone();
+            state.borrow().print_document(doc, &job).map(|_| true)
+        };
+        wp_core::merge_engine::play_merge_macro(&self.files.0, what, doc, Some(&mut printer))
     }
 
     fn print(&mut self, doc: &Document) -> bool {
-        let allowed = *self.print.get_or_insert_with(|| {
-            agree("Merge", "This form sends what it makes to the printer. Print?", "&Print")
-        });
+        let allowed = may_print(&mut self.print);
         allowed
             && match self.state.borrow().print_document(doc, &wp_core::PrintJobOptions::default()) {
                 Ok(_) => true,
