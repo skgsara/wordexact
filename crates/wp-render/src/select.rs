@@ -32,12 +32,6 @@ impl Selected {
         (!spans.is_empty()).then_some(Self { spans, shape })
     }
 
-    /// Whether the letter of token `at` is selected.
-    pub(crate) fn holds(&self, at: usize) -> bool {
-        let next = self.spans.partition_point(|&(lo, _)| lo <= at);
-        next.checked_sub(1).is_some_and(|i| at < self.spans[i].1)
-    }
-
     /// The selected places of `page`.
     pub(crate) fn places(&self, page: &PageLayout) -> Vec<Reversed> {
         let text = |line, rect| Reversed { rect, line: Some(line), is_cell: false };
@@ -56,7 +50,7 @@ impl Selected {
                     .map(|r| {
                         let line = &page.lines[r.line_index];
                         let right = if goes_on(line, hi) { page.page_width_wpu - line.margin_right_wpu } else { r.x_end_wpu };
-                        text(r.line_index, [r.x_start_wpu, r.y_top_wpu, right.max(r.x_end_wpu), r.y_top_wpu + r.line_height_wpu])
+                        text(r.line_index, [r.x_start_wpu, r.y_top_wpu, right.max(r.x_start_wpu), r.y_top_wpu + r.line_height_wpu])
                     })
                     .collect()
             }

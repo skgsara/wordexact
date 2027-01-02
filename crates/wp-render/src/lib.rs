@@ -10,6 +10,7 @@ mod ft_ffi;
 pub mod local_time;
 pub mod renderer;
 mod rules;
+mod reveal;
 mod sheet;
 mod link_icons;
 mod guides;
@@ -162,18 +163,21 @@ mod tests {
         assert!(sel.show_reveal_codes);
         assert_eq!(sel.divider_height_px, 12);
 
-        // Reveal Codes pane must contain the crimson [Select] marker border (176, 0, 0, 255)
-        // and slate-blue selection backdrop (184, 204, 228, 255).
-        assert!(sel
-            .buffer
-            .as_bytes()
-            .chunks_exact(4)
-            .any(|px| px == [176, 0, 0, 255]));
-        assert!(sel
-            .buffer
-            .as_bytes()
-            .chunks_exact(4)
-            .any(|px| px == [184, 204, 228, 255]));
+        // As in WP's window: the page is reversed where it is selected, and the pane shows [Select] in the
+        // colors of the other codes, without a ground behind the letters.
+        let split = (sel.split_y_px * 850 * 4) as usize;
+        let dark = |r: &RenderedView, pane: bool| {
+            let (page, rest) = r.buffer.as_bytes().split_at(split);
+            let part = if pane { rest } else { page };
+            part.chunks_exact(4).filter(|p| p[..3] == [0; 3]).count()
+        };
+        assert!(dark(&sel, false) > dark(&unsel, false) + 300);
+        assert!(dark(&sel, true) > dark(&unsel, true));
+        let colors = |r: &RenderedView| {
+            let pane = r.buffer.as_bytes()[split..].chunks_exact(4).map(|p| p.to_vec());
+            pane.collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(colors(&sel), colors(&unsel));
 
         // Hit-testing divider returns SplitDivider.
         assert_eq!(
@@ -336,7 +340,7 @@ mod tests {
             &doc,
             &RenderConfig {
                 width_px: 850,
-                height_px: 568,
+                height_px: 1100,
                 dpi: 100,
                 show_reveal_codes: true,
                 show_cursor: false,

@@ -483,13 +483,40 @@ impl PixelBuffer {
             let (from, width) = (row_l + 1, row_r - row_l - 1);
             let inside = if row == 1 { hi } else if row == h - 2 { shadow } else { face };
             self.fill_rect_clipped(from, py, width, 1, inside, clip);
+            if row == 1 && !left_pointed && !right_pointed {
+                self.fill_rect_clipped(from, py, 1, 1, face, clip);
+            }
+            if row == h - 2 && !left_pointed {
+                self.fill_rect_clipped(from, py, 1, 1, hi, clip);
+            }
             if row == 1 || row == h - 2 {
                 continue;
             }
             // Light falls on the slopes that look up.
-            let (upper, lower) = (inset > 0 && row < h / 2, inset > 0 && row > h / 2);
+            let (upper, lower) = (inset > 0 && row < h / 2, row > h / 2 + 1);
             self.fill_rect_clipped(from, py, 1, 1, if left_pointed && lower { shadow } else { hi }, clip);
-            self.fill_rect_clipped(row_r - 1, py, 1, 1, if right_pointed && upper { hi } else { shadow }, clip);
+            self.fill_rect_clipped(row_r - 1, py, 1, 1, if right_pointed && upper || !left_pointed && !right_pointed && row == 2 { hi } else { shadow }, clip);
+        }
+    }
+
+    /// Reverse the colors inside `rects` (left, top, right, bottom), once where they overlap.
+    pub(crate) fn reverse_rects(&mut self, rects: &[[i32; 4]], clip: [i32; 4]) {
+        let clip = [clip[0].max(0), clip[1].max(0), clip[2].min(self.width as i32), clip[3].min(self.height as i32)];
+        let top = rects.iter().map(|r| r[1]).min().unwrap_or(0).max(clip[1]);
+        let bottom = rects.iter().map(|r| r[3]).max().unwrap_or(0).min(clip[3]);
+        let mut spans = Vec::new();
+        for y in top..bottom {
+            spans.clear();
+            spans.extend(rects.iter().filter(|r| r[1] <= y && y < r[3]).map(|r| (r[0].max(clip[0]), r[2].min(clip[2]))));
+            spans.sort_unstable();
+            let mut done = clip[0];
+            for &(from, to) in &spans {
+                for x in from.max(done)..to {
+                    let at = (y as usize * self.width as usize + x as usize) * 4;
+                    self.data[at..at + 3].iter_mut().for_each(|v| *v = 255 - *v);
+                }
+                done = done.max(to);
+            }
         }
     }
 

@@ -1729,7 +1729,6 @@ impl PageRenderer {
                     buf,
                     &page.watermark_lines,
                     Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
-                    None,
                     sheet_x,
                     sheet_y,
                     y_off_wpu,
@@ -1739,7 +1738,6 @@ impl PageRenderer {
                     config.raster_mode,
                     doc_clip,
                     ink,
-                    paper,
                     redline_ink,
                 );
             }
@@ -1858,60 +1856,11 @@ impl PageRenderer {
                 }
             }
 
-            // Crisp WP 8.1 black selection highlight behind selected body tokens.
-            for place in sel.map(|s| s.places(page)).unwrap_or_default() {
-                let [x0, y0, x1, y1] = place.rect;
-                // The edges stand where the letters beside them are drawn.
-                let text_px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, i128::from(render_dpi), 1200) };
-                let columns = place.line.and_then(|i| page.lines.get(i)).map(|line| {
-                    let mut columns = Vec::new();
-                    line_columns(line, 0, &text_px, &mut columns);
-                    (line, columns)
-                });
-                let edge = |wpu: i32| {
-                    let at = columns.as_ref().and_then(|(line, c)| column_at(&line.glyphs, c, &text_px, wpu));
-                    at.map_or_else(|| wpu_to_screen_x(wpu), |c| sheet_x + c)
-                };
-                let (left, right) = (edge(x0), edge(x1));
-                let top = wpu_to_screen_y(y0);
-                // A line of text keeps its height in pixels wherever it stands; cells touch.
-                let bottom = if place.is_cell {
-                    wpu_to_screen_y(y1)
-                } else {
-                    top + scale.wpu_to_px(y1 - y0, config.dpi)
-                };
-                let (w, h) = ((right - left).max(1), (bottom - top).max(1));
-                buf.fill_rect_clipped(left, top, w, h, ink, doc_clip);
-                if place.is_cell {
-                    let clip = [
-                        doc_clip[0].max(left),
-                        doc_clip[1].max(top),
-                        doc_clip[2].min(left + w),
-                        doc_clip[3].min(top + h),
-                    ];
-                    for rule in page.table_rules.iter().filter(|_| config.show_table_gridlines) {
-                        // The lines between cells; the outline of the cells stays as it is.
-                        let (rx, ry) = (rule.x0_wpu.min(rule.x1_wpu), rule.y0_wpu.min(rule.y1_wpu));
-                        let thick = table_rule_px(rule.thickness_wpu, scale, config.dpi);
-                        let (sx, sy) = (wpu_to_screen_x(rx), wpu_to_screen_y(ry));
-                        let (rw, rh) = if rule.y0_wpu == rule.y1_wpu {
-                            (wpu_to_screen_x(rule.x0_wpu.max(rule.x1_wpu)) - sx + thick, thick)
-                        } else {
-                            (thick, wpu_to_screen_y(rule.y0_wpu.max(rule.y1_wpu)) - sy + thick)
-                        };
-                        if clip[2] > clip[0] && clip[3] > clip[1] {
-                            buf.fill_rect_clipped(sx, sy, rw, rh, paper, clip);
-                        }
-                    }
-                }
-            }
-
             // The text of the document while a part on the page is edited.
             self.draw_layout_lines(
                 buf,
                 &page.other_lines,
                 Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
-                None,
                 sheet_x,
                 sheet_y,
                 y_off_wpu,
@@ -1921,16 +1870,14 @@ impl PageRenderer {
                 config.raster_mode,
                 doc_clip,
                 ink,
-                paper,
                 redline_ink,
             );
 
-            // Draw body lines (selection-aware), footnotes/endnotes, then non-editable header/footer/page-number lines (omitted in Draft View).
+            // Draw body lines, footnotes/endnotes, then non-editable header/footer/page-number lines (omitted in Draft View).
             self.draw_layout_lines(
                 buf,
                 &page.lines,
                 Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
-                sel,
                 sheet_x,
                 sheet_y,
                 y_off_wpu,
@@ -1940,7 +1887,6 @@ impl PageRenderer {
                 config.raster_mode,
                 doc_clip,
                 ink,
-                paper,
                 redline_ink,
             );
             if config.show_symbols {
@@ -1981,7 +1927,6 @@ impl PageRenderer {
                     buf,
                     &page.line_numbers,
                     Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
-                    None,
                     sheet_x,
                     sheet_y,
                     y_off_wpu,
@@ -1991,7 +1936,6 @@ impl PageRenderer {
                     config.raster_mode,
                     doc_clip,
                     ink,
-                    paper,
                     redline_ink,
                 );
             }
@@ -2000,7 +1944,6 @@ impl PageRenderer {
                     buf,
                     &page.footnote_lines,
                     Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
-                    None,
                     sheet_x,
                     sheet_y,
                     y_off_wpu,
@@ -2010,7 +1953,6 @@ impl PageRenderer {
                     config.raster_mode,
                     doc_clip,
                     ink,
-                    paper,
                     redline_ink,
                 );
             }
@@ -2019,7 +1961,6 @@ impl PageRenderer {
                     buf,
                     &page.endnote_lines,
                     Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
-                    None,
                     sheet_x,
                     sheet_y,
                     y_off_wpu,
@@ -2029,7 +1970,6 @@ impl PageRenderer {
                     config.raster_mode,
                     doc_clip,
                     ink,
-                    paper,
                     redline_ink,
                 );
             }
@@ -2039,7 +1979,6 @@ impl PageRenderer {
                         buf,
                         &page.header_lines,
                         Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
-                        None,
                         sheet_x,
                         sheet_y,
                         y_off_wpu,
@@ -2049,7 +1988,6 @@ impl PageRenderer {
                         config.raster_mode,
                         doc_clip,
                         ink,
-                        paper,
                         redline_ink,
                     );
                 }
@@ -2058,7 +1996,6 @@ impl PageRenderer {
                         buf,
                         &page.footer_lines,
                         Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
-                        None,
                         sheet_x,
                         sheet_y,
                         y_off_wpu,
@@ -2068,7 +2005,6 @@ impl PageRenderer {
                         config.raster_mode,
                         doc_clip,
                         ink,
-                        paper,
                         redline_ink,
                     );
                 }
@@ -2077,7 +2013,6 @@ impl PageRenderer {
                         buf,
                         std::slice::from_ref(pn_line),
                         Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
-                        None,
                         sheet_x,
                         sheet_y,
                         y_off_wpu,
@@ -2087,7 +2022,6 @@ impl PageRenderer {
                         config.raster_mode,
                         doc_clip,
                         ink,
-                        paper,
                         redline_ink,
                     );
                 }
@@ -2114,6 +2048,29 @@ impl PageRenderer {
                     );
                 }
             }
+
+            // What is selected is reversed: every color of the page, the lines around cells too (note 29, section 9.19).
+            let reversed = sel.map(|s| s.places(page)).unwrap_or_default().into_iter().map(|place| {
+                let [x0, y0, x1, y1] = place.rect;
+                if place.is_cell {
+                    return [wpu_to_screen_x(x0), wpu_to_screen_y(y0), wpu_to_screen_x(x1) + 1, wpu_to_screen_y(y1) + 1];
+                }
+                // The edges stand where the letters beside them are drawn.
+                let text_px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, i128::from(render_dpi), 1200) };
+                let columns = place.line.and_then(|i| page.lines.get(i)).map(|line| {
+                    let mut columns = Vec::new();
+                    line_columns(line, 0, &text_px, &mut columns);
+                    (line, columns)
+                });
+                let edge = |wpu: i32| {
+                    let at = columns.as_ref().and_then(|(line, c)| column_at(&line.glyphs, c, &text_px, wpu));
+                    at.map_or_else(|| wpu_to_screen_x(wpu), |c| sheet_x + c)
+                };
+                let (left, top) = (edge(x0), wpu_to_screen_y(y0));
+                // A line of text keeps its height in pixels wherever it stands.
+                [left, top, edge(x1).max(left + 1), top + scale.wpu_to_px(y1 - y0, config.dpi).max(1)]
+            });
+            buf.reverse_rects(&reversed.collect::<Vec<_>>(), doc_clip);
 
             // The icons of comments, which are not printed: one for each line.
             if !is_draft && config.show_comments {
@@ -2602,7 +2559,6 @@ impl PageRenderer {
                     &mut upright,
                     lines,
                     Ground { left_wpu: gbox.content_x_wpu, guides: &[], in_box: true, over: (&[], [0; 4]) },
-                    None,
                     0,
                     0,
                     gbox.content_y_wpu,
@@ -2612,7 +2568,6 @@ impl PageRenderer {
                     raster_mode,
                     [0, 0, tw, th],
                     ink,
-                    paper,
                     redline_ink,
                 );
                 for (v, row) in (0..th).zip(upright.as_bytes().chunks_exact(size(tw).max(1) as usize * 4)) {
@@ -2635,7 +2590,6 @@ impl PageRenderer {
                     lines,
                     // Columns count from the room for the text, which shows in centered and right-aligned lines.
                     Ground { left_wpu: gbox.content_x_wpu, guides: &[], in_box: true, over: (&[], [0; 4]) },
-                    None,
                     cx,
                     corner[1],
                     gbox.y_wpu,
@@ -2645,7 +2599,6 @@ impl PageRenderer {
                     raster_mode,
                     box_clip,
                     ink,
-                    paper,
                     redline_ink,
                 );
             }
@@ -2753,7 +2706,6 @@ impl PageRenderer {
                 buf,
                 &gbox.caption_lines,
                 Ground { left_wpu: gbox.x_wpu, guides: &[], in_box: true, over: (&[], [0; 4]) },
-                None,
                 corner[0],
                 corner[1],
                 gbox.y_wpu,
@@ -2763,7 +2715,6 @@ impl PageRenderer {
                 raster_mode,
                 doc_clip,
                 ink,
-                paper,
                 redline_ink,
             );
         }
@@ -2775,7 +2726,6 @@ impl PageRenderer {
         buf: &mut PixelBuffer,
         lines: &[LayoutLine],
         ground: Ground,
-        sel: Option<&crate::select::Selected>,
         sheet_x: i32,
         sheet_y: i32,
         content_y_offset_wpu: i32,
@@ -2785,7 +2735,6 @@ impl PageRenderer {
         raster_mode: RasterMode,
         doc_clip: [i32; 4],
         ink: [u8; 4],
-        paper: [u8; 4],
         redline_ink: [u8; 4],
     ) {
         let wpu_to_screen_y = |wpu: i32| -> i32 {
@@ -2822,9 +2771,7 @@ impl PageRenderer {
                 wpu_to_screen_y(base) + rows.shift + if y < base { -off } else { off }
             };
             let ink_of = |g: &wp_core::layout::PositionedGlyph| {
-                if sel.is_some_and(|s| s.holds(g.token_index)) {
-                    paper
-                } else if g.redline {
+                if g.redline {
                     redline_ink
                 } else if g.color_rgb != [0, 0, 0] {
                     [g.color_rgb[0], g.color_rgb[1], g.color_rgb[2], 255]
@@ -2850,8 +2797,7 @@ impl PageRenderer {
                 let gy = row_of(g.baseline_y_wpu);
                 let adv_px = scale.wpu_to_px(g.advance_wpu, dpi).max(1);
 
-                let in_sel = sel.is_some_and(|s| s.holds(g.token_index));
-                if let Some([r, g_, b]) = g.highlight_rgb.filter(|_| !in_sel) {
+                if let Some([r, g_, b]) = g.highlight_rgb {
                     let height = (line_bot_px - line_top_px).max(1);
                     buf.fill_rect_clipped(gx, line_top_px, adv_px, height, [r, g_, b, 255], doc_clip);
                 }
@@ -2984,8 +2930,6 @@ impl PageRenderer {
         ];
         let chip_ink = [0, 0, 0, 255];
         let cursor_red = [255, 0, 0, 255];
-        let select_red = [176, 0, 0, 255];
-        let reveal_sel_bg = [184, 204, 228, 255];
 
         let sel_pair = config.selection.and_then(|(anchor, active)| {
             if anchor != active {
@@ -2994,7 +2938,6 @@ impl PageRenderer {
                 None
             }
         });
-        let sel_range = sel_pair.map(|(a, b)| (a.min(b), a.max(b)));
 
         // Build linear Reveal Codes items so we can auto-scroll to keep cursor row visible.
         #[derive(Clone)]
@@ -3006,7 +2949,6 @@ impl PageRenderer {
                 left_pointed: bool,
                 right_pointed: bool,
             },
-            SelectChip,
             Cursor,
         }
 
@@ -3024,7 +2966,6 @@ impl PageRenderer {
             x: i32,
             w: i32,
             token_index: Option<usize>,
-            selected: bool,
             item: RevealItem,
         }
 
@@ -3076,37 +3017,33 @@ impl PageRenderer {
 
         let mut after_date = 0;
         let mut hidden = wp_core::refs::HiddenCodes::default();
+        let mut style_codes = crate::reveal::StyleCodes::default();
+        let mut after_chip = false;
         for idx in win_start..=tokens.len() {
             if let Some((anchor, _)) = sel_pair {
                 if idx == anchor {
-                    let iw = measure_text_px(&chip_style, "Select") + 6;
+                    let iw = measure_text_px(&chip_style, "Select") + 9;
                     if config.reveal_wrap_lines && cx + iw + pad_x >= w && !cur_row.is_empty() {
                         push_row(&mut rows, &mut cur_row, &mut cx);
                     }
-                    cur_row.push(PlacedRevealItem {
-                        x: cx,
-                        w: iw,
-                        token_index: None,
-                        selected: false,
-                        item: RevealItem::SelectChip,
-                    });
-                    cx += iw + 1;
+                    let x = cx + i32::from(!cur_row.is_empty() && !after_chip);
+                    let item = RevealItem::Chip { label: "Select".into(), left_pointed: false, right_pointed: true };
+                    cur_row.push(PlacedRevealItem { x, w: iw, token_index: None, item });
+                    cx = x + iw + 1;
+                    after_chip = true;
                 }
             }
             if idx == cursor_tok {
-                let cw = 5i32;
+                // A black frame around red. What follows, code or letter, stands right behind it.
+                let cw = 7i32;
                 if config.reveal_wrap_lines && cx + cw + 2 >= w && !cur_row.is_empty() {
                     push_row(&mut rows, &mut cur_row, &mut cx);
                 }
                 cursor_row_idx = rows.len();
-                cur_row.push(PlacedRevealItem {
-                    x: cx,
-                    w: cw,
-                    token_index: None,
-                    selected: false,
-                    item: RevealItem::Cursor,
-                });
-                cx += cw + 1;
+                let x = cx + i32::from(!cur_row.is_empty() && !after_chip);
+                cur_row.push(PlacedRevealItem { x, w: cw, token_index: None, item: RevealItem::Cursor });
+                cx = x + cw;
+                after_chip = true;
             }
             if idx >= tokens.len() {
                 break;
@@ -3120,6 +3057,10 @@ impl PageRenderer {
                 after_date = end + 1;
             }
             if hidden.hides(tok) {
+                continue;
+            }
+            let shown = style_codes.next(tok);
+            if matches!(shown, crate::reveal::Shown::Nothing) {
                 continue;
             }
             if matches!(
@@ -3141,7 +3082,6 @@ impl PageRenderer {
                             Some((
                                 StyleMarkerKind::CharBeginOff
                                     | StyleMarkerKind::CharEndOff
-                                    | StyleMarkerKind::ParaBeginOff1
                                     | StyleMarkerKind::ParaBeginOn2
                                     | StyleMarkerKind::ParaBeginOff2
                                     | StyleMarkerKind::ParaEndOff
@@ -3154,6 +3094,7 @@ impl PageRenderer {
             }
 
             let style_chip = match tok {
+                _ if matches!(shown, crate::reveal::Shown::StyleCodes) => Some(("Style".to_string(), false, false)),
                 Token::RawVariable(v) => {
                     if let Some((StyleMarkerKind::CharBeginOn | StyleMarkerKind::ParaBeginOn1, _)) =
                         v.style_marker()
@@ -3209,8 +3150,12 @@ impl PageRenderer {
                 _ => None,
             };
 
+            let named = |label: String| {
+                if idx == cursor_tok { label } else { crate::reveal::short_label(doc, tok, &label) }
+            };
             let item = if let Some((label, left_pointed, right_pointed)) = style_chip {
-                let iw = measure_text_px(&chip_style, &label) + 9;
+                let label = named(label);
+                let iw = measure_text_px(&chip_style, &label) + if left_pointed || right_pointed { 9 } else { 6 };
                 (
                     iw,
                     RevealItem::Chip {
@@ -3300,6 +3245,7 @@ impl PageRenderer {
                     }
                     other => {
                         let (label, breaks) = unpaired_reveal_label(doc, other);
+                        let label = named(label);
                         let iw = measure_text_px(&chip_style, &label) + 6;
                         (
                             iw,
@@ -3318,11 +3264,14 @@ impl PageRenderer {
             if config.reveal_wrap_lines && cx + iw + pad_x >= w && !cur_row.is_empty() {
                 push_row(&mut rows, &mut cur_row, &mut cx);
             }
-            let selected = sel_range.is_some_and(|(lo, hi)| idx >= lo && idx < hi);
-            let place = |item: RevealItem, iw: i32, cx: &mut i32, cur_row: &mut Vec<PlacedRevealItem>| {
+            // Not a code of the document to go to.
+            let token_index = (!matches!(shown, crate::reveal::Shown::StyleCodes)).then_some(idx);
+            let mut place = |item: RevealItem, iw: i32, cx: &mut i32, cur_row: &mut Vec<PlacedRevealItem>| {
                 let gap = i32::from(matches!(item, RevealItem::Chip { .. }));
-                let x = if cur_row.is_empty() { *cx } else { *cx + gap };
-                cur_row.push(PlacedRevealItem { x, w: iw, token_index: Some(idx), selected, item });
+                // Two codes share the free column between them.
+                let x = if cur_row.is_empty() || after_chip { *cx } else { *cx + gap };
+                after_chip = gap > 0;
+                cur_row.push(PlacedRevealItem { x, w: iw, token_index, item });
                 *cx = x + iw + gap;
             };
             let ends = soft_ends.binary_search_by_key(&(idx + 1), |e| e.0).ok().map(|i| soft_ends[i].1);
@@ -3342,7 +3291,7 @@ impl PageRenderer {
                 let chip = RevealItem::Chip { label: label.to_string(), left_pointed: false, right_pointed: false };
                 place(chip, iw, &mut cx, &mut cur_row);
             }
-            let breaks_after = ends.is_some() || breaks_after && !(is_soft_return(tok) && laid_out.contains(&idx));
+            let breaks_after = ends.is_some() || crate::reveal::ends_row(tok) || breaks_after && !(is_soft_return(tok) && laid_out.contains(&idx));
             if breaks_after {
                 push_row(&mut rows, &mut cur_row, &mut cx);
             }
@@ -3383,23 +3332,12 @@ impl PageRenderer {
                         token_index: tok_idx,
                     });
                 }
-                if placed.selected {
-                    buf.fill_rect_clipped(
-                        placed.x,
-                        ry,
-                        placed.w + 1,
-                        chip_h,
-                        reveal_sel_bg,
-                        pane_clip,
-                    );
-                }
-
                 match &placed.item {
                     RevealItem::Char(' ') => {}
                     RevealItem::Char(ch) => {
                         let drawn = self
                             .catalog
-                            .with_cached_glyph(&drawn_style(&text_style, *ch), dpi, RasterMode::Monochrome, *ch, |bmp| {
+                            .with_cached_glyph(&text_style, dpi, RasterMode::Monochrome, *ch, |bmp| {
                                 buf.blit_cached_glyph(
                                     placed.x + bmp.bitmap_left as i32,
                                     text_baseline - bmp.bitmap_top as i32,
@@ -3422,7 +3360,7 @@ impl PageRenderer {
                         }
                     }
                     RevealItem::SpaceDiamond => {
-                        draw_space_diamond(buf, placed.x + 5, ry + 10, ink, pane_clip);
+                        draw_space_diamond(buf, placed.x + 6, ry + 10, ink, pane_clip);
                     }
                     RevealItem::Chip {
                         label,
@@ -3472,72 +3410,9 @@ impl PageRenderer {
                             lx += adv_px;
                         }
                     }
-                    RevealItem::SelectChip => {
-                        buf.draw_reveal_chip(
-                            placed.x,
-                            ry,
-                            placed.w,
-                            chip_h,
-                            false,
-                            false,
-                            pane_clip,
-                        );
-                        // Highlighted crimson inner border matching WP 8.1 active [Select] anchor.
-                        buf.fill_rect_clipped(placed.x, ry, placed.w, 1, select_red, pane_clip);
-                        buf.fill_rect_clipped(
-                            placed.x,
-                            ry + chip_h - 1,
-                            placed.w,
-                            1,
-                            select_red,
-                            pane_clip,
-                        );
-                        buf.fill_rect_clipped(placed.x, ry, 1, chip_h, select_red, pane_clip);
-                        buf.fill_rect_clipped(
-                            placed.x + placed.w - 1,
-                            ry,
-                            1,
-                            chip_h,
-                            select_red,
-                            pane_clip,
-                        );
-                        let mut lx = placed.x + 2;
-                        for ch in "Select".chars() {
-                            let adv_px = Wpu(self.catalog.char_advance_wpu(&chip_style, ch))
-                                .to_pixels(dpi)
-                                .max(1);
-                            let drawn = self.catalog.with_cached_glyph(
-                                &chip_style,
-                                dpi,
-                                RasterMode::Monochrome,
-                                ch,
-                                |bmp| {
-                                    buf.blit_cached_glyph(
-                                        lx + bmp.bitmap_left as i32,
-                                        chip_baseline - bmp.bitmap_top as i32,
-                                        bmp,
-                                        select_red,
-                                        Some(pane_clip),
-                                    );
-                                },
-                            );
-                            if drawn.is_none() && ch != ' ' {
-                                draw_missing_glyph_box(
-                                    buf,
-                                    lx,
-                                    chip_baseline,
-                                    adv_px - 1,
-                                    7,
-                                    select_red,
-                                    pane_clip,
-                                );
-                            }
-                            lx += adv_px;
-                        }
-                    }
                     RevealItem::Cursor => {
-                        // Solid 5x13 red block cursor sampled from live WP 8.1 Reveal Codes.
-                        buf.fill_rect_clipped(placed.x, ry + 2, 5, 13, cursor_red, pane_clip);
+                        buf.fill_rect_clipped(placed.x, ry + 3, 7, 15, chip_ink, pane_clip);
+                        buf.fill_rect_clipped(placed.x + 1, ry + 4, 5, 13, cursor_red, pane_clip);
                     }
                 }
             }
@@ -4491,7 +4366,7 @@ fn short_reveal_attr_name(attr: Attribute) -> &'static str {
         Attribute::FinePrint => "Fine",
         Attribute::Superscript => "Suprscpt",
         Attribute::Subscript => "Subscpt",
-        Attribute::Outline => "Outline",
+        Attribute::Outline => "Outln",
         Attribute::Italic => "Italc",
         Attribute::Shadow => "Shadw",
         Attribute::Redline => "Redln",
