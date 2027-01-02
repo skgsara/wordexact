@@ -11,6 +11,7 @@ pub mod bar_code;
 pub mod border_styles;
 pub mod bullets;
 pub mod chart;
+pub mod chart_look;
 pub mod codes;
 pub mod compare;
 pub mod convert;
@@ -102,6 +103,7 @@ pub use afm::{
     WP81_AUTO_LEADING_WPU,
 };
 pub use atomic_file::{atomic_write, atomic_write_private, backup_original};
+pub use chart_look::{ChartLegend, ChartLook, SeriesPlaces};
 pub use chart::{
     ChartSeries, ChartSpec, ChartType, VectorScene, VectorShape, DEFAULT_CHART_PALETTE,
 };

@@ -15,6 +15,7 @@ mod border_forms;
 mod box_edit;
 mod canvas;
 mod chart_editor;
+mod chart_options;
 mod console;
 mod dialogs;
 mod edit_actions;

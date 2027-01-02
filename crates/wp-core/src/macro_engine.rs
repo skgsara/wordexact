@@ -4895,6 +4895,7 @@ impl Interpreter {
                     }],
                     width_wpu: 4800,
                     height_wpu: 2800,
+                    look: Default::default(),
                     wp_settings: Vec::new(),
                 };
                 host.document_mut()

@@ -764,6 +764,7 @@ fn the_wedges_of_a_pie_chart_survive_as_wedges() {
         y_label: String::new(),
         width_wpu: 3000,
         height_wpu: 2000,
+        look: Default::default(),
         wp_settings: Vec::new(),
     };
     let drawn = decode_wpg2(&chart.to_wpg2_bytes()).unwrap();

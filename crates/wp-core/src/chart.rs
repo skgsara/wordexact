@@ -354,6 +354,9 @@ pub struct ChartSpec {
     pub width_wpu: i32,
     #[serde(default = "default_chart_h")]
     pub height_wpu: i32,
+    /// What WP's chart editor offers beyond the kind and the titles.
+    #[serde(default)]
+    pub look: crate::chart_look::ChartLook,
     /// The settings record of a chart that WP made. What wordexact has no name for stays as it is.
     #[serde(skip)]
     pub wp_settings: Vec<u8>,
@@ -397,6 +400,7 @@ impl ChartSpec {
             series,
             width_wpu: default_chart_w(),
             height_wpu: default_chart_h(),
+            look: crate::chart_look::ChartLook::default(),
             wp_settings: Vec::new(),
         }
     }
@@ -420,6 +424,10 @@ impl ChartSpec {
             stroke_wpu: 12,
         });
 
+        if self.look != crate::chart_look::ChartLook::default() {
+            self.draw_looks(&mut prims, w, h);
+            return VectorGraphic { width_wpu: w, height_wpu: h, bg_rgb: Some([255, 255, 255]), primitives: prims, meta_json: None };
+        }
         let mut top_pad = 160i32;
         if !self.title.is_empty() {
             let est_w = (self.title.len() as i32 * 110).min(w - 200);
@@ -790,7 +798,12 @@ impl ChartSpec {
         let picture = self.to_vector_graphic();
         let sized = Self { width_wpu: picture.width_wpu, height_wpu: picture.height_wpu, ..self.clone() };
         let (step, below, marks) = self.value_axis();
-        let top = step * i64::from(marks - below).max(1);
+        let (top, step) = if self.look == crate::chart_look::ChartLook::default() {
+            (step * i64::from(marks - below).max(1), step)
+        } else {
+            let axis = self.axis_of_look();
+            (axis.high, self.look.step_milli.unwrap_or(axis.step))
+        };
         crate::wpg2::encode_chart(&picture, &crate::wp_chart::records(&sized, top, step))
     }
 
@@ -811,7 +824,12 @@ impl ChartSpec {
     }
 }
 
-fn nice_ceil_milli(v: i64) -> i64 {
+/// The color of a slice of a pie.
+pub(crate) fn slice_color(i: usize) -> [u8; 3] {
+    DEFAULT_CHART_PALETTE[i % DEFAULT_CHART_PALETTE.len()]
+}
+
+pub(crate) fn nice_ceil_milli(v: i64) -> i64 {
     let target = v.clamp(1000, 100_000_000_000_000_000);
     let mut mag = 1000i64;
     while mag * 10 < target {
@@ -826,12 +844,12 @@ fn nice_ceil_milli(v: i64) -> i64 {
     mag * 10
 }
 
-fn fmt_milli_short(milli: i64) -> String {
+pub(crate) fn fmt_milli_short(milli: i64) -> String {
     if milli % 1000 == 0 {
         format!("{}", milli / 1000)
     } else {
         let neg = milli < 0;
-        let a = milli.abs();
+        let a = milli.unsigned_abs();
         let w = a / 1000;
         let f = (a % 1000) / 100;
         if neg {
