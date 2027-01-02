@@ -1,0 +1,92 @@
+# Sentences of our own with one mistake each: class | word or words the mistake is at | sentence
+agree | are | The list of names are on the desk.
+agree | was | The keys to the old house was under the plant.
+agree | have | One of the boys have a red bicycle.
+agree | has | The windows of the school has new glass.
+agree | are | Each of the students are responsible for a report.
+agree | is | The apples in the basket is for my sister.
+agree | know | Everyone in the office know the answer.
+agree | were | Everybody at the meeting were happy.
+agree | walk | He walk to school every day.
+agree | goes | They goes to the lake in summer.
+agree | like | She always like the same song.
+agree | has | The children has eaten all the cake.
+agree | don't | My brother don't want to come.
+agree | is | There is many reasons for this decision.
+agree | are | There are a problem with the printer.
+agree | was | The doctors from the hospital was very tired.
+agree | have | The color of the walls have changed.
+agree | need | The roof of the building need repair.
+agree | is | A lot of people is waiting outside.
+agree | were | The girl with the long hair were singing.
+agree | was | People who was late had to stand.
+agree | have | A man who have money can buy it.
+agree | tells | The stories in this book tells us about the war.
+agree | live | My uncle and my aunt live here, but their son live in Rome.
+agree | are | The price of the tickets are too high.
+agree | has | These machines has been broken for a week.
+agree | is | The results of the test is not clear.
+agree | show | The report of the officers show that the bridge is safe.
+agree | do | The dog in the garden do not bark at night.
+agree | sings | The birds in the tree sings every morning.
+splice | It was late | It was late, we went home.
+splice | rain | She loves the rain, he hates it.
+splice | The car is old | The car is old, it needs a new engine.
+splice | however | The plan was good, however it cost too much money.
+splice | therefore | He had no ticket, therefore he could not enter.
+splice | door | I knocked on the door, nobody answered.
+splice | cold | The water was cold, we did not swim.
+splice | train | They missed the train, they had to wait an hour.
+splice | test | My sister passed the test, she was very proud.
+splice | letter | He wrote a long letter, she never read it.
+splice | shop | The shop was closed, the owner was ill.
+splice | dinner | We ate dinner at six, then we watched a movie.
+splice | fast | She runs fast, her brother runs faster.
+splice | book | This book is heavy, that one is light.
+splice | It was cold | It was cold we stayed inside.
+splice | moreover | The hotel was dirty, moreover it was very noisy.
+runon | He got up | He got up and he washed and he ate his breakfast and then he went to work and he sat down at his desk.
+runon | We went | We went to the market and we bought some fish and we cooked it and we ate it in the garden.
+runon | She called | She called the doctor and he came at once and he looked at the child and he gave her a pill and she slept.
+part | Because | Because it was raining.
+part | Although | Although he had a good job in the city.
+part | When | When the children came home from school.
+part | If | If you want to learn the piano.
+part | Running | Running through the park with the dog.
+part | The man | The man in the garden with the big black dog.
+part | Since | Since the company has moved to a new building.
+part | While | While the soup was cooking on the stove.
+part | Which | Which was the best day of my life.
+part | A letter | A letter from my old friend in the city.
+part | Waiting | Waiting for the bus in the cold rain.
+part | Unless | Unless the manager changes the plan.
+part | For example | For example, the shops in the old town.
+part | After | After the long meeting with the new director.
+tense | goes | Yesterday he goes to the market.
+tense | walked | She opens the door and walked into the room.
+tense | buys | Last week my father buys a new car.
+tense | comes | He sat down and comes to the point at once.
+tense | see | I see her two days ago.
+tense | is | Last night it is very cold in the house.
+tense | takes | The boy ran to the table and takes the cake.
+tense | asked | He looks at the picture and asked a question.
+tense | are | We are in Paris last summer.
+tense | writes | In 1995 she writes her first book.
+noun | books | She bought a books about birds.
+noun | car | These car are faster than ours.
+noun | problem | We have many problem with the new system.
+noun | letters | Every letters must have a stamp.
+noun | day | He stayed there for three day.
+noun | chairs | This chairs is broken.
+noun | child | Several child were playing in the street.
+noun | house | They own two house near the river.
+verb | goes | He will goes to the doctor tomorrow.
+verb | went | They can went by train.
+verb | wrote | She has wrote a letter to the mayor.
+verb | write | He has write three books.
+verb | go | They are go to the beach.
+verb | walked | I did not walked there.
+verb | sees | You must sees this film.
+verb | took | He had took the wrong bus.
+verb | working | She is work in a bank.
+verb | found | We could found no answer.

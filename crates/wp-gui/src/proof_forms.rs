@@ -312,12 +312,12 @@ fn writing_style(state: &State) {
 
 /// Writing Style Settings: which classes of rules a style uses. Only classes with rules are listed.
 fn rule_classes(now: &GrammarOptions, style: &str) -> Option<GrammarOptions> {
-    let form = Form::new("Writing Style Settings", 460, 330);
+    let form = Form::new("Writing Style Settings", 530, 330);
     form.note(8, 4, 300, 18, &format!("Writing Style: {style}"));
     let mut boxes: Vec<(RuleClass, CheckButton)> = Vec::new();
     let mut y = [44; 3];
     for (group, title) in [(0, "Style"), (1, "Grammar"), (2, "Mechanical")] {
-        label(12 + 150 * group, 24, 140, 18, title).set_label_font(Font::HelveticaBold);
+        label(12 + 174 * group, 24, 140, 18, title).set_label_font(Font::HelveticaBold);
     }
     for class in RuleClass::ALL {
         let group = match class.group() {
@@ -325,7 +325,7 @@ fn rule_classes(now: &GrammarOptions, style: &str) -> Option<GrammarOptions> {
             RuleGroup::Grammar => 1,
             RuleGroup::Mechanical => 2,
         };
-        let mut b = CheckButton::new(8 + 150 * group as i32, y[group], 148, 17, None).with_label(class.name());
+        let mut b = CheckButton::new(8 + 174 * group as i32, y[group], 172, 17, None).with_label(class.name());
         b.set_label_size(11);
         b.set_value(now.checks(class));
         y[group] += 17;
