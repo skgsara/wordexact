@@ -2657,7 +2657,10 @@ impl AppState {
             format!("Outline: {}", preset.display_name()),
             move |doc, sel| {
                 *sel = None;
-                doc.insert_outline_define(preset, name.as_deref());
+                match &name {
+                    Some(name) => doc.insert_outline_define(preset, Some(name)),
+                    None => doc.select_outline(preset),
+                };
             },
         );
     }

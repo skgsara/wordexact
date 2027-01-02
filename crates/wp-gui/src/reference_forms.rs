@@ -14,6 +14,7 @@ use fltk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use wp_core::codes::TocPageFormat;
+use wp_core::generate::GenerateOptions;
 use wp_core::outline::{OutlinePreset, OutlineStylePacket};
 use wp_core::reference_tools::{page_format_from_names, page_format_with_names, StoredDefinition};
 use wp_core::refs::{DefinitionOptions, RefDefinition};
@@ -516,11 +517,26 @@ pub fn choose_row(title: &str, heads: &[(&str, i32)], items: &[Vec<String>]) -> 
     value.filter(|i| *i < items.len())
 }
 
-/// WP's Generate dialog, without its options (saving subdocuments, hypertext links).
-pub fn generate() -> bool {
-    let form = Form::new("Generate", 340, 110);
-    form.note(10, 6, 320, 44, "Write all tables of contents, indexes, lists, tables of authorities, cross-references and endnote places now?");
-    form.run(60)
+/// WP's Generate dialog with its options. WP begins each time with subdocuments saved and no links.
+pub fn generate() -> Option<GenerateOptions> {
+    let mut how = GenerateOptions { save_subdocuments: true, links: false };
+    loop {
+        let form = Form::new("Generate", 340, 126);
+        form.note(10, 4, 320, 40, "Write all tables of contents, indexes, lists, tables of authorities, cross-references and endnote places now?");
+        let options = form.end_button(130, 48, 80, "Options...");
+        if form.run(82) {
+            return Some(how);
+        }
+        if !options.get() {
+            return None;
+        }
+        let form = Form::new("Generate Options", 250, 110);
+        let save = form.check(12, 10, "Save Subdocuments", how.save_subdocuments);
+        let links = form.check(12, 36, "Build Hypertext Links", how.links);
+        if form.run(66) {
+            how = GenerateOptions { save_subdocuments: save.value(), links: links.value() };
+        }
+    }
 }
 
 /// WP's Include Subdocument: the name of a file.

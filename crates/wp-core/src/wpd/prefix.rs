@@ -1793,7 +1793,7 @@ impl PrefixPacket {
                 name: String::new(),
                 is_quickmark: true,
                 is_selected: false,
-                is_selected_end: false,
+                is_selected_end: false, generated: false
             });
         }
         if is_selected_end {
@@ -1801,10 +1801,12 @@ impl PrefixPacket {
                 name: String::new(),
                 is_quickmark: false,
                 is_selected: true,
-                is_selected_end: true,
+                is_selected_end: true, generated: false
             });
         }
-        let units = self.data[3] as usize;
+        let generated = flag & 4 != 0;
+        // A generated name is a 1 and a number, and has something else than its length here.
+        let units = if generated { 3 } else { self.data[3] as usize };
         let byte_len = units.checked_mul(2)?;
         let avail = &self.data[4..];
         let slice = if byte_len <= avail.len() {
@@ -1820,7 +1822,8 @@ impl PrefixPacket {
             name,
             is_quickmark: false,
             is_selected,
-            is_selected_end: false,
+            generated,
+            ..BookmarkPacketData::default()
         })
     }
 
@@ -2005,6 +2008,9 @@ pub struct BookmarkPacketData {
     pub is_quickmark: bool,
     pub is_selected: bool,
     pub is_selected_end: bool,
+    /// Made by Generate for its links: no bookmark of a person.
+    #[serde(default)]
+    pub generated: bool,
 }
 
 /// Decoded Counters Data (`0x11`) packet definition.

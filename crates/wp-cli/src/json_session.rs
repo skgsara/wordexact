@@ -699,7 +699,14 @@ pub enum Command {
         #[serde(default = "default_true")]
         combine: bool,
     },
-    Generate,
+    /// Write all lists, tables and references. `links`: the page numbers become links; `save_subdocuments`:
+    /// subdocuments stay expanded.
+    Generate {
+        #[serde(default)]
+        save_subdocuments: bool,
+        #[serde(default)]
+        links: bool,
+    },
     InsertSubdocLink {
         path: String,
     },
@@ -3773,7 +3780,7 @@ impl JsonSession {
                 });
                 Ok(serde_json::json!({ "ok": true }))
             }
-            Command::Generate => {
+            Command::Generate { save_subdocuments, links } => {
                 let opts = LayoutOptions {
                     enable_kerning: self.config.enable_kerning,
                     size_ratios: self.config.size_ratios,
@@ -3781,7 +3788,10 @@ impl JsonSession {
                 };
                 let dir = crate::tools_commands::document_directory(self);
                 let (report, missing) =
-                    wp_core::generate::generate_document_in(&mut self.doc, self.renderer.catalog(), &opts, dir.as_deref());
+                    wp_core::generate::generate_document_as(
+                        &mut self.doc, self.renderer.catalog(), &opts, dir.as_deref(),
+                        wp_core::generate::GenerateOptions { save_subdocuments, links },
+                    );
                 let mut done = serde_json::json!({ "ok": true, "report": report });
                 if !missing.is_empty() {
                     done["concordance_not_found"] = missing.into();

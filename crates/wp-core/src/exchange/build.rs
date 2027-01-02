@@ -563,7 +563,7 @@ impl Builder {
             return;
         }
         let name: String = name.chars().take(60).collect();
-        let data = BookmarkPacketData { name, is_quickmark: false, is_selected: true, is_selected_end: end };
+        let data = BookmarkPacketData { name, is_quickmark: false, is_selected: true, is_selected_end: end, generated: false };
         let pid = self.prefix().add_bookmark_packet(&data);
         s.out.push(code(RawVariableFunction::bookmark_ref(pid)));
     }

@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wp_core::codes::{CrossRefKind, TocPageFormat};
-use wp_core::generate::{CondenseOptions, GenerateReport, MasterDocReport};
+use wp_core::generate::{CondenseOptions, GenerateOptions, GenerateReport, MasterDocReport};
 use wp_core::outline::{OutlinePreset, OutlineStylePacket};
 use wp_core::reference_tools::{page_format_with_names, StoredDefinition};
 use wp_core::refs::{DefinitionOptions, RefDefinition};
@@ -353,12 +353,13 @@ impl AppState {
 
 
     /// Tools > Reference > Generate; the files of concordances that were not found.
-    pub fn generate_document_now(&mut self) -> (GenerateReport, Vec<String>) {
+    pub fn generate_document_now(&mut self, how: GenerateOptions) -> (GenerateReport, Vec<String>) {
         let folder = self.folder_of_document();
         let (report, missing) = self.generate_with(|doc, catalog, options| {
-            wp_core::generate::generate_document_in(doc, catalog, options, folder.as_deref())
+            wp_core::generate::generate_document_as(doc, catalog, options, folder.as_deref(), how)
         });
-        self.record_command("GenerateDoc (SaveSubdocs: DontSave!; Action: NoUndo!)".into());
+        // WP's recorder writes the first option only: its macros cannot ask for links.
+        self.record_command(format!("GenerateDoc (SaveSubdocs: {}; Action: NoUndo!)", if how.save_subdocuments { "Save!" } else { "DontSave!" }));
         (report, missing)
     }
 
@@ -784,12 +785,10 @@ pub fn run(action: ToolsAction, state: &Rc<RefCell<AppState>>) -> bool {
             }
         }
         T::Generate => {
-            if !forms::generate() {
-                return false;
-            }
-            let (_, missing) = state.borrow_mut().generate_document_now();
+            let Some(how) = forms::generate() else { return false };
+            let (_, missing) = state.borrow_mut().generate_document_now(how);
             if !missing.is_empty() {
-                dialogs::show_error_dialog(&format!("This concordance was not found: {}\nThe words marked before stay marked.", missing.join(", ")));
+                dialogs::show_error_dialog(&format!("This concordance or subdocument was not found: {}\nThe words marked before stay marked.", missing.join(", ")));
             }
         }
         T::IncludeSubdocument => {

@@ -2928,7 +2928,7 @@ impl Interpreter {
                     .count();
                 MacroValue::Int(n as i64)
             }
-            "bookmarkcount" => MacroValue::Int(doc.bookmarks().len() as i64),
+            "bookmarkcount" => MacroValue::Int(doc.bookmarks().iter().filter(|b| !b.2.generated).count() as i64),
             "graphicsboxcount" => {
                 let n = tokens
                     .iter_range(min..tokens.len())
@@ -4758,7 +4758,13 @@ impl Interpreter {
             }
             "generatedoc" | "generate" => {
                 let base = host.doc_path().and_then(|p| Path::new(p).parent()).map(Path::to_path_buf);
-                let mut work = crate::generate::Generator::start(host.document_mut(), base.as_deref());
+                let word = |names: &[&str], at| Self::arg(&args, names, at).map(MacroValue::as_string).unwrap_or_default();
+                let on = |v: String, yes: &str| v.trim_end_matches('!').eq_ignore_ascii_case(yes) || v == "1";
+                let options = crate::generate::GenerateOptions {
+                    save_subdocuments: on(word(&["savesubdocs"], 0), "Save"),
+                    links: on(word(&["hypertext"], 2), "Yes"),
+                };
+                let mut work = crate::generate::Generator::start_as(host.document_mut(), base.as_deref(), options);
                 while !work.is_done() {
                     let laid_out = host.laid_out();
                     work.pass(host.document_mut(), |doc| {
@@ -4768,7 +4774,7 @@ impl Interpreter {
                     });
                 }
                 for file in &work.missing {
-                    host.log_message(&format!("{name}: the concordance file {file} was not found"));
+                    host.log_message(&format!("{name}: the file {file} was not found"));
                 }
             }
             "subdocumentinclude" => {

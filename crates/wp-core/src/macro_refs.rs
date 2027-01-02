@@ -356,7 +356,16 @@ fn outline(draft: &mut Option<OutlineDraft>, name: &str, args: &Args, host: &mut
             if doc.outline_item_level().is_some() {
                 doc.insert_token(Token::HardReturn);
             }
+            // Text that is there keeps its place: the code goes to the start of the paragraph.
+            let behind = doc.tokens().len() - doc.cursor();
+            if name == "outlinestyleselect" {
+                let start = doc.line_token_bounds(doc.cursor()).0;
+                doc.set_cursor(start);
+            }
             doc.begin_outline(pid, true);
+            if name == "outlinestyleselect" {
+                doc.set_cursor(doc.tokens().len() - behind);
+            }
             // The paragraph becomes the first item.
             if name == "outlinebeginnew" {
                 doc.insert_outline_item(1, false, "");

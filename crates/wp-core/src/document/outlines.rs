@@ -61,6 +61,21 @@ impl Document {
         true
     }
 
+    /// Start an outline of WP's own as `OutlineStyleSelect` and Insert > Outline/Bullets & Numbering do: the code of
+    /// the definition at the start of the paragraph, and no item yet.
+    pub fn select_outline(&mut self, preset: OutlinePreset) -> u16 {
+        let def = OutlineStylePacket::of_wp(preset);
+        let known = self.outline_definitions().into_iter().find(|(_, d)| d.name.eq_ignore_ascii_case(&def.name));
+        let pid = known.map_or_else(|| self.store_outline_definition(&def, None), |(pid, _)| pid);
+        self.ensure_initial_codes();
+        let behind = self.tokens.len() - self.cursor;
+        let start = self.line_token_bounds(self.cursor).0;
+        self.set_cursor(start);
+        self.begin_outline(pid, false);
+        self.set_cursor(self.tokens.len() - behind);
+        pid
+    }
+
     /// The definition of the outline at the cursor.
     pub(crate) fn outline_pid_at_cursor(&self) -> Option<u16> {
         self.outline_state_at(self.cursor).pid
@@ -169,6 +184,18 @@ impl Document {
     /// numbers only: live WP 8.1 goes on from the last item.
     pub(super) fn next_plain_level(&self, delta: i8) -> Option<u8> {
         let (state, def) = self.outline_in_force(self.cursor)?;
+        if def.is_headings() {
+            // Headings are not counted: the last one tells the level.
+            let prefix = self.wpd_prefix()?;
+            let level = |i: usize| {
+                let Token::RawVariable(v) = &self.tokens[i] else { return None };
+                let (StyleMarkerKind::ParaBeginOn1, pid) = v.style_marker()? else { return None };
+                let id = prefix.packet_by_id(pid?)?.parse_style_data()?.system_id?;
+                id.checked_sub(HEADING_1).filter(|n| *n < 8).map(|n| n as u8 + 1)
+            };
+            let last = (0..self.cursor).rev().find_map(level)?;
+            return Some(if delta > 0 { (last + 1).min(8) } else { last });
+        }
         let last = state.counts.iter().rposition(|n| *n > 0)? as u8 + 1;
         def.is_numbers_only().then(|| if delta > 0 { (last + 1).min(8) } else { last })
     }
@@ -230,7 +257,11 @@ impl Document {
     /// The Enter key. In an item WP 8.1 makes the next item of the same level; in an item without
     /// text it moves the item down and leaves an empty line in front of it.
     pub fn press_enter_key(&mut self) {
-        let Some((codes, level)) = self.level_style_codes_here() else {
+        // A heading without a number is left as anywhere else: the next paragraph is plain (live WP 8.1).
+        let item = self.level_style_codes_here().filter(|(_, level)| {
+            *level > 5 || !self.outline_in_force(self.cursor).is_some_and(|(_, d)| d.is_headings())
+        });
+        let Some((codes, level)) = item else {
             if self.enter_key_of_style() {
                 return;
             }

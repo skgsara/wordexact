@@ -509,6 +509,15 @@ impl Interpreter {
                     }
                     return Ok(true);
                 }
+                "outlineon" => {
+                    // An empty paragraph becomes an item; text stays as it is.
+                    let doc = host.document_mut();
+                    let (start, end) = doc.line_token_bounds(doc.cursor());
+                    if !doc.tokens().iter_range(start..end).any(|t| t.to_plain_text().is_some_and(|c| c != '\n')) {
+                        doc.insert_outline_item(1, false, "");
+                    }
+                    return Ok(true);
+                }
                 "outlineoff" => return Ok(true),
                 _ => return Ok(false),
             };

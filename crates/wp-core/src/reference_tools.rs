@@ -121,7 +121,9 @@ impl Document {
         let (kind, pid) = prefix.definition_with(def, options, old);
         // WP puts it at the start of the paragraph; the cursor stays at its text.
         let after = self.tokens().len() - self.cursor();
-        let start = self.paragraph_start();
+        // Behind the definitions that are there: they are written in the order of their codes.
+        let is_definition = |i: &usize| matches!(&self.tokens()[*i], Token::RawVariable(rv) if (rv.group, rv.subgroup) == (0xD3, 0x16));
+        let start = (self.paragraph_start()..self.cursor()).find(|i| !is_definition(i)).unwrap_or(self.cursor());
         self.set_cursor(start);
         self.insert_definition_code(def, WpdPrefix::definition_code(kind, pid), false);
         self.set_cursor(self.tokens().len() - after);

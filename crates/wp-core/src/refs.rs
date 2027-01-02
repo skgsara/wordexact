@@ -761,6 +761,20 @@ impl WpdPrefix {
             name(PACKET_LINK_TARGET, &def.target),
             name(PACKET_LINK_BOOKMARK, &def.bookmark),
         ];
+        self.link_codes(pids)
+    }
+
+    /// A bookmark that Generate makes for a link, and its name for the link. WP names it with a 1 and a number that is
+    /// not text, sets bit 4 and writes `kind` where the length of a name is: `0xFF` for a mark around text, 8 for a
+    /// target, 0 for an index mark.
+    pub(crate) fn numbered_bookmark(&mut self, number: u16, kind: u8) -> (u16, u16) {
+        let [lo, hi] = number.to_le_bytes();
+        let bookmark = self.shared_packet(0, crate::wpd::PACKET_BOOKMARK_DATA, vec![0, 0, 0x0C, kind, 1, 0, lo, hi, 0, 0]);
+        (bookmark, self.shared_packet(0, PACKET_LINK_BOOKMARK, vec![1, 0, lo, hi, 0, 0]))
+    }
+
+    /// The codes of a link to the document and the bookmark in packets `pids`.
+    pub(crate) fn link_codes(&mut self, pids: [u16; 2]) -> [Vec<Token>; 2] {
         let style = self.ensure_ref_style(STYLE_HYPERTEXT);
         let raw = |subgroup: u8, body: &[u8]| {
             Token::RawVariable(RawVariableFunction::new(0xD4, subgroup, body.to_vec()))

@@ -727,6 +727,10 @@ pub struct MarkPlace {
     pub total: String,
     /// The page number format of the document at this place (`U+F920` stands for the number).
     pub format: Option<String>,
+    /// The token of the mark.
+    pub at: usize,
+    /// Number of the link that Generate makes of the page number.
+    pub link: Option<u32>,
 }
 
 /// Collected TOC mark emitted during `collect_layout_index()`.
@@ -806,6 +810,11 @@ pub struct CrossRefTargetValue {
     /// The number of the last box before the target as its caption writes it ("Figure 2").
     #[serde(skip)]
     pub box_number: Vec<Token>,
+    /// The token of the target.
+    #[serde(skip)]
+    pub at: usize,
+    #[serde(skip)]
+    pub link: Option<u32>,
 }
 
 /// Aggregate index data collected during `collect_layout_index()`.
@@ -11408,6 +11417,8 @@ pub fn layout_index_of(doc: &Document, layout: &DocumentLayout) -> LayoutIndexDa
                 parts: PartNumber::ALL.map(|p| part_numbers.text(p)),
                 total: part_numbers.total_pages_text(layout.pages.len()),
                 format: page_format.clone(),
+                at: idx,
+                link: None,
             };
             if let Some((counter, caption)) = doc.wpd_prefix().and_then(|p| crate::native_graphics::numbered_caption(p, rv)) {
                 boxes[usize::from(counter - 0x81)] += 1;
@@ -11521,6 +11532,8 @@ pub fn layout_index_of(doc: &Document, layout: &DocumentLayout) -> LayoutIndexDa
                             paragraph_number: last_outline_marker.clone(),
                             counter_values,
                             box_number: box_number.clone(),
+                            at: idx,
+                            link: None,
                         },
                     );
                     continue;

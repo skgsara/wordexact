@@ -111,7 +111,7 @@ pub fn commands_between(before: &Document, after: &Document, picture: Option<&st
     }
     let is_mark = |d: &Document, i: usize| group(d, i) == Some((0xD4, 0x25));
     if let Some(at) = new_one(&places(before, is_mark), &places(after, is_mark), first) {
-        if let Some((_, _, mark)) = after.bookmarks().into_iter().find(|b| b.0 == at && !b.2.is_quickmark) {
+        if let Some((_, _, mark)) = after.bookmarks().into_iter().find(|b| b.0 == at && !b.2.is_quickmark && !b.2.generated) {
             out.push(format!("BookmarkCreate (Name: {})", quoted(&mark.name)));
         }
         return out;

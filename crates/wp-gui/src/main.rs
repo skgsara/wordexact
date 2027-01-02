@@ -2436,7 +2436,7 @@ fn main() {
                         .document()
                         .bookmarks()
                         .into_iter()
-                        .filter(|(_, _, bm)| !bm.is_quickmark && !bm.is_selected_end)
+                        .filter(|(_, _, bm)| !bm.is_quickmark && !bm.is_selected_end && !bm.generated)
                         .map(|(_, _, bm)| bm.name)
                         .collect();
                     match dialogs::show_bookmark_dialog(&existing) {
@@ -2470,7 +2470,7 @@ fn main() {
                         .document()
                         .bookmarks()
                         .into_iter()
-                        .filter(|(_, _, bm)| !bm.is_quickmark && !bm.is_selected_end)
+                        .filter(|(_, _, bm)| !bm.is_quickmark && !bm.is_selected_end && !bm.generated)
                         .map(|(_, _, bm)| bm.name)
                         .collect();
                     match dialogs::show_hyperlink_dialog(&existing) {
@@ -3027,7 +3027,7 @@ fn main() {
                             .document()
                             .bookmarks()
                             .into_iter()
-                            .filter(|(_, _, bm)| !bm.is_quickmark && !bm.is_selected_end)
+                            .filter(|(_, _, bm)| !bm.is_quickmark && !bm.is_selected_end && !bm.generated)
                             .map(|(_, _, bm)| bm.name)
                             .collect();
                         (

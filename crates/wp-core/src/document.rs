@@ -4973,7 +4973,7 @@ impl Document {
                 name: name.to_string(),
                 is_quickmark: false,
                 is_selected: false,
-                is_selected_end: false,
+                is_selected_end: false, generated: false
             });
         self.insert_token(Token::RawVariable(RawVariableFunction::bookmark_ref(pid)));
         pid
@@ -4991,13 +4991,13 @@ impl Document {
             name: name.to_string(),
             is_quickmark: false,
             is_selected: true,
-            is_selected_end: false,
+            is_selected_end: false, generated: false
         });
         let end_pid = prefix.add_bookmark_packet(&crate::wpd::BookmarkPacketData {
             name: name.to_string(),
             is_quickmark: false,
             is_selected: true,
-            is_selected_end: true,
+            is_selected_end: true, generated: false
         });
         self.insert_token_raw(hi, Token::RawVariable(RawVariableFunction::bookmark_ref(end_pid)));
         self.insert_token_raw(lo, Token::RawVariable(RawVariableFunction::bookmark_ref(start_pid)));
@@ -5029,7 +5029,7 @@ impl Document {
                 name: String::new(),
                 is_quickmark: true,
                 is_selected: false,
-                is_selected_end: false,
+                is_selected_end: false, generated: false
             });
         self.insert_token(Token::RawVariable(RawVariableFunction::bookmark_ref(pid)));
         pid
@@ -5058,7 +5058,7 @@ impl Document {
         self.bookmarks()
             .into_iter()
             .find(|(_, _, d)| {
-                !d.is_quickmark && !d.is_selected_end && d.name.eq_ignore_ascii_case(name)
+                !d.is_quickmark && !d.is_selected_end && (if d.generated { d.name == name } else { d.name.eq_ignore_ascii_case(name) })
             })
             .map(|(idx, _, _)| idx)
     }
@@ -5231,7 +5231,9 @@ impl Document {
             return self.insert_bullet_item(level);
         }
         self.leave_expansion();
-        if self.outline_pid_at_cursor().is_some() && self.insert_level_style(level) {
+        // Without an outline it is an item of WP's Paragraph, and no definition is written, as in WP.
+        self.ensure_wpd_prefix_mut();
+        if self.insert_level_style(level) {
             return;
         }
         let pos = self.cursor.max(self.min_cursor());
