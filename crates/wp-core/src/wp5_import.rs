@@ -266,20 +266,13 @@ impl TableMargins {
     }
 }
 
-/// Thickness of a WP 5.x line style as `Translator::border` writes it.
-fn line_thickness(line: u8) -> u16 {
-    match line {
-        0 => 0,
-        2 => 48,
-        _ => 16,
-    }
-}
-
 struct Translator<'a> {
     src: &'a Source<'a>,
     prefix: WpdPrefix,
     styles: BTreeMap<Vec<u8>, u16>,
-    borders: BTreeMap<u8, u16>,
+    borders: BTreeMap<(u8, u16), u16>,
+    /// Widths of a single, double, dashed, dotted, thick and extra thick line.
+    line_widths: [u16; 6],
     tables: u16,
     depth: u8,
     initial_line: u16,
@@ -366,6 +359,7 @@ pub(crate) fn translate(file: &[u8], doc_start: usize) -> (WpdPrefix, Vec<u8>) {
         prefix,
         styles: BTreeMap::new(),
         borders: BTreeMap::new(),
+        line_widths: [16, 16, 16, 16, 75, 150],
         tables: 0,
         depth: 0,
         initial_line: 233,
@@ -1167,6 +1161,12 @@ impl Translator<'_> {
             }
             // ---- Graphics ----
             (0xD2, 0x05..=0x09) => self.box_options(sub, body),
+            // Widths of the line styles: 26 old bytes and 26 new, a width and a shade for each of six styles.
+            (0xD2, 0x11) => {
+                for (i, width) in self.line_widths.iter_mut().enumerate() {
+                    *width = word(body, 27 + 3 * i).filter(|&w| w != 0).unwrap_or(*width);
+                }
+            }
             (0xDA, _) => self.graphics(sub, body, st, out),
             // ---- Styles ----
             (0xDB, 0x00..=0x02) => {
@@ -1330,9 +1330,19 @@ impl Translator<'_> {
         pid
     }
 
+    /// Thickness of a WP 5.x line style as `border` writes it.
+    fn line_thickness(&self, line: u8) -> u16 {
+        match line {
+            0 => 0,
+            2 => 48,
+            _ => self.line_widths.get(usize::from(line) - 1).copied().unwrap_or(16),
+        }
+    }
+
     /// Border packet for a WP 5.x line style: 1 single, 2 double, 3 dashed, 4 dotted, ...
     fn border(&mut self, line: u8) -> u16 {
-        if let Some(&pid) = self.borders.get(&line) {
+        let width = self.line_thickness(line);
+        if let Some(&pid) = self.borders.get(&(line, width)) {
             return pid;
         }
         let data: &[u8] = match line {
@@ -1346,10 +1356,18 @@ impl Translator<'_> {
                 0, 0, 0, 0x64, 0, 0,
             ],
         };
+        let mut data = data.to_vec();
+        if line != 2 {
+            // WP's own thick and extra thick lines have a number, and the width stands twice.
+            let id = match line { 5 => -4i16, 6 => -5, _ => 0 };
+            data[8..10].copy_from_slice(&id.to_le_bytes());
+            data[13..15].copy_from_slice(&width.to_le_bytes());
+            data[19..21].copy_from_slice(&width.to_le_bytes());
+        }
         let pid = self
-            .packet(0x09, PACKET_BORDER_STYLE, data.to_vec())
+            .packet(0x09, PACKET_BORDER_STYLE, data)
             .unwrap_or(0);
-        self.borders.insert(line, pid);
+        self.borders.insert((line, width), pid);
         pid
     }
 
@@ -1407,14 +1425,14 @@ impl Translator<'_> {
         let col = usize::from(body.get(1).copied().unwrap_or(0));
         let attr = row.cells.get(col).copied().unwrap_or([0, 0]);
         let (subgroup, height) = (row.subgroup, row.height);
-        let most = |side: usize| row.cells.iter().map(|c| line_thickness(c[side] & 7)).max().unwrap_or(0);
+        let most = |side: usize| row.cells.iter().map(|c| self.line_thickness(c[side] & 7)).max().unwrap_or(0);
         let edges = [st.table.top.saturating_add(most(0)), st.table.bottom.saturating_add(most(1))];
         let flags = body.first().copied().unwrap_or(0);
         let (cs, rs) = match body.get(2..4) {
             Some(&[c, r]) => (c, r),
             _ => (1, 1),
         };
-        let sides = attr.map(|a| line_thickness(a >> 3 & 7));
+        let sides = attr.map(|a| self.line_thickness(a >> 3 & 7));
         st.table.widen(col, col + usize::from(cs.max(1)) - 1, sides, out);
         let mut nd = vec![0, 0];
         if first {
