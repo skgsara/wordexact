@@ -323,6 +323,8 @@ struct Stream {
     page_used: bool,
     /// Automatic line height of the current font in WPU.
     line: u16,
+    /// The line height that is set, 0 for that of the font.
+    fixed_line: u16,
     /// Which style half the next `0xDB 0x03` closes.
     style_half: u8,
 }
@@ -342,6 +344,7 @@ impl Stream {
             top_and_bottom: [1200; 2],
             page_used: false,
             line,
+            fixed_line: 0,
             style_half: 0,
         }
     }
@@ -884,6 +887,7 @@ impl Translator<'_> {
             // ---- Page and line format ----
             (0xD0, 0x00) => {
                 if let Some([w]) = last_words(body) {
+                    st.fixed_line = w;
                     put_nd(out, 0xD3, 0x00, &w.to_le_bytes());
                 }
             }
@@ -1148,7 +1152,7 @@ impl Translator<'_> {
             (0xD9, 0x05) => {
                 // Leading added after a hard return, which WP 6-8 has as paragraph spacing.
                 if let Some([extra]) = last_words(body) {
-                    let line = u32::from(st.line.max(16));
+                    let line = u32::from(if st.fixed_line > 0 { st.fixed_line } else { st.line }.max(16));
                     let ratio = (u32::from(extra) * 65_536 + line / 2) / line;
                     put_nd(out, 0xD3, 0x07, &[0, 0]);
                     put_nd(
