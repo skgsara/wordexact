@@ -452,7 +452,7 @@ pub fn language(now: Writing) -> Option<Writing> {
     let off = form.check(8, 210, "Disable Writing Tools (in this portion of the text)", now.tools_off);
     let explain = |mut about: Frame, code: &str| {
         let text = match wp_core::language::code_from_text(code) {
-            Some(c) if wp_core::language::is_english(c) => "Spelling, grammar and hyphenation are checked as English.",
+            Some(c) if wp_core::language::is_english(c) => "Spelling, grammar and hyphenation\nare checked as English.",
             Some(_) => "Not hyphenated. Spelling is checked if a hunspell\nword list for it is installed, else not at all.",
             None => "Type the two letters of a language.",
         };

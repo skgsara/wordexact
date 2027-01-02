@@ -496,7 +496,7 @@ class Tools(P.Phase14):
         g.key("ctrl+Home", "ctrl+shift+Right", "ctrl+shift+Right")
         g.choose("Tools/Language/Settings...")
         wid = g.dialog("Language")
-        self.fill(g, wid, 100, 163, "FR")
+        g.put("Language:", "FR")
         g.shot("language")
         g.key("Return")
         g.no_dialog()

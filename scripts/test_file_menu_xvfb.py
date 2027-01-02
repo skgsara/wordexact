@@ -190,13 +190,13 @@ class FileMenu(Phase14):
         time.sleep(0.4)
         assert (work / "a.wpd").stat().st_mode & 0o020, oct((work / "a.wpd").stat().st_mode)
         choose(0)
-        self.click_in(g, wid, 280, 345)  # View...
+        g.press("View...")
         g.dialog("Viewer", 5.0)
         g.shot("viewer")
         g.key("Escape")
         # QuickFinder over the directory.
         g.run("windowfocus", "--sync", wid)
-        self.click_in(g, wid, 458, 345)
+        g.press("QuickFinder...")
         found = g.dialog("QuickFinder", 5.0)
         self.field(g, found, 200, 45, "needle")
         g.key("Return")

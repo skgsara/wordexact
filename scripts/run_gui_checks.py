@@ -5,7 +5,10 @@ Each part has an X server of its own, so they do not see each other's windows an
 scripts are split into their checks. Prints one line for each part; the output of a part that
 failed is printed in full.
 
-  python3 scripts/run_gui_checks.py [--jobs 4] [--display 140]
+  python3 scripts/run_gui_checks.py [--jobs 4] [--display 140] [--font 'DejaVu Sans'] [--only REGEX]
+
+Dialogs grow with the font of the system, so a check must find its controls by name. GitHub's
+machine draws them in DejaVu Sans, wider than most: --font DejaVu Sans shows here what fails there.
 
 Needs debug builds of wp-gui and wp-cli, Xvfb, xdotool, xauth and ImageMagick.
 """
@@ -18,6 +21,7 @@ import queue
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -42,10 +46,22 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2)
     ap.add_argument("--display", type=int, default=140, help="first of --jobs X display numbers to use")
+    ap.add_argument("--font", help="the system's font for the dialogs, in place of the one fontconfig gives")
+    ap.add_argument("--only", default="", help="only the parts whose name fits this pattern")
     args = ap.parse_args()
+    env = dict(os.environ)
+    if args.font:
+        conf = Path(tempfile.mkdtemp(prefix="wx_font_")) / "fonts.conf"
+        conf.write_text('<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "fonts.dtd"><fontconfig>'
+                        '<include>/etc/fonts/fonts.conf</include><match target="pattern"><edit name="family" mode="assign" '
+                        f'binding="strong"><string>{args.font}</string></edit></match></fontconfig>')
+        env["FONTCONFIG_FILE"] = str(conf)
     started = time.monotonic()
     parts = [(s, [s]) for s in WHOLE]
     parts += [(f"{s} {name}", [s, "--only", name, "--shots", f"reference/gui_checks/{s[5:-3]}_{name}"]) for s in SPLIT for name in checks_of(s)]
+    parts = [p for p in parts if re.search(args.only, p[0])]
+    if not parts:
+        sys.exit("no part fits --only")
     parts.sort(key=lambda p: "recovery" not in p[0])  # the longest first: it waits for a timed backup
     displays: queue.Queue[int] = queue.Queue()
     for n in range(args.jobs):
@@ -56,7 +72,7 @@ def main() -> int:
         display = displays.get()
         t = time.monotonic()
         try:
-            got = subprocess.run([sys.executable, f"scripts/{script}", "--display", str(display), *rest], cwd=ROOT,
+            got = subprocess.run([sys.executable, f"scripts/{script}", "--display", str(display), *rest], cwd=ROOT, env=env,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                                  timeout=300)
             ok, text = got.returncode == 0, got.stdout
