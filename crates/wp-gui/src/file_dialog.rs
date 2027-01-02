@@ -850,6 +850,11 @@ pub fn open(dir: Option<&Path>, quick: &str, keep: KeepList) -> Option<Picked> {
     pick(Kind::Open, dir, quick, keep)
 }
 
+/// Program > Open Window: a file for a window of its own.
+pub fn open_in_window(dir: Option<&Path>) -> Option<PathBuf> {
+    one(Kind::Open, dir, "")
+}
+
 /// Program > File Manager.
 pub fn file_manager(dir: Option<&Path>, quick: &str, keep: KeepList) -> Option<Picked> {
     pick(Kind::Manage, dir, quick, keep)

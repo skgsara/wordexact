@@ -24,23 +24,7 @@ from pathlib import Path
 from test_phase14_gui_xvfb import Phase14
 from test_safe_saving_xvfb import REPO_ROOT, Gui
 
-MENUS = REPO_ROOT / "crates/wp-gui/src/menus.rs"
 SHEETS = REPO_ROOT / "tests/exchange"
-
-
-def menu_steps(path: str) -> list[int]:
-    """How many times Down leads to each part of a menu path."""
-    entries = re.findall(r'add\(\s*"([^"]+)"', MENUS.read_text())
-    plain = [e.replace("\\\\/", "\x01").replace("&&", "\x02").replace("&", "").replace("\x02", "&") for e in entries]
-    want, steps = path.replace("\\/", "\x01").split("/"), []
-    for depth in range(1, len(want)):
-        level = []
-        for p in plain:
-            parts = p.split("/")
-            if parts[:depth] == want[:depth] and len(parts) > depth and parts[depth] not in level:
-                level.append(parts[depth])
-        steps.append(level.index(want[depth]))
-    return steps
 
 
 class FileMenu(Phase14):
@@ -78,20 +62,7 @@ class FileMenu(Phase14):
 
     def item(self, g: Gui, path: str) -> None:
         """Choose a menu item with the arrow keys."""
-        g.run("windowfocus", "--sync", g.main)
-        g.key(f"alt+{path[0].lower()}")
-        steps = menu_steps(path)
-        for i, n in enumerate(steps):
-            if i:
-                g.run("key", "Right")
-                time.sleep(0.2)
-            for _ in range(n + (i == 0)):
-                g.run("key", "Down")
-                time.sleep(0.04)
-        time.sleep(0.2)
-        g.shot("menu")
-        g.key("Return")
-        time.sleep(0.3)
+        g.choose(path)
 
     def quiet(self, g: Gui) -> None:
         """No dialog, and no tip of a button under the pointer either."""

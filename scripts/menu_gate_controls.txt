@@ -163,5 +163,5 @@ Program > Exit | ok | all windows go
 Tools > Highlight > Color... | Highlight Color | Color:; Shading:; OK; Cancel; Help
 Program > Preferences | Preferences | Display; Environment; Files; Summary; Application Bar; Keyboard; Font; Convert; Colors; Print; Close; Help
 Program > Printer Control... | no | not compared: WP's own program for it does not start here; wordexact shows the printers and jobs of the system
-Insert > Graphics > Draw Picture | no | tools missing
-Insert > Graphics > Chart... | no | looks missing
+Insert > Graphics > Draw Picture | ok | an editor with the tools of WP Draw and its menus Edit, Arrange and Draw, as buttons with names; without Figure, Skew and Shadow
+Insert > Graphics > Chart... | ok | the same chart to begin with, a sheet above and the chart below; WP's menu Options is one dialog here, and without pens, hatching and the fonts of single parts

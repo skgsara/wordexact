@@ -1910,7 +1910,7 @@ fn main() {
                 }
                 UiAction::Edit(edit_actions::EditAction::OpenWindow) => {
                     let doc_dir = st_rc.borrow().file_path().and_then(Path::parent).map(Path::to_path_buf);
-                    if let Some(path) = file_dialog::choose_file(doc_dir.as_deref()) {
+                    if let Some(path) = file_dialog::open_in_window(doc_dir.as_deref()) {
                         if let Err(e) = windows::open(&st_rc.borrow(), Some(&path)) {
                             dialogs::show_error_dialog(&e);
                         }

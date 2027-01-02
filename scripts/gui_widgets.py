@@ -98,6 +98,7 @@ class Controls:
         for level, n in enumerate(steps):
             if level:
                 self.key("Right")
+                time.sleep(0.15)
             if n + (level == 0):
                 self.run("key", *["Down"] * (n + (level == 0)))
                 time.sleep(0.1)
