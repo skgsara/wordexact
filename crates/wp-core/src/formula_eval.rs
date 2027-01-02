@@ -116,6 +116,7 @@ pub(crate) fn evaluate(expr: &str, env: Env) -> Result<FormulaValue, String> {
         return Err("#ERR!".into());
     }
     Ok(match value {
+        Val::Num(n) | Val::Cell(CellValue::Number(n, _)) if !n.is_finite() => return Err("#OVER!".into()),
         Val::Num(n) | Val::Cell(CellValue::Number(n, _)) => FormulaValue::Number(n),
         Val::Text(t) | Val::Cell(CellValue::Text(t)) => FormulaValue::Text(t),
         Val::Cell(CellValue::Empty) => FormulaValue::Number(0.0),
@@ -268,7 +269,7 @@ impl Parser {
     fn power(&mut self, env: Env) -> Result<Val, String> {
         let base = self.unary(env)?;
         if self.op(&["^"]).is_some() {
-            let exponent = num(&self.power(env)?)?;
+            let exponent = num(&self.deeper(env, |p, env| p.power(env))?)?;
             return Ok(Val::Num(power(num(&base)?, exponent)?));
         }
         Ok(base)
@@ -414,6 +415,9 @@ impl Parser {
                 Some(Tok::Comma) => {}
                 Some(Tok::RParen) => return value.ok_or_else(|| "#FEW!".into()),
                 _ => return Err("#ERR!".into()),
+            }
+            if matches!(self.peek(), Some(Tok::Comma | Tok::RParen)) {
+                return Err("#ERR!".into());
             }
             if wanted {
                 value = Some(self.logic(env)?);
@@ -565,7 +569,7 @@ impl Args<'_> {
 fn argument_count(name: &str) -> Option<(usize, usize)> {
     Some(match name {
         "TRUE" | "FALSE" | "NA" | "TIME" | "DATE" | "ROW" | "COL" | "PI" | "RANDOM" => (0, 0),
-        "MINUS" | "ABS" | "INT" | "TRUNC" | "SIGN" | "NOT" | "FACT" | "LN" | "SQRT" | "EXP" | "SIN" | "COS" | "TAN" | "ASIN"
+        "MINUS" | "ABS" | "INT" | "SIGN" | "NOT" | "FACT" | "LN" | "SQRT" | "EXP" | "SIN" | "COS" | "TAN" | "ASIN"
         | "ACOS" | "ATAN" | "LENGTH" | "VALUE" | "DATETEXT" | "DATEVALUE" | "CURRENCY" | "RADIANS" | "DEGREES" | "UPPER"
         | "LOWER" | "PROPER" | "CHAR" | "CODE" | "TRIM" | "TIMETEXT" | "TIMEVALUE" => (1, 1),
         "MONTH" | "DAY" | "YEAR" | "HOUR" | "MINUTE" | "SECOND" => (0, 1),
@@ -628,11 +632,11 @@ fn value_of(text: &str) -> Result<f64, String> {
     plain.parse().ok().filter(|_| known).ok_or_else(|| "#NUM!".into())
 }
 
-/// Number of a day. A month above 12 belongs to the next year, and the day 0 to the month before, as in WP.
+/// Number of a day. The month 13 belongs to the next year, and the day 0 to the month before, as in WP.
 fn day_number(month: f64, day: f64, year: f64) -> Result<f64, String> {
     let wrong = || "#DATE!".to_string();
     let (month, day, year) = (month.trunc(), day.trunc(), year.trunc());
-    if !(1.0..=24.0).contains(&month) || !(0.0..=31.0).contains(&day) || !(0.0..=9999.0).contains(&year) {
+    if !(1.0..=13.0).contains(&month) || !(0.0..=31.0).contains(&day) || !(0.0..=9999.0).contains(&year) {
         return Err(wrong());
     }
     let year = match year as i64 {
@@ -791,6 +795,16 @@ fn random(now: &DateTime) -> f64 {
     f64::from(x) / 4_294_967_296.0
 }
 
+/// The first 31 characters of the IBM PC, as character set and number of WP.
+const PICTURES: [(u8, u8); 31] = [
+    (5, 0x07), (5, 0x08), (5, 0xAA), (5, 0xA9), (5, 0xA8), (5, 0xAB), (4, 0x00), (5, 0x12), (4, 0x01), (5, 0x13), (5, 0x04), (5, 0x05), (5, 0x09),
+    (5, 0x0A), (5, 0x06), (6, 0x1B), (6, 0x1C), (6, 0x1A), (5, 0x0D), (4, 0x05), (4, 0x06), (5, 0x0B), (5, 0x0F), (6, 0x17), (6, 0x18), (6, 0x15),
+    (6, 0x16), (5, 0x11), (6, 0x19), (6, 0x1D), (6, 0x1E),
+];
+
+/// Longest text a formula gives; longer ones are an error, so that a few cells cannot fill the memory.
+const MOST_LETTERS: usize = 30_000;
+
 fn call(name: &str, a: Args, env: Env) -> Result<Val, String> {
     let now = env.clock.now.clone().unwrap_or_else(DateTime::now);
     let number = |n: f64| Ok(Val::Num(n));
@@ -807,17 +821,9 @@ fn call(name: &str, a: Args, env: Env) -> Result<Val, String> {
         "MAX" => Ok(list().into_iter().reduce(f64::max).map_or(Val::Nothing, Val::Num)),
         // Texts count too.
         "COUNT" => number(a.values().filter(|v| !matches!(v, Val::Nothing | Val::Cell(CellValue::Empty))).count() as f64),
-        "PRODUCT" => number(list().iter().product()),
-        "MEDIAN" => {
-            let mut l = list();
-            l.sort_by(f64::total_cmp);
-            let m = l.len() / 2;
-            match l.len() {
-                0 => Err("#ERR!".into()),
-                n if n % 2 == 1 => number(l[m]),
-                _ => number((l[m - 1] + l[m]) / 2.0),
-            }
-        }
+        "PRODUCT" => number(if list().is_empty() { 0.0 } else { list().iter().product() }),
+        // One number has no spread.
+        "STDEV" | "VAR" if list().len() < 2 => Ok(Val::Nothing),
         "STDEV" => number(variance(&list(), 1.0)?.sqrt()),
         "STDEVP" => number(variance(&list(), 0.0)?.sqrt()),
         "VAR" => number(variance(&list(), 1.0)?),
@@ -847,7 +853,7 @@ fn call(name: &str, a: Args, env: Env) -> Result<Val, String> {
         "ISTEXT" => Ok(truth(a.len() > 0 && a.values().all(|v| matches!(v, Val::Text(_) | Val::Cell(CellValue::Text(_)))))),
         "MINUS" => of(|n| -n),
         "ABS" => of(f64::abs),
-        "INT" | "TRUNC" => of(f64::trunc),
+        "INT" => of(f64::trunc),
         "SIGN" => of(|n| if n == 0.0 { 0.0 } else { n.signum() }),
         "FACT" => number(factorial(a.num(0)?)?),
         "ROW" => number(env.cur_row as f64 + 1.0),
@@ -929,7 +935,7 @@ fn call(name: &str, a: Args, env: Env) -> Result<Val, String> {
         }
         "NPV" | "IRR" => {
             let l = list();
-            let (rate, flows) = l.split_last().ok_or("#FEW!")?;
+            let (rate, flows) = l.split_last().filter(|l| !l.1.is_empty()).ok_or("#FEW!")?;
             let worth = |rate: f64| {
                 let mut factor = 1.0;
                 flows.iter().fold(0.0, |sum, flow| {
@@ -1001,7 +1007,11 @@ fn call(name: &str, a: Args, env: Env) -> Result<Val, String> {
         // Numbers in the formula itself are left out.
         "CONCAT" => {
             let texts: Vec<String> = a.values().filter_map(|v| text(&v).ok()).collect();
-            if texts.is_empty() { Err("#TEXT!".into()) } else { words(texts.concat()) }
+            match texts.iter().map(String::len).sum::<usize>() {
+                _ if texts.is_empty() => Err("#TEXT!".into()),
+                n if n > MOST_LETTERS => Err("#OVER!".into()),
+                _ => words(texts.concat()),
+            }
         }
         "BLOCK" => Err("#MANY!".into()),
         "LENGTH" => number(a.text(0)?.chars().count() as f64),
@@ -1009,13 +1019,18 @@ fn call(name: &str, a: Args, env: Env) -> Result<Val, String> {
         "LOWER" => words(a.text(0)?.to_lowercase()),
         "PROPER" => words(proper(&a.text(0)?)),
         "TRIM" => words(a.text(0)?.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")),
-        "REPEAT" => words(a.text(0)?.repeat(a.num(1)?.clamp(0.0, 1000.0) as usize)),
+        "REPEAT" => {
+            let (t, n) = (a.text(0)?, a.num(1)?.clamp(0.0, 1000.0) as usize);
+            if t.len().saturating_mul(n) > MOST_LETTERS { Err("#OVER!".into()) } else { words(t.repeat(n)) }
+        }
         "MID" => {
             let (t, at, n) = (a.text(0)?, a.num(1)?, a.num(2)?);
             if at < 1.0 {
                 return Err("#NUM!".into());
             }
-            words(t.chars().skip(at as usize - 1).take(n.max(0.0) as usize).collect())
+            // A number below 0 leaves so many letters at the end out.
+            let most = if n < 0.0 { t.chars().count() as f64 + n.trunc() - (at.trunc() - 1.0) } else { n };
+            words(t.chars().skip(at as usize - 1).take(most.max(0.0) as usize).collect())
         }
         "LEFT" | "RIGHT" => {
             let t: Vec<char> = a.text(0)?.chars().collect();
@@ -1030,7 +1045,7 @@ fn call(name: &str, a: Args, env: Env) -> Result<Val, String> {
                 return Err("#NUM!".into());
             }
             let from = (at as usize - 1).min(t.len());
-            let to = (from + n.max(0.0) as usize).min(t.len());
+            let to = from.saturating_add(n.max(0.0) as usize).min(t.len());
             words(t[..from].iter().chain(a.text(3)?.chars().collect::<Vec<_>>().iter()).chain(&t[to..]).collect())
         }
         // Without regard to capitals.
@@ -1043,7 +1058,13 @@ fn call(name: &str, a: Args, env: Env) -> Result<Val, String> {
             // Below 256 the characters of the IBM PC, above it WP's own: set times 256 plus number.
             let n = a.num(0)?.clamp(0.0, 65_535.0) as u16;
             let [low, set] = n.to_le_bytes();
+            let wp = |(set, n): (u8, u8)| crate::wp_charsets::wp_extended_char_to_unicode(set, n);
             let c = match set {
+                0 if (1..32).contains(&low) => wp(PICTURES[usize::from(low) - 1]),
+                // The Greek letters and not the signs that look like them.
+                0 if low == 230 => wp((8, 0x19)),
+                0 if low == 233 => wp((8, 0x11)),
+                0 if low == 255 => None,
                 0 => Some(crate::exchange::codepage::letter(437, low)),
                 _ => crate::wp_charsets::wp_extended_char_to_unicode(set, low),
             };
@@ -1052,8 +1073,11 @@ fn call(name: &str, a: Args, env: Env) -> Result<Val, String> {
         }
         "VALUE" => number(value_of(&a.text(0)?)?),
         "TEXT" => {
-            let decimals = a.num_or(1, 0.0)?.clamp(0.0, 15.0) as u8;
-            words(format_cell_number(a.num(0)?, CellNumberFormat::Fixed(decimals)))
+            words(match a.num_or(1, 0.0)?.trunc() {
+                d if d < -1.0 => return Err("#NUM!".into()),
+                d if d < 0.0 => format_cell_number(a.num(0)?, CellNumberFormat::General),
+                d => format_cell_number(a.num(0)?, CellNumberFormat::Fixed(d.min(15.0) as u8)),
+            })
         }
         "CURRENCY" => {
             let n = a.num(0)?;

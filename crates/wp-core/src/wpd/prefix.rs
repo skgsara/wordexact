@@ -472,7 +472,7 @@ impl PrefixPacket {
 
     /// Decode a type-`0x30` Style Data packet. Returns `None` for empty/deleted slots (`02 00 ff ff`).
     pub fn parse_style_data(&self) -> Option<StyleDefinition> {
-        if self.packet_type != PACKET_STYLE_DATA || self.data.len() < 40 {
+        if self.packet_type != PACKET_STYLE_DATA || self.data.len() < 36 {
             return None;
         }
         // Bytes 2 and 3 name the style the Enter key goes on with.
@@ -497,8 +497,10 @@ impl PrefixPacket {
         let kind = StyleKind::from_u8(self.data[26])?;
         let hash = u16::from_le_bytes([self.data[28], self.data[29]]);
         let name_end = u16::from_le_bytes([self.data[30], self.data[31]]) as usize;
-        let (name, system_id) = if name_end == 0x24 && self.data.len() >= 36 {
-            let sys_id = u32::from_le_bytes(self.data[32..36].try_into().ok()?);
+        // WP's own styles have a number there. A name of one letter ends at the same place, and no letter has such
+        // a number: WP writes those from 0x80 on with their character set.
+        let sys_id = u32::from_le_bytes(self.data[32..36].try_into().ok()?);
+        let (name, system_id) = if name_end == 0x24 && (0x80..0x100).contains(&sys_id) {
             let nm = system_style_name(sys_id)
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Style_0x{sys_id:X}"));

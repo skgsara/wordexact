@@ -3,6 +3,10 @@
 use super::*;
 use crate::native_table::ColumnFormat;
 
+fn is_table_code(t: &Token) -> bool {
+    matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (0xD4, 0x2A) || v.group == 0xD0 && matches!(v.subgroup, 0x0A..=0x11))
+}
+
 /// Which cells a number type is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NumbersOf {
@@ -99,15 +103,16 @@ impl Document {
         let Some(ctx) = self.table_context_at_cursor().filter(|c| c.row > 0) else { return false };
         let tables = scan_doc_tables(&self.tokens);
         let Some(row) = tables[ctx.table_index].rows.get(ctx.row).and_then(|r| r.cells.first()).map(|c| c.marker_tok) else { return false };
-        let first = tables[ctx.table_index].rows[0].cells[0].marker_tok;
+        let Some(first) = tables[ctx.table_index].rows.first().and_then(|r| r.cells.first()).map(|c| c.marker_tok) else { return false };
         let mut codes = vec![Token::RawVariable(RawVariableFunction::table_off())];
         codes.extend(self.tokens.iter_range(ctx.table_def_tok..first).cloned());
-        let at = self.cursor;
-        let len = codes.len();
+        let behind = self.tokens.len() - self.cursor;
         self.splice_tokens_raw(row, row, codes);
-        self.cursor = at + len;
+        self.cursor = self.tokens.len() - behind;
         let name = self.free_table_name();
-        self.set_table_format(&TableFormat { name: Some(name), ..TableFormat::default() })
+        let done = self.set_table_format(&TableFormat { name: Some(name), ..TableFormat::default() });
+        self.cursor = self.tokens.len() - behind.min(self.tokens.len());
+        done
     }
 
     /// `TableQuickSum`: the formula for the numbers above the cell, or where there is none, for those on its left.
@@ -145,7 +150,8 @@ impl Document {
             rows.pop();
         }
         let cols = rows.iter().map(Vec::len).max().unwrap_or(1);
-        if cols > 64 {
+        // No table begins inside of another one, and none has more columns in WP 8.1.
+        if cols > 64 || self.is_inside_table(start) || self.is_inside_table(end) || rows.iter().flatten().flatten().any(is_table_code) {
             return false;
         }
         let count = rows.len();
@@ -154,7 +160,11 @@ impl Document {
             r
         }).collect();
         self.delete_range(start, end);
-        self.insert_table(cols, count, None, &cells, None)
+        let done = self.insert_table(cols, count, None, &cells, None);
+        if done {
+            self.enter_new_table();
+        }
+        done
     }
 
     fn free_table_name(&self) -> String {
@@ -162,6 +172,51 @@ impl Document {
             .filter_map(|ti| Some(self.table_name_at(scan_doc_tables(&self.tokens).get(ti)?.table_start, ti)))
             .collect();
         ('A'..='Z').map(|c| format!("Table {c}")).find(|n| !taken.contains(n)).unwrap_or_else(|| "Table".into())
+    }
+
+    /// A number that was typed into the cell at `start` gets the form of its cell, as WP 8.1 writes it when the cursor
+    /// leaves the cell. In a cell for per cent `7` means 7 %; a `%` or `$` that does not go with the form makes
+    /// the number a text. Returns by how much the text grew.
+    pub fn finish_typed_number(&mut self, start: usize) -> isize {
+        let Some((ti, r, _)) = self.table_cell_at(start) else { return 0 };
+        let tables = scan_doc_tables(&self.tokens);
+        let Some(table) = tables.get(ti) else { return 0 };
+        let cells = table.rows.get(r).map_or(&[][..], |r| &r.cells);
+        let Some((c, cell)) = cells.iter().enumerate().find(|(_, c)| c.body_start == start) else { return 0 };
+        let Some(code) = self.table_code_at(ti, r, c).and_then(CellCode::parse).filter(|code| !code.has_formula()) else { return 0 };
+        let kind = code.number_type().or(table.number_types.get(cell.col_idx).copied()).unwrap_or_default();
+        let form = kind.decode();
+        use crate::table_formula::CellNumberFormat as N;
+        if matches!(form, N::General | N::Text | N::Date(_)) {
+            return 0;
+        }
+        let (from, to) = (cell.body_start, cell.end_tok);
+        let text: String = self.tokens.iter_range(from..to).filter_map(|t| t.to_plain_text()).collect();
+        let number = text.trim();
+        let (per_cent, money) = (number.ends_with('%'), number.contains('$'));
+        if per_cent && !matches!(form, N::Percent(_)) || money && !matches!(form, N::Currency(_) | N::Accounting(_)) {
+            return 0;
+        }
+        let marks = NumberMarks::at(&NumberMarks::all_of(&self.tokens), to);
+        let Some(value) = marks.read(number) else { return 0 };
+        let value = if matches!(form, N::Percent(_)) && !per_cent { value / 100.0 } else { value };
+        let Some(written) = kind.format(value).filter(|_| value.is_finite()) else { return 0 };
+        let written = marks.write(written);
+        if written == number {
+            return 0;
+        }
+        let (before, behind) = (&text[..text.len() - text.trim_start().len()], &text[text.trim_end().len()..]);
+        let old = self.tokens.len();
+        let cursor = self.cursor;
+        self.replace_cell_text(from, to, &format!("{before}{written}{behind}"));
+        let grown = self.tokens.len() as isize - old as isize;
+        self.cursor = if cursor >= to { cursor.saturating_add_signed(grown) } else { cursor.min(to.saturating_add_signed(grown)) };
+        grown
+    }
+
+    /// Where the text of the cursor's cell begins.
+    pub fn cell_start_at_cursor(&self) -> Option<usize> {
+        self.cell_body_at_cursor().map(|c| c.start)
     }
 
     /// Numbers that were typed are shown in the form their cell now has.

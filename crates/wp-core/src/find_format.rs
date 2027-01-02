@@ -95,6 +95,9 @@ impl Document {
         let dropped: Vec<Attribute> = like.attributes.iter().copied().filter(|a| before.has(*a) && !new.attributes.contains(a)).collect();
         self.delete_range(start, end);
         let from = self.cursor();
+        // Those that end right here anyway are not switched on again behind the new text.
+        let ends_here = |a: &Attribute| matches!(self.tokens().get(from).as_deref(), Some(Token::AttrOff(t)) if t == a);
+        let go_on: Vec<Attribute> = dropped.iter().copied().filter(|a| !ends_here(a)).collect();
         let set_font = |doc: &mut Document, face: Option<&str>, size: Option<u32>| {
             if let Some(face) = face {
                 doc.insert_font_face(face, None);
@@ -109,7 +112,7 @@ impl Document {
         self.insert_str(text);
         added.iter().rev().for_each(|a| self.toggle_attribute(*a));
         let end = self.cursor();
-        for a in &dropped {
+        for a in &go_on {
             // Switched off inside its text an attribute goes on behind the cursor. What has no text there goes.
             let is = |at: usize, on: bool| match self.tokens().get(at).as_deref() {
                 Some(Token::AttrOn(t)) => on && t == a,

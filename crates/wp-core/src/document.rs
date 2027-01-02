@@ -31,6 +31,8 @@ mod cell_block;
 mod outline_items;
 pub(crate) use outline_items::OutlineItem;
 mod table_cells;
+mod style_ends;
+pub(crate) use style_ends::{closing, is_style_setting};
 pub(crate) use table_cells::NumbersOf;
 pub use cell_block::{CellBlock, CellCopy, CopiedCells, DeleteTable};
 pub(crate) use block_edit::nested_tables_as_text;
@@ -147,6 +149,8 @@ pub struct Document {
     /// in the text were last brought up to date.
     #[serde(skip, default)]
     notes_changed: bool,
+    /// A code that a style can bring back at its end, or a style, was put in or taken out.
+    formats_changed: bool,
     /// Revision and cursor straight after a letter was typed, see `mark_taken_by_typing`.
     #[serde(skip, default)]
     typed_last: Option<(u64, usize)>,
@@ -362,6 +366,7 @@ impl Clone for Document {
             undo_capture: None,
             has_undo_marks: None,
             notes_changed: false,
+            formats_changed: false,
             typed_last: self.typed_last,
             fresh_alignment: self.fresh_alignment,
             kept_numbers: self.kept_numbers.clone(),
@@ -436,6 +441,7 @@ impl Document {
             undo_capture: None,
             has_undo_marks: None,
             notes_changed: false,
+            formats_changed: false,
             typed_last: None,
             fresh_alignment: false,
             kept_numbers: Default::default(),
@@ -472,6 +478,7 @@ impl Document {
             undo_capture: None,
             has_undo_marks: None,
             notes_changed: false,
+            formats_changed: false,
             typed_last: None,
             fresh_alignment: false,
             kept_numbers: Default::default(),
@@ -943,6 +950,7 @@ impl Document {
         }
         self.note_undo_marks(std::slice::from_ref(&token));
         self.notes_changed |= Self::numbers_notes(&token);
+        self.formats_changed |= Self::touches_style_ends(&token);
         self.tokens.insert(p, token.clone());
         self.record_token_edit(p, p, 1);
         self.renumber_captions([&token]);
@@ -959,6 +967,7 @@ impl Document {
         }
         self.record_token_edit(pos, pos + 1, -1);
         self.notes_changed |= Self::numbers_notes(&removed);
+        self.formats_changed |= Self::touches_style_ends(&removed);
         self.renumber_captions([&removed]);
         removed
     }
@@ -975,8 +984,10 @@ impl Document {
             .cloned()
             .collect();
         self.notes_changed |= replacement.iter().any(Self::numbers_notes);
+        self.formats_changed |= replacement.iter().any(Self::touches_style_ends);
         let removed = self.splice_tokens_only(start, end, replacement);
         self.notes_changed |= removed.iter().any(Self::numbers_notes);
+        self.formats_changed |= removed.iter().any(Self::touches_style_ends);
         self.renumber_captions(boxes.iter().chain(&removed));
         removed
     }
@@ -989,6 +1000,8 @@ impl Document {
         self.note_undo_marks(&replacement);
         self.notes_changed |= replacement.iter().any(Self::numbers_notes)
             || self.tokens.iter_range(lo..hi).any(Self::numbers_notes);
+        self.formats_changed |= replacement.iter().any(Self::touches_style_ends)
+            || self.tokens.iter_range(lo..hi).any(Self::touches_style_ends);
         if let Some(cap) = self.undo_capture.as_mut() {
             cap.token_patches.push(TokenPatch {
                 pos: lo,
@@ -2536,7 +2549,11 @@ impl Document {
             self.leave_expansion();
             self.end_paragraph_style_here();
         }
+        let items = tokens.iter().any(|t| matches!(t, Token::RawVariable(v) if v.outline_item_on().is_some()));
         self.insert_owned_tokens(tokens);
+        if items {
+            self.renumber_outline_items();
+        }
     }
 
     /// [`Self::insert_tokens_from`] for text from the clipboard. Plain text with simple codes
@@ -2601,6 +2618,15 @@ impl Document {
         if std::mem::take(&mut self.notes_changed) {
             self.renumber_notes();
             self.notes_changed = false;
+        }
+        self.settle_formats();
+    }
+
+    /// After an edit of codes, write what styles end with anew.
+    fn settle_formats(&mut self) {
+        if std::mem::take(&mut self.formats_changed) {
+            self.settle_style_ends();
+            self.formats_changed = false;
         }
     }
 
@@ -3705,7 +3731,7 @@ impl Document {
         off_tokens: &[Token],
     ) -> u16 {
         let resolved_off: Vec<Token> = if off_tokens.is_empty() && kind != StyleKind::Open {
-            auto_mirror_off_tokens(on_tokens)
+            closing(on_tokens)
         } else {
             off_tokens.to_vec()
         };
@@ -4079,6 +4105,7 @@ impl Document {
             for para in self.paragraphs_in(lo, hi).into_iter().rev() {
                 self.set_paragraph_style(para, &open_seq, &close_seq);
             }
+            self.settle_formats();
             return true;
         }
 
@@ -4100,6 +4127,7 @@ impl Document {
                 self.cursor += open_len;
             }
         }
+        self.settle_formats();
         true
     }
 
@@ -4144,7 +4172,7 @@ impl Document {
             None => return false,
         };
         let resolved_off: Vec<Token> = if off_tokens.is_empty() && kind != StyleKind::Open {
-            auto_mirror_off_tokens(on_tokens)
+            closing(on_tokens)
         } else {
             off_tokens.to_vec()
         };
@@ -4226,6 +4254,7 @@ impl Document {
             }
         }
         self.cursor = self.cursor.clamp(self.min_cursor(), self.tokens.len());
+        self.settle_formats();
         true
     }
 
@@ -5450,6 +5479,7 @@ impl Document {
 
     /// Mark `[start, end)` as a Table of Contents entry (`0xD4 0x0A`..`0x0B`).
     pub fn mark_toc_range(&mut self, level: u8, start: usize, end: usize) {
+        let (start, end) = (start.min(end), start.max(end));
         let end = self.before_paragraph_end(start, end);
         self.wrap_range(start, end, |_| crate::refs::toc_mark(level).map(Some));
     }
@@ -5461,6 +5491,7 @@ impl Document {
 
     /// Mark `[start, end)` as an entry of the list `name` (`0xD4 0x0C`..`0x0D`).
     pub fn mark_list_range(&mut self, name: &str, start: usize, end: usize) {
+        let (start, end) = (start.min(end), start.max(end));
         let end = self.before_paragraph_end(start, end);
         self.wrap_range(start, end, |prefix| prefix.list_mark(name).map(Some));
     }
@@ -6279,6 +6310,10 @@ impl Document {
             return false;
         };
         let formula = formula.trim();
+        // A number that is too large for a cell.
+        if formula.parse::<f64>().is_ok_and(f64::is_infinite) && formula.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
+            return false;
+        }
         let done = self.edit_table_at_cursor(|t, ctx, _| {
             let (row, index) = (row.unwrap_or(ctx.row), col.unwrap_or(ctx.col));
             t.edit_cell(row, index, |c, col| {
@@ -6898,6 +6933,7 @@ impl Document {
             undo_capture: None,
             has_undo_marks: None,
             notes_changed: false,
+            formats_changed: false,
             typed_last: None,
             fresh_alignment: false,
             kept_numbers: Default::default(),
@@ -7532,20 +7568,6 @@ fn equal_widths(total_wpu: i32, cols: usize) -> Vec<i32> {
     let used = base * (cols as i32 - 1);
     widths[cols - 1] = (total_wpu - used).max(120);
     widths
-}
-
-fn auto_mirror_off_tokens(on_tokens: &[Token]) -> Vec<Token> {
-    let mut off = Vec::new();
-    for tok in on_tokens.iter().rev() {
-        match tok {
-            Token::AttrOn(attr) => off.push(Token::AttrOff(*attr)),
-            Token::RawVariable(v) if v.justification_code().is_some() => {
-                off.push(Token::RawVariable(RawVariableFunction::justification(0)));
-            }
-            _ => {}
-        }
-    }
-    off
 }
 
 #[cfg(test)]

@@ -1815,6 +1815,8 @@ pub(crate) struct Interpreter {
     select_unit: i64,
     /// `Typeover (On!)`: typed letters take the place of those behind the cursor.
     typeover: bool,
+    /// Something was typed since the cursor came into the cell.
+    typed: bool,
     /// Color and shading of `HighlightToggle`.
     highlight: ([u8; 3], u8),
     /// The unit of numbers that have none (`DefaultUnits`).
@@ -1836,7 +1838,7 @@ pub(crate) struct Interpreter {
     import: crate::macro_files::Import,
     format: Option<crate::macro_format::Draft>,
     outline: Option<crate::macro_refs::OutlineDraft>,
-    messages: Vec<String>,
+    pub(crate) messages: Vec<String>,
     unknown_commands: Vec<String>,
     keep_blank_merge_lines: bool,
     merge_selection: crate::merge_select::RecordSelection,
@@ -1857,6 +1859,8 @@ pub(crate) struct Interpreter {
     pub(crate) envelope: MergeEnvelope,
     /// What `PrintCopies` has set.
     copies: u16,
+    /// What `FileChangeDir` has set.
+    pub(crate) folder: Option<std::path::PathBuf>,
     search: SearchSettings,
     /// The label for a search that finds nothing, and whether it is called.
     on_not_found: Option<(String, bool)>,
@@ -1939,6 +1943,7 @@ impl Interpreter {
             select_mode: false,
             select_unit: 1,
             typeover: false,
+            typed: false,
             highlight: crate::DEFAULT_HIGHLIGHT,
             usual_unit: MeasureUnit::WpUnits,
             unset_allowed: false,
@@ -1962,6 +1967,7 @@ impl Interpreter {
             parts: Vec::new(),
             box_text: None,
             copies: 1,
+            folder: None,
             search: SearchSettings::default(),
             on_not_found: None,
             not_found_off: false,
@@ -1980,6 +1986,7 @@ impl Interpreter {
 
     fn run_root(&mut self, stmts: &[Stmt], host: &mut dyn MacroHost) -> Result<bool, MacroError> {
         let done = self.run_statements(stmts, host);
+        self.finish_cell(host);
         // A macro that ends inside a note leaves it, with what it has written there.
         while crate::macro_parts::leave(&mut self.parts, host, true, &mut self.box_text) {}
         // The same for an envelope whose definition has no end: the document of the macro comes back.
@@ -2248,18 +2255,28 @@ impl Interpreter {
                 let kept = self.undo.as_mut().map(|u| u.keep(name, host));
                 let setting = crate::code_place::code_of_command(&name.to_ascii_lowercase());
                 let was = (host.document().doc_id(), host.document().revision());
+                let codes = setting.map(|kind| host.document().codes_of_kind(kind)).unwrap_or_default();
                 let from = host.document().cursor();
                 let block = host.selection_anchor().is_some_and(|a| a != host.document().cursor());
                 let times = std::mem::replace(&mut self.repeat, 1);
+                let moves = name.get(..3).is_some_and(|n| n.eq_ignore_ascii_case("pos"));
+                let cell = (self.typed && moves).then(|| host.document().cell_start_at_cursor()).flatten();
+                if self.typed && name.get(..4).is_some_and(|n| n.eq_ignore_ascii_case("file")) {
+                    self.finish_cell(host);
+                }
                 for _ in 0..times {
                     self.exec_command(name, args, host)?;
                 }
-                if name.get(..3).is_some_and(|n| n.eq_ignore_ascii_case("pos")) {
+                if moves {
                     self.cursor_before = Some(from);
                 }
+                if let Some(start) = cell.filter(|s| host.document().cell_start_at_cursor() != Some(*s)) {
+                    host.document_mut().finish_typed_number(start);
+                }
+                self.typed = if moves { self.typed && cell.is_some() && host.document().cell_start_at_cursor() == cell } else { name.eq_ignore_ascii_case("type") || self.typed };
                 if let Some((group, subgroup)) = setting.filter(|_| !block && was != (host.document().doc_id(), host.document().revision())) {
                     let layout = host.laid_out();
-                    host.document_mut().settle_new_code(group, subgroup, layout.as_deref());
+                    host.document_mut().settle_new_code(group, subgroup, &codes, layout.as_deref());
                 }
                 if let (Some(mark), Some(undo)) = (kept, &mut self.undo) {
                     undo.settle(mark, host);
@@ -2269,6 +2286,41 @@ impl Interpreter {
                     Some((label, false)) => Ok(Flow::Jump(label)),
                     None => Ok(Flow::None),
                 }
+            }
+        }
+    }
+
+    /// A number that the macro has typed into the cell of the cursor gets the form of the cell.
+    fn finish_cell(&mut self, host: &mut dyn MacroHost) {
+        if let Some(start) = std::mem::take(&mut self.typed).then(|| host.document().cell_start_at_cursor()).flatten() {
+            host.document_mut().finish_typed_number(start);
+        }
+    }
+
+    /// The path `name` means after `FileChangeDir`.
+    pub(crate) fn in_folder(&self, name: &str) -> String {
+        match &self.folder {
+            Some(folder) if !name.is_empty() && Path::new(name).is_relative() => folder.join(name).to_string_lossy().into_owned(),
+            _ => name.to_string(),
+        }
+    }
+
+    fn complete_paths(&self, command: &str, args: &mut [(Option<String>, MacroValue)]) {
+        if self.folder.is_none() {
+            return;
+        }
+        // The places of file names among the arguments.
+        let places: &[usize] = match command {
+            "filecopy" | "filemove" | "mergerun" => &[0, 1],
+            "fileexists" | "directoryexists" => &[1],
+            "fileopen" | "fileopendoc" | "filesave" | "fileinsert" | "fileretrieve" | "filedelete" | "directorycreate" | "fileremovedirectory" | "blocksave"
+            | "selectsave" | "appendtofile" | "printdocondisk" | "stylesave" | "styleretrieve" | "boximageretrieve" | "subdocumentinclude" | "run"
+            | "nest" | "chain" | "macrofileplay" => &[0],
+            _ => &[],
+        };
+        for at in places {
+            if let Some((_, MacroValue::Str(name))) = args.get_mut(*at) {
+                *name = self.in_folder(name);
             }
         }
     }
@@ -2674,7 +2726,7 @@ impl Interpreter {
         if sum == Sum::Div && r.as_f64() == 0.0 {
             return Err(MacroError::RuntimeError("division by zero".to_string()));
         }
-        Ok(Some(calculate(sum, l, r, self.usual_unit)))
+        Ok(Some(calculate(sum, l, r, MeasureUnit::WpUnits)))
     }
 
     fn eval_builtin_fn(
@@ -3187,6 +3239,7 @@ impl Interpreter {
                 _ => 1,
             };
         }
+        self.complete_paths(&lower, &mut args);
         if self.run_with_variables(&lower, raw_args, &args, host)? {
             return Ok(());
         }
@@ -3195,6 +3248,11 @@ impl Interpreter {
             let (font, size) = (self.eval_sysvar("font", host).as_string(), self.font_size_here(host));
             crate::macro_more::create_style(&args, host.document_mut(), Some((&font, size)));
             return Ok(());
+        }
+        // Inside of a note, a header or a style WP 8.1 has no commands for files: the macro ends with a message. What
+        // would be saved here is the note and not the document.
+        if !self.parts.is_empty() && NOT_IN_PARTS.contains(&&lower[..]) {
+            return Err(MacroError::RuntimeError(format!("{name} is not possible inside of a note, a header, a box or a style")));
         }
         // `FootnoteCreate ()` and the like, unless a box or a border is being made.
         let leaves_box = matches!(&lower[..], "boxend" | "boxtexteditend" | "boxcaptioneditend" | "boxcontenteditend" | "boxcaptionedit" | "boxtextedit" | "boxcontentedit");
@@ -3828,7 +3886,7 @@ impl Interpreter {
                     })
                     .unwrap_or(HeaderFooterOccurrence::Every);
                 if occ == HeaderFooterOccurrence::Discontinue {
-                    host.document_mut().discontinue_header_footer(kind);
+                    crate::macro_parts::header_off(host.document_mut(), kind);
                 } else {
                     let txt = Self::arg(&args, &["text"], 1)
                         .map(MacroValue::as_string)
@@ -4546,9 +4604,11 @@ impl Interpreter {
                 } else {
                     WatermarkKind::WatermarkA
                 };
-                let text = Self::arg(&args, &["text"], 0)
-                    .map(MacroValue::as_string)
-                    .unwrap_or_default();
+                let text = Self::arg(&args, &["text"], 0).map(MacroValue::as_string).unwrap_or_default();
+                if text.trim_end_matches('!').eq_ignore_ascii_case("off") {
+                    crate::macro_parts::watermark_off(host.document_mut(), kind);
+                    return Ok(());
+                }
                 let shading = Self::arg(&args, &["shading", "percent"], 1)
                     .map(|v| v.as_i64().clamp(1, 100) as u8);
                 let toks: Vec<Token> = text.chars().map(Token::Char).collect();
@@ -5484,6 +5544,13 @@ pub(crate) fn printed_by(host: &dyn MacroHost) -> crate::layout::DocumentLayout 
         layout_document_pages(host.document(), &FallbackMetrics, &options)
     })
 }
+
+/// Commands for the whole document, which a part of it does not have.
+const NOT_IN_PARTS: &[&str] = &[
+    "filesave", "filesaveas", "savefile", "saveas", "fileopen", "fileopendoc", "filenew", "newdoc", "fileretrieve", "closedoc", "switchdoc", "mergerun",
+    "labelscreate", "envelopecreate", "generate", "generatedoc", "masterexpand", "mastercondense", "mergeenvelopedefinitionbegin",
+    "mergeenvelopedefinitionend", "filesavedlg", "filesaveasdlg", "fileopendlg", "closedlg", "exit", "filecloseall",
+];
 
 /// What a calculation with whole numbers leaves in WP's 32 bits.
 fn whole(n: i64) -> MacroValue {

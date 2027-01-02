@@ -79,6 +79,9 @@ pub fn format_cell_number(val: f64, fmt: CellNumberFormat) -> String {
     }
     match fmt {
         CellNumberFormat::General | CellNumberFormat::Date(_) | CellNumberFormat::Text => {
+            if val.abs() >= 1e22 {
+                return format_cell_number(val, CellNumberFormat::Scientific(11));
+            }
             if val.abs() < 1e15 && val == val.trunc() {
                 return format!("{}", val as i64);
             }
@@ -90,7 +93,8 @@ pub fn format_cell_number(val: f64, fmt: CellNumberFormat) -> String {
             if decimals < 0 || val == val.trunc() {
                 return format!("{val:.0}");
             }
-            let text = format!("{val:.*}", decimals as usize);
+            // Halves go up: 12345678901.25 is 12345678901.3.
+            let text = format!("{:.*}", decimals as usize, val + val * 1e-15);
             let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
             if text == "-0" { "0".into() } else { text.to_string() }
         }
@@ -494,7 +498,7 @@ pub(crate) fn loan_value(name: &str, args: &[f64]) -> Result<f64, String> {
     let at_start = if kind.is_some_and(|k| k != 0.0) { 1.0 + rate } else { 1.0 };
     // Value at the end of all payments of 1.
     let series = at_start * if rate == 0.0 { periods } else { (growth - 1.0) / rate };
-    if series == 0.0 || growth == 0.0 {
+    if growth == 0.0 || series == 0.0 && name != "FV" {
         return Err("#DIV/0!".into());
     }
     let v = match name {

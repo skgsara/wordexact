@@ -48,13 +48,14 @@ fn enter(parts: &mut Vec<Part>, host: &mut dyn MacroHost, place: Place) -> bool 
         Place::Box { .. } => None,
     };
     let Some(mut inner) = inner else { return false };
-    // In front of the text of a note but behind its number, and behind the codes of a style.
+    // In front of the text of a note but behind its number, and in front of the codes of a style.
     match &place {
         Place::Code(at) => {
             let numbered = matches!(host.document().tokens().get(*at).as_deref(), Some(Token::RawVariable(v)) if v.note_on().is_some());
             inner.move_cursor_text_start(numbered);
         }
-        Place::Style(_) | Place::Box { .. } => inner.move_cursor_doc_end(),
+        Place::Box { .. } => inner.move_cursor_doc_end(),
+        Place::Style(_) => _ = inner.set_cursor(0),
     }
     enter_document(parts, host, place, inner);
     true
@@ -170,10 +171,17 @@ pub(crate) fn run(
                 let start = doc.place_of_code(0xD6, subgroup, None);
                 doc.set_cursor(start);
                 let content = doc.header_start(subgroup);
+                let pages = match &word(1)[..] {
+                    "oddpages" | "1" => HeaderFooterOccurrence::Odd,
+                    "evenpages" | "2" => HeaderFooterOccurrence::Even,
+                    _ => HeaderFooterOccurrence::Every,
+                };
+                // It takes the place of one of its kind that stands there already.
+                doc.remove_codes_beside(0xD6, subgroup);
                 let header = HeaderFooterKind::from_wpd_subgroup(subgroup);
                 match (header, crate::codes::WatermarkKind::from_wpd_subgroup(subgroup)) {
-                    (Some(kind), _) => drop(doc.insert_header_footer(kind, HeaderFooterOccurrence::Every, &content)),
-                    (None, Some(kind)) => drop(doc.insert_watermark(kind, HeaderFooterOccurrence::Every, &content, None)),
+                    (Some(kind), _) => drop(doc.insert_header_footer(kind, pages, &content)),
+                    (None, Some(kind)) => drop(doc.insert_watermark(kind, pages, &content, None)),
                     _ => {}
                 }
             }
@@ -185,6 +193,38 @@ pub(crate) fn run(
         }
         _ => return None,
     })
+}
+
+/// `HeaderA (Off!)`: a header that the same place has put in goes, and a code is written only where one from further
+/// in front is in force.
+pub(crate) fn header_off(doc: &mut Document, kind: HeaderFooterKind) {
+    let subgroup = (0..4).find(|s| HeaderFooterKind::from_wpd_subgroup(*s) == Some(kind)).unwrap_or(0);
+    let behind = doc.tokens().len() - doc.cursor();
+    let place = doc.place_of_code(0xD6, subgroup, None);
+    doc.set_cursor(place);
+    doc.remove_codes_beside(0xD6, subgroup);
+    let on = crate::layout::CaretFormat::at(doc, doc.cursor()).header_occurrence(usize::from(subgroup));
+    if on.is_some_and(|o| o != HeaderFooterOccurrence::Discontinue) {
+        doc.discontinue_header_footer(kind);
+    }
+    doc.set_cursor(doc.tokens().len().saturating_sub(behind));
+}
+
+/// The same for a watermark.
+pub(crate) fn watermark_off(doc: &mut Document, kind: crate::codes::WatermarkKind) {
+    let subgroup = if kind == crate::codes::WatermarkKind::WatermarkA { 4 } else { 5 };
+    let behind = doc.tokens().len() - doc.cursor();
+    let place = doc.place_of_code(0xD6, subgroup, None);
+    doc.set_cursor(place);
+    doc.remove_codes_beside(0xD6, subgroup);
+    let on = doc.tokens().iter_range(0..doc.cursor()).rev().find_map(|t| match t {
+        Token::RawVariable(v) if v.subgroup == subgroup => v.watermark_def().map(|d| d.1),
+        _ => None,
+    });
+    if on.is_some_and(|o| o != HeaderFooterOccurrence::Discontinue) {
+        doc.discontinue_watermark(kind);
+    }
+    doc.set_cursor(doc.tokens().len().saturating_sub(behind));
 }
 
 /// Go into the codes of a style.

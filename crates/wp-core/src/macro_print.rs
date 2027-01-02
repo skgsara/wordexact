@@ -79,6 +79,9 @@ pub(crate) fn run(name: &str, args: &Args, copies: &mut u16, host: &mut dyn Macr
         _ => {}
     }
     let fail = |e: String| MacroError::RuntimeError(format!("{name}: {e}"));
+    if let Some(file) = options.spool_to_file.as_ref().filter(|f| host.file_in_use(&f.to_string_lossy())) {
+        return Err(fail(format!("{} is open", file.display())));
+    }
     // A file is written on every host; a trial run that was asked for is one everywhere.
     if options.spool_to_file.is_none() && wanted != Some(true) {
         if host.print(other.as_ref(), &options).map_err(fail)? {

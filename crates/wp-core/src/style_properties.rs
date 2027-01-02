@@ -10,6 +10,9 @@ use crate::{StyleDefinition, StyleKind};
 /// A style that was deleted.
 const PACKET_DELETED_STYLE: u8 = 0x2E;
 
+/// Longest name and description that are written: the places in the packet have 16 bits.
+const MOST_LETTERS: usize = 1000;
+
 /// What the Enter key does inside of a style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StyleEnter {
@@ -87,6 +90,7 @@ impl Document {
     /// empty.
     pub fn set_style_properties(&mut self, pid: u16, new: &StyleProperties) -> bool {
         let Some(old) = self.style_properties(pid) else { return false };
+        let own = self.styles().iter().any(|s| s.pid == pid && s.system_id.is_none());
         let name = new.name.trim();
         if name.is_empty() || self.styles().iter().any(|s| s.pid != pid && s.name.eq_ignore_ascii_case(name)) {
             return false;
@@ -111,9 +115,10 @@ impl Document {
         if kinds[0] != kinds[1] && hash == empty_hash(kinds[0]) {
             data[28..30].copy_from_slice(&empty_hash(kinds[1]).to_le_bytes());
         }
-        if word(data, 30) != 0x24 && (old.name != name || old.description != new.description) {
+        if own && (old.name != name || old.description != new.description) {
             let codes = word(data, 6);
-            let (first, second) = (words(name), words(new.description.trim()));
+            let cut = |text: &str| words(&text.trim().chars().take(MOST_LETTERS).collect::<String>());
+            let (first, second) = (cut(name), cut(&new.description));
             let ends = [32 + first.len(), 32 + first.len() + second.len()];
             data.splice(32..codes, [first, second].concat());
             data[30..32].copy_from_slice(&(ends[0] as u16).to_le_bytes());
@@ -139,6 +144,18 @@ impl Document {
             }
             self.apply_style_to_range(pid, lo, hi);
         }
+    }
+
+    /// The codes that end the style whose codes begin at `at`, with the values they bring back.
+    fn values_at_end_of_style(&self, at: usize) -> Vec<Token> {
+        let ends = |t: &Token| match t {
+            Token::RawVariable(v) => v.style_marker().map(|m| matches!(m.0, StyleMarkerKind::CharEndOn | StyleMarkerKind::ParaEndOn)),
+            _ => None,
+        };
+        let close = (at..self.tokens().len()).find(|&i| self.tokens().get(i).is_some_and(|t| ends(&t) == Some(true)));
+        let Some(close) = close else { return Vec::new() };
+        let codes = self.tokens().iter_range(close + 1..self.tokens().len()).take_while(|t| ends(t).is_none());
+        codes.filter(|t| !t.is_paragraph_end() && !t.is_unseen_mark()).cloned().collect()
     }
 
     /// Take away the style whose codes begin at `at`, with the codes it has put in. Returns the text it was around.
@@ -254,12 +271,16 @@ impl Document {
     /// The paragraph style the cursor is in.
     fn paragraph_style_here(&self) -> Option<u16> {
         use StyleMarkerKind as K;
-        let marks = self.tokens().iter_range(self.min_cursor()..self.cursor()).rev().take_while(|t| !matches!(t, Token::HardReturn));
-        let mut inside = false;
+        let marks = self.tokens().iter_range(self.min_cursor()..self.cursor()).rev().take_while(|t| !t.is_paragraph_end());
+        let (mut inside, mut text) = (false, false);
         for t in marks {
-            let Token::RawVariable(v) = t else { continue };
+            let Token::RawVariable(v) = t else {
+                text |= t.to_plain_text().is_some();
+                continue;
+            };
             match v.style_marker() {
-                Some((K::ParaEndOff, _)) => return None,
+                // Right behind the end codes the cursor still belongs to the paragraph.
+                Some((K::ParaEndOff, _)) if text => return None,
                 Some((K::ParaBeginOff2, _)) => inside = true,
                 Some((K::ParaBeginOn1, pid)) if inside => return pid,
                 _ => {}
@@ -325,12 +346,24 @@ impl Document {
             Some((StyleMarkerKind::CharBeginOn | StyleMarkerKind::ParaBeginOn1 | StyleMarkerKind::OpenOn, Some(p))) if p == pid));
         let places: Vec<usize> = (0..self.tokens().len()).filter(|&i| begins(&self.tokens()[i])).collect();
         let (cursor, used) = (self.cursor(), !places.is_empty());
+        // Where the codes of the style that was taken away last begin: counted from the end of the text.
+        let mut next = usize::MAX;
         for at in places.into_iter().rev() {
+            let ends = self.values_at_end_of_style(at);
             let Some((lo, hi)) = self.remove_style_around(at) else { continue };
             if !with_codes {
-                let StyleDefinition { on_part1, on_part2, off_part1, off_part2, .. } = style.clone();
-                self.replace_tokens(hi, hi, [off_part1, off_part2].concat());
-                self.replace_tokens(lo, lo, [on_part1, on_part2].concat());
+                let StyleDefinition { on_part1, on_part2, .. } = style.clone();
+                let begin = [on_part1, on_part2].concat();
+                // Codes that end the style and begin it again at once go both, as in live WP.
+                let line_end = self.tokens().get(hi).is_some_and(|t| t.is_paragraph_end());
+                let behind = hi + usize::from(line_end);
+                if self.tokens().len() - behind == next {
+                    self.replace_tokens(behind, behind + begin.len(), Vec::new());
+                } else {
+                    self.replace_tokens(behind, behind, ends);
+                }
+                self.replace_tokens(lo, lo, begin);
+                next = self.tokens().len() - lo;
             }
         }
         self.set_cursor(cursor.min(self.tokens().len()).max(self.min_cursor()));

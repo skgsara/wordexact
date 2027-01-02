@@ -65,8 +65,8 @@ const OF_THE_WINDOW: &[&str] = &[
     "equationpalettetoggle", "featurebarpopdown", "horizontalscrollbarshow", "inhibitinput", "infoscreen", "powerbarshow", "redisplay",
     "resetkeyboardmenu", "rulerbarshow", "rulershow", "showboxes", "showgraphics", "showsymbols", "statusbarshow", "tablegridlinestoggle",
     "tableguides", "viewoutline", "windowcascade", "windowtile", "zoomtofullpage", "zoomtomarginwidth", "zoomtopagewidth", "pagezoomfull",
-    "outlinebardisplay", "outlinebarsetup", "panenext", "paneprevious", "movemodeend", "wp51cursormovement", "wpactivate", "autocodeplacement",
-    "printerinitialize", "hypertextcontrolbar", "sortundo", "macroeditcontrolbar", "toaeditfullformcbar", "tableformulacbar",
+    "outlinebardisplay", "outlinebarsetup", "panenext", "paneprevious", "movemodeend", "wp51cursormovement", "wpactivate",
+    "printerinitialize", "hypertextcontrolbar", "macroeditcontrolbar", "toaeditfullformcbar", "tableformulacbar",
 ];
 
 /// Commands that open an editor of the program, as the dialog commands open a dialog.
@@ -299,6 +299,7 @@ impl Interpreter {
                     return Err(fail("the file is open".into()));
                 }
                 let whole = match std::fs::read(&file) {
+                    Err(e) if name == "appendtofile" && e.kind() != std::io::ErrorKind::NotFound => return Err(fail(e.to_string())),
                     Ok(old) if name == "appendtofile" => {
                         let mut old = crate::convert::import_document(&old, None, Some(std::path::Path::new(&file)), None).map_err(|e| fail(e.to_string()))?.0;
                         old.set_cursor(old.tokens().len());
@@ -370,7 +371,9 @@ impl Interpreter {
             "commentconvert" => {
                 let doc = host.document_mut();
                 let comment = |i: &usize| matches!(&doc.tokens()[*i], Token::RawVariable(v) if v.comment_pid().is_some());
-                let Some(at) = (doc.cursor()..doc.tokens().len()).find(comment) else { return self.not_found(name).map(|()| true) };
+                // The one behind the cursor, or else the last one in front of it.
+                let at = (doc.cursor()..doc.tokens().len()).find(comment).or_else(|| (doc.min_cursor()..doc.cursor()).rev().find(comment));
+                let Some(at) = at else { return self.not_found(name).map(|()| true) };
                 doc.convert_comment_to_text(at);
             }
             _ if name.starts_with("outline") && self.outline_command(name, host)? => {}
@@ -478,17 +481,30 @@ impl Interpreter {
             }
             "directorycreate" | "filecopy" | "filemove" | "filedelete" | "fileremovedirectory" | "filechangedir" | "environmentset" => {
                 let (from, to) = (args.first().map(|a| a.1.as_string()).unwrap_or_default(), args.get(1).map(|a| a.1.as_string()).unwrap_or_default());
+                // A copy onto itself would empty the file.
+                let same = |a: &str, b: &str| std::fs::canonicalize(a).ok().is_some_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b));
                 let done = match name {
                     "directorycreate" => std::fs::create_dir(&from),
-                    "filecopy" | "filemove" | "filedelete" if host.file_in_use(if name == "filecopy" { &to } else { &from }) => {
-                        Err(std::io::Error::other("the file is open"))
-                    }
+                    "filecopy" if same(&from, &to) => Err(std::io::Error::other("the file cannot be copied onto itself")),
+                    "filecopy" | "filemove" if host.file_in_use(&to) => Err(std::io::Error::other(format!("{to} is open"))),
+                    "filemove" | "filedelete" if host.file_in_use(&from) => Err(std::io::Error::other("the file is open")),
                     "filecopy" => std::fs::copy(&from, &to).map(|_| ()),
                     "filemove" => std::fs::rename(&from, &to),
                     "filedelete" => std::fs::remove_file(&from),
                     "fileremovedirectory" => std::fs::remove_dir(&from),
-                    // The program's own directory and environment are not changed by a macro.
-                    _ => Ok(()),
+                    // Names without a folder are looked for there from now on.
+                    "filechangedir" => match std::fs::canonicalize(self.in_folder(&from)) {
+                        Ok(folder) if folder.is_dir() => {
+                            self.folder = Some(folder);
+                            Ok(())
+                        }
+                        Ok(_) => Err(std::io::Error::other("is no folder")),
+                        Err(e) => Err(e),
+                    },
+                    _ => {
+                        self.messages.push("EnvironmentSet: a macro does not change the environment of the program; skipped".into());
+                        Ok(())
+                    }
                 };
                 done.map_err(|e| MacroError::RuntimeError(format!("{name}: {from}: {e}")))?;
             }

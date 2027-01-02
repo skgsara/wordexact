@@ -3,7 +3,7 @@
 //! in the note (Footnote Options > Edit Numbering Style). See `docs/re/40-tools-menu.md`.
 
 use crate::codes::{Attribute, NoteKind, RawVariableFunction, StyleMarkerKind, Token};
-use crate::document::Document;
+use crate::document::{closing, is_style_setting, Document};
 use crate::wpd::{StyleKind, PACKET_STYLE_DATA};
 
 /// A style whose contents can be edited.
@@ -46,19 +46,6 @@ fn is_number_code(t: &Token, kind: NoteKind, on: bool) -> bool {
 fn hash_of(codes: &[Token]) -> u16 {
     let bytes = crate::wpd::encode_document_area(codes);
     bytes.iter().fold(0x1505u16, |h, b| h.rotate_left(3).wrapping_add(u16::from(*b))).max(1)
-}
-
-/// Attributes that `codes` leave on, switched off in the opposite order.
-fn closing(codes: &[Token]) -> Vec<Token> {
-    let mut on: Vec<Attribute> = Vec::new();
-    for t in codes {
-        match t {
-            Token::AttrOn(a) if !on.contains(a) => on.push(*a),
-            Token::AttrOff(a) => on.retain(|b| b != a),
-            _ => {}
-        }
-    }
-    on.into_iter().map(Token::AttrOff).collect()
 }
 
 impl Document {
@@ -152,7 +139,7 @@ impl Document {
                 }
                 if old.kind == StyleKind::Character {
                     // Text and codes that were put at the end of the style stay there.
-                    let own = [old.off_part1, old.off_part2].concat().into_iter().filter(|t| !matches!(t, Token::AttrOff(_)));
+                    let own = [old.off_part1, old.off_part2].concat().into_iter().filter(|t| !matches!(t, Token::AttrOff(_)) && !is_style_setting(t));
                     let off: Vec<Token> = own.chain(closing(codes)).collect();
                     return self.update_style_parts(pid, codes, &[], &off);
                 }
@@ -162,7 +149,7 @@ impl Document {
                     t => t.to_plain_text().is_some(),
                 };
                 let split = codes.iter().position(behind).unwrap_or(codes.len());
-                let mut off: Vec<Token> = old.off_part1.iter().filter(|t| matches!(t, Token::RawVariable(_))).cloned().collect();
+                let mut off: Vec<Token> = old.off_part1.iter().filter(|t| matches!(t, Token::RawVariable(_)) && !is_style_setting(t)).cloned().collect();
                 off.extend(closing(codes));
                 self.update_style_parts(pid, &codes[..split], &codes[split..], &off)
             }

@@ -767,7 +767,7 @@ impl Generator {
                         i += 1;
                         continue;
                     }
-                    None if (rv.group, rv.subgroup) == (0xD3, 0x16) => unknown += 1,
+                    None if is_definition(tok) && has_text(&prev_body[i..]) => unknown += 1,
                     _ => {}
                 }
             } else if gen_depth > 0 {
@@ -794,6 +794,26 @@ impl Generator {
         };
         (next_body, report, places)
     }
+}
+
+fn is_definition(t: &Token) -> bool {
+    matches!(t, Token::RawVariable(rv) if (rv.group, rv.subgroup) == (0xD3, 0x16))
+}
+
+/// Whether the definition that `tokens` begin with has generated text behind it: definitions at one place stand in front of
+/// all their texts, so there must be as many texts as definitions.
+fn has_text(tokens: &[Token]) -> bool {
+    let (mut definitions, mut texts, mut inside) = (0usize, 0usize, false);
+    for t in tokens {
+        match t {
+            Token::RawVariable(rv) if rv.is_gen_txt_begin() => (texts, inside) = (texts + 1, true),
+            Token::RawVariable(rv) if rv.is_gen_txt_end() => inside = false,
+            _ if inside => {}
+            t if is_definition(t) => definitions += 1,
+            _ => break,
+        }
+    }
+    texts >= definitions
 }
 
 fn body_of(doc: &Document) -> Vec<Token> {
