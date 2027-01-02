@@ -10,7 +10,7 @@ use wp_core::merge_codes::MergeCode;
 use std::path::PathBuf;
 use wp_core::layout::{
     equation_origin_wpu, layout_document_pages, DocumentLayout, FontMetricsProvider, FontStyle,
-    LayoutBoxContent, LayoutGraphicsBox, LayoutLine, LayoutOptions, OutputDevice, PageLayout,
+    LayoutBoxContent, LayoutGraphicsBox, LayoutLine, LayoutOptions, OutputDevice, PageLayout, RunStart,
     PagedLayout,
 };
 use wp_core::{
@@ -3687,12 +3687,12 @@ fn run_columns(glyphs: &[wp_core::layout::PositionedGlyph], from_wpu: i32, px: &
     for (i, g) in glyphs.iter().enumerate() {
         let x = i64::from(g.x_wpu);
         match i.checked_sub(1).map(|j| &glyphs[j]) {
-            Some(prev) if !g.new_run && i64::from(prev.x_wpu) + i64::from(prev.advance_wpu) == x => {
+            Some(prev) if g.run != RunStart::Point && i64::from(prev.x_wpu) + i64::from(prev.advance_wpu) == x => {
                 // The letters of a code, like those of a merge command, are a run of their own.
                 let of_a_code = |j: usize| glyphs[j].token_index == glyphs[j + 1].token_index;
                 let code_ends = prev.token_index != g.token_index
                     && (i >= 2 && of_a_code(i - 2) || i + 1 < glyphs.len() && of_a_code(i));
-                if code_ends || !same_run(prev, g) {
+                if code_ends || g.run == RunStart::Font || !same_run(prev, g) {
                     start_px = start_px.saturating_add(px(x - start_wpu));
                     start_wpu = x;
                 }
@@ -3717,7 +3717,7 @@ fn column_at(glyphs: &[wp_core::layout::PositionedGlyph], columns: &[i32], px: &
     // The run the glyph stands in: back to where it starts.
     let mut first = i;
     while first > 0
-        && !glyphs[first].new_run
+        && glyphs[first].run == RunStart::GoesOn
         && same_run(&glyphs[first - 1], &glyphs[first])
         && glyphs[first - 1].x_wpu.saturating_add(glyphs[first - 1].advance_wpu) == glyphs[first].x_wpu
     {
@@ -4765,7 +4765,7 @@ mod tests {
             strikeout_offset_wpu: 0,
             color_rgb: [0, 0, 0],
             highlight_rgb: None,
-            new_run: false,
+            run: RunStart::GoesOn,
         }
     }
 

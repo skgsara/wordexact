@@ -586,9 +586,26 @@ pub struct PositionedGlyph {
     /// Color behind highlighted text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highlight_rgb: Option<[u8; 3]>,
-    /// The point of a decimal tab: the window counts its columns from here anew.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub new_run: bool,
+    #[serde(default, skip_serializing_if = "RunStart::goes_on")]
+    pub run: RunStart,
+}
+
+/// Whether the window counts the pixel columns of a line anew at a letter, apart from a change of its looks
+/// (`docs/re/29-glyph-rasterizer.md`, section 9.15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RunStart {
+    #[default]
+    GoesOn,
+    /// Behind a font code, also one that changes nothing: from the end of the letters before it.
+    Font,
+    /// At the point of a decimal tab: from the edge of the page.
+    Point,
+}
+
+impl RunStart {
+    fn goes_on(&self) -> bool {
+        *self == Self::GoesOn
+    }
 }
 
 fn is_zero_sides(sides: &[i32; 4]) -> bool {
@@ -1641,6 +1658,8 @@ struct LayoutState {
     hzone_right_256: u8,
     /// Binding offset for odd pages: the edge (0 left, 1 right, 2 top, 3 bottom) and its width.
     binding: (u8, i32),
+    /// Counts the codes for a face, to tell letters with one between them.
+    font_codes: u8,
     /// What the binding offset adds to the margins now, in the same order.
     bound: [i32; 4],
     /// Widths of letters and spaces in percent of the normal ones.
@@ -1849,6 +1868,7 @@ impl LayoutState {
             hzone_right_256: DEFAULT_HZONE_RIGHT_256,
             binding: (0, 0),
             bound: [0; 4],
+            font_codes: 0,
             letter_word_spacing: (100, 100),
             fixed_line_wpu: 0,
             leading_wpu: 0,
@@ -2394,6 +2414,9 @@ impl LayoutState {
                 // 10 point and that has no size code is shown in 12 point), but for the one with flags 0x87:
                 // `336216fd04e5` has a size code of 10 point before such a one of 11 and goes on in 11.
                 let by_face = raw.subgroup == 0x1A && raw.flags() != Some(0x87);
+                if raw.subgroup == 0x1A {
+                    self.font_codes = self.font_codes.wrapping_add(1);
+                }
                 if let Some(sz) = raw.font_size_50pt().filter(|_| !by_face) {
                     // WP 8.1 writes some size changes as a pair with flags 0x87 and 0x86. The
                     // second one brings back the size from before the first, whatever size it
@@ -2704,6 +2727,8 @@ struct Decorations {
     shadow: bool,
     color_rgb: [u8; 3],
     highlight_rgb: Option<[u8; 3]>,
+    /// See `LayoutState::font_codes`.
+    font_codes: u8,
 }
 
 impl Decorations {
@@ -2713,6 +2738,7 @@ impl Decorations {
             return Self {
                 color_rgb,
                 highlight_rgb: state.highlight_rgb,
+                font_codes: state.font_codes,
                 ..Self::default()
             };
         }
@@ -2726,6 +2752,7 @@ impl Decorations {
             shadow: state.has(Attribute::Shadow),
             color_rgb: state.effective_text_color(),
             highlight_rgb: state.highlight_rgb,
+            font_codes: state.font_codes,
         }
     }
 }
@@ -3067,6 +3094,7 @@ fn finalize_line_core(
 
     // The character that the decimal tab before it aligns.
     let mut point = None;
+    let mut font_codes = None;
     for (i, it) in items.iter().enumerate() {
         let gx = ml + div_round_i64(run_sub, SUB_WPU_PER_WPU) as i32;
         if let Some(ctok) = cursor_tok {
@@ -3154,7 +3182,7 @@ fn finalize_line_core(
                             strikeout_offset_wpu: tm.dot_lm.strikeout_offset_wpu,
                             color_rgb: tm.dot_dec.color_rgb,
                             highlight_rgb: tm.dot_dec.highlight_rgb,
-                            new_run: false,
+                            run: RunStart::GoesOn,
                         });
                         dx += dot_step;
                     }
@@ -3196,8 +3224,15 @@ fn finalize_line_core(
                     strikeout_offset_wpu: bars.2,
                     color_rgb: dec.color_rgb,
                     highlight_rgb: dec.highlight_rgb,
-                    new_run: point == Some(ch),
+                    run: if point == Some(ch) {
+                        RunStart::Point
+                    } else if font_codes.is_some_and(|n| n != dec.font_codes) {
+                        RunStart::Font
+                    } else {
+                        RunStart::GoesOn
+                    },
                 });
+                font_codes = Some(dec.font_codes);
                 point = point.filter(|p| *p != ch);
             }
         }
@@ -3903,7 +3938,7 @@ fn unspaced_token_item(
                 token_index,
                 kind: PendingKind::Glyph,
                 sub_wpu_width: sub_w,
-                drawn_less_sub: 0,
+                drawn_less_sub: drawn::narrower_by(metrics, &style, draw_ch, sub_w),
                 advance_wpu: div_round_i64(sub_w, SUB_WPU_PER_WPU) as i32,
                 y_shift_wpu,
                 line_metrics: lm,
@@ -4087,6 +4122,7 @@ fn layout_subdocument(
         hzone_right_256: DEFAULT_HZONE_RIGHT_256,
         binding: page_state.binding,
         bound: page_state.bound,
+        font_codes: 0,
         letter_word_spacing: (100, 100),
         fixed_line_wpu: 0,
         leading_wpu: 0,
@@ -4822,6 +4858,7 @@ fn build_page_number_line(
         hzone_right_256: DEFAULT_HZONE_RIGHT_256,
         binding: (0, 0),
         bound: [0; 4],
+        font_codes: 0,
         letter_word_spacing: (100, 100),
         fixed_line_wpu: 0,
         leading_wpu: 0,
