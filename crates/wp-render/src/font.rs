@@ -1363,10 +1363,13 @@ impl FontMetricsProvider for FontCatalog {
         if is_line_printer(style) {
             return LINE_PRINTER_WIDTH_EM;
         }
-        // The ASCII quotes are the curly ones of Adobe's StandardEncoding.
+        // The ASCII quotes are the curly ones of Adobe's StandardEncoding; the typographic apostrophe is
+        // printed as the straight one.
         let ch = match ch {
-            '\'' if is_postscript_font(style) => '’',
-            '`' if is_postscript_font(style) => '‘',
+            _ if !is_postscript_font(style) => ch,
+            '\'' | '‘' => '’',
+            '’' => '\'',
+            '`' => '‘',
             _ => ch,
         };
         if ch == '—' && !is_printer_family(style) && !self.is_fixed_pitch(style) {

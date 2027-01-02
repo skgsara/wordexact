@@ -59,7 +59,7 @@ import wp_print_reference as wpr  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE = REPO_ROOT / "reference" / "canvas_work" / "print"
 SETS = ("fixtures", "native", "shipped")
-PARSER_VERSION = 13
+PARSER_VERSION = 14
 
 # ------------------------------------------------------------ reading PostScript
 
@@ -127,6 +127,7 @@ def character(glyph: str) -> str | None:
     if not CHARACTERS:
         CHARACTERS.update({name: ch for ch, name in NAMES.items()})
         CHARACTERS.update(ASCII)
+        CHARACTERS["quotesingle"] = "\u2019"  # how WP prints the typographic apostrophe
         for b in range(0xA0, 0x180):
             words = unicodedata.name(chr(b), "").split()
             if len(words) == 6 and words[0] == "LATIN":
@@ -142,6 +143,7 @@ ASCII = dict(zip("space exclam quotedbl numbersign dollar percent ampersand quot
                  "question at bracketleft backslash bracketright asciicircum underscore quoteleft braceleft bar braceright "
                  "asciitilde".split(), " !\"#$%&'()*+,-./0123456789:;<=>?@[\\]^_`{|}~"))
 CHARACTERS: dict[str, str] = {}
+OWN_QUOTES = {b"\x81": "\u2019", b"\x8d": "\u2018"}  # codes of wordexact's print for WP's glyphs
 
 
 def encoding(data: bytes) -> dict[int, str]:
@@ -488,7 +490,7 @@ def read_ours(path: Path) -> list[dict]:
             t = OUR_TEXT.match(ln)
             if t:
                 raw = wpr.ps_string(b"(" + t[1] + b")")
-                p.glyphs.append((*at(float(t[2]), float(t[3])), raw.decode("cp1252", "replace"), pt * k, *face))
+                p.glyphs.append((*at(float(t[2]), float(t[3])), OWN_QUOTES.get(raw) or raw.decode("cp1252", "replace"), pt * k, *face))
                 continue
             f = ln.split()
             if not f:

@@ -774,6 +774,16 @@ fn format_byte_literal(byte: u8) -> String {
     s
 }
 
+/// Codes, free in WinAnsiEncoding, for the glyphs with which WP prints the typographic single quotes in
+/// the fonts of a PostScript printer (`docs/re/09`): `’` with the straight and `‘` with the curly apostrophe.
+const PRINTED_QUOTES: [(u8, &str, char); 2] = [(0x81, "quotesingle", '’'), (0x8D, "quoteright", '‘')];
+
+/// The string of a letter of the text.
+fn format_text_glyph(ch: char, style: &FontStyle) -> String {
+    let own = PRINTED_QUOTES.iter().find(|quote| quote.2 == ch && style.family.starts_with("Printer "));
+    own.map_or_else(|| format_glyph_string(ch), |quote| format_byte_literal(quote.0))
+}
+
 /// Format a literal PostScript/PDF string for a single character.
 fn format_glyph_string(ch: char) -> String {
     format_byte_literal(char_to_winansi(ch))
@@ -1076,19 +1086,24 @@ enum ResolvedFont {
 const CURLY_QUOTES: [(u8, &str); 2] = [(39, "quoteright"), (96, "quoteleft")];
 const QUOTES_TO_UNICODE: &str = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
 /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /WEQuotesToUnicode def\n\
-/CMapType 2 def\n1 begincodespacerange\n<20> <FF>\nendcodespacerange\n2 beginbfchar\n<27> <0027>\n<60> <0060>\n\
+/CMapType 2 def\n1 begincodespacerange\n<20> <FF>\nendcodespacerange\n4 beginbfchar\n<27> <0027>\n<60> <0060>\n<81> <2019>\n<8D> <2018>\n\
 endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
+
+/// Codes whose glyph is not that of WinAnsiEncoding, in every font.
+fn base14_differences() -> impl Iterator<Item = (u8, &'static str)> {
+    CURLY_QUOTES.into_iter().chain(PRINTED_QUOTES.map(|(code, glyph, _)| (code, glyph)))
+}
 
 /// Codes whose glyph in an embedded font is not that of WinAnsiEncoding: curly quotes and superscripts.
 fn pdf_overrides(afm: &AfmMetrics) -> Vec<(u8, &'static str)> {
-    let mut all: Vec<_> = CURLY_QUOTES.into_iter().filter(|(_, glyph)| afm.widths_by_name.contains_key(*glyph)).collect();
+    let mut all: Vec<_> = base14_differences().filter(|(_, glyph)| afm.widths_by_name.contains_key(*glyph)).collect();
     all.extend(superior_digit_overrides(afm));
     all
 }
 
 /// Codes whose glyph in an embedded font is not that of the PostScript prologue.
 fn ps_overrides(afm: &AfmMetrics) -> Vec<(u8, &'static str)> {
-    let mut all: Vec<_> = [(39, "quoteright", "quotesingle"), (96, "quoteleft", "grave")]
+    let mut all: Vec<_> = [(39, "quoteright", "quotesingle"), (96, "quoteleft", "grave"), (0x81, "quotesingle", "quoteright")]
         .into_iter()
         .filter(|(_, curly, _)| !afm.widths_by_name.contains_key(*curly))
         .map(|(code, _, straight)| (code, straight))
@@ -1381,6 +1396,7 @@ fn export_postscript_pages(
     ps.push_str("    dup 45 /hyphen put\n");
     ps.push_str("    dup 96 /quoteleft put\n");
     ps.push_str("    dup 128 /Euro put\n");
+    ps.push_str("    dup 129 /quotesingle put\n");
     ps.push_str("    dup 130 /quotesinglbase put\n");
     ps.push_str("    dup 131 /florin put\n");
     ps.push_str("    dup 132 /quotedblbase put\n");
@@ -1392,6 +1408,7 @@ fn export_postscript_pages(
     ps.push_str("    dup 138 /Scaron put\n");
     ps.push_str("    dup 139 /guilsinglleft put\n");
     ps.push_str("    dup 140 /OE put\n");
+    ps.push_str("    dup 141 /quoteright put\n");
     ps.push_str("    dup 142 /Zcaron put\n");
     ps.push_str("    dup 145 /quoteleft put\n");
     ps.push_str("    dup 146 /quoteright put\n");
@@ -2657,7 +2674,7 @@ fn render_ps_lines<'a>(
             } else {
                 let font_name = registry.font_name_for(&g.style);
                 let slanted = if registry.is_slanted(&g.style) { "_Slanted" } else { "" };
-                (format!("/WE_{font_name}{slanted}"), format_glyph_string(shown))
+                (format!("/WE_{font_name}{slanted}"), format_text_glyph(shown, &g.style))
             };
 
             if cur_font
@@ -3618,7 +3635,7 @@ fn render_pdf_lines<'a>(
             let (font_name, lit) = if let Some(sym_byte) = should_route_to_symbol(g.ch) {
                 ("Symbol", format_byte_literal(sym_byte))
             } else {
-                (registry.font_name_for(&g.style), format_glyph_string(shown))
+                (registry.font_name_for(&g.style), format_text_glyph(shown, &g.style))
             };
             let matrix = registry.pdf_text_matrix(&g.style, g.ch);
 
@@ -3719,7 +3736,8 @@ fn build_pdf_page_labels(pages: &[&PageLayout]) -> String {
 fn build_tounicode_cmap() -> Vec<u8> {
     let mut entries = Vec::with_capacity(224);
     for b in 0x20u8..=0xFFu8 {
-        if let Some(ch) = winansi_to_unicode(b) {
+        let own = PRINTED_QUOTES.iter().find(|quote| quote.0 == b).map(|quote| quote.2);
+        if let Some(ch) = own.or_else(|| winansi_to_unicode(b)) {
             entries.push((b, ch as u32));
         }
     }
@@ -3966,7 +3984,8 @@ fn export_pdf_pages(
         let (obj_id, extra) = font_ids[name];
         match (rf, extra) {
             (ResolvedFont::Base14(b14), Some((quotes_id, _, _))) => {
-                let quotes = CURLY_QUOTES.map(|(code, glyph)| format!("{code} /{glyph}")).join(" ");
+                let quotes: Vec<String> = base14_differences().map(|(code, glyph)| format!("{code} /{glyph}")).collect();
+                let quotes = quotes.join(" ");
                 let font_dict = format!(
                     "<< /Type /Font /Subtype /Type1 /BaseFont /{b14} /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [{quotes}] >> /ToUnicode {quotes_id} 0 R >>"
                 );
