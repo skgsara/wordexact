@@ -143,6 +143,17 @@ fn without_empty_attributes(tokens: Vec<Token>) -> Vec<Token> {
     out
 }
 
+/// `tokens` without the page ends that WP 5.x put in by itself (`B4`) in front of a return. WP drops such
+/// a one when it opens the file for the first time; the others end the page (10 places in one file).
+fn without_old_page_ends(tokens: Vec<Token>) -> Vec<Token> {
+    let old = |t: &Token| *t == Token::RawSingleByte(crate::codes::HARD_PAGE_OF_WP5);
+    if !tokens.iter().any(old) {
+        return tokens;
+    }
+    let dropped = |at: usize| old(&tokens[at]) && matches!(tokens.get(at + 1), Some(Token::HardReturn));
+    (0..tokens.len()).filter(|&at| !dropped(at)).map(|at| tokens[at].clone()).collect()
+}
+
 /// Give every system style of the document and of its headers, notes and other parts its codes.
 pub(crate) fn complete_system_styles(prefix: &mut WpdPrefix, tokens: Vec<Token>) -> Vec<Token> {
     // WP writes the hash of the initial style when it opens the file.
@@ -157,5 +168,5 @@ pub(crate) fn complete_system_styles(prefix: &mut WpdPrefix, tokens: Vec<Token>)
             prefix.update_subdocument_packet(pid, &codes);
         }
     }
-    with_returns(without_empty_attributes(completed(prefix, &tokens).unwrap_or(tokens)))
+    with_returns(without_empty_attributes(without_old_page_ends(completed(prefix, &tokens).unwrap_or(tokens))))
 }

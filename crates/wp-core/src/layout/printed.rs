@@ -86,15 +86,23 @@ fn lost_in_rounding(item: &PendingItem) -> i64 {
     if !OutputDevice::postscript_fonts() || !is_printer_face(&style.family) {
         return 0;
     }
-    let em = match item.kind {
-        PendingKind::Space => own_space_em(style),
-        _ => match EXACT.with_borrow(|m| m.get(&(*style, *ch)).copied()) {
-            Some(em) => i64::from(em),
-            None => return 0,
-        },
-    };
+    if item.kind == PendingKind::Space {
+        return rounded_off(own_space_em(style), style);
+    }
+    lost_by_letter(style, *ch)
+}
+
+fn rounded_off(em: i64, style: &FontStyle) -> i64 {
     let sub = em * i64::from(style.size_50pt);
     sub - div_round_i64(sub, SUB_WPU_PER_WPU) * SUB_WPU_PER_WPU
+}
+
+/// The same for the letter `ch` of a style, in 1/3000 WPU; 0 for one that was not set yet.
+pub(super) fn lost_by_letter(style: &FontStyle, ch: char) -> i64 {
+    if !OutputDevice::postscript_fonts() || !is_printer_face(&style.family) {
+        return 0;
+    }
+    EXACT.with_borrow(|m| m.get(&(*style, ch)).copied()).map_or(0, |em| rounded_off(i64::from(em), style))
 }
 
 /// Width of the space that a font of the PostScript printer has itself, in 1/1000 em.
@@ -113,7 +121,7 @@ fn see_symbols(items: &[PendingItem]) {
     }
     let mut own = OWN_SPACES.get();
     for (ch, style, _) in items.iter().filter_map(|it| it.glyph.as_ref()) {
-        if crate::export::unicode_to_winansi_opt(*ch).is_none() && !matches!(ch, '\u{25cf}' | 'μ' | '≥') {
+        if crate::export::unicode_to_winansi_opt(*ch).is_none() && !ch.is_control() && !matches!(ch, '\u{25cf}' | 'μ' | '≥') {
             own = true;
         } else if !is_printer_face(&style.family) && *ch != ' ' {
             own = false;
@@ -152,7 +160,7 @@ pub(super) fn active() -> bool {
 const DOT: i64 = 4;
 
 /// Whether the face is one of the printer's own, which are not printed as bitmaps.
-fn is_printer_face(family: &str) -> bool {
+pub(super) fn is_printer_face(family: &str) -> bool {
     family.starts_with("Printer ") || family == crate::font_choice::LINE_PRINTER
 }
 

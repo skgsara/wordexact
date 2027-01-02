@@ -3123,17 +3123,23 @@ fn finalize_line_core(
                         let gaps = div_round_i64(i64::from(tm.dot_step_wpu - tm.dot_adv_wpu), natural);
                         let (dot, space) = printed::leader(&tm.dot_style, i64::from(tm.dot_adv_wpu), natural);
                         dot_step = (dot + gaps * space).max(1) as i32;
-                        // A dot can reach into the one in which the text begins.
-                        dot_room = 2 * dot as i32 - 3;
+                        // A font of the printer needs a whole step. In others a dot can reach into the one in
+                        // which the text begins.
+                        dot_room = if printed::is_printer_face(&tm.dot_style.family) { dot_step } else { 2 * dot as i32 - 3 };
                         let (zero, gap) = (tm.dot_zero_wpu, if i == 0 { 0 } else { space as i32 });
                         dx = zero + (gx + gap - zero + dot_step - 1).div_euclid(dot_step) * dot_step;
                     }
-                    while dx + dot_room <= end_gx {
+                    let lost = if in_print.is_some() { printed::lost_by_letter(&tm.dot_style, tm.dot_leader_char) } else { 0 };
+                    for n in 0i64.. {
+                        if dx + dot_room > end_gx {
+                            break;
+                        }
                         glyphs.push(PositionedGlyph {
                             token_index: it.token_index,
                             ch: tm.dot_leader_char,
                             style: tm.dot_style.clone(),
-                            x_wpu: dx,
+                            // The dots are one text, in which the exact widths add up.
+                            x_wpu: dx + div_round_i64(n * lost, SUB_WPU_PER_WPU) as i32,
                             baseline_y_wpu,
                             advance_wpu: tm.dot_adv_wpu,
                             is_space: false,
@@ -3513,6 +3519,7 @@ fn build_tab_meta(
 ) -> TabMeta {
     let (dot_ch, dot_style, _) = state.effective_style_and_offset(state.dot_leader_char);
     let dot_em = metrics.char_width_em(&dot_style, dot_ch) as i64;
+    printed::note_width(metrics, &dot_style, dot_ch, dot_em as i32);
     let dot_adv_wpu = div_round_i64(dot_em * dot_style.size_50pt as i64, SUB_WPU_PER_WPU) as i32;
     let dot_step_wpu =
         (dot_adv_wpu + sp_wpu as i32 * state.dot_leader_spaces as i32).max(dot_adv_wpu.max(24));
@@ -3525,8 +3532,8 @@ fn build_tab_meta(
         dot_leader_char: dot_ch,
         dot_adv_wpu,
         dot_step_wpu,
-        dot_space_wpu: sp_wpu as i32,
-        dot_zero_wpu: state.margin_left_wpu,
+        dot_space_wpu: (space_sub(metrics, &FontStyle { bold: false, ..dot_style }) / SUB_WPU_PER_WPU) as i32,
+        dot_zero_wpu: state.margin_left_wpu - state.bound[0],
         dot_style,
         dot_dec,
         dot_lm,
@@ -9043,7 +9050,9 @@ fn layout_single_page(
                     }
                     let in_paragraph = placed.layout.anchor == crate::codes::BoxAnchor::Paragraph;
                     let at_start = current.is_empty() && at.paragraph_top == line_top;
-                    let mut fits = in_paragraph;
+                    // Columns do not give way to page boxes here as they do in WP.
+                    let on_columns = state.active_columns.is_some() || !column_frames.is_empty();
+                    let mut fits = in_paragraph || !on_columns;
                     let known = page_boxes.contains_key(&idx);
                     if in_paragraph {
                         let mut before: Vec<BoxExclusion> = page_boxes.range(..idx).map(|(_, e)| *e).collect();
@@ -9074,6 +9083,39 @@ fn layout_single_page(
                         } else {
                             !lines.is_empty()
                         };
+                    if !in_paragraph && text_before && late_boxes.contains(&idx) && !on_columns && placed.exclusion.is_some() {
+                        // The text before the code has no room beside a page box: the page ends at the code,
+                        // also inside a line, and the box begins the next one.
+                        if !current.is_empty() {
+                            finalize_line_core(
+                                &mut lines,
+                                &mut y_top_wpu,
+                                page_width_wpu,
+                                std::mem::take(&mut current),
+                                line_start_tok,
+                                idx,
+                                line_margin_left,
+                                line_margin_right,
+                                if line_just == Justification::Full { Justification::Left } else { line_just },
+                                line_spacing_fp16,
+                                LineBreakKind::SoftPage,
+                                default_metrics_for(&state, metrics),
+                                if cursor_pos.is_none() { cursor_tok } else { None },
+                                &mut cursor_pos,
+                                Some((&mut hyperlinks, &hyperlink_defs)),
+                            );
+                            state.indents.first_line = false;
+                        }
+                        page_ended_by_overflow = true;
+                        next_page_start_tok = idx;
+                        next_page_state = state.clone();
+                        next_page_f1 = f1_skip_depth;
+                        break;
+                    }
+                    let fills_page = !in_paragraph
+                        && placed.exclusion.as_ref().is_some_and(|e| {
+                            e.y0_wpu <= chrome.body_top_wpu && e.y1_wpu >= chrome.body_bottom_wpu
+                        });
                     if let Some(area) = placed.exclusion.take().filter(|_| !known) {
                         if text_before && !late_boxes.contains(&idx) && box_retries < MAX_BOX_RETRIES {
                             // Text that stands beside the box was laid out before its code.
@@ -9103,6 +9145,8 @@ fn layout_single_page(
                             min_room_wpu(&state, metrics),
                         ) {
                             Some(m) => (line_margin_left, line_margin_right) = m,
+                            // Not even empty lines stay over a page box as high as the text.
+                            None if fills_page => y_top_wpu = y_top_wpu.max(chrome.body_bottom_wpu),
                             None => empty_to_page_end = true,
                         }
                         // A box that fits stays here when the rest of its line finds no room below it.
