@@ -67,6 +67,11 @@ impl NoteOptions {
         }
     }
 
+    /// Take the options as they are for written.
+    pub(super) fn leave_out_changes(&mut self) {
+        self.written = (self.between, self.character, self.together, self.continued);
+    }
+
     /// The note number is set to the one after `last`.
     pub(super) fn number_after(&mut self, last: u16) {
         self.next = Some(last.saturating_add(1));

@@ -102,7 +102,9 @@ wrong; WP ignores it.
 | `90 92 93 94` | `BC`, `B4`, `86`, `86 BC` | |
 | `99`, `9A` | `87`, `90` | |
 | `A0 A9 AA AB AC AD` | `81`, `84`, `84 BC`, `84 BA`, `82`, `83 BC` | hard space, hyphens |
-| `D0 01`, `D0 05` | `D2 00/01`, `D1 00/01` | margins: old pair, new pair; only the changed side is written |
+| `81`, `82` | `D3 05`: 1, 0 | justification on, off (WP 5.0) |
+| `9E`, `9F` | `D3 06`: 0, 1 | hyphenation off, on |
+| `D0 01`, `D0 05` | `D2 00/01`, `D1 00/01` | margins: old pair, new pair; of the side margins only the changed one is written, top and bottom both |
 | `D0 02` | `D3 01` | spacing 8.8 to 16.16, truncated to hundredths first |
 | `D0 04` | `D3 04` | old tabs, then new tabs at 100, types at 180, base margin at 202 |
 | `D0 06`, `D0 07` | `D3 05`, `D1 02` | justification, suppress |
@@ -144,6 +146,25 @@ Table cells have no inner block (`00 00` followed by the gates `80..`); spans in
 Not translated or different: graphics (`DF`, 2.x lines and boxes), blank lines between parallel column blocks (WP puts them into the column definition as
 row spacing), `D3 0E`/`D8 06` paragraph number definitions, hyphenation zones of WP 4.2. Page numbers in text are
 written as `D4 40/41`, as `cvt` does (see [note 39](39-editing-selections.md), section 14).
+
+### Found on 2027-01-02
+
+- **Document Initial Codes** (packet 3) go into the initial style, with the font codes and the single bytes `81`,
+  `82`, `8A`, `9E`, `9F` in them. The initial font packet keeps the first font of the list. Without Document Initial
+  Codes the full justification of WP 5.x is a code of the text.
+- **First opening.** `cvt` leaves the system styles without their codes and WP puts them in when it opens the
+  file. It also drops attributes around nothing (597 of 597 places between codes), writes a return in front of
+  codes that must begin a line, in headers, notes and boxes too, also behind a character box, and drops a `B4` in
+  front of a return. Any other `B4` ends the page. `compare_real_files.py` now compares the codes as they
+  are after this step; before, 1,900 of the differences came from it.
+- **Font descriptor** (`D4 1A`, packet `55`) from the 18 bytes about a WP 5.1 font, read from 90 variants run through
+  `cvt`. Byte 8: `05` letters 1, `40` letters `C`, `80` letters 8. Byte 9: `04`, `10`, `02`, `20`, `08` (in this order)
+  letters 8 with class `15`, `11`, `14`, `16`, `10`; none of them letters 4. Byte 11: without `10` the font is
+  fixed-pitch, `20` bold (with `08`, italic, only if the name says Bold). Family and pitch are known only for a font
+  in the list of the file. Files of WP for Windows give the number of the font in the list also in codes of 28 bytes.
+- **Footnote options** (`D2 03`, new half): word 4 amount to keep together (`D1 09`), byte 6 bit `08` the message
+  (continued...) (`D1 0C`), low bits the numbering. Options in the definitions of styles are taken over after the
+  initial codes, without a code for the change.
 
 ### WP 4.2
 

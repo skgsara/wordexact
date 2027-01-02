@@ -59,7 +59,7 @@ import wp_print_reference as wpr  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE = REPO_ROOT / "reference" / "canvas_work" / "print"
 SETS = ("fixtures", "native", "shipped")
-PARSER_VERSION = 11
+PARSER_VERSION = 13
 
 # ------------------------------------------------------------ reading PostScript
 
@@ -96,7 +96,7 @@ def bbox(points) -> tuple:
 def face_of(name: str) -> tuple[bool, bool, bool]:
     low = name.lower()
     return ("bold" in low or "black" in low or "heavy" in low, "italic" in low or "oblique" in low,
-            bool(re.search(r"symbol|wp(typographic|iconic|math|multinational|greek|phonetic|box|hebrew|cyrillic|"
+            bool(re.search(r"symbol|wp(roman|typographic|iconic|math|multinational|greek|phonetic|box|hebrew|cyrillic|"
                            r"japanese|arabic)|dingbat", low)))
 
 
@@ -210,6 +210,16 @@ class WpPage:
         if self.level < 3:
             self.drawn.append((x0, y0, x1, y1))
 
+    def turn(self, ctm: tuple) -> None:
+        """Another matrix. The current point stays where it is on the paper."""
+        m, n, (x, y) = self.ctm, ctm, self.cur
+        px, py = x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]
+        det = n[0] * n[3] - n[1] * n[2]
+        if det:
+            px, py = px - n[4], py - n[5]
+            self.cur = ((px * n[3] - py * n[2]) / det, (py * n[0] - px * n[1]) / det)
+        self.ctm = ctm
+
     def show(self, raw: bytes, per: float = 0.0, wide: float = 0.0, code: int = -1) -> None:
         if self.core:
             by_name = adobe(self.font)[1]
@@ -224,7 +234,7 @@ class WpPage:
             else:
                 px, py = self.at(x, y)
                 ch = bytes([c]).decode("cp1252", "replace")
-                unknown = symbol
+                unknown = symbol or c < 32  # a code of WP's own
                 if self.core:
                     ch = character(self.encoding.get(c, "")) or "?"
                     unknown = symbol or ch == "?" and c != 63
@@ -362,18 +372,18 @@ class WpPage:
                 while st and not isinstance(st[-1], tuple):
                     st.pop()
                 if st:
-                    self.ctm = st.pop()
+                    self.turn(st.pop())
                     self.level = max(0, self.level - 1)
             elif op == "tr":
                 x, y = self.pop(2)
-                self.ctm = mul((1, 0, 0, 1, x, y), self.ctm)
+                self.turn(mul((1, 0, 0, 1, x, y), self.ctm))
             elif op == "sc":
                 x, y = self.pop(2)
-                self.ctm = mul((x, 0, 0, y, 0, 0), self.ctm)
+                self.turn(mul((x, 0, 0, y, 0, 0), self.ctm))
             elif op == "re":
                 a = self.pop(1)[0] % 360
                 co, si = {0: (1, 0), 90: (0, 1), 180: (-1, 0), 270: (0, -1)}.get(a, (1, 0))
-                self.ctm = mul((co, si, -si, co, 0, 0), self.ctm)
+                self.turn(mul((co, si, -si, co, 0, 0), self.ctm))
             elif op in ("gs", "sv"):
                 self.saved.append((self.ctm, self.cur, self.font, self.core, self.size, self.width,
                                    [list(p) for p in self.path], self.curved))
@@ -467,17 +477,32 @@ def read_ours(path: Path) -> list[dict]:
         seg: list[tuple] = []
         width, depth = 0.0, 0
         drawn = False  # inside the strokes of a letter
+        turned: list = []  # the matrices of text that is turned, for every open gsave
+
+        def at(x: float, y: float) -> tuple[float, float]:
+            for m in reversed([m for m in turned if m]):
+                x, y = m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]
+            return x * k, h - y * k
+
         for ln in chunk.split(b"\n"):
             t = OUR_TEXT.match(ln)
             if t:
                 raw = wpr.ps_string(b"(" + t[1] + b")")
-                p.glyphs.append((float(t[2]) * k, h - float(t[3]) * k, raw.decode("cp1252", "replace"), pt * k, *face))
+                p.glyphs.append((*at(float(t[2]), float(t[3])), raw.decode("cp1252", "replace"), pt * k, *face))
                 continue
             f = ln.split()
             if not f:
                 continue
+            if f[0] == b"gsave" and f[-1] == b"concat":
+                turned.append([float(v.strip(b"[]")) for v in f[1:7]])
+                depth += 1
+                continue
+            if f == [b"gsave"]:
+                turned.append(None)
+            elif f == [b"grestore"] and turned:
+                turned.pop()
             if ln.startswith(b"% U+") and len(f) == 4:  # a letter drawn as strokes
-                p.glyphs.append((float(f[2]) * k, h - float(f[3]) * k, chr(int(f[1][2:], 16)), pt * k, *face[:2], True))
+                p.glyphs.append((*at(float(f[2]), float(f[3])), chr(int(f[1][2:], 16)), pt * k, *face[:2], True))
                 drawn = True
                 continue
             if drawn:

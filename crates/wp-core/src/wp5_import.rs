@@ -731,6 +731,7 @@ impl Translator<'_> {
             packet.data[27..30].copy_from_slice(&[0x22, 0xFF, 0xFF]);
             packet.data.extend(style);
         }
+        self.note_options_of_styles();
         self.open_initial_style(out);
         if !has_codes {
             if let Some(full) = justification {
@@ -1230,6 +1231,24 @@ impl Translator<'_> {
     /// Date Code: a format string whose digits stand for the parts of today's date.
     fn date(&mut self, format: &[u8], out: &mut Vec<u8>) {
         put_date(format, &mut self.prefix, out);
+    }
+
+    /// Footnote and endnote options in the definitions of the styles. WP's converter reads these after the
+    /// initial codes and then takes them for those of the document, without writing what changed.
+    fn note_options_of_styles(&mut self) {
+        let src = self.src;
+        for (_, def) in src.packets.range(0x100..0x200) {
+            let size = |at: usize| usize::from(word(def, at).unwrap_or(0));
+            let mut rest = def.get(88..88 + size(78) + size(82)).unwrap_or(&[]);
+            while let Some((code, len)) = read_code(rest) {
+                rest = &rest[len..];
+                if let Code::Var(0xD2, sub @ (0x03 | 0x04), body) = code {
+                    let options = &mut self.notes[usize::from(sub - 3)];
+                    options.read(body);
+                    options.leave_out_changes();
+                }
+            }
+        }
     }
 
     /// How often the start codes of style `number` switch each attribute on, or its end codes off. WP

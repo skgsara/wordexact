@@ -252,8 +252,13 @@ saved by WP): the box stands on the page of its code, and the lines before the c
 those after it (box at the top: the first lines run beside it; box of full width or with text on
 neither side: all ten lines go below it; box 1500 below the top margin: the lines from the one that
 reaches it on run beside it). A box 9000 high, which leaves no room for the ten lines, goes to the
-next page with everything after its code. wordexact agrees except in the last case, where it keeps
-the box on the first page over the text ([note 27](27-line-breaking.md), page counts of the old files).
+next page with everything after its code. wordexact does the same since 2027-01-02, but on pages with
+columns ([note 27](27-line-breaking.md), section 4).
+
+## Size of text boxes
+
+Nine boxes printed by live WP (2027-01-02): an empty line behind the last return of the text counts in an automatic
+height. An automatic width is no more than the text needs, but a box without text keeps its width.
 
 ## Captions
 
