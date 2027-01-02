@@ -1812,7 +1812,7 @@ impl PageRenderer {
                 let (x0, x1, y0, y1) = (x0 - dx, x1 - dx, y0 - dy, y1 - dy);
                 // An upright one ends above the row of the next cell.
                 let high = if x0 == x1 { y1 - y0 } else { 1 };
-                buf.fill_rect_clipped(x0, y0, x1 - x0 + 1, high, TABLE_GUIDE, doc_clip);
+                buf.fill_rect_clipped(x0, y0, (x1 - x0).max(1), high, TABLE_GUIDE, doc_clip);
             }
             if config.show_table_gridlines {
                 for rule in &page.table_rules {
