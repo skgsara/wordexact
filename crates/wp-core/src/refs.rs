@@ -223,6 +223,13 @@ pub fn decode(prefix: Option<&WpdPrefix>, code: &RawVariableFunction) -> Option<
     })
 }
 
+impl crate::document::Document {
+    /// The style WP shows links in, once the document has one.
+    pub fn hyperlink_style(&self) -> Option<u16> {
+        self.styles().into_iter().find(|s| s.system_id == Some(STYLE_HYPERTEXT)).map(|s| s.pid)
+    }
+}
+
 /// Stands in front of the name of a macro that a hypertext link plays.
 pub const MACRO_LINK: &str = "macro:";
 

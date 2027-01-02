@@ -3,8 +3,9 @@
 //! left out. The icons are wordexact's own; where it has none the button shows letters.
 
 use crate::canvas::UiAction as A;
-use crate::edit_actions::EditAction as E;
+use crate::edit_actions::{EditAction as E, OutlineStep as O};
 use crate::format_actions::FormatAction as F;
+use crate::graphics_actions::GraphicsAction as G;
 use crate::icons::{apply_icon, IconId as I};
 use crate::tool_bar::BarKind;
 use crate::tools_actions::ToolsAction as T;
@@ -12,7 +13,7 @@ use fltk::button::Button;
 use fltk::enums::{Align, Color, Font, FrameType};
 use fltk::frame::Frame;
 use fltk::group::Group;
-use fltk::menu::Choice;
+use fltk::menu::{Choice, MenuButton};
 use fltk::prelude::*;
 use std::rc::Rc;
 use wp_core::{Attribute, Justification, NoteKind, RemoveMarkingsMode, TabAction};
@@ -30,6 +31,8 @@ enum Face {
 
 enum Item {
     Button(Face, &'static str, A),
+    /// A button that opens a menu.
+    Menu(Face, &'static str, Vec<(&'static str, A)>),
     Gap,
     FontFace,
     FontSize,
@@ -48,6 +51,30 @@ fn icon(icon: I, tip: &'static str, action: A) -> Item {
 
 fn text(letters: &'static str, tip: &'static str, action: A) -> Item {
     Item::Button(Face::Letters(letters), tip, action)
+}
+
+fn menu(letters: &'static str, tip: &'static str, lines: Vec<(&'static str, A)>) -> Item {
+    Item::Menu(Face::Letters(letters), tip, lines)
+}
+
+/// WP's Draw Object: the shapes, each drawn with the mouse.
+fn draw_object() -> Item {
+    use wp_core::draw_object::ShapeKind as S;
+    let shapes = [
+        ("Line", S::Line),
+        ("Polyline", S::Polyline),
+        ("Polygon", S::Polygon),
+        ("Rectangle", S::Rectangle),
+        ("Rounded Rectangle", S::RoundedRectangle),
+        ("Circle", S::Circle),
+        ("Ellipse", S::Ellipse),
+        ("Arrow", S::Arrow),
+    ];
+    menu("Draw", "Draw an object on the document", shapes.map(|(name, kind)| (name, A::Graphics(G::Draw(kind)))).to_vec())
+}
+
+fn browser() -> Item {
+    text("Web", "Launch your internet browser", A::File(crate::file_actions::FileAction::Browse))
 }
 
 /// New to Redo, which three of the bars begin with.
@@ -127,6 +154,9 @@ fn wordperfect_7() -> Vec<Item> {
         pictures(),
         vec![
             icon(I::SpellCheck, "Check and correct spelling", A::ShowSpellCheckerDialog),
+            text("Addr", "Open the address book", A::Tools(T::AddressBook)),
+            Item::Gap,
+            browser(),
             Item::Gap,
             text("?", "Find a page of the help", A::SearchHelp),
             text("PE", "Display the PerfectExpert", A::TogglePerfectExpert),
@@ -151,6 +181,7 @@ fn wordperfect_6() -> Vec<Item> {
         pictures(),
         vec![
             icon(I::SpellCheck, "Check and correct spelling", A::ShowSpellCheckerDialog),
+            text("Gram", "Check grammar", A::Tools(T::Grammatik)),
             Item::Gap,
             chart(),
             icon(I::DrawPicture, "Create a picture", A::ShowVectorDrawDialog),
@@ -172,8 +203,11 @@ fn font() -> Vec<Item> {
             text("\u{2190}abc", "Find the previous occurrence of the current word", A::Edit(E::FindWord { backward: true })),
             text("abc\u{2192}", "Find the next occurrence of the current word", A::Edit(E::FindWord { backward: false })),
             Item::Gap,
+            text("Fonts", "Select a font used recently", A::Edit(E::RecentFonts)),
             icon(I::FontDialog, "Change the font and its color", A::ShowFontDialog),
             icon(I::Symbols, "Insert WordPerfect symbols", A::ShowWpCharsDialog),
+            Item::Gap,
+            text("Prompt", "Display suggestions as you type", A::Tools(T::TogglePrompt)),
         ],
     ])
 }
@@ -210,21 +244,27 @@ fn graphics() -> Vec<Item> {
         Item::Gap,
         icon(I::TextBox, "Create a text box", A::ShowTextBoxDialog),
         text("\u{221a}x", "Create an equation", A::ShowEquationDialog),
-        text("Box", "Change the selected box", A::EditBox(None)),
+        text("Box", "Create a box of any style", A::Graphics(G::CustomBox)),
         Item::Gap,
+        draw_object(),
         text("\u{2014}", "Create a horizontal line", A::InsertGraphicsLine(false)),
         text("|", "Create a vertical line", A::InsertGraphicsLine(true)),
+        text("Line", "Create a line of any length and style", A::Graphics(G::CustomLine)),
+        Item::Gap,
+        text("Edit", "Change the selected box", A::EditBox(None)),
     ]
 }
 
 fn hyperlink_tools() -> Vec<Item> {
     vec![
+        text("Back", "Return from the bookmark", A::Edit(E::GoBack)),
         text("|\u{25c4}", "Find the previous hyperlink", A::Edit(E::FindHyperlink { backward: true })),
         text("\u{25ba}|", "Find the next hyperlink", A::Edit(E::FindHyperlink { backward: false })),
         text("Off", "Remove the current hyperlink", A::Edit(E::RemoveHyperlink)),
-        text("Link", "Create a hyperlink", A::ShowHyperlinkDialog),
-        Item::Gap,
+        text("Link", "Create a hyperlink, or change the one at the cursor", A::ShowHyperlinkDialog),
+        text("On/Off", "Activate or deactivate hyperlinks", A::Edit(E::ToggleLinks)),
         text("Mark", "Create, delete and go to bookmarks", A::ShowBookmarkDialog),
+        text("Style", "Change how hyperlinks look", A::Edit(E::HyperlinkStyle)),
     ]
 }
 
@@ -257,9 +297,15 @@ fn outline_tools() -> Vec<Item> {
     vec![
         text("\u{2190}", "Change the outline item to the previous level", A::PromoteOutline),
         text("\u{2192}", "Change the outline item to the next level", A::DemoteOutline),
+        text("\u{2191}", "Move the item with its family up; the level stays", A::Edit(E::Outline(O::Up))),
+        text("\u{2193}", "Move the item with its family down; the level stays", A::Edit(E::Outline(O::Down))),
         Item::Gap,
+        text("+", "Show the family of the outline item", A::Edit(E::Outline(O::ShowFamily))),
+        text("\u{2212}", "Hide the family of the outline item", A::Edit(E::Outline(O::HideFamily))),
+        text("Body", "Show or hide body text", A::Edit(E::Outline(O::BodyText))),
         text("#=", "Set the paragraph number to a value", A::ShowNumberValuesDialog),
         text("Def", "Select outline definitions", A::Tools(T::DefineOutline)),
+        text("Levels", "Show outline levels", A::Edit(E::OutlineLevels)),
     ]
 }
 
@@ -305,6 +351,8 @@ fn resume() -> Vec<Item> {
             Item::Gap,
             text("?", "Display the contents of the help", A::ShowHelpContents),
             Item::Gap,
+            browser(),
+            Item::Gap,
             chart(),
             icon(I::DrawPicture, "Create a picture", A::ShowVectorDrawDialog),
             icon(I::TextBox, "Create a text box", A::ShowTextBoxDialog),
@@ -345,7 +393,8 @@ fn tables() -> Vec<Item> {
             text("[Col]", "Select all cells in the current column of a table", A::Edit(E::SelectColumn)),
             Item::Gap,
             text("fx", "View and edit formulas in a table", A::ShowTableFormulaDialog),
-            text("\u{2211}", "Calculate the formulas of the document", A::RecalculateTables),
+            text("\u{2211}", "Sum the cells above, or to the left", A::Edit(E::QuickSum)),
+            text("Calc", "Calculate the formulas of the document", A::RecalculateTables),
         ],
     ])
 }
@@ -453,6 +502,24 @@ impl Rows {
                     }
                     let run = dispatch.clone();
                     b.set_callback(move |_| run(action.clone()));
+                    at += width + 2;
+                }
+                Item::Menu(face, tip, lines) => {
+                    let Face::Letters(letters) = face else { continue };
+                    fltk::draw::set_font(Font::Helvetica, 11);
+                    let width = fltk::draw::measure(letters, false).0 + 26;
+                    let mut b = MenuButton::new(at, top, width, height, letters);
+                    b.set_label_size(11);
+                    b.set_text_size(11);
+                    b.visible_focus(false);
+                    b.set_tooltip(tip);
+                    lines.iter().for_each(|l| _ = b.add_choice(l.0));
+                    let run = dispatch.clone();
+                    b.set_callback(move |b| {
+                        if let Some(line) = usize::try_from(b.value()).ok().and_then(|i| lines.get(i)) {
+                            run(line.1.clone());
+                        }
+                    });
                     at += width + 2;
                 }
                 Item::FontFace => {

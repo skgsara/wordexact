@@ -398,6 +398,7 @@ pub struct AppState {
     pub defer: bool,
     pending: bool,
     tools: tools::ToolsState,
+    recent_fonts: Vec<(String, f64)>,
 }
 
 impl AppState {
@@ -468,6 +469,7 @@ impl AppState {
             defer: false,
             pending: false,
             tools: tools::ToolsState::default(),
+            recent_fonts: Vec::new(),
         }
     }
 
@@ -5497,6 +5499,8 @@ impl AppState {
         if self.selects_parts() {
             return self.on_every_part(|s| s.set_font_face_only(family));
         }
+        let size = f64::from(self.font_and_layout_at_cursor().1) / 50.0;
+        self.note_font(family, size);
         self.change_font(Some(family), None);
         self.macro_recorder.record(RecordedAction::FontFace {
             family: family.to_string(),
@@ -5561,6 +5565,7 @@ impl AppState {
             return self.on_every_part(|s| s.apply_font_selection(family, size_pt, color_rgb, attrs));
         }
         let clamped_pt = size_pt.clamp(4.0, 144.0);
+        self.note_font(family, clamped_pt);
         let size_50pt = (clamped_pt * 50.0).round() as u32;
         let cur_sel = self.normalized_selection();
         let mut toggled_attrs = Vec::new();

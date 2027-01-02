@@ -40,6 +40,7 @@ mod places;
 pub use places::{TablePlace, TextCounts};
 mod search;
 mod settings_at;
+mod outline_families;
 pub mod table_styles;
 mod copied_text;
 pub use copied_text::CopiedText;

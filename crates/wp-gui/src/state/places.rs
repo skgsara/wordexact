@@ -47,6 +47,47 @@ impl AppState {
         self.re_render_at_caret();
     }
 
+    /// Fonts chosen in this window, the last one first.
+    pub fn recent_fonts(&self) -> &[(String, f64)] {
+        &self.recent_fonts
+    }
+
+    pub(super) fn note_font(&mut self, family: &str, size: f64) {
+        self.recent_fonts.retain(|f| !(f.0 == family && f.1 == size));
+        self.recent_fonts.insert(0, (family.to_string(), size));
+        self.recent_fonts.truncate(10);
+    }
+
+    pub fn change_outline(&mut self, step: crate::edit_actions::OutlineStep) -> bool {
+        use crate::edit_actions::OutlineStep as S;
+        let mut done = false;
+        self.apply_m1_edit("Outline", |doc, sel| {
+            *sel = None;
+            done = match step {
+                S::Up => doc.move_outline_family(true),
+                S::Down => doc.move_outline_family(false),
+                S::ShowFamily => doc.show_outline_family(),
+                S::HideFamily => doc.hide_outline_family(),
+                S::BodyText => doc.toggle_outline_body_text(),
+                S::Levels(n) => doc.show_outline_levels(n),
+            };
+        });
+        if !done {
+            self.set_status_message("There is nothing to change in the outline here.");
+        }
+        true
+    }
+
+    /// The Tables toolbar's QuickSum.
+    pub fn quick_sum(&mut self) -> bool {
+        let Some(formula) = self.document().quick_sum_formula() else {
+            self.set_status_message("There are no numbers above or to the left.");
+            return true;
+        };
+        self.table_set_formula(&formula, wp_core::CellNumberFormat::General);
+        true
+    }
+
     /// Select what lies between two tokens.
     pub fn select_between(&mut self, from: usize, to: usize) {
         self.remember_position();

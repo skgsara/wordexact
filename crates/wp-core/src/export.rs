@@ -4386,6 +4386,7 @@ mod tests {
             font_embed_mode: FontEmbedMode::Base14,
             page_subset: PageSubset::All,
             reverse_order: false,
+            booklet: None,
             emit_page_labels: true,
             metadata: ExportMetadata {
                 title: Some("Phase 5 (M3) Test".to_string()),

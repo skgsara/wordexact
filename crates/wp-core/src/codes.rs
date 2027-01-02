@@ -880,6 +880,9 @@ impl RawVariableFunction {
 
     /// Human-readable Reveal Codes label for formatting and pagination variable functions.
     pub fn formatting_reveal_label(&self) -> Option<String> {
+        if (self.group, self.subgroup) == (0xD4, 0x46) {
+            return Some("Hidden Txt".into());
+        }
         if let Some(code) = self.justification_code() {
             let name = match code {
                 0 => "Left",

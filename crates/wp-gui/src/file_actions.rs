@@ -37,6 +37,8 @@ pub enum FileAction {
     SheetEdit,
     SheetUpdate,
     SheetOptions,
+    /// The web browser of the system.
+    Browse,
 }
 
 impl FileAction {
@@ -892,6 +894,10 @@ pub fn run(action: FileAction, state: &State) -> bool {
                     false
                 }
             }
+        }
+        FileAction::Browse => {
+            crate::help::browse_the_web();
+            false
         }
         FileAction::VersionRetrieveDocument => file_dialog::choose_file(directory(state).as_deref()).is_some_and(|p| retrieve(state, &p)),
         FileAction::VersionPreferences => {
