@@ -172,7 +172,11 @@ fn items_of_an_outline_with_styles_go_on_with_enter_and_tab() {
     let levels = std::array::from_fn(|i| if i == 0 { "(A)".to_string() } else { def.templates[i].clone() });
     doc.store_outline_definition(&OutlineStylePacket::custom("Mine", "", &levels, true), Some(pid));
     assert!(doc.plain_text().starts_with("(A)one\n(B)two\n"), "{:?}", doc.plain_text());
-    assert!(!doc.delete_outline_definition(pid));
+    // Live WP 8.1: its items go on in WP's Paragraph, the code goes and the packet stays as type 2E.
+    doc.delete_outline_definition(pid);
+    assert_eq!(doc.plain_text(), "1.one\n2.two\na.below\n\nb.last");
+    assert!(!doc.tokens().iter().any(|t| matches!(t, Token::RawVariable(v) if v.outline_define().is_some())));
+    assert!(doc.outline_definitions().is_empty());
 }
 
 #[test]
@@ -284,4 +288,60 @@ fn the_last_level_of_contents_can_wrap() {
     assert_eq!(made(F::FollowsEntry, true).0, "Head 1");
     assert_eq!(made(F::None, true), ("Head".into(), vec![0x30, 0, 0, 0x30, 0x8A, 0x8B]));
     assert_eq!(made(F::None, false), ("Head".into(), vec![0x30, 0, 0x8A, 0x8B]));
+}
+
+/// Build Hypertext Links: the numbers of an index lead to bookmarks WP names with a 1 and a number. The bytes are those
+/// of live WP 8.1, which also takes links and bookmarks away when it generates without the option.
+#[test]
+fn generated_page_numbers_can_be_links() {
+    use wp_core::generate::{generate_document_as, GenerateOptions};
+    let run = |doc: &mut Document, links| {
+        let how = GenerateOptions { links, ..Default::default() };
+        generate_document_as(doc, &FallbackMetrics, &LayoutOptions::default(), None, how);
+    };
+    let mut doc = pages();
+    doc.move_cursor_doc_start();
+    doc.insert_definition_with(&RefDefinition::Index { format: FOLLOWS, combine: true }, &DefinitionOptions::default());
+    run(&mut doc, true);
+    for doc in [&doc, &again(&doc)] {
+        let links: Vec<String> = doc.hyperlinks().into_iter().map(|l| l.3).collect();
+        assert_eq!(links, ["1", "3", "3", "4"], "1-3 is two links");
+        for (.., def, _) in doc.hyperlinks() {
+            assert!(doc.find_bookmark(&def.bookmark).is_some());
+        }
+        let packets: Vec<&[u8]> = doc.wpd_prefix().unwrap().packets.iter().filter(|p| p.packet_type == 0x09).map(|p| &p.data[..]).collect();
+        assert_eq!(packets[0], [0, 0, 0x0C, 0, 1, 0, 1, 0, 0, 0]);
+        assert_eq!(packets.len(), 4);
+    }
+    let text = doc.plain_text();
+    let mut doc = again(&doc);
+    run(&mut doc, false);
+    assert_eq!((doc.hyperlinks().len(), doc.bookmarks().len(), doc.plain_text()), (0, 0, text));
+}
+
+/// The text of subdocuments counts for Generate. Live WP 8.1 leaves them expanded with Save Subdocuments and makes them
+/// links again without it, and the files stay as they are.
+#[test]
+fn subdocuments_are_read_to_generate() {
+    use wp_core::generate::{generate_document_as, GenerateOptions};
+    let dir = std::env::temp_dir().join(format!("wordexact-generate-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut sub = Document::new();
+    sub.insert_index_mark("Inside", "");
+    sub.insert_str("text");
+    std::fs::write(dir.join("sub.wpd"), sub.to_wpd_bytes()).unwrap();
+    for save_subdocuments in [true, false] {
+        let mut doc = Document::new();
+        doc.insert_definition_with(&RefDefinition::Index { format: FOLLOWS, combine: true }, &DefinitionOptions::default());
+        doc.insert_token(Token::HardPage);
+        doc.insert_subdoc_link("sub.wpd");
+        let how = GenerateOptions { save_subdocuments, links: false };
+        let (_, missing) = generate_document_as(&mut doc, &FallbackMetrics, &LayoutOptions::default(), Some(&dir), how);
+        assert!(missing.is_empty());
+        assert!(doc.plain_text().contains("Inside 2"), "{}", doc.plain_text());
+        let [links, expanded] = wp_core::generate::subdocument_paths(&doc);
+        assert_eq!((links.len(), expanded.len()), if save_subdocuments { (0, 1) } else { (1, 0) });
+    }
+    assert_eq!(std::fs::read(dir.join("sub.wpd")).unwrap(), sub.to_wpd_bytes());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

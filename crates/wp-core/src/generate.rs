@@ -647,8 +647,11 @@ impl Generator {
         let mut xrefs_ok = 0usize;
         let mut xrefs_missing = 0usize;
 
+        // Definitions that cannot be read, such as a deleted one: their text stays as it is.
+        let mut unknown = 0usize;
+
         while i < prev_body.len() {
-            if let Some(end) = deleted_text_end(&prev_body, i) {
+            if let Some(end) = deleted_text_end(prev_body, i) {
                 if gen_depth == 0 {
                     next_body.extend_from_slice(&prev_body[i..end]);
                 }
@@ -658,6 +661,14 @@ impl Generator {
             let tok = &prev_body[i];
             if let Token::RawVariable(rv) = tok {
                 if rv.is_gen_txt_begin() {
+                    if gen_depth == 0 && unknown > 0 {
+                        unknown -= 1;
+                        let is_end = |t: &Token| matches!(t, Token::RawVariable(rv) if rv.is_gen_txt_end());
+                        let end = prev_body[i..].iter().position(is_end).map_or(prev_body.len(), |n| i + n + 1);
+                        next_body.extend_from_slice(&prev_body[i..end]);
+                        i = end;
+                        continue;
+                    }
                     gen_depth = gen_depth.saturating_add(1);
                     i += 1;
                     continue;
@@ -749,6 +760,7 @@ impl Generator {
                         i += 1;
                         continue;
                     }
+                    None if (rv.group, rv.subgroup) == (0xD3, 0x16) => unknown += 1,
                     _ => {}
                 }
             } else if gen_depth > 0 {

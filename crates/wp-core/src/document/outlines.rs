@@ -86,14 +86,16 @@ impl Document {
     pub fn delete_outline_definition(&mut self, pid: u16) {
         let uses = |t: &Token| matches!(t, Token::RawVariable(v) if v.outline_define().is_some_and(|d| d.0 == Some(pid)));
         let used: Vec<usize> = self.tokens.iter().enumerate().filter(|(_, t)| uses(t)).map(|(i, _)| i).collect();
-        self.wpd_prefix_for_edit().drop_definition(pid, !used.is_empty());
+        let prefix = self.wpd_prefix_for_edit();
+        let gone = prefix.outline_style_by_pid(pid).map(|d| d.hash);
+        prefix.drop_definition(pid, !used.is_empty());
         for i in used.iter().rev() {
             self.splice_tokens_raw(*i, *i + 1, Vec::new());
             self.cursor -= usize::from(self.cursor > *i);
         }
         self.note_prefix_mutated();
         if !used.is_empty() {
-            self.renumber_outline_items();
+            self.renumber_items_of(gone);
         }
     }
 
@@ -301,6 +303,11 @@ impl Document {
 
     /// Write the numbers of all items as they are now.
     pub(super) fn renumber_outline_items(&mut self) {
+        self.renumber_items_of(None);
+    }
+
+    /// The same when the definition with the identity `gone` has been deleted: its items are WP's Paragraph now.
+    fn renumber_items_of(&mut self, gone: Option<u16>) {
         let Some(prefix) = self.wpd_prefix() else { return };
         let definitions: std::collections::BTreeMap<u16, OutlineStylePacket> =
             prefix.packets.iter().filter_map(|p| Some((p.id, p.parse_outline_style()?))).collect();
@@ -315,7 +322,7 @@ impl Document {
             }
             let def = match state.pid {
                 Some(pid) => definitions.get(&pid),
-                None => Some(&standard).filter(|d| v.outline_item_hash() == Some(d.hash)),
+                None => Some(&standard).filter(|d| v.outline_item_hash().is_some_and(|h| h == d.hash || Some(h) == gone)),
             };
             let (Some(level), Some(def)) = (level, def) else { continue };
             let off = |t: &Token| matches!(t, Token::RawVariable(v) if v.is_outline_item_off());

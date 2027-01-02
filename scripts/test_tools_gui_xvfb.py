@@ -85,9 +85,22 @@ class Tools(P.Phase14):
         g.key("Return")  # Insert
         g.no_dialog()
         g.key("ctrl+F9")
-        self.answer(g, "Generate", shot="generate")
+        wid = g.dialog("Generate")
+        g.shot("generate")
+        self.click_in(g, wid, 170, 60)  # Options...
+        sub = g.dialog("Generate Options")
+        self.click_in(g, sub, 20, 47)  # Build Hypertext Links
+        g.shot("generate_options")
+        self.click_in(g, sub, 40, 87)  # OK
+        self.answer(g, "Generate")
         time.sleep(0.5)
         codes, _ = self.saved(g, doc)
+        assert codes.count("[Hypertext") == 2 and codes.count("[Bookmark") == 1, codes
+        g.key("ctrl+F9")
+        self.answer(g, "Generate")
+        time.sleep(0.5)
+        codes, _ = self.saved(g, doc)
+        assert "[Hypertext" not in codes and "[Bookmark" not in codes, codes
         assert "First words[" in codes and "First words" in codes.split("[Def Mark", 1)[1], codes
         text = self.state(doc, {"cmd": "list_references"})[0]
         assert text["lists"] == ["Figures"] and text["definitions"][0]["page_format"] == "p. [Pg #]", text
