@@ -1699,7 +1699,7 @@ impl PageRenderer {
                 self.draw_layout_lines(
                     buf,
                     &page.watermark_lines,
-                    Ground { left_wpu: 0, guides: &guides },
+                    Ground { left_wpu: 0, guides: &guides, in_box: false },
                     None,
                     sheet_x,
                     sheet_y,
@@ -1876,7 +1876,7 @@ impl PageRenderer {
             self.draw_layout_lines(
                 buf,
                 &page.other_lines,
-                Ground { left_wpu: 0, guides: &guides },
+                Ground { left_wpu: 0, guides: &guides, in_box: false },
                 None,
                 sheet_x,
                 sheet_y,
@@ -1895,7 +1895,7 @@ impl PageRenderer {
             self.draw_layout_lines(
                 buf,
                 &page.lines,
-                Ground { left_wpu: 0, guides: &guides },
+                Ground { left_wpu: 0, guides: &guides, in_box: false },
                 sel,
                 sheet_x,
                 sheet_y,
@@ -1946,7 +1946,7 @@ impl PageRenderer {
                 self.draw_layout_lines(
                     buf,
                     &page.line_numbers,
-                    Ground { left_wpu: 0, guides: &guides },
+                    Ground { left_wpu: 0, guides: &guides, in_box: false },
                     None,
                     sheet_x,
                     sheet_y,
@@ -1965,7 +1965,7 @@ impl PageRenderer {
                 self.draw_layout_lines(
                     buf,
                     &page.footnote_lines,
-                    Ground { left_wpu: 0, guides: &guides },
+                    Ground { left_wpu: 0, guides: &guides, in_box: false },
                     None,
                     sheet_x,
                     sheet_y,
@@ -1984,7 +1984,7 @@ impl PageRenderer {
                 self.draw_layout_lines(
                     buf,
                     &page.endnote_lines,
-                    Ground { left_wpu: 0, guides: &guides },
+                    Ground { left_wpu: 0, guides: &guides, in_box: false },
                     None,
                     sheet_x,
                     sheet_y,
@@ -2004,7 +2004,7 @@ impl PageRenderer {
                     self.draw_layout_lines(
                         buf,
                         &page.header_lines,
-                        Ground { left_wpu: 0, guides: &guides },
+                        Ground { left_wpu: 0, guides: &guides, in_box: false },
                         None,
                         sheet_x,
                         sheet_y,
@@ -2023,7 +2023,7 @@ impl PageRenderer {
                     self.draw_layout_lines(
                         buf,
                         &page.footer_lines,
-                        Ground { left_wpu: 0, guides: &guides },
+                        Ground { left_wpu: 0, guides: &guides, in_box: false },
                         None,
                         sheet_x,
                         sheet_y,
@@ -2042,7 +2042,7 @@ impl PageRenderer {
                     self.draw_layout_lines(
                         buf,
                         std::slice::from_ref(pn_line),
-                        Ground { left_wpu: 0, guides: &guides },
+                        Ground { left_wpu: 0, guides: &guides, in_box: false },
                         None,
                         sheet_x,
                         sheet_y,
@@ -2567,7 +2567,7 @@ impl PageRenderer {
                 self.draw_layout_lines(
                     &mut upright,
                     lines,
-                    Ground { left_wpu: gbox.content_x_wpu, guides: &[] },
+                    Ground { left_wpu: gbox.content_x_wpu, guides: &[], in_box: true },
                     None,
                     0,
                     0,
@@ -2599,7 +2599,7 @@ impl PageRenderer {
                 self.draw_layout_lines(
                     buf,
                     lines,
-                    Ground { left_wpu: gbox.x_wpu, guides: &[] },
+                    Ground { left_wpu: gbox.x_wpu, guides: &[], in_box: true },
                     None,
                     corner[0],
                     corner[1],
@@ -2717,7 +2717,7 @@ impl PageRenderer {
             self.draw_layout_lines(
                 buf,
                 &gbox.caption_lines,
-                Ground { left_wpu: gbox.x_wpu, guides: &[] },
+                Ground { left_wpu: gbox.x_wpu, guides: &[], in_box: true },
                 None,
                 corner[0],
                 corner[1],
@@ -2761,7 +2761,7 @@ impl PageRenderer {
         let px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, i128::from(render_dpi), 1200) };
         let mut columns: Vec<i32> = Vec::new();
         let len_px = |wpu: i32| -> i32 { scale.wpu_to_px(wpu, dpi) };
-        for (line, standing) in with_standing(lines) {
+        for (line, standing) in with_standing(lines, ground.in_box) {
             let line_h_px = len_px(line.line_height_wpu);
             let (pad, near) = (25.max(line_h_px + 1), wpu_to_screen_y(line.y_top_wpu));
             if near + line_h_px + pad < doc_clip[1] || near - pad > doc_clip[3] {
@@ -3553,7 +3553,7 @@ struct Standing {
     in_cell: bool,
     /// For the first line of a cell: the top of the cell.
     cell_top: Option<i32>,
-    /// Another line begins where this one ends; WP draws it over what hangs down from this one.
+    /// Nothing of this line shows below its last row: another line begins there, or it is neither in a cell nor in a box.
     covered: bool,
 }
 
@@ -3564,10 +3564,12 @@ struct Ground<'a> {
     left_wpu: i32,
     /// Places of upright guide lines. Text that begins there leaves their pixel column free.
     guides: &'a [i32],
+    /// The text of a graphics box.
+    in_box: bool,
 }
 
 /// Each line with its standing. `lines` are in their order in the document.
-fn with_standing(lines: &[LayoutLine]) -> impl Iterator<Item = (&LayoutLine, Standing)> {
+fn with_standing(lines: &[LayoutLine], in_box: bool) -> impl Iterator<Item = (&LayoutLine, Standing)> {
     let mut cell: Option<[i32; 4]> = None;
     lines.iter().enumerate().map(move |(i, line)| {
         let bottom = line.y_top_wpu.saturating_add(line.line_height_wpu);
@@ -3575,7 +3577,12 @@ fn with_standing(lines: &[LayoutLine]) -> impl Iterator<Item = (&LayoutLine, Sta
             Some(place) => Some(place.rect(line)),
             None => cell.filter(|c| c[0] <= line.margin_left_wpu && line.margin_left_wpu < c[2] && bottom <= c[3]),
         };
-        let covered = lines.get(i + 1).is_some_and(|next| next.y_top_wpu > line.y_top_wpu && (next.y_top_wpu - bottom).abs() < 12);
+        // Text outside of tables and boxes always ends with its line. In a cell, the lines of the cells after it cut it too.
+        let covered = cell.is_none() && !in_box
+            || lines[i + 1..]
+                .iter()
+                .take_while(|next| next.y_top_wpu < bottom + 12)
+                .any(|next| next.y_top_wpu > line.y_top_wpu && (next.y_top_wpu - bottom).abs() < 12);
         (line, Standing { in_cell: cell.is_some(), cell_top: line.cell.as_ref().map(|c| c.rect(line)[1]), covered })
     })
 }
@@ -3642,7 +3649,7 @@ fn rows_of(line: &LineBox, standing: Standing, y_px: &impl Fn(i32) -> i32, len_p
 /// Pixel column of every glyph of a line, relative to the left edge of the page (note 29,
 /// section 6.3). In a run that starts at p0, a glyph at p stands at start + round(p - p0). A run
 /// ends where the style changes; the next one starts at start + round(length of the run). After
-/// a jump (a tab, an indent) the position is rounded from the page edge again. `from_wpu`: where the
+/// a jump (a tab, an indent) and at the point of a decimal tab the position is rounded from the page edge again. `from_wpu`: where the
 /// columns are counted from.
 fn run_columns(glyphs: &[wp_core::layout::PositionedGlyph], from_wpu: i32, px: &impl Fn(i64) -> i32, out: &mut Vec<i32>) {
     out.clear();
@@ -3651,7 +3658,7 @@ fn run_columns(glyphs: &[wp_core::layout::PositionedGlyph], from_wpu: i32, px: &
     for (i, g) in glyphs.iter().enumerate() {
         let x = i64::from(g.x_wpu);
         match i.checked_sub(1).map(|j| &glyphs[j]) {
-            Some(prev) if i64::from(prev.x_wpu) + i64::from(prev.advance_wpu) == x => {
+            Some(prev) if !g.new_run && i64::from(prev.x_wpu) + i64::from(prev.advance_wpu) == x => {
                 // The letters of a code, like those of a merge command, are a run of their own.
                 let of_a_code = |j: usize| glyphs[j].token_index == glyphs[j + 1].token_index;
                 let code_ends = prev.token_index != g.token_index
@@ -3661,7 +3668,6 @@ fn run_columns(glyphs: &[wp_core::layout::PositionedGlyph], from_wpu: i32, px: &
                     start_wpu = x;
                 }
             }
-            Some(prev) if same_run(prev, g) => {}
             _ => {
                 start_px = px(x - i64::from(from_wpu));
                 start_wpu = x;
@@ -3682,6 +3688,7 @@ fn column_at(glyphs: &[wp_core::layout::PositionedGlyph], columns: &[i32], px: &
     // The run the glyph stands in: back to where it starts.
     let mut first = i;
     while first > 0
+        && !glyphs[first].new_run
         && same_run(&glyphs[first - 1], &glyphs[first])
         && glyphs[first - 1].x_wpu.saturating_add(glyphs[first - 1].advance_wpu) == glyphs[first].x_wpu
     {
@@ -3869,7 +3876,7 @@ fn draw_spell_squiggles(
     let text_dpi = i128::from(scale.text_dpi(dpi));
     let px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, text_dpi, 1200) };
     let mut columns: Vec<i32> = Vec::new();
-    for (line, standing) in with_standing(lines) {
+    for (line, standing) in with_standing(lines, false) {
         let line_h_px = len_px(line.line_height_wpu);
         let (pad, near) = (25.max(line_h_px + 1), wpu_to_screen_y(line.y_top_wpu));
         if near + line_h_px + pad < doc_clip[1] || near - pad > doc_clip[3] {
@@ -4728,6 +4735,7 @@ mod tests {
             strikeout_offset_wpu: 0,
             color_rgb: [0, 0, 0],
             highlight_rgb: None,
+            new_run: false,
         }
     }
 

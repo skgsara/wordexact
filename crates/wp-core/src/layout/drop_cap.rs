@@ -179,6 +179,7 @@ pub(super) fn place(
                 strikeout_offset_wpu: own.strikeout_offset_wpu,
                 color_rgb: dec.color_rgb,
                 highlight_rgb: dec.highlight_rgb,
+                new_run: false,
             });
         }
         at_x += item.advance_wpu;

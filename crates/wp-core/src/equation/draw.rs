@@ -626,6 +626,7 @@ fn positioned(ch: char, style: &FontStyle, x: i32, baseline: i32, advance: i32) 
         reverse_video: false,
         color_rgb: [0, 0, 0],
         highlight_rgb: None,
+        new_run: false,
         underline_offset_wpu: 24,
         underline_thickness_wpu: 12,
         strikeout_offset_wpu: 0,

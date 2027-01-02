@@ -586,6 +586,9 @@ pub struct PositionedGlyph {
     /// Color behind highlighted text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highlight_rgb: Option<[u8; 3]>,
+    /// The point of a decimal tab: the window counts its columns from here anew.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_run: bool,
 }
 
 fn is_black_rgb(rgb: &[u8; 3]) -> bool {
@@ -3058,6 +3061,8 @@ fn finalize_line_core(
         run_sub = p.offset;
     }
 
+    // The character that the decimal tab before it aligns.
+    let mut point = None;
     for (i, it) in items.iter().enumerate() {
         let gx = ml + div_round_i64(run_sub, SUB_WPU_PER_WPU) as i32;
         if let Some(ctok) = cursor_tok {
@@ -3101,6 +3106,9 @@ fn finalize_line_core(
             stretched = true;
         }
 
+        if it.kind == PendingKind::Tab {
+            point = it.tab_meta.as_ref().filter(|t| t.align == crate::codes::TabAlign::Decimal).map(|t| t.decimal_align_char);
+        }
         if i < vis_end {
             if let Some(ref tm) = it.tab_meta {
                 if tm.dot_leader && tm.dot_step_wpu > 0 {
@@ -3142,6 +3150,7 @@ fn finalize_line_core(
                             strikeout_offset_wpu: tm.dot_lm.strikeout_offset_wpu,
                             color_rgb: tm.dot_dec.color_rgb,
                             highlight_rgb: tm.dot_dec.highlight_rgb,
+                            new_run: false,
                         });
                         dx += dot_step;
                     }
@@ -3183,7 +3192,9 @@ fn finalize_line_core(
                     strikeout_offset_wpu: bars.2,
                     color_rgb: dec.color_rgb,
                     highlight_rgb: dec.highlight_rgb,
+                    new_run: point == Some(ch),
                 });
+                point = point.filter(|p| *p != ch);
             }
         }
         if i < vis_end {
