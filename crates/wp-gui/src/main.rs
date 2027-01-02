@@ -49,6 +49,7 @@ mod reference_forms;
 mod state;
 mod tool_bar;
 mod tools_actions;
+mod outline_definitions;
 mod style_forms;
 mod table_dialogs;
 mod toolbars;

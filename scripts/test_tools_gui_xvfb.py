@@ -215,9 +215,19 @@ class Tools(P.Phase14):
         wid = g.dialog("Edit Outline Definition")
         self.fill(g, wid, 200, 18, "Mine")
         self.fill(g, wid, 215, 116, "A)")
+        self.click_in(g, wid, 60, 275)  # Associated Style: the first row, Level 1
+        g.key("Down")  # Heading 1
         g.shot("edit_outline")
-        g.key("Return")
+        self.click_in(g, wid, 40, 434)  # OK
+        wid = g.dialog("Outline Define")
+        self.click_in(g, wid, 252, 87)  # Options
+        g.key("Down", "Return")  # Setup...
+        sub = g.dialog("Outline Define Setup")
+        g.shot("outline_setup")
+        self.click_in(g, sub, 20, 81)  # no System Styles
+        self.click_in(g, sub, 40, 130)  # OK
         g.dialog("Outline Define")
+        g.shot("outline_define_own")
         g.key("Return")
         g.no_dialog()
         self.menu(g, "i", "n")
@@ -227,6 +237,9 @@ class Tools(P.Phase14):
         mine = [o for o in outlines if o["name"] == "Mine"]
         assert mine and mine[0]["templates"][0] == "A)", outlines
         assert "[Outline" in codes, codes
+        assert any(mine[0].get("styles", [])) or "Heading 1" in json.dumps(self.state(doc, {"cmd": "get_state"})), mine
+        answer = self.state(doc, {"cmd": "delete_outline", "name": "Mine"}, {"cmd": "dump_reveal_codes"})
+        assert "[Outline" not in answer[-1]["reveal_codes"], answer[-1]["reveal_codes"]
         return "OK (definition stored and started)"
 
     def styles(self) -> str:

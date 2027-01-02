@@ -199,7 +199,7 @@ impl ToolsCommand {
             Self::DeleteDefinition(spec) => {
                 let (def, _) = spec.parts()?;
                 if !doc.delete_definition(&def) {
-                    return Err("the definition is used in the text".into());
+                    return Err("there is no such definition".into());
                 }
             }
             Self::ListReferences => {
@@ -234,9 +234,7 @@ impl ToolsCommand {
             }
             Self::DeleteOutline { name } => {
                 let (pid, _) = outline_named(doc, &name).ok_or(format!("no outline definition {name}"))?;
-                if !doc.delete_outline_definition(pid) {
-                    return Err("the definition is used in the text".into());
-                }
+                doc.delete_outline_definition(pid);
             }
             Self::SetNoteNumberStyle { endnote, in_note, before, after } => {
                 use wp_core::style_contents::EditedStyle;

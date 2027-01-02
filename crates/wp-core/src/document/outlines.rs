@@ -81,18 +81,20 @@ impl Document {
         self.outline_state_at(self.cursor).pid
     }
 
-    /// Remove a definition no code uses.
-    pub fn delete_outline_definition(&mut self, pid: u16) -> bool {
-        let used = |t: &Token| matches!(t, Token::RawVariable(v) if v.outline_define().is_some_and(|d| d.0 == Some(pid)));
-        if self.tokens.iter().any(used) {
-            return false;
-        }
-        if let Some(p) = self.wpd_prefix_for_edit().packets.iter_mut().find(|p| p.id == pid) {
-            (p.packet_type, p.flags) = (0, 0);
-            p.data.clear();
+    /// Remove a definition. Where a code of the text used it, WP 8.1 takes that code out and keeps the packet as type
+    /// `0x2E`; the items go on with the outline before it or with WP's Paragraph.
+    pub fn delete_outline_definition(&mut self, pid: u16) {
+        let uses = |t: &Token| matches!(t, Token::RawVariable(v) if v.outline_define().is_some_and(|d| d.0 == Some(pid)));
+        let used: Vec<usize> = self.tokens.iter().enumerate().filter(|(_, t)| uses(t)).map(|(i, _)| i).collect();
+        self.wpd_prefix_for_edit().drop_definition(pid, !used.is_empty());
+        for i in used.iter().rev() {
+            self.splice_tokens_raw(*i, *i + 1, Vec::new());
+            self.cursor -= usize::from(self.cursor > *i);
         }
         self.note_prefix_mutated();
-        true
+        if !used.is_empty() {
+            self.renumber_outline_items();
+        }
     }
 
     /// Take the user's outline definitions of another document over; the names that came.
@@ -216,7 +218,13 @@ impl Document {
     fn level_style_codes_here(&self) -> Option<(std::ops::Range<usize>, u8)> {
         let start = self.open_paragraph_style(self.cursor)?;
         let Token::RawVariable(v) = &self.tokens[start] else { return None };
-        let id = self.wpd_prefix()?.packet_by_id(v.style_marker()?.1?)?.parse_style_data()?.system_id?;
+        let pid = v.style_marker()?.1?;
+        // A style that the definition names for a level (Associated Style) makes an item of that level.
+        let named = self.outline_in_force(self.cursor).and_then(|(_, d)| d.styles.iter().position(|s| *s == pid));
+        if let Some(at) = named {
+            return Some((start..self.para_style_codes_end(start)?, at as u8 + 1));
+        }
+        let id = self.wpd_prefix()?.packet_by_id(pid)?.parse_style_data()?.system_id?;
         let level = [LEVEL_1, LEGAL_1, HEADING_1].into_iter().find_map(|first| id.checked_sub(first).filter(|n| *n < 8))? as u8 + 1;
         // A heading is an item only in the outline Headings.
         if id >= HEADING_1 && !self.outline_in_force(self.cursor).is_some_and(|(_, d)| d.is_headings()) {

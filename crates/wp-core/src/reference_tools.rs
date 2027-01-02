@@ -144,18 +144,12 @@ impl Document {
         })
     }
 
-    /// Remove the stored definition `def`; `false` if a code of the text uses it.
+    /// Remove the stored definition `def`. A code of the text that used it stays, but nothing is generated for it any
+    /// more, as in live WP 8.1. `false` if there is no such definition.
     pub fn delete_definition(&mut self, def: &RefDefinition) -> bool {
-        let Some(pid) = self.named_packet(def) else { return true };
-        if self.uses_packet(pid) {
-            return false;
-        }
-        let prefix = self.wpd_prefix_for_edit();
-        if let Some(p) = prefix.packets.iter_mut().find(|p| p.id == pid) {
-            // An empty slot, as WP leaves behind: numbers of packets must not change.
-            (p.packet_type, p.flags) = (0, 0);
-            p.data.clear();
-        }
+        let Some(pid) = self.named_packet(def) else { return false };
+        let used = self.uses_packet(pid);
+        self.wpd_prefix_for_edit().drop_definition(pid, used);
         self.note_prefix_mutated();
         true
     }

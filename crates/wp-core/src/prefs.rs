@@ -449,8 +449,18 @@ pub struct FileMenuPrefs {
     pub link_icons: bool,
     /// QuickList of the file dialogs: `path` or `path|description`, one in a line.
     pub quicklist: String,
+    /// Outline Define > Options > Setup: whether definitions of the document, the personal library and WP's own are
+    /// listed, and whether new ones go to the personal library.
+    #[serde(default = "all_outlines")]
+    pub outlines_shown: [bool; 3],
+    #[serde(default)]
+    pub outlines_personal: bool,
     /// Personal Info of ExpressDocs: name, title, company, address, city, phone, fax.
     pub personal: [String; 7],
+}
+
+fn all_outlines() -> [bool; 3] {
+    [true; 3]
 }
 
 impl Default for FileMenuPrefs {
@@ -463,6 +473,8 @@ impl Default for FileMenuPrefs {
             links_on_open: false,
             link_icons: true,
             quicklist: String::new(),
+            outlines_shown: [true; 3],
+            outlines_personal: false,
             personal: Default::default(),
         }
     }
@@ -480,6 +492,8 @@ impl FileMenuPrefs {
             ("links_on_open".into(), self.links_on_open.to_string()),
             ("link_icons".into(), self.link_icons.to_string()),
             ("quicklist".into(), self.quicklist.clone()),
+            ("outlines_shown".into(), self.outlines_shown.map(|on| if on { "1" } else { "0" }).concat()),
+            ("outlines_personal".into(), self.outlines_personal.to_string()),
         ];
         out.extend(Self::PERSONAL.iter().zip(&self.personal).map(|(k, v)| (format!("personal_{k}"), v.clone())));
         out
@@ -494,6 +508,11 @@ impl FileMenuPrefs {
             "templates_dir" => self.templates_dir = val.into(),
             "links_on_open" => self.links_on_open = parse_bool_val(val)?,
             "quicklist" => self.quicklist = val.into(),
+            "outlines_shown" => {
+                let shown: Vec<bool> = val.chars().map(|c| c != '0').collect();
+                self.outlines_shown = shown.try_into().ok()?;
+            }
+            "outlines_personal" => self.outlines_personal = parse_bool_val(val)?,
             "link_icons" => self.link_icons = parse_bool_val(val)?,
             _ => {
                 let at = key.strip_prefix("personal_").and_then(|k| Self::PERSONAL.iter().position(|p| *p == k));

@@ -2029,6 +2029,18 @@ impl WpdPrefix {
         self.append_packet(0x00, PACKET_BOOKMARK_DATA, 1, payload)
     }
 
+    /// Take the definition in packet `pid` away. WP 8.1 turns one that the text used into a packet of type `0x2E`; an
+    /// unused one leaves an empty slot, because numbers of packets must not change.
+    pub(crate) fn drop_definition(&mut self, pid: u16, used: bool) {
+        let Some(p) = self.packets.iter_mut().find(|p| p.id == pid) else { return };
+        if used {
+            p.packet_type = 0x2E;
+        } else {
+            (p.packet_type, p.flags) = (0, 0);
+            p.data.clear();
+        }
+    }
+
     /// Look up and decode a Bookmark (`0x09`) packet by PID.
     pub fn bookmark_by_pid(&self, pid: u16) -> Option<BookmarkPacketData> {
         self.packet_by_id(pid)

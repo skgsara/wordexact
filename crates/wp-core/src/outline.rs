@@ -244,12 +244,12 @@ impl OutlineStylePacket {
     }
 
     /// Whether the items begin with their number at the margin, as those of Legal and Legal 2 do.
-    pub(crate) fn is_legal(&self) -> bool {
+    pub fn is_legal(&self) -> bool {
         self.flags & LEGAL != 0
     }
 
     /// WP's definition Headings, whose first five levels are its heading styles.
-    pub(crate) fn is_headings(&self) -> bool {
+    pub fn is_headings(&self) -> bool {
         self.flags == HEADINGS
     }
 

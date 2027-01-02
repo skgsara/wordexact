@@ -97,7 +97,7 @@ fn a_concordance_marks_whole_words_and_is_listed_as_it_is_written() {
 }
 
 #[test]
-fn a_list_is_stored_changed_and_kept_while_it_is_used() {
+fn a_list_is_stored_changed_and_deleted() {
     let mut doc = Document::new();
     let list = |format| RefDefinition::List(DefList { name: "Figs".into(), format });
     let options = DefinitionOptions { captions: Some(0x81), ..Default::default() };
@@ -108,11 +108,19 @@ fn a_list_is_stored_changed_and_kept_while_it_is_used() {
     assert_eq!((&stored.definition, stored.options.captions), (&list(TocPageFormat::FlushRight), Some(0x81)));
     doc.insert_str("Some text");
     doc.insert_definition_with(&list(FOLLOWS), &options);
-    assert!(!doc.delete_definition(&list(FOLLOWS)));
     let doc = again(&doc);
     assert_eq!(doc.list_names(), ["Figs"]);
     // WP puts the code in front of the paragraph.
     assert!(doc.plain_text().starts_with("<< List will generate here >>Some text"));
+    // Deleted while it is in the text: WP keeps the code and makes its packet one of type 2E.
+    let mut doc = doc;
+    assert!(doc.delete_definition(&list(FOLLOWS)));
+    assert!(!doc.delete_definition(&list(FOLLOWS)), "it is gone");
+    let doc = again(&doc);
+    assert!(doc.named_definitions().is_empty());
+    let codes: Vec<(u8, u8)> = doc.tokens().iter().filter_map(|t| if let Token::RawVariable(v) = t { Some((v.group, v.subgroup)) } else { None }).collect();
+    assert!(codes.contains(&(0xD3, 0x16)));
+    assert!(doc.wpd_prefix().unwrap().packets.iter().any(|p| p.packet_type == 0x2E));
 }
 
 #[test]

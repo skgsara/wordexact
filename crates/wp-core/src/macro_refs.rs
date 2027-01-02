@@ -212,7 +212,7 @@ pub(crate) fn run(
             let toa = name.starts_with("toa");
             let d = definition(doc, &if toa { text("sectionname", 0) } else { text("listname", 0) }, toa);
             if !doc.delete_definition(&d.definition) {
-                host.log_message(&format!("{name}: {} is used in the text and stays", d.name()));
+                host.log_message(&format!("{name}: there is no definition {}", d.name()));
             }
         }
         "listdefinitionretrieve" | "toadefinitionretrieve" => {

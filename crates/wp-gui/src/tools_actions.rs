@@ -2,7 +2,7 @@
 //! and recorded as WP's macro commands (docs/re/40-tools-menu.md).
 
 use crate::dialogs;
-use crate::reference_forms::{self as forms, ListAnswer, OutlineAnswer};
+use crate::reference_forms::{self as forms, ListAnswer};
 use crate::state::AppState;
 use crate::tool_bar::{BarKind, BarNames};
 use std::cell::RefCell;
@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wp_core::codes::{CrossRefKind, TocPageFormat};
 use wp_core::generate::{CondenseOptions, GenerateOptions, GenerateReport, MasterDocReport};
-use wp_core::outline::{OutlinePreset, OutlineStylePacket};
 use wp_core::reference_tools::{page_format_with_names, StoredDefinition};
 use wp_core::refs::{DefinitionOptions, RefDefinition};
 use wp_core::style_contents::EditedStyle;
@@ -236,7 +235,7 @@ pub fn dialog_for_command(name: &str) -> Option<crate::canvas::UiAction> {
     })
 }
 
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     format!("\"{}\"", text.replace('"', "\"\""))
 }
 
@@ -426,11 +425,7 @@ fn define_named(toa: bool, state: &Rc<RefCell<AppState>>) -> bool {
             }
             ListAnswer::Delete(at) => {
                 let Some(d) = all.get(at) else { continue };
-                let mut gone = true;
-                state.borrow_mut().apply_m1_edit("Deleted a definition", |doc, _| gone = doc.delete_definition(&d.definition));
-                if !gone {
-                    dialogs::show_error_dialog("The document uses this definition. Delete its code [Def Mark] in the text first.");
-                }
+                state.borrow_mut().apply_m1_edit("Deleted a definition", |doc, _| _ = doc.delete_definition(&d.definition));
                 chosen = at.saturating_sub(1);
                 changed = true;
             }
@@ -454,7 +449,7 @@ fn index_after(state: &Rc<RefCell<AppState>>, toa: bool, name: &str) -> usize {
 }
 
 /// Another document for Retrieve.
-fn open_other(state: &Rc<RefCell<AppState>>) -> Option<Document> {
+pub(crate) fn open_other(state: &Rc<RefCell<AppState>>) -> Option<Document> {
     let folder = state.borrow().folder_of_document();
     let path = crate::file_dialog::choose_file(folder.as_deref())?;
     let read = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| {
@@ -480,120 +475,6 @@ fn style_list(doc: &Document) -> Vec<String> {
     names.sort();
     names.dedup();
     names
-}
-
-fn define_outline(state: &Rc<RefCell<AppState>>) -> bool {
-    const PRESETS: [OutlinePreset; 7] = [
-        OutlinePreset::Bullets, OutlinePreset::Headings, OutlinePreset::Legal2, OutlinePreset::Legal, OutlinePreset::Numbers,
-        OutlinePreset::Outline, OutlinePreset::Paragraph,
-    ];
-    let mut chosen_name = "Paragraph".to_string();
-    let mut changed = false;
-    loop {
-        let stored = state.borrow().document().outline_definitions();
-        let mut all: Vec<(Option<u16>, OutlineStylePacket)> = stored.into_iter().map(|(pid, d)| (Some(pid), d)).collect();
-        for preset in PRESETS {
-            if !all.iter().any(|(_, d)| d.name.eq_ignore_ascii_case(preset.display_name())) {
-                all.push((None, OutlineStylePacket::of_wp(preset)));
-            }
-        }
-        all.sort_by_key(|(_, d)| d.name.to_lowercase());
-        let shown: Vec<OutlineStylePacket> = all.iter().map(|(_, d)| d.clone()).collect();
-        let chosen = shown.iter().position(|d| d.name.eq_ignore_ascii_case(&chosen_name)).unwrap_or(0);
-        let store = |def: &OutlineStylePacket, old: Option<u16>| {
-            state.borrow_mut().apply_m1_edit("Outline definition", |doc, _| {
-                doc.store_outline_definition(def, old);
-            });
-        };
-        let taken = |name: &str| shown.iter().any(|d| d.name.eq_ignore_ascii_case(name.trim()));
-        let refuse = |name: &str| dialogs::show_error_dialog(&format!("There is a definition with the name \"{name}\" already."));
-        match forms::define_outline(&shown, chosen, true) {
-            OutlineAnswer::Close => return changed,
-            OutlineAnswer::Use { at, restart } => {
-                let Some((pid, def)) = all.into_iter().nth(at) else { return changed };
-                let name = def.name.clone();
-                state.borrow_mut().apply_m1_edit("Define Outline", |doc, _| {
-                    let pid = pid.unwrap_or_else(|| doc.store_outline_definition(&def, None));
-                    doc.begin_outline(pid, restart);
-                });
-                state.borrow_mut().record_command(format!("OutlineStyleSelect (Style: {})", quoted(&name)));
-                return true;
-            }
-            OutlineAnswer::Create => {
-                let start = OutlineStylePacket::custom("", "", &OutlineStylePacket::from_preset(OutlinePreset::Paragraph, "").templates, true);
-                let Some(def) = forms::edit_outline(&start, true) else { continue };
-                if taken(&def.name) {
-                    refuse(&def.name);
-                    continue;
-                }
-                store(&def, None);
-                chosen_name = def.name;
-                changed = true;
-            }
-            OutlineAnswer::Edit(at) => {
-                let Some((pid, now)) = all.get(at) else { continue };
-                chosen_name = now.name.clone();
-                let Some(mut def) = forms::edit_outline(now, false) else { continue };
-                if !def.name.eq_ignore_ascii_case(&now.name) && taken(&def.name) {
-                    refuse(&def.name);
-                    continue;
-                }
-                if now.is_system() {
-                    // A changed definition of WP's own keeps its kind.
-                    let styled = if now.uses_level_styles() { now.flags } else { 0x23 };
-                    (def.name, def.flags) = (now.name.clone(), if def.uses_level_styles() { styled } else { 0x27 });
-                }
-                store(&def, *pid);
-                chosen_name = def.name;
-                changed = true;
-            }
-            OutlineAnswer::Copy(at) => {
-                let Some((_, now)) = all.get(at) else { continue };
-                let Some(name) = forms::ask_name("Copy Outline Definition", "Name of the copy:", "") else { continue };
-                if taken(&name) {
-                    refuse(&name);
-                    continue;
-                }
-                let mut def = OutlineStylePacket::custom(&name, &now.description, &now.templates, now.uses_level_styles());
-                def.styles = now.styles;
-                store(&def, None);
-                chosen_name = name;
-                changed = true;
-            }
-            OutlineAnswer::Delete(at) => {
-                let Some((pid, now)) = all.get(at) else { continue };
-                let Some(pid) = pid.filter(|_| !now.is_system()) else {
-                    dialogs::show_error_dialog("The definitions that wordexact has by itself stay.");
-                    continue;
-                };
-                let mut gone = true;
-                state.borrow_mut().apply_m1_edit("Deleted a definition", |doc, _| gone = doc.delete_outline_definition(pid));
-                if !gone {
-                    dialogs::show_error_dialog("The document uses this definition. Delete its code [Outline] in the text first.");
-                }
-                changed = true;
-            }
-            OutlineAnswer::Retrieve => {
-                let Some(from) = open_other(state) else { continue };
-                let mut names = Vec::new();
-                state.borrow_mut().apply_m1_edit("Retrieved definitions", |doc, _| names = doc.retrieve_outline_definitions(&from));
-                match names.first() {
-                    Some(name) => chosen_name = name.clone(),
-                    None => dialogs::show_error_dialog("That document has no outline definitions of its own."),
-                }
-                changed = true;
-            }
-            OutlineAnswer::SaveAs => {
-                let folder = state.borrow().folder_of_document();
-                let Some(path) = crate::file_dialog::choose_target(folder.map(|f| f.join("outlines.wpd")).as_deref()) else { continue };
-                let mut out = Document::new();
-                out.retrieve_outline_definitions(state.borrow().document());
-                if let Err(e) = crate::file_lock::write_unopened(&path, &out.to_wpd_bytes()) {
-                    dialogs::show_error_dialog(&e);
-                }
-            }
-        }
-    }
 }
 
 fn condense(state: &Rc<RefCell<AppState>>) -> bool {
@@ -859,7 +740,7 @@ pub fn run(action: ToolsAction, state: &Rc<RefCell<AppState>>) -> bool {
         }
         T::Merge(action) => return crate::merge_actions::run(action, state),
         T::CondenseMaster => return condense(state),
-        T::DefineOutline => return define_outline(state),
+        T::DefineOutline => return crate::outline_definitions::run(state),
         T::PlayWindow => {
             let source = state.borrow().document().plain_text();
             let res = state.borrow_mut().leave_macro_window(&source);
