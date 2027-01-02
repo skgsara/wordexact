@@ -218,3 +218,38 @@ Added in the review of this round: `StyleOn (Heading1Style!)` to `Heading5Style!
 the hard tab `E0 10`; `Type` writes `-` as the Hyphen code `84`, as the key does; `PosCharNext`,
 `PosCharPrevious`, `DeleteCharNext` and `DeleteCharPrevious` pass codes while Reveal Codes is closed
 (note 18, section 11). `Undo` and the place of `LineSpacing` are in note 40.
+
+## The shipped macros, recording and the command list (live WP 8.1, 2027-01-02)
+
+**The 28 shipped macros.** `scripts/check_shipped_macros.py` plays them in both programs and compares kind and order
+of the codes and the text. Dialogs are answered in the source, several macros with several answers, and
+WP's `draft.wpg` stands for pictures that are not in our copy of WP: 45 cases, all equal. Not compared: every value inside
+the codes of boxes; the codes `E2 00` and the line marks that only WP's own formatter writes. Macros that only
+open a dialog, a file or another program have no document to compare; the script names them.
+
+**Recording.** The recorder compares the document before and after each action (`macro_record.rs`) and writes WP's commands:
+`TableCreate` and `TablePosition`, rows, columns and cells with their formats, `FootnoteCreate ()` up to `Close ()`, `HeaderA (Create!)`,
+`CommentCreate`, `TextBoxCreate`, `EquationCreate` with `BoxEnd`, `BoxCreate` with `BoxImageRetrieve`, `BoxEdit` and
+`GraphicCreateChart`. 20 recorded macros were played in live WP: 19 gave the same codes as the document they were
+recorded from, the 20th differs only in WP's own marks at the end of a wrapped line. Shapes become a remark: WP's recorder ignores drawing
+on the page, and its macro language has no command for it. While WP records, clicks into the text do nothing.
+
+**The command list.** WP's compiler knows 2,103 names. 1,178 of them are unknown here (1,469 before). 1,315 are described in
+WP's macro reference; of these 446 are unknown here (729 before), 169 of them commands that open a dialog and do nothing in
+`wp-cli`; most of these open in the window. What is left is mostly about preferences, toolbars, menus, links between programs and sound.
+
+**Rules found on the way**
+
+- Codes go into a style only between `StyleCodes` and `SubstructureExit`. What stands outside changes the document.
+- `StyleDelete (..; LeavingCodes!)` leaves plain codes in place of the style.
+- `BookmarkCreate` calls its parameter `Name`, `CounterSetValue` takes one value for each level, and `OutlineStyleSelect` wants
+  the word `BulletsOutlnStyle!` and not a name.
+- A box that hangs at a paragraph or a page has its code at the start of the paragraph, behind those that are there.
+- `CounterSetMethod` writes `D9 00` with the first level and the methods.
+- `OutlineFamilyDragUp` and `...Down` lose text in WP itself. They are not built.
+- A macro with more than about 50 test cases ends WP 8.1 itself, so `scripts/wp_code_probe.py` plays 25 at a time. `CaseToggle` on a
+  block ends it too.
+
+**Not equal.** In the window a header or a box that is put in gets its code at the cursor. Attributes over several cells are
+written in each cell; WP writes one pair. `InitialCodesDoc` with `FontSize` has no effect in WP and has one here. The
+file `macro_params.rs` holds names of parameters and choices as WP's macro language has them, without any text of WP's help.

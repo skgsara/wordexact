@@ -7,7 +7,7 @@
 - **Spell Check...** goes through the document and stops at every word it does not know (Ctrl+F1). Add keeps a word, Skip All passes it. Load Dict... adds a word list or a Hunspell dictionary.
 - **Thesaurus...** shows words of similar and opposite meaning (Alt+F1).
 - **Grammatik...** checks grammar, punctuation and style in English (Alt+Shift+F1). See [Grammatik](tools.md#grammatik).
-- **QuickCorrect...** corrects usual slips while you type, and expands abbreviations of your own. Its pages also switch curly quotation marks, capitals at the start of a sentence, links from addresses, and what the line below tells.
+- **QuickCorrect...** corrects usual slips while you type, and expands abbreviations of your own. Its pages also switch curly quotation marks, capitals at the start of a sentence, links from addresses, and what the line below tells. Under QuickLinks you can give a word an address: `@` and the word become a link. **Exceptions...** lists abbreviations; after one of these the next word gets no capital.
   Type `*` or `1.` and press Tab to begin a list; Return makes the next item and Backspace ends the list. `----` and Return draws a line, `--` becomes a dash, and `1st` gets raised letters.
 - **Proofread > Spell-As-You-Go** puts a red line under unknown words while you type. **Proofread > Grammar-As-You-Go** also puts a blue line under mistakes in grammar. Click on a mark with the right button for suggestions. **Proofread > Off** ends both. They are on until you switch them off.
 - **Proofread > Prompt-As-You-Go** shows other words for the one at the cursor in a field on the property bar: corrections in red and blue, or words of a similar meaning in black. Choose one and it takes the place of the word.
@@ -38,7 +38,7 @@ Grammatik goes through the document and stops at each problem. It names the kind
 - **Check** chooses what is checked: the sentence, the paragraph, the document, the rest of it, or the selected text.
 - **Options > Writing Style...** chooses a style and how formal the text is. **Edit...** switches single kinds of rules on and off.
 
-The rules are wordexact's own. They look at a few words at a time: articles, verbs that do not fit their subject, wrong verb forms, words that sound alike, doubled words, commas and brackets, and wordy or worn expressions. They do not understand a sentence, so many mistakes stay unmarked, and now and then a right sentence is marked.
+The rules are wordexact's own. They look at articles, verbs that do not fit their subject, wrong verb forms, words that sound alike, doubled words, commas and brackets, and wordy or worn expressions. Some look at the whole sentence: two sentences joined by a comma, sentences without a main verb, very long chains, and a change of tense. These know only common words, so many mistakes stay unmarked, and now and then a right sentence is marked.
 
 ## Address Book
 <!-- index: Address Book; addresses; vCard; CSV; contacts -->
@@ -84,12 +84,12 @@ A form can play macros and print. wordexact asks before it does either. Files th
 **Sort...** puts lines, paragraphs, records or the rows of a table in order, by up to several keys (Alt+F9).
 
 ## Outline
-<!-- index: Outline Define; Edit Outline Definition; Copy Outline Definition; outline, levels; outline, own numbers -->
+<!-- index: Outline Define; Edit Outline Definition; Copy Outline Definition; outline, levels; outline, own numbers; Outline Define Setup; personal library -->
 
 - **Define Outline...** starts a numbered outline at the cursor. Choose the kind of numbers; Start New Outline begins at 1 again.
   - Create... makes a kind of your own. Choose a level, then type its number as it looks for the first item: `1`, `a`, `A`, `i`, `I` and `0` (two digits) stand for the number, all else is printed as typed, such as `(a)` or `1.1`.
-  - Numbers and Styles gives every item an indented style: Enter makes the next item, Tab at its start moves it one level down. Numbers Only puts just the number.
-  - Edit... changes a kind, and the numbers in the text with it. Options copies, deletes, retrieves from another document or saves.
+  - Numbers and Styles gives every item an indented style: Enter makes the next item, Tab at its start moves it one level down. Numbers Only puts just the number. Under Associated Style a level can have a heading or a paragraph style of the document instead.
+  - Edit... changes a kind, and the numbers in the text with it. Options copies, deletes, retrieves from another document or saves. Reset gives a changed kind of wordexact's own its first state. Setup... chooses which kinds are listed and whether new ones go into your personal library, which every document can use.
 - **Outline Promote** and **Outline Demote** move the item one level up or down.
 
 ## Highlight
@@ -107,7 +107,7 @@ A form can play macros and print. wordexact asks before it does either. Files th
 - **Set QuickMark** marks this place (Shift+Ctrl+Q), and **Find QuickMark** comes back to it (Ctrl+Q).
 
 ## Reference
-<!-- index: Reference; list; index; cross-reference; table of contents; table of authorities; Generate; Define List; Define Index; Define Table of Contents; Define Table of Authorities; Create List; Edit List; Create Table of Authorities; Edit Table of Authorities; Create Full Form; Edit Full Form; Counter; Page Number Format; List Style; Index Styles; Table of Contents Styles; concordance; captions, list of -->
+<!-- index: Reference; list; index; cross-reference; table of contents; table of authorities; Generate; Define List; Define Index; Define Table of Contents; Define Table of Authorities; Create List; Edit List; Create Table of Authorities; Edit Table of Authorities; Generate Options; Create Full Form; Edit Full Form; Counter; Page Number Format; List Style; Index Styles; Table of Contents Styles; concordance; captions, list of -->
 
 Each of these commands shows a bar above the page. Mark the places with it first, then put the list where it belongs with Define..., and write it with Generate....
 
@@ -116,6 +116,6 @@ Each of these commands shows a bar above the page. Mark the places with it first
 - **Reference > Index**: type a heading, or select the word, and press Mark. In Define... you can name a concordance: a document with one word or phrase in each paragraph. All its words go into the index by themselves, and words that only begin alike do not. An index mark beside a word in the concordance gives it another heading.
 - **Reference > Cross-Reference**: give a place a name with Mark Target, and refer to it elsewhere with Mark Reference. The button Reference says what is shown: the page, the number of a note, a caption or an item.
 - **Reference > Table of Authorities**: select an authority where it is named in full and press Create Full Form.... Mark later places with its short form. Every section has a name and a table of its own.
-- **Reference > Generate...** writes all tables, lists and references (Ctrl+F9). Do it again when the text has changed.
+- **Reference > Generate...** writes all tables, lists and references (Ctrl+F9). Do it again when the text has changed. Subdocuments are read for it. Under Options..., Build Hypertext Links makes every page number a link to its place, and Save Subdocuments leaves the subdocuments expanded, so that condensing saves what was written in them.
 
 Page Numbering... in the dialogs gives the numbers a form of their own, such as `Page [Pg #]`.

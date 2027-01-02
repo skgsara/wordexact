@@ -71,7 +71,7 @@ A setting from this menu holds from the cursor on, to the next setting of its ki
 <!-- index: Overstrike; Manual Kerning; Printer Command; Advance; Word Spacing and Letterspacing; spacing between words; spacing between letters -->
 
 - **Typesetting > Advance...** moves the text that follows up, down, left, right, or to an exact place on the page.
-- **Typesetting > Word/Letter Spacing...** sets the space between words and between letters.
+- **Typesetting > Word/Letter Spacing...** sets the space between words and between letters, as a part of the usual space or with Set Pitch as letters to the inch. The two fields follow each other.
 - **Typesetting > Overstrike...** prints several characters in the same place.
 - **Typesetting > Manual Kerning...** moves two letters closer together or further apart.
 - **Typesetting > Printer Command...** sends a command to a PostScript printer. Use it only if you know the printer's language.
@@ -83,9 +83,14 @@ A setting from this menu holds from the cursor on, to the next setting of its ki
 - **Labels...** lays out sheets of labels.
 
 ## Styles
-<!-- index: Styles; Create Style; styles; headings -->
+<!-- index: Styles; Create Style; Styles Editor; Copy Style; Delete Styles; styles; headings; Enter key in a style -->
 
-**Styles...** keeps formatting under a name (Alt+F8). **Edit...** opens the codes of a style in a window of their own; OK on the bar keeps them, and all text that uses the style changes. Five heading levels are there from the start, and they are in the property bar too.
+**Styles...** keeps formatting under a name (Alt+F8). Choose a style and press Apply; `<None>` takes the style of the paragraph away. Five heading levels are there from the start, and they are in the property bar too.
+
+- **Create...** makes a style.
+- **Edit...** opens the codes of a style in a window of their own. OK on the bar keeps them, and all text that uses the style changes. Off Codes shows the codes at its end.
+- **Properties...** has the name, a description, the type, and what Enter does in the style: with Enter Key will Chain to it goes on with the same style, with another one, or ends the style.
+- **Options** copies and deletes a style, takes the styles of another document over (Retrieve...), and writes yours into a file (Save As...). Delete asks whether the formatting stays in the text.
 
 ## Graphics styles
 <!-- index: Graphics Styles; Create Graphics Style; Edit Box Style; Edit Line Style; Edit Border Style; Edit Fill Style; round corners; shadow -->

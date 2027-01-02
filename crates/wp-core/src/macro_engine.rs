@@ -1982,6 +1982,11 @@ impl Interpreter {
         let done = self.run_statements(stmts, host);
         // A macro that ends inside a note leaves it, with what it has written there.
         while crate::macro_parts::leave(&mut self.parts, host, true, &mut self.box_text) {}
+        // The same for an envelope whose definition has no end: the document of the macro comes back.
+        if let Some(outer) = self.envelope.outer.take() {
+            host.set_selection_anchor(None);
+            self.envelope.form = Some(std::mem::replace(host.document_mut(), outer));
+        }
         done
     }
 

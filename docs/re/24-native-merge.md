@@ -133,7 +133,27 @@ Five more forms in the review: three are equal (REPEATROW beside a condition; in
 behind the table). Two are not, both with a field behind the command: with REPEATROW in front of the
 fields of its row (`{REPEATROW}{Tier}`, `{Name}`), `{Note}` in the next row is empty in WP and has the
 value of the last record here; with the command in three rows, `{Tier}` behind the second command
-still has its value in WP and is empty here. The rule behind this was not found.
+still has its value in WP and is empty here.
+
+**The rule behind this (live, 2027-01-02).** After WP has looked for another record and found none, the last record
+is still there, with one exception: the field that is last in the data file is empty if it is the first one the
+form asks for from then on and was not asked for before in this record. So it makes no difference in which row the
+field stands. `PastEnd` in `merge_engine.rs` does this. 30 of 30 forms of four rounds (REPEATROW in one, two and
+three rows, before and behind fields, twice in a row, with conditions, with one to three records) equal WP's code for
+code, the two forms above among them. The sentence about "only the first field" above describes one case of it.
+
+**SYSTEM in tables (live, 2027-01-02).** `SYSTEM(row)`, `(column)` and `(cell)` give the place in the table of the
+result, `SYSTEM(line)` the line with its decimals, as `1.0`, and `(footnote)` and `(endnote)` the number of the last
+note. Four forms equal. `line` needs a layout, which `MergeHost::lay_out` makes; the window and the macros use rough
+widths for it.
+
+**EMBEDMACRO** fails in WP 8.1 for Linux itself: it reports that the macro it has just written to its temporary
+directory does not exist. wordexact plays the macro. **STEPON** waits for a key after every step in WP; a merge here
+runs without showing its steps, so the command is passed over with a warning.
+
+**Envelopes in macros.** `MergeEnvelope (On!)` with the text between `MergeEnvelopeDefinitionBegin` and `...End` gives one
+envelope for each record, behind all letters, each on a page of its own. 2 of 2 forms equal. The codes that
+the dialog Envelopes... writes for the size of the paper were not compared.
 
 **Checked:** Corel's `form.ltr` merged with its address data file gives 8 records whose 187 lines of
 text equal WP's own merge. Before this change wordexact found 3 records and filled no field. WP in turn

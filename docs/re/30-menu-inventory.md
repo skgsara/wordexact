@@ -47,7 +47,7 @@ the subject of the other notes.
 | Document > Expand Master... |  | working | see note 40 |
 | Document > Condense Master... |  | working | see note 40 |
 | Document > Default Font... |  | working | see [note 37](37-format-commands.md) |
-| Document > Current Document Style... |  | working | the codes of the style in a window of their own; no Description and no Use as Default, [note 40](40-tools-menu.md) |
+| Document > Current Document Style... |  | working | the codes of the style in a window of their own, with Use as Default, [note 40](40-tools-menu.md) |
 | Document > Redline Method... |  | working | see note 37 |
 | Document > Add Compare Markings... |  | working |  |
 | Document > Remove Compare Markings... |  | working | three menu items instead of one dialog |
@@ -207,13 +207,13 @@ the subject of the other notes.
 | Typesetting > Advance... |  | working |  |
 | Typesetting > Overstrike... |  | working | see notes 32 and 35 |
 | Typesetting > Printer Command... |  | working | see note 37 |
-| Typesetting > Word/Letter Spacing... |  | shallow | all but the two Set Pitch choices, see note 37 |
+| Typesetting > Word/Letter Spacing... |  | working | with Set Pitch, see note 37 |
 | Typesetting > Manual Kerning... |  | working | see note 37 |
 | Envelope... |  | working |  |
 | Labels... |  | working |  |
 | QuickFormat... |  | working | see note 37 |
 | Graphics Styles... |  | working | box, line, border and fill styles |
-| Styles... | Shift+Ctrl+F8 | working | Alt+F8 too |
+| Styles... | Shift+Ctrl+F8 | working | Alt+F8 too; WP's list with Options, name, description, type, Enter key, off codes; no Setup and Reset, [note 40](40-tools-menu.md) |
 
 ### Tools
 
@@ -221,8 +221,8 @@ the subject of the other notes.
 |---|---|---|---|
 | Spell Check... | Ctrl+F1 | working |  |
 | Thesaurus... | Shift+Ctrl+F1 | working | Alt+F1 too |
-| Grammatik... |  | shallow | Alt+Shift+F1 too; a checker of our own with 29 rule classes that looks at a few words at a time, [note 40](40-tools-menu.md) |
-| QuickCorrect... |  | working |  |
+| Grammatik... |  | shallow | Alt+Shift+F1 too; a checker of our own with 34 rule classes, five of them about the structure of sentences; it knows common words only, [note 40](40-tools-menu.md) |
+| QuickCorrect... |  | working | with the words of QuickLinks and the exceptions to capitals, [note 39](39-editing-selections.md) |
 | Proofread > Off |  | working |  |
 | Proofread > Spell-As-You-Go |  | working |  |
 | Proofread > Grammar-As-You-Go |  | shallow | the same rules, without those of style |
@@ -231,14 +231,14 @@ the subject of the other notes.
 | Language > Hyphenation... |  | working |  |
 | Language > Character Mapping... |  | working | US ASCII, Cyrillic and Greek with our own tables, [note 40](40-tools-menu.md) |
 | Macro > Play... | Shift+Ctrl+F10 | working | Alt+F10 and Shift+F10 too; macros can show their dialogs, [note 40](40-tools-menu.md) |
-| Macro > Record... | Ctrl+F10 | working | [note 40](40-tools-menu.md) |
+| Macro > Record... | Ctrl+F10 | working | tables, notes, boxes and charts too, no shapes, [note 10](10-macros-and-preferences.md) |
 | Macro > Pause |  | working |  |
 | Macro > Edit... |  | working |  |
 | Macro > Macro Toolbar |  | working | Play, Command Inserter, Save & Compile, Save As, Options |
 | Address Book... |  | working | our own; WP for Linux only starts a program of somebody else, [note 40](40-tools-menu.md) |
 | Merge... | Shift+F9 | working | WP's dialogs and bars, [note 40](40-tools-menu.md) |
 | Sort... | Shift+Ctrl+F9 | working | Alt+F9 too |
-| Define Outline... |  | working | Create, Edit, Copy, Delete, Retrieve, Save As; no Associated Style, Setup and Reset, [note 40](40-tools-menu.md) |
+| Define Outline... |  | working | Create, Edit with Associated Style, Copy, Delete, Reset, Setup with a personal library, Retrieve, Save As, [note 40](40-tools-menu.md) |
 | Highlight > On |  | working |  |
 | Highlight > Print/Show |  | working | see note 37 |
 | Highlight > Remove |  | working |  |
@@ -250,7 +250,7 @@ the subject of the other notes.
 | Reference > Cross-Reference |  | working | with counters and captions |
 | Reference > Table of Contents |  | working |  |
 | Reference > Table of Authorities |  | working | full and short forms |
-| Reference > Generate... | Ctrl+F9 | working |  |
+| Reference > Generate... | Ctrl+F9 | working | with Save Subdocuments and Build Hypertext Links, [note 40](40-tools-menu.md) |
 
 ### Window
 

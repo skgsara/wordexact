@@ -162,6 +162,20 @@ for `SIN`, `COS`, `TAN` and `ATAN`.
 
 A cell marked "ignore when calculating" adds nothing to a sum (measured with `SUM`).
 
+## Functions
+
+Measured on 2027-01-01 and 02 with one formula in each row of a table, the same table calculated in both programs.
+All functions of WP's list are there (`formula_eval.rs`). Of 487 formulas 471 give the same text. The other 16:
+date, time and random values of another day or another run; `RATE` and `IRR` where no rate fits; `CONCAT` and
+`LENGTH` of a cell with an error; a number with 17 digits; `EXP(1000)`.
+
+**Number types.** Two bytes of flags in a cell, column or table: byte 0 has the digits in bits 0 to 3, `10`
+commas, `20` rounding for calculation, `40` negative numbers in parentheses, `80` with CR and DR; byte 1 has `20` for the
+currency sign, and a third byte `80` for its alignment beside the number of the currency.
+
+`TableQuickSum` writes `SUM` of the cells above up to the first that is no number; a copied formula moves its
+references; text in columns with tabs becomes a table with one column for each tab (`TabularColumn!`).
+
 ## wordexact's old private codes
 
 `DB 82`..`DB 86` (cell style, formula, header row, floating cell) are converted to the codes above
@@ -171,8 +185,7 @@ when a file is loaded. They are no longer written.
 
 - Rotated cells and skewed rows: no sample was found in the templates or corpus and no probe was
   made. Blocks `8A`, `8D`..`8F` and row flag `10` are kept, not interpreted.
-- Formula token `44`, date values, currencies other than the dollar and text results are kept but
-  not calculated or formatted.
+- Formula token `44`, date values, currencies other than the dollar are kept but not formatted.
 - RTF and HTML conversion does not carry the attributes of cells.
 - `jobapp` and `planday` print on 2 pages instead of 1. Their text wraps because the condensed
   Humanist 521 font is replaced by a wider one; the tables themselves match.

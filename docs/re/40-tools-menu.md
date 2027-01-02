@@ -33,8 +33,24 @@ not read. A missing file gives a question in WP and a message here.
 **List of captions.** With Auto Reference Box Captions the text of each caption, with its attributes, is an
 entry.
 
-**Deleting a definition that is in the text.** WP turns its packet into type `2E` and leaves the code.
-wordexact refuses and says why.
+**Deleting a definition that is in the text.** WP turns its packet into type `2E`. The code of a list or a section stays,
+and nothing is generated for it any more; the code of an outline goes, and its items become items of Paragraph. The
+same type `2E` is left of a deleted style (byte 26 is 4 if its codes went too, 5 if they stayed) and of a deleted counter.
+wordexact does the same. WP drops the codes of a deleted counter when it opens the file again, also in its own files.
+
+**Build Hypertext Links (Generate > Options).** The page numbers of contents, lists, indexes and cross-references become
+links. In front of each mark that a number leads to stands `[Bookmark]` (`D4 25`) with a packet `09` of its own kind:
+`00 00 0C k 01 00 nn nn 00 00`. Bit 4 of the third byte says that Generate made it; the name is a 1 and a number, not
+text; `k` is `FF` for a mark around text, 8 for a target and 0 for an index mark. The link (`D4 34`) names it with a
+packet `17` of the same six bytes. A place in a subdocument is named with the file too. `2-4, 6` are three links. Generating
+without the option takes links and bookmarks away again. Two documents (contents, list, index, reference; an index with
+ranges) gave the same codes as WP. Captions and authorities are linked in the same way here; WP's were not looked at.
+
+**Subdocuments** count for Generate. WP expands them for it. With Save Subdocuments, which is on at first, or with links
+they stay expanded, and condensing later writes what was generated in them; the files themselves are not
+touched by Generate. Otherwise they are links again at the end. wordexact does this too.
+
+**Order.** Definitions at one place are written in the order of their codes: a new one goes behind those that are there.
 
 **Outline definitions.** Packet `31`: eight PIDs of level styles, a byte of flags at 18, a number (hash), eight
 methods from 21, then offsets of a description and of one text for each level, and the name. One of WP's own has its
@@ -52,9 +68,19 @@ Paragraph, Outline and Bullets, `43` Legal and Legal 2, `03` Headings, `27` Numb
 | Numbers | none | as Paragraph; the text follows at once |
 
 In Numbers a new line has no number; Demote then makes an item one level below the last one, Promote one of its level.
-Without any outline `OutlineParagraphNumber` makes an item of Paragraph and writes no definition.
-The older command `insert_outline_define` of `wp-cli json` and Insert > Outline/Bullets still write numbers of our
-own without styles.
+Only after `OutlineOn` does the Enter key number it; that mode of WP's window is not there in wordexact.
+Without any outline `OutlineParagraphNumber` and `OutlineOn` make an item of Paragraph and write no definition. Insert >
+Outline/Bullets does the same now, and choosing one of WP's outlines writes WP's definition at the start of the paragraph
+(`OutlineStyleSelect`, seven of seven equal). In Headings the line behind a heading is plain; Demote makes it a heading
+one level below the last. The command `insert_outline_define` of `wp-cli json` still writes numbers without styles
+if it is given a name.
+
+**Associated Style.** The PID of another paragraph style stands in packet `31` for its level. The item then is a
+paragraph of that style, with a number only if the style has one. Changing one of WP's own clears bit 1 of the
+flags (`23` becomes `22`), gives a new hash and writes the style PIDs into `D3 0E`. Measured with `Heading 2` and with a
+style of the document for level 1. **Reset** gives one of WP's own its first state. **Setup** chooses what the list shows
+and where new definitions go. WP has a personal and a shared library file; wordexact has the personal one,
+`outlines.wpd` beside the preferences.
 
 **Contents.** The last level, if it wraps (`ToCDefine (Yes!...)`), begins with `[Back Tab][Hd Left Ind]`, and its number
 stands behind the text, in brackets where the format would put it at the margin. Entries without a number keep the
@@ -64,9 +90,13 @@ two codes around it (`8A`, `8B`); in lists and indexes they do not.
 the note `A4` or `A5`. An edited style has bit 0 of byte 27 cleared and a new hash, and WP writes all
 notes anew.
 
-**Left out.** In Generate: saving subdocuments and building hypertext links. In Define Outline: Associated
-Style, Setup and Reset. In the Styles Editor: Description, Type, Enter Key, Show Off Codes and Use as
-Default; the codes are edited, the rest stays as it was.
+**The Styles Editor** has the name, a description, the type, the Enter key, and the codes with Show 'Off Codes'. In packet `30`:
+bytes 2-3 the PID of the style the Enter key goes on with, 26 the type, bits `0C` of 27 the Enter key (0 ends the
+line, 4 off, `0C` off and on again or on to the linked style), 28-29 a hash, 30-31 the end of the name; the description stands between the
+name and the codes. wordexact has Format > Styles as WP's list with Create, Edit and Options; name, description,
+type and Enter key are in a dialog of their own (Properties), because the codes are edited in a window here. WP's Setup of
+style libraries and Reset are not there. **Use as Default** for the style of the document: wordexact keeps it in
+`initialstyle.wpd` beside the preferences. Where WP keeps its own was not looked up.
 
 ## 2. Merge
 
@@ -81,12 +111,12 @@ Data, Options; or End Field, End Record, Merge Codes, Quick Entry, Merge, Go to 
 |---|---|---|
 | `SYSTEM(page)` | the page of the result | equal |
 | `SYSTEM(name)`, `(path)` | nothing: the result has no name | equal |
-| `SYSTEM(row)`, `(column)`, `(cell)`, `(footnote)`, `(endnote)` | `0` in plain text | equal there; inside tables not compared |
-| `SYSTEM(line)` | `1.0` | empty, with a warning |
+| `SYSTEM(row)`, `(column)`, `(cell)`, `(footnote)`, `(endnote)` | `0` in plain text, the place in a table | equal |
+| `SYSTEM(line)` | `1.0` | equal |
 | `SYSTEM` with another name or a number | the merge ends there | equal |
 | `NESTMACRO` | the macro is played at this place | equal |
 | `CHAINMACRO` | played at the end of the result; a macro that was never compiled is passed over | equal |
-| `EMBEDMACRO` | WP stood still in our runs | played like `NESTMACRO` |
+| `EMBEDMACRO` | fails: WP does not find the macro it has written itself | played like `NESTMACRO` |
 | `PRINT` | prints what was made, and goes on with an empty document | the window does, after a question |
 
 BEEP, CANCELOFF, CANCELON, DISPLAYSTOP, PROCESSON, PROCESSOFF, REWRITE, STEPOFF, FEPOFF, FEPON, ONCANCEL,
@@ -104,7 +134,8 @@ no digit (`1.5` and `1,200` are 1), else as text. What these commands and `Merge
 `MergePageBreak` and `MergeBlankField` set holds for all later merges of the macro. Without page breaks WP
 puts nothing between the records.
 
-**Envelopes** in Perform Merge are written after the letters, one for each record. WP's were not compared.
+**Envelopes** are written after the letters, one for each record. Those of macros equal WP's ([note 24](24-native-merge.md)); the paper
+size of the dialog's was not compared.
 
 ## 3. Grammatik, Grammar-As-You-Go, Prompt-As-You-Go
 
@@ -113,8 +144,8 @@ problem, and has Replace, Skip, Next Sentence and Close. Check chooses the part 
 Style one of ten styles and three degrees of formality, and Edit switches rule classes on and off.
 
 **Our checker** (`crates/wp-core/src/grammar.rs`) has the same frame with its own rules and texts. Nothing was
-taken from Corel's rules or messages. It is **not** equal to Grammatik. Grammatik takes sentences apart; ours looks
-at a few neighbouring words. It has 29 of WP's classes:
+taken from Corel's rules or messages. It is **not** equal to Grammatik. Most rules look at a few neighbouring words; those in
+`grammar/structure.rs` at clauses. It has 34 of WP's classes:
 
 - grammar: articles, verbs that do not fit a pronoun in front of them, wrong forms after `have`, `did` and
   `to`, `could of`, `their is`, `more then`, double negatives, `more better`, `between you and I`;
@@ -122,10 +153,28 @@ at a few neighbouring words. It has 29 of WP's classes:
   days and months, questions with a full stop, `with out`;
 - style: wordy, redundant, worn, old and colloquial expressions, long sentences, many passives.
 
-Not there: classes that need the structure of a sentence (comma splice, run-on and incomplete sentences, tense
-shift, noun phrases and so on), number style, trademarks. The dialog lists only the classes that have rules.
+- structure (since 2027-01-02): the subject across a phrase (`The list of names are`), adverbs in between, `there is two`,
+  `people who was`; Comma Splice, Run-on Sentence, Incomplete Sentence, Tense Shift and Noun Phrase (`these car`).
 
-**False alarms.** Measured with `wp-cli json` `check_grammar` on the 335 files of the corpus, 2.2 million words, with the
+The structure rules know about 400 common verbs with their forms, 1,000 nouns and 170 adjectives, a list of our own. A subject or
+a clause counts only if all its words are in the list, so a sentence with other words passes in silence. Not there:
+number style, trademarks, and agreement in sentences with names and rare words. The dialog lists only the classes that
+have rules.
+
+**Two rates of the structure rules** (`cargo test -p wp-core --test grammar_sentences -- --nocapture`; the sentences are our own, in
+`crates/wp-core/tests/data/`):
+
+| Sentences | Mistakes found | Wrong marks in right sentences |
+|---|---|---|
+| The list the rules were made with | 84 of 91 (60 of 91 in the first run, before any change) | 0 in 236 |
+| A second list, written afterwards, for which nothing was changed | 36 of 48 | 0 in 101 |
+
+Both lists are short sentences with common words. On other text less is found. On the corpus (335 files, 2.2 million words) the
+five new classes, agreement and verb forms mark 102 places. Read one by one, 2 are wrong (`those court of claims cases`,
+`a conditions of approval study`), and two more could not be judged from the extract. Most are from spoken
+English: `we was`, and two sentences with a comma between them.
+
+**False alarms of the other rules.** Measured before the structure rules were there with `wp-cli json` `check_grammar` on the 335 files of the corpus, 2.2 million words, with the
 style General. The corpus is mostly edited reports, letters and transcripts of meetings.
 
 - The grammar and mechanics classes marked 142 places: brackets 36, articles 29, doubled words 18,
@@ -139,7 +188,7 @@ style General. The corpus is mostly edited reports, letters and transcripts of m
   sentences are passive), 7,266 sentences with more than 40 words, 1,374 wordy expressions and 1,122 others. They
   are advice, not mistakes, and were not read one by one. Grammar-As-You-Go does not show them.
 - How many mistakes stay unmarked was not measured. It is most of them. Of 25 common mistakes made up for a test, 18 were
-  found; not found were for instance `The dogs is here`, `There house is big` and `I seen him`.
+  found; not found were for instance `The dogs is here` (found now), `There house is big` and `I seen him`.
 
 Text in another language, in capitals, or without writing tools is not read.
 
@@ -191,8 +240,10 @@ before. 11 cases of `Match...` and `Search...` are equal.
 `StyleEditBegin (...)` and the like, commands work inside that part until `SubstructureExit ()` or `StyleEditEnd`. Headers and
 watermarks stand at the start of the paragraph.
 
-**Undo.** WP takes back a change together with the text typed after a code. Text that was typed after a move or
-at the start needs `Undo` twice; the first one does nothing. wordexact does the same in the seven macros tried. Each document has its own steps: `Undo` behind a
+**Undo.** One step is what was done at one place: text typed on, or codes and the text behind them. A move of the
+cursor or a deletion begins a new one. (An earlier version of this note said that text needs `Undo` twice. That was WP's
+QuickCorrect, whose capital at the start of a sentence is a step of its own.) Of 38 macros 35 agree; the others begin
+with such a capital. `Redo` and `UndoOff` are there too. Each document has its own steps: `Undo` behind a
 note or a header that the macro has just left takes the whole note back.
 
 **Deleting a block.** When a block of whole words is deleted or cut, WP takes the space in front along, or where
@@ -206,27 +257,15 @@ parameters bottom, left, right and top, and still fills the places in the order 
 **Cells.** The packet `61` of a table has the names of cells: size, name, one byte, row, column. So
 `PosTableCell ("Calendar.Month")` works.
 
-**The 28 shipped macros.** Played in both programs with the same codes: `capital`, `checkbox`, `edocbeg`, `filestmp`, `fontdn`,
-`fontup`, `pagexofy`, `transpos`. Of four more the dialogs were answered in the source, and WP's `draft.wpg` stood for
-pictures that are not in our copy: `parabrk` with four of its breaks, `watermrk` with text and with a picture, `reverse` for a paragraph
-and for a table cell gave the same codes. Not the same:
-
-- `reverse` with a text box: `BoxContentEdit` with `EditPaste`, `FillColors` inside a box and `BoxEdit` are not there.
-  The text comes out wrong.
-- `pgborder` writes its box to another anchor (`DF 02`, WP `DF 01`).
-- `parabrk` with a picture as wide as the page: WP leaves `E2 00` codes that we do not write.
-
-`endfoot`, `footend` and `linenum` could not be compared: their search string is a code
-that is lost when the macro is read as text. `calfill` fills in the title of WP's calendar and then ends, because the table
-functions `DateText` and `DateValue` are not built. The others were not compared.
+**The 28 shipped macros** are in [note 10](10-macros-and-preferences.md), with what recording does and what is not known.
 
 **Blocks.** A change of font, size, color, language or border leaves the block as it is, with the new codes in it: text
 typed next takes the place of all of it. `SelectParagraph` takes the hard return along, a mark for contents or a
 list leaves it out. Sizes are tenths of a point; the size that is there already writes no code.
 
-**What a macro cannot do here.** `AppExecute` starts no program. `FontDlg` and the like open after the macro
-has ended, not in the middle of it. `MatchWithFont`, `MatchWithFontSize` and `MatchWithAttributes` know only their
-Off state.
+**What a macro cannot do here.** `AppExecute` starts no program. Since 2027-01-02 dialogs such as `FontDlg` open in the middle of the
+macro, which goes on when they are closed; `wp-cli` has no dialogs and says so. `MatchWithFont`, `MatchWithFontSize`
+and `MatchWithAttributes` work. `SearchWrap` is off at first as in WP, but holds for one macro only, in WP for the session.
 
 **Exports.** `ExportPdf`, `ExportPostScript` and `Print` lay the document out with the fonts of the program, no
 longer with rough widths.

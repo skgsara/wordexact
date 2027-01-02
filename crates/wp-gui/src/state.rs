@@ -2767,7 +2767,7 @@ impl AppState {
 
     #[cfg(test)]
     pub fn generate_all(&mut self) -> GenerateReport {
-        self.generate_document_now().0
+        self.generate_document_now(Default::default()).0
     }
 
     pub fn insert_subdoc_link(&mut self, path: &str) {

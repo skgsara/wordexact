@@ -189,9 +189,16 @@ bullets since 2027-01-01.
 
 The characters of a style's name other than ASCII are WP's own, set and number, not Unicode.
 
-wordexact does all this (`crates/wp-core/src/as_you_go.rs`). Differences: a mark behind an address stays outside
-of the link, which WP makes part of it; WP's list of QuickLinks words (`@name`) and the list of exceptions to
-capitals cannot be edited; `a@b.c` with a full stop behind it becomes a link, in WP it did not; no capital for the first letter when only dashes stand before it. It adds *Check Text*,
+**QuickLinks and exceptions (live, 2027-01-02).** The page QuickLinks has a list of words with addresses. `@` and such a word
+become a link with the word as its text, without the `@`. An address behind an opening bracket stays text. Exceptions... on
+the page Format-As-You-Go lists the words that end with a full stop but end no sentence. The list of a fresh WP was
+measured by typing 474 abbreviations, each with a small word behind it: behind 113 of them no capital is made. `Mr.`,
+`Mrs.`, `vol.` and `Inc.` are not among these, so `mr. smith` becomes `Mr. Smith` and `vol. ii` becomes `vol. Ii`.
+wordexact does the same, as the owner has decided. Of 25 words with two capitals at the start (`WOrd`) WP keeps
+`CDs`, `PCs`, `TVs` and `RVs`. Both lists can be edited here as there, and are kept in the preferences.
+
+wordexact does all this (`crates/wp-core/src/as_you_go.rs`). Differences: a mark behind an address, a full stop too, stays
+outside of the link, where WP makes it part of the address; no capital for the first letter when only dashes stand before it. It adds *Check Text*,
 which corrects the whole document. Words that are added, changed or taken out of the list are kept in the preferences.
 
 ## 11. Words that are cut and pasted

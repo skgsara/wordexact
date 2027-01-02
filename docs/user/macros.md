@@ -10,6 +10,8 @@ A macro is a list of commands that the program carries out for you. wordexact pl
 2. Do what it shall do: type, move with the keys, format.
 3. Press Ctrl+F10 again.
 
+Tables, notes, headers, boxes, pictures, equations and charts are written down too. Shapes you draw are not: the macro gets a remark in their place, because the macro language has no command for them.
+
 Press Alt+F10 and choose the file to play it. Ctrl+Z takes back what it did.
 
 ## Write a macro
