@@ -6,7 +6,7 @@
 //! 100, 150 and 200 percent.
 
 use wp_core::layout::LayoutLine;
-use wp_core::{Document, TabAction, Token};
+use wp_core::{AdvanceKind, Document, TabAction, Token};
 
 use crate::PixelBuffer;
 
@@ -25,6 +25,8 @@ pub enum Symbol {
     Center,
     /// Flush right.
     FlushRight,
+    /// An advance, by so many WPU down (negative is up) or to a place.
+    Advance(i32),
 }
 
 impl Symbol {
@@ -53,6 +55,8 @@ impl Symbol {
             Symbol::FlushRight => &[
                 ".....#..#", "......#.#", ".......##", "#########", ".......##", "......#.#", ".....#..#",
             ],
+            // The first column was never seen: the guide line of the margin hides it.
+            Symbol::Advance(_) => &["..#....#..", "..#.....#.", "#####.####", "..#.....#.", "..#....#.."],
         }
     }
 
@@ -69,7 +73,7 @@ impl Symbol {
     pub fn top(self) -> i32 {
         match self {
             Symbol::Space => -4,
-            Symbol::HardReturn => -7,
+            Symbol::HardReturn | Symbol::Advance(_) => -7,
             _ => -8,
         }
     }
@@ -87,7 +91,16 @@ pub fn symbol_of(token: &Token) -> Option<Symbol> {
             if v.is_hard_eol() {
                 return Some(Symbol::HardReturn);
             }
+            if let Some((kind, amount)) = v.advance_spec() {
+                return Some(Symbol::Advance(match kind {
+                    AdvanceKind::Down => amount,
+                    AdvanceKind::Up => -amount,
+                    _ => 0,
+                }));
+            }
             match v.tab_action()? {
+                // WP shows the arrow of a tab at the margin the line was moved out from. The line of the layout does
+                // not tell that margin, so there is no mark here.
                 TabAction::BackTab => None,
                 TabAction::LeftTab { .. }
                 | TabAction::CenterTab { .. }
@@ -106,7 +119,10 @@ pub fn symbol_of(token: &Token) -> Option<Symbol> {
 pub fn marks_in(doc: &Document, first: usize, last: usize) -> Vec<(usize, Symbol)> {
     let tokens = doc.tokens();
     let end = last.saturating_add(1).min(tokens.len());
-    (first..end).filter_map(|i| symbol_of(tokens.get(i)?).map(|s| (i, s))).collect()
+    let is_back = |i: usize| matches!(tokens.get(i), Some(Token::RawVariable(v)) if v.tab_action() == Some(TabAction::BackTab));
+    // An indent that a back tab takes back shows nothing, as WP does it.
+    let undone = |i: usize, s: Symbol| s == Symbol::Indent && is_back(i + 1);
+    (first..end).filter_map(|i| symbol_of(tokens.get(i)?).filter(|&s| !undone(i, s)).map(|s| (i, s))).collect()
 }
 
 /// Draw one mark with its bitmap's left column at `x`; `base_row` is the lowest row of letters
@@ -163,7 +179,7 @@ pub fn place_marks(lines: &[LayoutLine], marks: &[(usize, Symbol)]) -> Vec<Place
         let mut gi = 0usize;
         let mut pen = line.margin_left_wpu;
         let mut pen_known = true;
-        for &(ti, symbol) in &marks[lo..hi] {
+        for (k, &(ti, symbol)) in (lo..).zip(&marks[lo..hi]) {
             // Glyphs in front of the code move the pen to their end.
             let mut passed: Option<usize> = None;
             while gi < line.glyphs.len() && line.glyphs[gi].token_index < ti {
@@ -180,7 +196,10 @@ pub fn place_marks(lines: &[LayoutLine], marks: &[(usize, Symbol)]) -> Vec<Place
                 let rel = pen.saturating_sub(line.margin_left_wpu).max(0);
                 pen = line.margin_left_wpu.saturating_add((rel / DEFAULT_TAB_WPU + 1).saturating_mul(DEFAULT_TAB_WPU));
             }
-            out.push(PlacedMark { symbol, line: li, glyph: None, x_wpu: pen, baseline_wpu: line.baseline_y_wpu });
+            // What stands before an advance down is as much higher.
+            let down = |m: &(usize, Symbol)| if let Symbol::Advance(d) = m.1 { d } else { 0 };
+            let later: i32 = marks[k..hi].iter().map(down).fold(0, i32::saturating_add);
+            out.push(PlacedMark { symbol, line: li, glyph: None, x_wpu: pen, baseline_wpu: line.baseline_y_wpu.saturating_sub(later) });
             match symbol {
                 Symbol::Tab | Symbol::Indent => match line.tab_ends.iter().find(|t| t.0 == ti) {
                     Some(&(_, end)) => {
@@ -221,6 +240,7 @@ mod tests {
             (Symbol::Indent, 9, 7),
             (Symbol::Center, 10, 7),
             (Symbol::FlushRight, 9, 7),
+            (Symbol::Advance(0), 10, 5),
         ];
         for (s, w, h) in sizes {
             assert_eq!(s.rows().len(), h, "{s:?}");
@@ -229,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn every_kind_of_tab_is_an_arrow_and_a_back_tab_has_no_mark() {
+    fn every_kind_of_tab_is_an_arrow_but_not_after_an_indent() {
         use wp_core::RawVariableFunction as F;
         let tok = |a| Token::RawVariable(F::tab_action_code(a));
         assert_eq!(symbol_of(&tok(TabAction::CenterTab { dot_leader: true })), Some(Symbol::Tab));
@@ -238,6 +258,11 @@ mod tests {
         assert_eq!(symbol_of(&tok(TabAction::CenterOnMargins { dot_leader: false })), Some(Symbol::Center));
         assert_eq!(symbol_of(&tok(TabAction::FlushRight { dot_leader: false })), Some(Symbol::FlushRight));
         assert_eq!(symbol_of(&tok(TabAction::BackTab)), None);
+        let mut doc = Document::new();
+        let from = doc.cursor();
+        doc.insert_tab_action(TabAction::LeftIndent);
+        doc.insert_tab_action(TabAction::BackTab);
+        assert_eq!(marks_in(&doc, from, doc.tokens().len()), []);
         assert_eq!(symbol_of(&Token::HardPage), None);
         assert_eq!(symbol_of(&Token::Char(' ')), None);
     }

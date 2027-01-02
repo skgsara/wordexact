@@ -1890,19 +1890,20 @@ impl PageRenderer {
                 redline_ink,
             );
             if config.show_symbols {
-                draw_show_symbols(
-                    buf,
-                    &page.lines,
-                    &self.symbol_marks.borrow(),
-                    sheet_x,
-                    sheet_y,
-                    y_off_wpu,
-                    scale,
-                    config.dpi,
-                    ink,
-                    doc_clip,
-                    &guide_cols,
-                );
+                // Lines that are no body text have marks for their spaces.
+                let parts: [(&[LayoutLine], &[_]); 5] = [
+                    (&page.lines, &self.symbol_marks.borrow()),
+                    (&page.footnote_lines, &[]),
+                    (&page.endnote_lines, &[]),
+                    (if is_draft { &[] } else { &page.header_lines }, &[]),
+                    (if is_draft { &[] } else { &page.footer_lines }, &[]),
+                ];
+                for (lines, marks) in parts {
+                    draw_show_symbols(
+                        buf, &self.catalog, lines, marks, sheet_x, sheet_y, y_off_wpu, scale, config.dpi, ink, doc_clip,
+                        &guide_cols,
+                    );
+                }
             }
             const MARKS: [[u8; 4]; 2] = [[220, 20, 20, 255], [30, 60, 220, 255]];
             for (spans, color) in spell_spans.into_iter().flatten().zip(MARKS) {
@@ -3763,6 +3764,7 @@ fn static_config_eq(a: &RenderConfig, b: &RenderConfig) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn draw_show_symbols(
     buf: &mut PixelBuffer,
+    catalog: &FontCatalog,
     lines: &[LayoutLine],
     marks: &[(usize, crate::show_symbols::Symbol)],
     sheet_x: i32,
@@ -3780,9 +3782,18 @@ fn draw_show_symbols(
     let px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, ppi_num, ppi_den) };
     let mut columns: Vec<i32> = Vec::new();
     let mut columns_of = usize::MAX;
+    let y_px = |wpu: i32| -> i32 { sheet_y + scale.wpu_to_px(wpu - content_y_offset_wpu, dpi) };
+    let len_px = |wpu: i32| -> i32 { scale.wpu_to_px(wpu, dpi) };
+    // The marks move with the letters of their line.
+    let shifts: Vec<i32> = with_standing(lines, false)
+        .map(|(line, standing)| {
+            let near = y_px(line.y_top_wpu) < doc_clip[3] && y_px(line.y_top_wpu + line.line_height_wpu) > doc_clip[1] - 40;
+            if near { line_rows(catalog, line, standing, &y_px, &len_px).shift } else { 0 }
+        })
+        .collect();
     for m in place_marks(lines, marks) {
         // The lowest row of letters on the baseline is the one above the baseline row.
-        let base_row = sheet_y + scale.wpu_to_px(m.baseline_wpu - content_y_offset_wpu, dpi) - 1;
+        let base_row = y_px(m.baseline_wpu) + shifts[m.line] - 1;
         if base_row + 2 < doc_clip[1] || base_row - 10 > doc_clip[3] {
             continue;
         }
