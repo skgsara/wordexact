@@ -1661,13 +1661,25 @@ impl PageRenderer {
                 buf.fill_rect_clipped(sheet_x, sheet_y, sheet_w, 1, LABEL_SHEET, doc_clip);
                 buf.fill_rect_clipped(sheet_x, sheet_y + sheet_h - 1, sheet_w, 1, LABEL_SHEET, doc_clip);
             } else if config.show_margin_guides && !is_web {
-                let ml_x = wpu_to_screen_x(page.margin_left_wpu);
                 // The right guide is the last column of the text area.
-                let mr_x = wpu_to_screen_x(page.page_width_wpu - page.margin_right_wpu) - 1;
-                guide_cols = [ml_x, mr_x];
-                buf.fill_rect_clipped(ml_x, sheet_y, 1, paper_h, margin_guide, doc_clip);
-                buf.fill_rect_clipped(mr_x, sheet_y, 1, paper_h, margin_guide, doc_clip);
-                over.push([mr_x, sheet_y, 1, paper_h]);
+                let places = |left: i32, right: i32| [wpu_to_screen_x(left), wpu_to_screen_x(page.page_width_wpu - right) - 1];
+                guide_cols = places(page.margin_left_wpu, page.margin_right_wpu);
+                let (mut from, mut cols) = (sheet_y, guide_cols);
+                let steps = if is_draft { &[][..] } else { &page.margin_steps };
+                for &(y, left, right) in steps {
+                    let (y, next) = (wpu_to_screen_y(y), places(left, right));
+                    for (i, (x, to)) in cols.into_iter().zip(next).enumerate() {
+                        buf.fill_rect_clipped(x, from, 1, y - from, margin_guide, doc_clip);
+                        // Where the margin changes, a line goes over to its new place. Its inner end stays free.
+                        buf.fill_rect_clipped(x.min(to) + i as i32, y, (x - to).abs(), 1, margin_guide, doc_clip);
+                    }
+                    over.push([cols[1], from, 1, y - from]);
+                    (from, cols) = (y, next);
+                }
+                for x in cols {
+                    buf.fill_rect_clipped(x, from, 1, sheet_y + paper_h - from, margin_guide, doc_clip);
+                }
+                over.push([cols[1], from, 1, sheet_y + paper_h - from]);
                 if !is_draft {
                     let mt_y = wpu_to_screen_y(page.margin_top_wpu);
                     let mb_y = wpu_to_screen_y(page.page_height_wpu - page.margin_bottom_wpu) - 1;
@@ -1710,6 +1722,7 @@ impl PageRenderer {
 
             let mut guides = vec![page.margin_left_wpu];
             guides.extend(page.column_frames.iter().map(|f| f[0]));
+            guides.extend(page.margin_steps.iter().map(|s| s.1));
 
             // Watermark underlay (centered, shaded; omitted in Draft View and before table/body layers).
             if !is_draft && !page.watermark_lines.is_empty() {
@@ -1779,9 +1792,12 @@ impl PageRenderer {
                     buf.fill_rect_clipped(x, y, w, h, margin_guide, doc_clip);
                 }
             }
-            for (a, b) in crate::guides::lines(page, config.guides, config.table_gridlines) {
+            for (a, b, is_far) in crate::guides::lines(page, config.guides, config.table_gridlines) {
+                // At the right and below the table they are the last pixels of its cells.
                 let (x0, y0) = (wpu_to_screen_x(a[0]), wpu_to_screen_y(a[1]));
                 let (x1, y1) = (wpu_to_screen_x(b[0]), wpu_to_screen_y(b[1]));
+                let (dx, dy) = (i32::from(is_far && x0 == x1), i32::from(is_far && y0 == y1));
+                let (x0, x1, y0, y1) = (x0 - dx, x1 - dx, y0 - dy, y1 - dy);
                 // An upright one ends above the row of the next cell.
                 let high = if x0 == x1 { y1 - y0 } else { 1 };
                 buf.fill_rect_clipped(x0, y0, x1 - x0 + 1, high, TABLE_GUIDE, doc_clip);
@@ -2618,9 +2634,10 @@ impl PageRenderer {
                 self.draw_layout_lines(
                     buf,
                     lines,
-                    Ground { left_wpu: gbox.x_wpu, guides: &[], in_box: true, over: (&[], [0; 4]) },
+                    // Columns count from the room for the text, which shows in centered and right-aligned lines.
+                    Ground { left_wpu: gbox.content_x_wpu, guides: &[], in_box: true, over: (&[], [0; 4]) },
                     None,
-                    corner[0],
+                    cx,
                     corner[1],
                     gbox.y_wpu,
                     scale,
@@ -4268,6 +4285,7 @@ fn page_diff_vertical_band(
         || old_p.page_height_wpu != new_p.page_height_wpu
         || old_p.margin_left_wpu != new_p.margin_left_wpu
         || old_p.binding_wpu != new_p.binding_wpu
+        || old_p.margin_steps != new_p.margin_steps
         || old_p.margin_right_wpu != new_p.margin_right_wpu
         || old_p.margin_top_wpu != new_p.margin_top_wpu
         || old_p.margin_bottom_wpu != new_p.margin_bottom_wpu

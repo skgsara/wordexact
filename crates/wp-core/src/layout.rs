@@ -131,29 +131,37 @@ struct FontEntry {
     screen: Option<&'static str>,
 }
 
+/// Every font name there has been, and the one asked for last.
+static FONTS: std::sync::Mutex<BTreeMap<&'static str, Vec<&'static FontEntry>>> = std::sync::Mutex::new(BTreeMap::new());
+thread_local!(static LAST_FONT: std::cell::Cell<Option<FontName>> = const { std::cell::Cell::new(None) });
+
 impl FontName {
+    /// The font `name`. The text of another `FontName` gives that very font back, with its face for the window.
     pub fn new(name: &str) -> Self {
-        Self::drawn_in(name, None)
+        let is_it = |e: &FontEntry| std::ptr::eq(e.name, name);
+        if let Some(last) = LAST_FONT.get().filter(|l| is_it(l.0)) {
+            return last;
+        }
+        let all = FONTS.lock().unwrap_or_else(|e| e.into_inner());
+        let same = all.get(name).and_then(|entries| entries.iter().find(|e| is_it(e)).copied());
+        drop(all);
+        same.map_or_else(|| Self::drawn_in(name, None), Self)
     }
 
     /// The face `name` for the layout, drawn in the window with the letters of `screen`.
     pub fn drawn_in(name: &str, screen: Option<&'static str>) -> Self {
-        use std::cell::Cell;
-        use std::sync::Mutex;
-        static ALL: Mutex<BTreeMap<&'static str, Vec<&'static FontEntry>>> = Mutex::new(BTreeMap::new());
-        thread_local!(static LAST: Cell<Option<FontName>> = const { Cell::new(None) });
         let screen = screen.filter(|s| *s != name);
-        if let Some(last) = LAST.get().filter(|l| l.0.name == name && l.0.screen == screen) {
+        if let Some(last) = LAST_FONT.get().filter(|l| l.0.name == name && l.0.screen == screen) {
             return last;
         }
-        let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = FONTS.lock().unwrap_or_else(|e| e.into_inner());
         let known = all.get(name).and_then(|entries| entries.iter().find(|e| e.screen == screen).copied());
         let found = Self(known.unwrap_or_else(|| {
             let entry: &'static FontEntry = Box::leak(Box::new(FontEntry { name: Box::leak(name.into()), screen }));
             all.entry(entry.name).or_default().push(entry);
             entry
         }));
-        LAST.set(Some(found));
+        LAST_FONT.set(Some(found));
         found
     }
 
@@ -608,6 +616,28 @@ impl RunStart {
     }
 }
 
+/// See [`PageLayout::margin_steps`].
+fn margin_steps(tokens: &TokenBuffer, range: std::ops::Range<usize>, lines: &[LayoutLine], page: (i32, i32), bound: [i32; 4]) -> Vec<(i32, i32, i32)> {
+    let (mut now, mut steps) = (page, Vec::<(i32, i32, i32)>::new());
+    for t in range {
+        match &*tokens[t].typed() {
+            Token::MarginLeft(w) => now.0 = w.0 + bound[0],
+            Token::MarginRight(w) => now.1 = w.0 + bound[1],
+            _ => continue,
+        }
+        // A code in a line with text before it counts from the next one.
+        let goes = |l: &&LayoutLine| l.glyphs.first().map_or(l.end_token, |g| g.token_index) > t;
+        let Some(line) = lines.iter().find(goes) else { break };
+        if steps.last().is_some_and(|s| s.0 == line.y_top_wpu) {
+            steps.pop();
+        }
+        if steps.last().map_or(page, |s| (s.1, s.2)) != now {
+            steps.push((line.y_top_wpu, now.0, now.1));
+        }
+    }
+    steps
+}
+
 fn is_zero_sides(sides: &[i32; 4]) -> bool {
     *sides == [0; 4]
 }
@@ -924,6 +954,9 @@ pub struct PageLayout {
     /// Left, top, right and bottom of each column of text, for the guidelines of the window.
     #[serde(skip)]
     pub column_frames: Vec<[i32; 4]>,
+    /// Where the left or right margin changes on the page: top of the line, and the margins from there on.
+    #[serde(skip)]
+    pub margin_steps: Vec<(i32, i32, i32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watermark_lines: Arc<Vec<LayoutLine>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3438,6 +3471,7 @@ fn make_merge_pending_item(
     if let Some((_, _, dec)) = &mut item.glyph {
         dec.color_rgb = MERGE_CODE_RGB;
     }
+    space_letters(&mut item, state, metrics);
     // A line can also end before the parameters and after the closing bracket.
     item.can_break_after |= ch == '(' || ch == ')';
     item
@@ -3738,6 +3772,18 @@ fn make_tab_pending_item(
     make_tab_pending_item_with_action(token_index, cur_sub_wpu, line_left_wpu, state, metrics, options, None)
 }
 
+/// Widen or narrow a letter or space by the code for letter and word spacing.
+fn space_letters(item: &mut PendingItem, state: &LayoutState, metrics: &dyn FontMetricsProvider) {
+    if state.letter_word_spacing != (100, 100) {
+        if let Some((ch, style, _)) = &item.glyph {
+            let extra = spacing_extra(state.letter_word_spacing, metrics, style, *ch == ' ');
+            let width = (item.advance_wpu + extra).max(0);
+            item.advance_wpu = width;
+            item.sub_wpu_width = i64::from(width) * SUB_WPU_PER_WPU;
+        }
+    }
+}
+
 /// The next part of the line that `tok` gives, if any.
 fn make_token_pending_item(
     tok: &Token,
@@ -3751,14 +3797,7 @@ fn make_token_pending_item(
 ) -> Option<PendingItem> {
     let mut item =
         unspaced_token_item(tok, token_index, cur_sub_wpu, line_left_wpu, state, metrics, options, last_char)?;
-    if state.letter_word_spacing != (100, 100) {
-        if let Some((ch, style, _)) = &item.glyph {
-            let extra = spacing_extra(state.letter_word_spacing, metrics, style, *ch == ' ');
-            let width = (item.advance_wpu + extra).max(0);
-            item.advance_wpu = width;
-            item.sub_wpu_width = i64::from(width) * SUB_WPU_PER_WPU;
-        }
-    }
+    space_letters(&mut item, state, metrics);
     if state.underlines != GapUnderline::default() {
         state.underlines.apply(&mut item, state);
     }
@@ -11177,6 +11216,15 @@ fn layout_single_page(
             line_numbers.extend(marker.marks(others.into_iter().flatten(), redline::has_redline, own));
         }
 
+        // Indents stand away from the margins too, and cells and columns have their own.
+        let margins = (page_margin_left, page_margin_right);
+        let has_others = column_frames.is_empty() && lines.iter().any(|l| (l.margin_left_wpu, l.margin_right_wpu) != margins);
+        let margin_steps = if has_others && !state.is_web {
+            margin_steps(tokens, page_start_tok..next_page_start_tok, &lines, margins, state.bound)
+        } else {
+            Vec::new()
+        };
+
         // Center Current Page applies strictly to the single page where it was active.
         next_page_state.center_current_page = false;
         if let (Some(slot), Some(grid)) = (sheet_slot, next_page_state.sheet) {
@@ -11203,6 +11251,7 @@ fn layout_single_page(
                 header_separator_y_wpu: chrome.header_separator_y_wpu,
                 footer_separator_y_wpu: chrome.footer_separator_y_wpu,
                 other_lines: Vec::new(),
+                margin_steps,
                 column_frames,
                 initial_font_family: initial_font_family.to_string(),
                 initial_size_50pt,
