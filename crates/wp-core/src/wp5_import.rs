@@ -779,6 +779,10 @@ impl Translator<'_> {
                 self.open_header_style(sub, &mut inner);
                 self.repeat_format(at, None, &mut inner);
             }
+            Part::Box { caption } => {
+                self.open_box_style(caption, &mut inner);
+                self.repeat_format(at, None, &mut inner);
+            }
             Part::Other => self.repeat_format(at, None, &mut inner),
             Part::Note(kind) => {
                 st.number = self.number_in_note(kind);
@@ -1938,6 +1942,10 @@ enum Part {
     /// Header or footer, with the subcode of `0xD5`.
     Header(u8),
     Note(NoteKind),
+    /// Text of a graphics box, or its caption.
+    Box {
+        caption: bool,
+    },
     Other,
 }
 

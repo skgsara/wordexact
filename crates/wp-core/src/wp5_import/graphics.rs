@@ -203,7 +203,7 @@ impl Translator<'_> {
             }
             f if f & 0x10 != 0 => {
                 s.content = CONTENT_TEXT;
-                s.text_pid = self.subdocument(text, at, super::Part::Other).unwrap_or(0);
+                s.text_pid = self.subdocument(text, at, super::Part::Box { caption: false }).unwrap_or(0);
                 s.text_turns = b[46] & 3;
                 if s.text_turns != 0 {
                     s.content_align = 8;
@@ -219,7 +219,7 @@ impl Translator<'_> {
             _ => {}
         }
         if !caption.is_empty() {
-            s.caption_pid = self.subdocument(caption, at, super::Part::Other).unwrap_or(0);
+            s.caption_pid = self.subdocument(caption, at, super::Part::Box { caption: true }).unwrap_or(0);
         }
         let content = if !picture.is_empty() {
             Some(NewContent::Image(&picture))

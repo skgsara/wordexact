@@ -12,6 +12,8 @@ use crate::wpd::prefix::{StyleKind, PACKET_STYLE_DATA};
 const OPTIONS: usize = 78;
 /// Number of WP's initial style, which the styles of headers and notes call.
 const INITIAL: u8 = 0x21;
+const BOX_TEXT: u8 = 0x22;
+const CAPTION: u8 = 0x23;
 const HEADER_A: u8 = 0x27;
 const FOOTNOTE: u8 = 0x24;
 
@@ -141,6 +143,15 @@ impl Translator<'_> {
 
     pub(super) fn open_initial_style(&self, out: &mut Vec<u8>) {
         self.open_style(self.initial_style, INITIAL, out);
+    }
+
+    /// Start of the text or the caption of a graphics box.
+    pub(super) fn open_box_style(&mut self, caption: bool, out: &mut Vec<u8>) {
+        let mut codes = Vec::new();
+        self.open_initial_style(&mut codes);
+        let number = if caption { CAPTION } else { BOX_TEXT };
+        let pid = self.system_style(number, 0x22, &codes);
+        self.open_style(pid, number, out);
     }
 
     /// Start of a header or footer (`sub` as in `0xD6`).
