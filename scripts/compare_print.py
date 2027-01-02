@@ -59,7 +59,7 @@ import wp_print_reference as wpr  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE = REPO_ROOT / "reference" / "canvas_work" / "print"
 SETS = ("fixtures", "native", "shipped")
-PARSER_VERSION = 14
+PARSER_VERSION = 15
 
 # ------------------------------------------------------------ reading PostScript
 
@@ -143,6 +143,8 @@ ASCII = dict(zip("space exclam quotedbl numbersign dollar percent ampersand quot
                  "question at bracketleft backslash bracketright asciicircum underscore quoteleft braceleft bar braceright "
                  "asciitilde".split(), " !\"#$%&'()*+,-./0123456789:;<=>?@[\\]^_`{|}~"))
 CHARACTERS: dict[str, str] = {}
+# Quotes that WP takes from its symbol fonts.
+OWN_QUOTE_SIGNS = {("WPRomanMultinationalRegular", 9): "\u2019", ("WPTypographicSymbolsRegular", 29): "\u2018"}
 OWN_QUOTES = {b"\x81": "\u2019"}  # a code of wordexact's print for WP's glyph
 
 
@@ -237,6 +239,8 @@ class WpPage:
                 px, py = self.at(x, y)
                 ch = bytes([c]).decode("cp1252", "replace")
                 unknown = symbol or c < 32  # a code of WP's own
+                if (own := OWN_QUOTE_SIGNS.get((self.font.rstrip("0123456789"), c))) is not None:
+                    ch, unknown = own, False
                 if self.core:
                     ch = character(self.encoding.get(c, "")) or "?"
                     unknown = symbol or ch == "?" and c != 63

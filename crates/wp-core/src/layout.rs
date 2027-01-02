@@ -11015,8 +11015,11 @@ fn layout_single_page(
             // The line spacing of the last line of text does not hold for the notes below it.
             let last = lines.last().filter(|l| line_bottom(l) == content_end_y && !ends_with_endnote && l.cell.is_none());
             let spaced = last.map_or(0, |l| {
+                // The spacing in force behind the line may be another one.
+                let whole = l.glyphs.iter().map(|g| state.line_metrics(metrics, &g.style).line_height_wpu).max();
                 let height = i64::from(l.line_height_wpu);
-                l.line_height_wpu - div_round_i64(height * 65_536, i64::from(state.line_spacing_fp16.max(1))) as i32
+                let whole = whole.unwrap_or_else(|| div_round_i64(height * 65_536, i64::from(state.line_spacing_fp16.max(1))) as i32);
+                l.line_height_wpu - whole
             });
             let messages = Messages {
                 doc,
