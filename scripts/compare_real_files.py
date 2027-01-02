@@ -506,12 +506,15 @@ class Wpd:
         """The formatting codes in order, without what cannot matter: prefix IDs and old values."""
         out: list[str] = []
         in_note = in_system_style = False
-        foreign_fonts = False  # between DD 00 and DD 01, when the style has no font: WP drops these
+        at_style_end = foreign_fonts = False  # between DD 00 and DD 01, when the style has no font: WP drops these
         for b, sub, _f, pids, nd in self.main if codes is None else codes:
             if b == 0xDD and sub in (0x00, 0x01):
                 foreign_fonts = sub == 0x00 and not self.style_has_font(pids)
             elif foreign_fonts and b == 0xD4 and sub in (0x1A, 0x1B):
                 continue
+            if at_style_end and (b, sub) == (0xD4, 0x27):
+                continue  # from the end of the style, which WP puts there when it opens the file
+            at_style_end = (b, sub) in ((0xDD, 0x02), (0xDD, 0x03))
             if in_system_style and (b, sub) != (0xDD, 0x0B):
                 continue  # WP's converter leaves it to WP to put these codes in when it opens the file
             in_system_style = False

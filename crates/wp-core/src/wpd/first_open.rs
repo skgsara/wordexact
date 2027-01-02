@@ -126,6 +126,23 @@ fn with_returns(tokens: Vec<Token>) -> Vec<Token> {
     out
 }
 
+/// `tokens` with the end of Block Protect behind `DD 02 DD 03`, where a style ends whose codes for that have it. WP puts
+/// the codes of the style's end between the two (194 of 233 places); only this one was missing for the layout.
+fn with_ends_of_protection(prefix: &WpdPrefix, tokens: Vec<Token>) -> Vec<Token> {
+    let code = |t: Option<&Token>, sub: u8| matches!(t, Some(Token::RawVariable(v)) if (v.group, v.subgroup) == (0xDD, sub));
+    let protection_end = |t: &Token| matches!(t, Token::RawVariable(v) if v.block_protect() == Some(false));
+    let mut out = Vec::with_capacity(tokens.len());
+    for (at, tok) in tokens.iter().enumerate() {
+        out.push(tok.clone());
+        if at > 0 && code(Some(tok), 0x03) && code(tokens.get(at - 1), 0x02) {
+            let Token::RawVariable(v) = &tokens[at - 1] else { continue };
+            let style = v.prefix_ids().first().and_then(|&pid| prefix.packet_by_id(pid)).and_then(|p| p.parse_style_data());
+            out.extend(style.iter().flat_map(|s| s.off_part1.iter().chain(&s.off_part2)).find(|t| protection_end(t)).cloned());
+        }
+    }
+    out
+}
+
 /// `tokens` without the fonts between `DD 00` and `DD 01`, where a file repeats the codes of a style, that the style
 /// does not have. WP goes by the style: 391 of 413 such codes are gone when it has opened the files.
 fn without_fonts_not_in_style(prefix: &WpdPrefix, tokens: Vec<Token>) -> Vec<Token> {
@@ -189,10 +206,15 @@ pub(crate) fn complete_system_styles(prefix: &mut WpdPrefix, tokens: Vec<Token>)
     let parts: Vec<u16> = prefix.packets.iter().filter(|p| p.packet_type == PACKET_SUBDOCUMENT).map(|p| p.id).collect();
     for pid in parts {
         let Some(codes) = prefix.subdocument_tokens(pid) else { continue };
-        let opened = with_returns(without_fonts_not_in_style(prefix, completed(prefix, &codes).unwrap_or_else(|| codes.clone())));
+        let opened = with_returns(with_ends_of_protection(
+            prefix,
+            without_fonts_not_in_style(prefix, completed(prefix, &codes).unwrap_or_else(|| codes.clone())),
+        ));
         if opened != codes {
             prefix.update_subdocument_packet(pid, &opened);
         }
     }
-    with_returns(without_empty_attributes(without_old_page_ends(without_fonts_not_in_style(prefix, completed(prefix, &tokens).unwrap_or(tokens)))))
+    let tokens = completed(prefix, &tokens).unwrap_or(tokens);
+    let tokens = with_ends_of_protection(prefix, without_fonts_not_in_style(prefix, tokens));
+    with_returns(without_empty_attributes(without_old_page_ends(tokens)))
 }
