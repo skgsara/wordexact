@@ -3621,11 +3621,12 @@ fn ascents(catalog: &FontCatalog, line: &LayoutLine) -> Option<([i32; 2], Option
     let style = &line.glyphs.iter().max_by_key(|g| g.style.size_50pt)?.style;
     let [own, letters] = catalog.ascents(style);
     let ascent = line.baseline_y_wpu - line.y_top_wpu;
-    // A line with several sizes has an ascent of its own. Bold and italic text of a printer's font moves it a little.
-    let is_simple = (ascent - own).abs() <= 2 + own / 50;
-    // Faces of one size in a line make it a few WPU higher.
+    // Bold and italic text of a printer's font moves the ascent a little, and so do several faces in a line, which
+    // also make it a little higher. Then, and with several sizes, the line has an ascent of its own.
     let more = line.line_height_wpu - catalog.line_metrics_wpu(style).line_height_wpu;
-    let spaced = (is_simple && !(-3..=own / 20).contains(&more)).then_some(more > 0);
+    let is_near = (ascent - own).abs() <= 2 + own / 50;
+    let spaced = (is_near && !(-3..=own / 20).contains(&more)).then_some(more > 0);
+    let is_simple = is_near && (more == 0 || spaced.is_some());
     Some(([if is_simple { own } else { ascent }, letters], spaced))
 }
 

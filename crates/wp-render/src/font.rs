@@ -1039,7 +1039,12 @@ impl FontCatalog {
             let marks = marks.or_else(|| self.metrics_for(style).map(|afm| (afm.cap_height, afm.descender.abs())));
             crate::baseline::ascent(style.size_50pt, marks.unwrap_or((662, 210)), self.is_fixed_pitch(style))
         };
-        let own = of(&FontStyle { bold: false, italic: false, ..*style });
+        let own = match times_marks(style) {
+            Some(marks) => crate::baseline::ascent(style.size_50pt, marks, false),
+            // As in the layout, only bold italic Roman-WP stands higher than upright text.
+            None if style.bold && style.italic && &*style.family == "Roman-WP" => of(style),
+            None => of(&FontStyle { bold: false, italic: false, ..*style }),
+        };
         [own, screen_style(style).map_or(own, |drawn| of(&drawn))]
     }
 
@@ -1414,6 +1419,18 @@ fn is_postscript_font(style: &FontStyle) -> bool {
 /// Height of the capitals in WP's own faces, in thousandths of the size.
 const WP_CAP_HEIGHTS: [(&str, i32); 4] =
     [("Roman-WP", 660), ("Times New Roman", 660), ("Helve-WP", 720), ("Arial", 720)];
+
+/// The same for bold and italic text in the Times of a printer, for the window: from the rows of 120 lines in 69 sizes
+/// for each, at 100 and 150 %. Two rows of italic and of bold italic text differ.
+fn times_marks(style: &FontStyle) -> Option<(i32, i32)> {
+    let name = style.family.strip_prefix(PRINTER_TIMES).filter(|_| !is_postscript_font(style))?;
+    match (style.bold || name.contains("Bold"), style.italic || name.contains("Italic")) {
+        (false, false) => None,
+        (true, false) => Some((665, 214)),
+        (false, true) => Some((678, 215)),
+        (true, true) => Some((687, 202)),
+    }
+}
 
 /// Cap height and descender depth that give the baselines WP uses for the fonts of a printer.
 fn printer_vertical(style: &FontStyle) -> Option<(i32, i32)> {
