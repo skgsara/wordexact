@@ -2052,13 +2052,15 @@ mod tests {
     fn page_codes_after_text_wait_for_the_next_page() {
         let margins = var(0xD0, 0x05, &words(&[1200, 1200, 1200, 600]));
         let at_top = translated(&margins);
-        assert_eq!(at_top[..2], [0xD1, 0x01]);
+        // WP writes both margins, also the one that did not change.
+        assert_eq!(at_top[..2], [0xD1, 0x00]);
+        assert_eq!(at_top[12..14], [0xD1, 0x01]);
         let mut area = b"text".to_vec();
         area.extend_from_slice(&margins);
         assert_eq!(translated(&area)[4..6], [0xD1, 0x15]);
         area = b"text\x0C".to_vec();
         area.extend_from_slice(&margins);
-        assert_eq!(translated(&area)[5..7], [0xD1, 0x01]);
+        assert_eq!(translated(&area)[5..7], [0xD1, 0x00]);
     }
 
     #[test]
@@ -2108,7 +2110,8 @@ mod tests {
         });
         let inner = doc.subdocument_tokens(pid.expect("footnote").1).unwrap();
         let sizes: String = inner.iter().map(|t| t.to_string()).collect();
-        assert!(sizes.starts_with("[Font Size:9pt]"), "{sizes}");
+        // The format and the number stand in the system style of footnotes, as WP writes them.
+        assert!(sizes.starts_with("[Open Style][Font Size:9pt]"), "{sizes}");
         assert!(!sizes.contains("11pt"), "{sizes}");
     }
 
