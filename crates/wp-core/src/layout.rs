@@ -5372,7 +5372,8 @@ fn table_column_edges(tbl: &ParsedTable, state: &LayoutState) -> Vec<i32> {
     let start = match tbl.look.position {
         TablePosition::Left | TablePosition::Full => left,
         TablePosition::Right => (left + room - total).max(0),
-        TablePosition::Center => (left + (room - total) / 2).max(0),
+        // A table wider than its room begins at the left margin (`8ee3`).
+        TablePosition::Center => left + ((room - total) / 2).max(0),
         TablePosition::Absolute(at) => i64::from(at),
     };
     // Far beyond any page; keeps the sums of damaged files in range.
@@ -7045,16 +7046,6 @@ fn layout_table_on_page(
             let by1 = row_y_pos[end_r] + row_heights[end_r];
             let rect = [x_edges[c0], ry, x_edges[c1], by1];
             let Some(look) = grid.looks.get(&origin) else { continue };
-            if let Some(rgb) = look.fill.unwrap_or(tbl.look.fill) {
-                sink.fills.push(LayoutRect {
-                    x_wpu: rect[0],
-                    y_wpu: ry,
-                    width_wpu: (rect[2] - rect[0]).max(1),
-                    height_wpu: (by1 - ry).max(1),
-                    rgb,
-                });
-            }
-
             let mut neighbors: [Vec<(i32, i32, Option<&Side>)>; 4] = Default::default();
             neighbors[TOP] = grid.row_sides(tbl, k.checked_sub(1), (c0, c1), &x_edges, BOTTOM);
             neighbors[BOTTOM] = grid.row_sides(tbl, Some(end + 1), (c0, c1), &x_edges, TOP);
@@ -7069,7 +7060,18 @@ fn layout_table_on_page(
                 neighbors[LEFT].push((y, y1, side(at.checked_sub(1), RIGHT)));
                 neighbors[RIGHT].push((y, y1, side(Some(at + 1), LEFT)));
             }
-            tbl.look.draw_lines(&CellFrame { rect, look, neighbors }, &mut sink.rules);
+            // The fill begins inside the border of the table, with the lines of the cells (WP's print).
+            let inset = tbl.look.draw_lines(&CellFrame { rect, look, neighbors }, &mut sink.rules);
+            if let Some(rgb) = look.fill.unwrap_or(tbl.look.fill) {
+                let (x, y) = (rect[0] + inset[LEFT], ry + inset[TOP]);
+                sink.fills.push(LayoutRect {
+                    x_wpu: x,
+                    y_wpu: y,
+                    width_wpu: (rect[2] - inset[RIGHT] - x).max(1),
+                    height_wpu: (by1 - inset[BOTTOM] - y).max(1),
+                    rgb,
+                });
+            }
 
             // A cell that started on an earlier page goes on where it stopped.
             let from = carried_from(origin.0, origin.1);
