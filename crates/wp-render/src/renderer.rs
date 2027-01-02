@@ -594,7 +594,7 @@ impl RenderedView {
         let text_dpi = i128::from(self.scale.text_dpi(self.dpi.max(1)));
         let px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, text_dpi, 1200) };
         let mut columns = Vec::new();
-        run_columns(&line.glyphs, 0, &px, &mut columns);
+        line_columns(line, 0, &px, &mut columns);
         if x <= *columns.first()? {
             return None;
         }
@@ -1850,7 +1850,7 @@ impl PageRenderer {
                 let text_px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, i128::from(render_dpi), 1200) };
                 let columns = place.line.and_then(|i| page.lines.get(i)).map(|line| {
                     let mut columns = Vec::new();
-                    run_columns(&line.glyphs, 0, &text_px, &mut columns);
+                    line_columns(line, 0, &text_px, &mut columns);
                     (line, columns)
                 });
                 let edge = |wpu: i32| {
@@ -2798,7 +2798,7 @@ impl PageRenderer {
                 _ => i32::MIN,
             };
             let text_clip = [doc_clip[0].max(left), doc_clip[1], doc_clip[2], doc_clip[3].min(rows.cut)];
-            run_columns(&line.glyphs, ground.left_wpu, &px, &mut columns);
+            line_columns(line, ground.left_wpu, &px, &mut columns);
             // Raised and lowered letters stand a whole number of rows from the baseline of the line.
             let base = line.baseline_y_wpu;
             let row_of = |y: i32| {
@@ -3669,13 +3669,40 @@ fn rows_of(line: &LineBox, standing: Standing, y_px: &impl Fn(i32) -> i32, len_p
 /// a jump (a tab, an indent) and at the point of a decimal tab the position is rounded from the page edge again. `from_wpu`: where the
 /// columns are counted from.
 fn run_columns(glyphs: &[wp_core::layout::PositionedGlyph], from_wpu: i32, px: &impl Fn(i64) -> i32, out: &mut Vec<i32>) {
+    moved_columns(glyphs, &[], from_wpu, px, out);
+}
+
+/// [`run_columns`] of a line. The spaces of justified text are as wide as WP makes them at this zoom.
+fn line_columns(line: &LayoutLine, from_wpu: i32, px: &impl Fn(i64) -> i32, out: &mut Vec<i32>) {
+    let dpi = px(1200).max(1);
+    let Some(spread) = line.spread.filter(|_| dpi != 100) else {
+        return run_columns(&line.glyphs, from_wpu, px, out);
+    };
+    let (here, laid_out) = (spread.before((2400 + dpi) / (2 * dpi)), spread.before(12));
+    // The widened spaces are the last ones of the line.
+    let skip = line.glyphs.iter().filter(|g| g.is_space).count().saturating_sub(spread.spaces());
+    let mut seen = 0usize;
+    let moved: Vec<i32> = line
+        .glyphs
+        .iter()
+        .map(|g| {
+            let before = seen.saturating_sub(skip);
+            seen += usize::from(g.is_space);
+            here(before) - laid_out(before)
+        })
+        .collect();
+    moved_columns(&line.glyphs, &moved, from_wpu, px, out);
+}
+
+fn moved_columns(glyphs: &[wp_core::layout::PositionedGlyph], moved: &[i32], from_wpu: i32, px: &impl Fn(i64) -> i32, out: &mut Vec<i32>) {
     out.clear();
     let mut start_px = 0i32;
     let mut start_wpu = 0i64;
     for (i, g) in glyphs.iter().enumerate() {
-        let x = i64::from(g.x_wpu);
+        let at = i64::from(g.x_wpu);
+        let x = at + i64::from(moved.get(i).copied().unwrap_or(0));
         match i.checked_sub(1).map(|j| &glyphs[j]) {
-            Some(prev) if g.run != RunStart::Point && i64::from(prev.x_wpu) + i64::from(prev.advance_wpu) == x => {
+            Some(prev) if g.run != RunStart::Point && i64::from(prev.x_wpu) + i64::from(prev.advance_wpu) == at => {
                 // The letters of a code, like those of a merge command, are a run of their own.
                 let of_a_code = |j: usize| glyphs[j].token_index == glyphs[j + 1].token_index;
                 let code_ends = prev.token_index != g.token_index
@@ -3852,7 +3879,7 @@ fn draw_show_symbols(
         let x = match m.glyph {
             Some(gi) => {
                 if columns_of != m.line {
-                    run_columns(&lines[m.line].glyphs, 0, &px, &mut columns);
+                    line_columns(&lines[m.line], 0, &px, &mut columns);
                     columns_of = m.line;
                 }
                 // A space: the square stands in the middle of the space's width.
@@ -3900,7 +3927,7 @@ fn draw_spell_squiggles(
             continue;
         }
         let rows = line_rows(catalog, line, standing, &wpu_to_screen_y, &len_px);
-        run_columns(&line.glyphs, 0, &px, &mut columns);
+        line_columns(line, 0, &px, &mut columns);
         for (gi, g) in line.glyphs.iter().enumerate() {
             if g.is_space {
                 continue;
@@ -4347,7 +4374,7 @@ fn build_caret_overlay(
         .and_then(|p| p.lines.iter().find(|l| l.line_index == cur.line_index && l.y_top_wpu == cur.y_top_wpu))
         .and_then(|line| {
             let mut columns = Vec::new();
-            run_columns(&line.glyphs, 0, &px, &mut columns);
+            line_columns(line, 0, &px, &mut columns);
             column_at(&line.glyphs, &columns, &px, cur.x_wpu)
         });
     let cx = page_rect.x + in_line.unwrap_or_else(|| scale.wpu_to_px(cur.x_wpu, config.dpi));

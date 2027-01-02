@@ -1806,6 +1806,7 @@ fn equation_as_layout_line(
         grown_wpu: 0,
         measured: Vec::new(),
         cell: None,
+        spread: None,
         part: None,
         line_index: 0,
         start_token: 0,

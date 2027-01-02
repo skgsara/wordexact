@@ -23,7 +23,7 @@ pub(super) fn space_sub(metrics: &dyn FontMetricsProvider, style: &FontStyle) ->
 
 /// What justification adds to the spaces of a line.
 ///
-/// WP counts it in pixels of its window at 100 % (12 WPU): the width of the line less that of its
+/// WP counts it in pixels of its window (12 WPU at 100 %, by which the lines are laid out): the width of the line less that of its
 /// text, each rounded to whole pixels, divided among the spaces in 1/256 pixel, rounded towards 0.
 /// The spaces before a letter then move it by whole WPU, rounded towards 0. Found from the columns of 4,000
 /// letters in 56 justified lines of WP's window, all of which it gives.
@@ -33,15 +33,26 @@ pub(super) struct SpaceExtra {
     each: i64,
     /// Spaces that get 1/3000 WPU more, when `unit` is that.
     more: i64,
-    in_pixels: bool,
+    /// WPU to a pixel, if `unit` is 1/256 pixel.
+    pixel: Option<i64>,
 }
 
 impl SpaceExtra {
     /// For text `text` WPU wide with `spaces` spaces in a line `room` WPU wide.
     pub(super) fn of_line(room: i32, text: i32, spaces: i64) -> Self {
-        let pixels = |wpu: i32| (i64::from(wpu) + 6).div_euclid(12);
+        Self::in_window(room, text, spaces, 12)
+    }
+
+    /// The same in a window with `pixel` WPU to a pixel.
+    pub(super) fn in_window(room: i32, text: i32, spaces: i64, pixel: i64) -> Self {
+        let pixels = |wpu: i32| (2 * i64::from(wpu) + pixel).div_euclid(2 * pixel);
         let missing = pixels(room) - pixels(text);
-        Self { each: if spaces > 0 { missing * 256 / spaces } else { 0 }, more: 0, in_pixels: true }
+        Self { each: if spaces > 0 { missing * 256 / spaces } else { 0 }, more: 0, pixel: Some(pixel) }
+    }
+
+    /// WPU that `spaces` spaces get together, when counted in pixels.
+    pub(super) fn before(&self, spaces: i64) -> i64 {
+        spaces * self.each * self.pixel.unwrap_or(0) / 256
     }
 
     /// Exactly `total_sub` in all.
@@ -49,7 +60,7 @@ impl SpaceExtra {
         if spaces == 0 {
             return Self::default();
         }
-        Self { each: total_sub.div_euclid(spaces), more: total_sub.rem_euclid(spaces), in_pixels: false }
+        Self { each: total_sub.div_euclid(spaces), more: total_sub.rem_euclid(spaces), pixel: None }
     }
 
     pub(super) fn is_none(&self) -> bool {
@@ -58,9 +69,8 @@ impl SpaceExtra {
 
     /// For the space number `index` of the line, counted from 0.
     pub(super) fn of_space(&self, index: i64) -> i64 {
-        if self.in_pixels {
-            let before = |spaces: i64| spaces * self.each * 12 / 256;
-            return (before(index + 1) - before(index)) * SUB_WPU_PER_WPU;
+        if self.pixel.is_some() {
+            return (self.before(index + 1) - self.before(index)) * SUB_WPU_PER_WPU;
         }
         self.each + i64::from(index < self.more)
     }

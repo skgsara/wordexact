@@ -183,6 +183,7 @@ impl DocumentLayout {
                     measured: Vec::new(),
                     boxes: Vec::new(),
                     cell: None,
+                    spread: None,
                     ..last.clone()
                 };
                 page.lines.push(next);
@@ -252,6 +253,7 @@ impl PageLayout {
             grown_wpu: 0,
             measured: Vec::new(),
             cell: None,
+            spread: None,
             part: None,
         }
     }

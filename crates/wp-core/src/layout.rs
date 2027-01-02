@@ -651,6 +651,9 @@ pub struct LayoutLine {
     /// The table cell whose first line on the page this is.
     #[serde(skip)]
     pub cell: Option<Box<CellPlace>>,
+    /// For a justified line: how its spaces were widened.
+    #[serde(skip)]
+    pub spread: Option<Spread>,
     /// For a line of a header, footer, note, text box or caption (`on_page.rs`).
     #[serde(skip)]
     pub(crate) part: Option<Box<on_page::PartLine>>,
@@ -663,6 +666,27 @@ pub struct CellPlace {
     top_wpu: i32,
     width_wpu: i32,
     height_wpu: i32,
+}
+
+/// How the spaces of a justified line were widened. The window does it anew for its zoom ([`Spread::before`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spread {
+    /// Room for the text behind the last tab, its own width, and its spaces.
+    room_wpu: i32,
+    text_wpu: i32,
+    spaces: i32,
+}
+
+impl Spread {
+    /// How far the letters behind each number of spaces are moved in a window with `wpu_per_px` WPU to a pixel.
+    pub fn before(&self, wpu_per_px: i32) -> impl Fn(usize) -> i32 {
+        let extra = measure::SpaceExtra::in_window(self.room_wpu, self.text_wpu, i64::from(self.spaces), i64::from(wpu_per_px));
+        move |spaces| extra.before(spaces as i64) as i32
+    }
+
+    pub fn spaces(&self) -> usize {
+        self.spaces as usize
+    }
 }
 
 impl CellPlace {
@@ -3033,6 +3057,7 @@ fn finalize_line_core(
     let mut x_offset_wpu = 0i32;
     let mut extra_per_letter_sub = 0i64;
     let mut space_extra = measure::SpaceExtra::default();
+    let mut spread = None;
     // Only what stands behind the last tab is justified.
     let just_from = items[..vis_end].iter().rposition(PendingItem::is_room).map_or(0, |i| i + 1);
     let space_count = items[just_from..vis_end]
@@ -3060,6 +3085,8 @@ fn finalize_line_core(
                 space_extra = if extra_per_letter_sub > 0 {
                     measure::SpaceExtra::exact(slack_sub, space_count)
                 } else {
+                    let of_line = Spread { room_wpu: avail_w_wpu, text_wpu: vis_w_wpu, spaces: space_count as i32 };
+                    spread = (space_count > 0 && !printed::active()).then_some(of_line);
                     measure::SpaceExtra::of_line(avail_w_wpu, vis_w_wpu, space_count)
                 };
             }
@@ -3353,6 +3380,7 @@ fn finalize_line_core(
         grown_wpu: 0,
         measured: Vec::new(),
         cell: None,
+        spread,
         part: None,
     });
 
@@ -10204,6 +10232,7 @@ fn layout_single_page(
                             grown_wpu: 0,
             measured: Vec::new(),
             cell: None,
+            spread: None,
             part: None,
                         });
                         y_top_wpu += l.height_wpu;
