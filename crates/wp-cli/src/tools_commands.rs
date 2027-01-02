@@ -118,6 +118,28 @@ pub enum ToolsCommand {
         levels: Vec<String>,
         #[serde(default)]
         with_styles: bool,
+        /// Names of paragraph styles for the first levels in place of WP's own (Associated Style).
+        #[serde(default)]
+        level_styles: Vec<String>,
+    },
+    /// The upper half of WP's Styles Editor. What is left out stays as it is. `enter`: `hard_return`, `off`, `again`, or
+    /// the name of the style that the Enter key goes on with.
+    SetStyleProperties {
+        name: String,
+        #[serde(default)]
+        new_name: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        kind: Option<wp_core::StyleKind>,
+        #[serde(default)]
+        enter: Option<String>,
+    },
+    /// Delete a style with its codes in the text, or leave them there as plain codes.
+    DeleteStyle {
+        name: String,
+        #[serde(default)]
+        leave_codes: bool,
     },
     /// Start an outline with a stored definition.
     BeginOutline {
@@ -224,9 +246,33 @@ impl ToolsCommand {
                 let form = found.ok_or(format!("no full form {short_form}"))?;
                 doc.rename_full_form(form.at, &new_short_form, &section);
             }
-            Self::StoreOutline { name, description, levels, with_styles } => {
+            Self::SetStyleProperties { name, new_name, description, kind, enter } => {
+                use wp_core::StyleEnter;
+                let pid = |doc: &Document, name: &str| doc.styles().into_iter().find(|s| s.name.eq_ignore_ascii_case(name)).map(|s| s.pid);
+                let style = pid(doc, &name).ok_or(format!("no style {name}"))?;
+                let mut now = doc.style_properties(style).ok_or("the style cannot be read")?;
+                now.name = new_name.unwrap_or(now.name);
+                now.description = description.unwrap_or(now.description);
+                now.kind = kind.unwrap_or(now.kind);
+                now.enter = match enter.as_deref() {
+                    None => now.enter,
+                    Some("hard_return") => StyleEnter::HardReturn,
+                    Some("off") => StyleEnter::Off,
+                    Some("again") => StyleEnter::Again,
+                    Some(other) => StyleEnter::Other(pid(doc, other).ok_or(format!("no style {other}"))?),
+                };
+                if !doc.set_style_properties(style, &now) {
+                    return Err("there is a style with this name, or the style is one of WP's own".into());
+                }
+            }
+            Self::DeleteStyle { name, leave_codes } => {
+                let style = doc.styles().into_iter().find(|s| s.name.eq_ignore_ascii_case(&name)).ok_or(format!("no style {name}"))?;
+                doc.delete_style(style.pid, !leave_codes);
+            }
+            Self::StoreOutline { name, description, levels, with_styles, level_styles } => {
                 let old = outline_named(doc, &name).map(|o| o.0);
-                doc.store_outline_definition(&OutlineStylePacket::custom(&name, &description, &eight(&levels), with_styles), old);
+                let styles: Vec<Option<String>> = level_styles.into_iter().map(|s| (!s.is_empty()).then_some(s)).collect();
+                doc.store_outline_with_styles(&OutlineStylePacket::custom(&name, &description, &eight(&levels), with_styles), &styles, old);
             }
             Self::BeginOutline { name, restart } => {
                 let (pid, _) = outline_named(doc, &name).ok_or(format!("no outline definition {name}"))?;

@@ -5359,6 +5359,33 @@ impl Document {
         pid
     }
 
+    /// Change a counter's definition as WP's Counter > Edit does, or make one. No code goes into the text.
+    pub fn store_counter(&mut self, old: Option<&str>, def: &crate::wpd::CounterPacketDef) -> u16 {
+        self.snapshot_prefix_replace_if_capturing();
+        let data = crate::wpd::PrefixPacket::make_counter_data(def);
+        let known = old.and_then(|name| self.wpd_prefix.as_ref()?.counter_by_name(name)).map(|k| k.0);
+        let prefix = self.ensure_wpd_prefix_mut();
+        let pid = match known {
+            Some(pid) => {
+                if let Some(p) = prefix.packets.iter_mut().find(|p| p.id == pid) {
+                    p.data = data;
+                }
+                pid
+            }
+            None => prefix.add_counter_packet(def),
+        };
+        self.note_prefix_mutated();
+        pid
+    }
+
+    /// Take a counter away. Its codes stay where they are, with the number they show.
+    pub fn delete_counter(&mut self, pid: u16) {
+        let used = self.tokens.iter().any(|t| matches!(t, Token::RawVariable(v) if v.counter_op().is_some_and(|c| c.0 == pid)));
+        self.snapshot_prefix_replace_if_capturing();
+        self.ensure_wpd_prefix_mut().drop_definition(pid, used);
+        self.note_prefix_mutated();
+    }
+
     /// Insert Counter codes (`0xD8`/`0xDB`/`0xDC`/`0xDA` `0x00`), with the current number as
     /// cached text for displaying actions. An unknown counter is defined first.
     pub fn insert_counter_op(

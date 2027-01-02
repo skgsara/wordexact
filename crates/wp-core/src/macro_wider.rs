@@ -405,6 +405,8 @@ impl Interpreter {
                     host.document_mut().insert_copied_from(prefix.as_ref(), &text);
                 }
             }
+            "countercreate" | "counterdelete" | "countereditlevel" | "countereditlevelmethod" | "countereditmethod" | "countereditname"
+            | "countersetmethod" | "countersetvalue" => self.counter_command(name, args, host),
             "mergeenvelope" => self.envelope.on = all.flag("state", 0, ["off", "on"]).unwrap_or(true),
             "mergeenvelopedefinitionbegin" => {
                 if self.envelope.outer.is_none() {
@@ -495,6 +497,58 @@ impl Interpreter {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// The commands of Insert > Other > Counter. Only the last two write a code.
+    fn counter_command(&mut self, name: &str, args: &[(Option<String>, MacroValue)], host: &mut dyn MacroHost) {
+        use crate::codes::{CounterCode, PageNumberMethod as M, RawVariableFunction, Token};
+        let all = Args(args);
+        let counter = all.get("countername", 0).or(all.get("oldname", 0)).map(MacroValue::as_string).unwrap_or_default();
+        let method = |key: &str, at| {
+            let word = all.get(key, at).map(MacroValue::as_string).unwrap_or_default().to_lowercase();
+            let number = word.parse::<u8>().ok();
+            number.and_then(M::from_wpd_code).unwrap_or(match word.trim_end_matches('!') {
+                "lowletter" | "lowerletter" => M::LowerAlpha,
+                "upletter" | "upperletter" => M::UpperAlpha,
+                "lowroman" | "lowerroman" => M::LowerRoman,
+                "uproman" | "upperroman" => M::UpperRoman,
+                _ => M::Arabic,
+            })
+        };
+        let known = host.document().wpd_prefix().and_then(|p| p.counter_by_name(&counter));
+        let doc = host.document_mut();
+        if name == "countercreate" {
+            let methods = [method("method", 1); 5];
+            doc.store_counter(Some(&counter), &crate::wpd::CounterPacketDef { name: crate::outline::counter_name(&counter), levels: 1, methods, initial_values: [1; 5] });
+            return;
+        }
+        let Some((pid, mut def)) = known else {
+            return host.log_message(&format!("{name}: there is no counter {counter}"));
+        };
+        let level = |key: &str| (all.int(key, 1).unwrap_or(1).clamp(1, 5) - 1) as usize;
+        match name {
+            "countereditlevel" => def.levels = all.int("newnumlvls", 1).unwrap_or(1).clamp(1, 5) as u8,
+            "countereditlevelmethod" => def.methods[level("levelnum")] = method("newmethod", 2),
+            "countereditmethod" => def.methods = [method("newmethod", 1); 5],
+            "countereditname" => def.name = crate::outline::counter_name(&all.get("newname", 1).map(MacroValue::as_string).unwrap_or_default()),
+            "counterdelete" => {
+                doc.delete_counter(pid);
+                return;
+            }
+            "countersetmethod" => {
+                let op = CounterCode::Methods(level("counterlevel"), vec![method("method", 2)]);
+                doc.insert_token(Token::RawVariable(RawVariableFunction::counter_code(pid, &op)));
+                return;
+            }
+            _ => {
+                let values: Vec<u16> = args.iter().skip(1).take(5).map(|a| a.1.as_i64().clamp(0, 0xFFFF) as u16).collect();
+                doc.insert_token(Token::RawVariable(RawVariableFunction::counter_code(pid, &CounterCode::Set(0, values))));
+                return;
+            }
+        }
+        if !def.name.is_empty() {
+            doc.store_counter(Some(&counter), &def);
+        }
     }
 
     fn outline_command(&mut self, name: &str, host: &mut dyn MacroHost) -> Result<bool, MacroError> {

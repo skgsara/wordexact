@@ -96,17 +96,6 @@ fn edited(doc: &Document, now: &OutlineStylePacket, new: bool) -> Option<(Outlin
     Some((def, chosen.iter().map(|c| c.map(|i| styles[i].0.clone())).collect()))
 }
 
-/// Put `def` in place of `old` with the styles named `styles`.
-fn store(doc: &mut Document, mut def: OutlineStylePacket, styles: &[Option<String>], old: Option<u16>) -> u16 {
-    for (level, name) in styles.iter().enumerate() {
-        let Some(name) = name else { continue };
-        let known = doc.styles().into_iter().find(|s| s.name == *name).map(|s| s.pid);
-        let heading = || Some(doc.ensure_builtin_heading_style(name.strip_prefix("Heading ")?.parse().ok()?));
-        def.styles[level] = known.or_else(heading).unwrap_or(0);
-    }
-    doc.store_outline_definition(&def, old)
-}
-
 /// The dialog. `true` if the document was changed.
 pub fn run(state: &Rc<RefCell<AppState>>) -> bool {
     let mut chosen_name = "Paragraph".to_string();
@@ -123,10 +112,10 @@ pub fn run(state: &Rc<RefCell<AppState>>) -> bool {
         let keep = |def: &OutlineStylePacket, styles: &[Option<String>], personal: bool, old: Option<u16>| {
             if personal {
                 let mut doc = library(state);
-                store(&mut doc, def.clone(), styles, old);
+                doc.store_outline_with_styles(def, styles, old);
                 save_library(state, &doc);
             } else {
-                state.borrow_mut().apply_m1_edit("Outline definition", |doc, _| _ = store(doc, def.clone(), styles, old));
+                state.borrow_mut().apply_m1_edit("Outline definition", |doc, _| _ = doc.store_outline_with_styles(def, styles, old));
             }
         };
         match forms::define_outline(&shown, &places, chosen, true) {

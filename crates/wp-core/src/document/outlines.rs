@@ -51,6 +51,19 @@ impl Document {
         pid
     }
 
+    /// [`Self::store_outline_definition`] with Associated Style: the names of paragraph styles for the levels, where a
+    /// heading of WP's own is made if need be.
+    pub fn store_outline_with_styles(&mut self, def: &OutlineStylePacket, styles: &[Option<String>], old: Option<u16>) -> u16 {
+        let mut def = def.clone();
+        for (slot, name) in def.styles.iter_mut().zip(styles) {
+            let Some(name) = name else { continue };
+            let known = self.styles().into_iter().find(|s| s.name.eq_ignore_ascii_case(name)).map(|s| s.pid);
+            let level = name.strip_prefix("Heading ").and_then(|l| l.parse().ok()).filter(|l| (1..=5).contains(l));
+            *slot = known.or_else(|| level.map(|l| self.ensure_builtin_heading_style(l))).unwrap_or(0);
+        }
+        self.store_outline_definition(&def, old)
+    }
+
     /// Start an outline with a stored definition at the cursor; `restart` begins at 1 again. WP
     /// writes the code for that only where an item has been counted.
     pub fn begin_outline(&mut self, pid: u16, restart: bool) -> bool {

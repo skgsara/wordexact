@@ -526,7 +526,6 @@ impl CounterState {
             CounterValue::new(def.levels, def.methods, [1; MAX_COUNTER_LEVELS])
         });
         c.levels = def.levels;
-        c.methods = def.methods;
         match op {
             CounterCode::Set(first, values) => {
                 for (slot, v) in c.values.iter_mut().skip(*first).zip(values) {
@@ -535,6 +534,11 @@ impl CounterState {
             }
             CounterCode::Increase(l) => c.increment_level(*l),
             CounterCode::Decrease(l) => c.decrement_level(*l),
+            CounterCode::Methods(first, methods) => {
+                for (slot, m) in c.methods.iter_mut().skip(*first).zip(methods) {
+                    *slot = *m;
+                }
+            }
             CounterCode::Display(_) => {}
         }
     }

@@ -111,3 +111,25 @@ fn a_deleted_style_leaves_its_codes_or_takes_them() {
         assert!(left.wpd_prefix().unwrap().packets.iter().any(|p| p.packet_type == 0x2E && p.data[26] == 5));
     }
 }
+
+/// Counters by macro, with the codes and numbers live WP 8.1 wrote for the same commands.
+#[test]
+fn counters_are_made_changed_and_deleted() {
+    use wp_core::Token;
+    let codes = |source: &str| {
+        let doc = run(source);
+        let doc = wp_core::Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap();
+        let groups: Vec<u8> = doc.tokens().iter().filter_map(|t| if let Token::RawVariable(v) = t { (v.group >= 0xD8 && v.subgroup == 0).then_some(v.group) } else { None }).collect();
+        (doc.plain_text(), groups)
+    };
+    assert_eq!(codes("CounterCreate (\"Cc\"; UpLetter!)\nCounterIncrement (\"Cc\"; 1)\nCounterDisplay (\"Cc\"; 1)"), ("B".into(), vec![0xDB, 0xDA]));
+    assert_eq!(
+        codes("CounterCreate (\"Cc\"; Numbers!)\nCounterEditLevel (\"Cc\"; 3)\nCounterEditLevelMethod (\"Cc\"; 2; LowLetter!)\nCounterDisplay (\"Cc\"; 2)"),
+        ("a".into(), vec![0xDA])
+    );
+    let method = "CounterCreate (\"Cc\"; Numbers!)\nCounterDisplay (\"Cc\"; 1)\nCounterSetMethod (\"Cc\"; 1; UpperRoman!)\nCounterDisplay (\"Cc\"; 1)";
+    assert_eq!(codes(method), ("1I".into(), vec![0xDA, 0xD9, 0xDA]));
+    assert_eq!(codes("CounterCreate (\"Cc\"; Numbers!)\nCounterSetValue (\"Cc\"; 7)\nCounterDisplay (\"Cc\"; 1)"), ("7".into(), vec![0xD8, 0xDA]));
+    let gone = "CounterCreate (\"Cc\"; Numbers!)\nCounterEditName (\"Cc\"; \"Dd\")\nCounterDisplay (\"Dd\"; 1)\nCounterDelete (\"Dd\")";
+    assert_eq!(codes(gone).0, "1");
+}
