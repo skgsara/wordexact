@@ -1719,7 +1719,7 @@ struct LayoutState {
     /// packet of the font in use.
     screen_faces: Arc<Vec<(FontName, u32)>>,
     font_pid: u16,
-    /// Counts the codes for a face, to tell letters with one between them.
+    /// Counts the codes for a face and for small capitals, to tell letters with one between them.
     font_codes: u8,
     /// What the binding offset adds to the margins now, in the same order.
     bound: [i32; 4],
@@ -2089,6 +2089,7 @@ impl LayoutState {
     fn drawn_as_before(&mut self, name: FontName, size_50pt: Option<u32>, pid: u16) -> FontName {
         let is_same = std::mem::replace(&mut self.font_pid, pid) == pid && self.base_family.as_str() == name.as_str();
         if name.screen().is_none() && (self.screen_faces.is_empty() || !name.starts_with("Printer ")) {
+            self.font_pid = 0;
             return name;
         }
         let size = size_50pt.unwrap_or(self.base_size_50pt);
@@ -2096,6 +2097,13 @@ impl LayoutState {
         let name = if is_same { self.base_family } else { known.unwrap_or(name) };
         self.keep_screen_face(name, size);
         name
+    }
+
+    /// Small capitals begin and end a run of columns, also where capitals and figures look the same inside and outside.
+    fn begin_run_at(&mut self, attr: Attribute) {
+        if attr == Attribute::SmallCaps {
+            self.font_codes = self.font_codes.wrapping_add(1);
+        }
     }
 
     fn keep_screen_face(&mut self, name: FontName, size_50pt: u32) {
@@ -2462,6 +2470,7 @@ impl LayoutState {
             Token::AttrOn(attr) => {
                 let slot = &mut self.attr_counts[attr.to_wpd_code() as usize];
                 *slot = slot.saturating_add(1);
+                self.begin_run_at(*attr);
                 true
             }
             Token::RawFixed { code: 0xFB, payload } => {
@@ -2479,6 +2488,7 @@ impl LayoutState {
             Token::AttrOff(attr) => {
                 let slot = &mut self.attr_counts[attr.to_wpd_code() as usize];
                 *slot = slot.saturating_sub(1);
+                self.begin_run_at(*attr);
                 true
             }
             Token::RawVariable(raw) => {
@@ -6659,7 +6669,6 @@ fn clip_cell(cell: &mut Rc<RegionLayoutOutput>, bottom_wpu: i32) {
     });
 }
 
-/// The cells of the rows on one page, for finding neighbours.
 /// Top and foot of the boxes that the guidelines draw around columns. They end with their text; the room WP
 /// leaves below is not theirs. Each row of parallel columns has its own. `all`: top and foot of the whole.
 fn column_rooms(lines: &[LayoutLine], kind: crate::codes::ColumnType, all: (i32, i32)) -> Vec<(i32, i32)> {
@@ -6680,6 +6689,7 @@ fn column_rooms(lines: &[LayoutLine], kind: crate::codes::ColumnType, all: (i32,
     rooms
 }
 
+/// The cells of the rows on one page, for finding neighbours.
 struct TableGrid {
     /// Rows from top to bottom.
     rows: Vec<usize>,
@@ -11227,6 +11237,8 @@ fn layout_single_page(
 
         // Center Current Page applies strictly to the single page where it was active.
         next_page_state.center_current_page = false;
+        // It only tells letters of one line apart. Kept, a new font code would make every later page look changed.
+        next_page_state.font_codes = 0;
         if let (Some(slot), Some(grid)) = (sheet_slot, next_page_state.sheet) {
             if next_page_state.sheet == state.sheet {
                 next_page_state.sheet_index = (slot.index + 1) % grid.pages().max(1);

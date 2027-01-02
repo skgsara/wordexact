@@ -29,12 +29,12 @@ pub(crate) fn short_label(doc: &Document, token: &Token, label: &str) -> String 
     label.split(':').next().unwrap_or(label).to_string()
 }
 
-/// Whether WP ends the row of the pane behind `token` although the line goes on: at every cell, and where the
-/// style of a paragraph ends.
+/// Whether WP ends the row of the pane behind `token` although the line goes on: at every cell, at
+/// the end of a table, and where the style of a paragraph ends.
 pub(crate) fn ends_row(token: &Token) -> bool {
     use wp_core::StyleMarkerKind::ParaEndOn;
     matches!(token, Token::RawVariable(v)
-        if v.is_table_row() || v.is_table_cell() || matches!(v.style_marker(), Some((ParaEndOn, _))))
+        if v.is_table_row() || v.is_table_cell() || v.is_table_off() || matches!(v.style_marker(), Some((ParaEndOn, _))))
 }
 
 /// The codes a style brings along: WP hides them, and shows `[Style]` for those of a paragraph.

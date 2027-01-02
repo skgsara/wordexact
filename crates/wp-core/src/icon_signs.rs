@@ -66,6 +66,12 @@ fn digit(n: u32, ink: &str) -> String {
     format!("{ink}{}", moved(one(n), |x, y| (x + 245, y + 145)))
 }
 
+/// A fraction of two small digits with a slanted line between them.
+fn fraction(above: u32, below: u32) -> String {
+    let small = |n: u32, dx: i32, dy: i32| moved(&digit(n, ""), |x, y| ((x - 245) * 9 / 10 + dx, (y - 145) * 9 / 10 + dy));
+    format!("{};230,-20 600,680;{}", small(above, 20, 320), small(below, 560, 0))
+}
+
 /// An arrow to the right `length` long with a shaft `thick` and a head `head` long and `wide` to each side.
 fn arrow(length: i32, thick: i32, head: i32, wide: i32) -> String {
     let (y, back, t) = (340, length - head, thick / 2);
@@ -88,6 +94,23 @@ pub(crate) fn strokes(ch: char) -> Option<String> {
         _ => (920 - x, y),
     });
     Some(match ch {
+        // Squares, points, fractions and letters of set 4, by the size and place of WP's at 24 point.
+        '▪' => "f 55,125 405,125 405,475 55,475".into(),
+        '▫' => "80,150 380,150 380,450 80,450 80,150".into(),
+        '◼' => "f 55,125 475,125 475,565 55,565".into(),
+        '⚬' => "o 310,330 195,210".into(),
+        '∙' => "f o 135,285 125,135".into(),
+        '◦' => "o 250,310 160,170".into(),
+        '⅓' => fraction(1, 3),
+        '⅔' => fraction(2, 3),
+        '⅛' => fraction(1, 8),
+        '⅜' => fraction(3, 8),
+        '⅝' => fraction(5, 8),
+        '⅞' => fraction(7, 8),
+        'ⁿ' => "50,300 50,540;50,470 120,530 190,530 240,470 240,300".into(),
+        '℠' => "300,600 230,660 110,660 50,600 70,530 260,470 300,400 240,340 110,340 40,400;450,340 450,660 610,400 770,660 770,340".into(),
+        '℅' => "320,610 250,670 130,660 60,580 60,440 130,360 250,350 320,410;330,-20 600,680;o 690,130 120,130".into(),
+        '₧' => "60,0 60,670;60,670 290,670 370,600 370,440 290,360 60,360;520,480 520,60 580,10 660,30;440,370 640,370".into(),
         '♥' => format!("f {}", moved(HEART, |x, y| (x * 84 / 100, y))),
         '♡' => moved(HEART, |x, y| (x * 75 / 100, y)),
         '♠' => format!("f {SPADE}"),

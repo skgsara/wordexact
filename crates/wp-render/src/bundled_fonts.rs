@@ -327,4 +327,37 @@ mod tests {
             wp_core::export::parse_pfb_segments(&font.pfb_bytes).unwrap();
         }
     }
+
+    /// The signs, pictures, mathematics and Greek of WP's sets 4, 5, 6 and 8 have a picture each: a hollow box stands only
+    /// for those listed here. (Of phonetic signs, large mathematics and Hebrew, sets 2, 7 and 9, most are missing.)
+    #[test]
+    fn known_signs_of_wp_do_not_show_as_a_hollow_box() {
+        let catalog = FontCatalog::from_dirs(&[]);
+        let st = style("Roman-WP", false, false);
+        let picture = |ch| catalog.with_cached_glyph(&st, 100, RasterMode::Monochrome, ch, |g| format!("{g:?}"));
+        let missing = picture('\u{E000}');
+        let mut boxes = String::new();
+        for (set, number) in [4, 5, 6, 8].into_iter().flat_map(|set| (0..=255u8).map(move |n| (set, n))) {
+            let Some(ch) = wp_core::wp_extended_char_to_unicode(set, number) else { continue };
+            if picture(ch).is_none_or(|p| Some(p) == missing) {
+                boxes.push(ch);
+            }
+        }
+        assert_eq!(boxes, "⁎‛‟℞₣₢₠℆␉␌␍␊␤␋₦₨ℒℭℨ⋤⋥⋠⋡⋢⋣ℱℋ");
+    }
+
+    /// Letters the free fixed-pitch face lacks come from the one with serifs, as WP takes them from its own font.
+    #[test]
+    fn accented_letters_in_a_face_of_one_width_are_no_boxes() {
+        let catalog = FontCatalog::from_dirs(&[]);
+        let picture = |family, bold, ch| {
+            catalog.with_cached_glyph(&style(family, bold, false), 100, RasterMode::Monochrome, ch, |g| format!("{g:?}")).unwrap()
+        };
+        for ch in "ąńŐěū".chars() {
+            assert_ne!(picture("Courier-WP", false, ch), picture("Courier-WP", false, '\u{E000}'), "{ch}");
+            assert_eq!(picture("Courier-WP", false, ch), picture("Roman-WP", false, ch), "{ch}");
+            // And bold text has the regular letter, made thicker once.
+            assert_eq!(picture("Helve-WP", true, ch), picture("Roman-WP", true, ch), "{ch}");
+        }
+    }
 }

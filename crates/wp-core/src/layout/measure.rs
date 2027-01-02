@@ -137,8 +137,9 @@ const PRINTER_TIMES_DEPTH: [(u32, [i32; 3]); 18] = [
     (1800, [4, 8, 14]), (2000, [4, 8, 15]), (2400, [4, 10, 18]), (3000, [5, 12, 22]),
 ];
 
-/// See [`PRINTER_TIMES_DEPTH`]. Other faces are measured like their regular one; only the bold
-/// italic of Roman-WP stands a little higher (in WP's print: 1, 2, 4 WPU at 12, 24 and 48 point).
+/// See [`PRINTER_TIMES_DEPTH`]. Other faces are measured like their regular one; only the bold italic of Roman-WP stands
+/// a little higher and that of Bitstream Arrus a little lower, in the window and in print. Read with `?Line` from lines
+/// that mix it with upright text in 45 sizes from 6 to 28.5 point; Helve-WP has no difference.
 fn style_depth(style: &FontStyle) -> i32 {
     // Asked for every character, and nearly always for the style of the one before.
     thread_local!(static LAST: Cell<Option<(FontStyle, i32)>> = const { Cell::new(None) });
@@ -165,10 +166,16 @@ fn style_depth_of(style: &FontStyle) -> i32 {
         let scaled = i64::from(depths[column]) * i64::from(style.size_50pt);
         return div_round_i64(scaled, i64::from(size.max(1))) as i32;
     }
-    if column == 2 && style.family.starts_with("Roman-WP") {
-        return -((style.size_50pt / 600) as i32);
+    // Cap height and depth of the regular and the italic face: bold italic text stands as the italic one says.
+    const MIXED: [(&str, [(i32, i32); 2]); 2] =
+        [("Roman-WP", [(662, 210), (661, 197)]), ("Bitstream Arrus", [(729, 289), (729, 294)])];
+    match MIXED.iter().find(|(name, _)| column == 2 && style.family.starts_with(name)) {
+        Some((_, marks)) => {
+            let [regular, italic] = marks.map(|(cap, depth)| line_split(style.size_50pt, cap, depth, false).0);
+            regular - italic
+        }
+        None => 0,
     }
-    0
 }
 
 /// A font's answers, remembered while one page is laid out: text asks for the same few styles
@@ -463,5 +470,16 @@ mod tests {
         for (size, wpu) in [(600, 67), (500, 56), (200, 22), (2400, 267)] {
             assert_eq!(space_sub(&FallbackMetrics, &style(size)), wpu * SUB_WPU_PER_WPU);
         }
+    }
+
+    /// Lines of upright and bold italic text in WP 8.1: how much higher than one of upright text alone.
+    #[test]
+    fn bold_italic_text_makes_a_mixed_line_higher() {
+        let more = |family: &str, size_50pt| {
+            style_depth_of(&FontStyle { family: family.into(), bold: true, italic: true, size_50pt })
+        };
+        assert_eq!([375, 400, 550, 600, 650, 700, 1000, 1025, 1275].map(|s| more("Roman-WP", s)), [0, -1, -2, -1, -2, -1, -1, -3, -3]);
+        assert_eq!([500, 550, 650, 700, 1250].map(|s| more("Bitstream Arrus", s)), [1, 1, 0, 1, 2]);
+        assert_eq!(more("Helve-WP", 1000), 0);
     }
 }

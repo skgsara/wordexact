@@ -92,7 +92,7 @@ impl Bitmap {
     }
 
     /// The union of two bitmaps, the second moved by whole pixels.
-    fn union(&self, other: &Bitmap, dx: i32, dy: i32) -> Bitmap {
+    pub(crate) fn union(&self, other: &Bitmap, dx: i32, dy: i32) -> Bitmap {
         if other.width == 0 || other.height == 0 {
             return self.clone();
         }

@@ -259,6 +259,7 @@ Checked again with the implementation, on copies of free fonts under family name
 - Checked on W = 5 to 135, m = 1 to 6.
 - In WP's PostScript output this face is **not** emboldened: the bitmaps are those of the regular face. Bold italic is then the same as italic.
 - Advances do not change.
+- **Small bold letters of Courier-WP, which has a bold face of its own, are drawn twice, at x - 1 and at x**, upright and italic, below 22 pixels per em: seen at 10, 11, 12, 13, 14, 15 and 15.5 point at 100 %, not at 16, 16.5, 17, 18 and 20. Roman-WP, Helve-WP and Arrus Bold from 6 to 14 point are not. wordexact does it for every bold face of one width; only Courier-WP was looked at.
 
 ## 6. Screen placement
 
@@ -285,7 +286,7 @@ Y = top of the line from the top of the page, H = its height, A = its ascent, D 
 ### 6.4 Underline, strikeout (verified for 6 to 72 pt, 100 to 200 %)
 Rows are counted from the baseline, 0 = first row below it. Lines are 1 px thick at every size and zoom tested and run from the start column of the run to the start column of the next run, inclusive.
 - Underline: row 1. Double underline: rows 1 and 3. Rows outside the line (6.2) are not drawn, so at 6 pt and 100 % there is no underline.
-- Strikeout: its height is **open**; its length is that of the underline. One row above the baseline at a height that depends only on ppem and face. For Helve-WP: 8→3, 11..15→4, 16..18→5, 19..21→6, 22..23→7, 24..29→8, 30..31→9, 33→10, 36→11, 39..41→12, 44→13, 50→15, 61→18, 72→21, 83→24, 100→29. round(0.0984·s/q) is right in 50 of 64 cases and never more than 1 px off. A search for a closed form in the pixels per em (a·p + c rounded, floored or raised; the difference of two rounded products) fits at most 30 of the 33 values listed; the height probably comes from a rasterized glyph. wordexact still uses the strikeout position of the layout.
+- Strikeout: as long as the underline, one pixel thick. Its row (rule of 2027-01-02, read from 85 sizes from 6 to 48 point in each of Roman-WP, Helve-WP, Bitstream Arrus and Courier-WP at 100 %) depends on the pixels per em `p` and the face only, not on the text or on the place of the line. It is nearly the difference of two parts of the size, each rounded down: `floor(0.359p) - floor(0.072p)` in Roman-WP (82 of 85 sizes), `floor(0.359p + 0.3) - floor(0.074p)` in Helve-WP (76), `floor(0.376p + 0.3) - floor(0.0765p)` in Arrus (83), `floor(0.3435p + 0.5) - floor(0.0885p + 0.5)` in Courier-WP (71). wordexact has the rows as a table and the formula beyond it. With the table no pixel differs in the 66 sizes looked at of each of the three proportional faces. The table used before came from fewer sizes and was one row off at some of them.
 
 ### 6.5 Tables (rules measured on one table, rule width 12 WPU; text on two tables at 100 %)
 - Inner and top rules start at round(y/q), y from the page edge. The bottom and right rules end at the rounded outer edge.
@@ -552,6 +553,13 @@ Measured with Corel's fonts in WP's window. This replaces the tables of 9.14 and
 - **Open.** The row of raised letters: right at 12 point, one row off at some sizes above (38 sizes measured; it depends on the place
   of the line as well, no rule found). Small caps in fonts of a printer. Leader dots in lines with small caps.
 
+- **Bold italic text in a line with upright text** (reviewer, `?Line` in 45 sizes from 6 to 28.5 point for each face): the line
+  is as if the bold italic text had the cap height and depth of the *italic* face: 661/197 in Roman-WP beside 662/210, 729/294 in Arrus
+  beside 729/289. That gives WP's height for all 45 sizes of both. Helve-WP has no difference. Bold or italic alone changes nothing.
+  Before, the lines below such a line stood a row off in the window after a few of them.
+- **Small capitals** begin and end a run, also where the letters on both sides look the same (a space, a capital, a figure).
+- **Rows above a line** are not drawn, as those below are not: WP cuts the dots of `Ϊ` and the bar of the root sign at the top of their line.
+
 ### 9.16 Boxes, pictures and equations
 Every length is rounded down from the corner of the box, not from the page. Right and lower lines count from the size rounded up.
 Letters of pictures have sizes that are no whole number of pixels, across and up by themselves. Equations have their exact size
@@ -564,7 +572,10 @@ lines has the same code; it was not measured by itself.
 WP takes the characters of its sets 1 to 10 from fonts of its own, whatever the font of the text. Their widths were measured
 (`scripts/measure_symbol_widths.py`, `symbols.txt`). Sets 1, 2, 9 and 10 have 85 % of the size, the others the full size. Greek with
 breathings and accents (set 8 from 52 on) is composed of a letter and strokes; numbers 70 to 218 were read from the window. They
-are thickened in bold text and slanted in italic text. Where no font has a character the drawings are our own, so their pixels
+are thickened in bold text and slanted in italic text. Where WP's fonts are not installed, they come from the upright regular free face with
+serifs, in a line of any font; before, accented letters in Courier showed as hollow boxes and in bold text they were made bold twice.
+The bullets and fractions of set 4 (2, 47, 49, 64 to 69 and others) have drawings of our own, by the size of WP's at 24 point. Still a hollow box:
+most of sets 2, 7 and 9, 26 signs of sets 4 and 6 (a unit test lists them), and set 8, 78, 84 and 98 to 108, which have no place in Unicode. Where no font has a character the drawings are our own, so their pixels
 differ from WP's: in `phase9_m3` a few hundred pixels at root, plus-minus, sum and alpha.
 
 ### 9.18 Icons in the left margin
@@ -582,6 +593,7 @@ Pictures of the pane for eight fixtures, and of a small document with the cursor
 - **Places.** Two codes share one free column. A space is a diamond 6 columns behind its start. The cursor is 5 x 13 red pixels in a black
   frame, three rows below the top of the codes, and takes 7 columns. `Select` is a pointed code like others. Selected text has
   no ground of its own in the pane.
+- The raised number behind `Footnote` and `Endnote` is not shown, and the row ends behind `Tbl Off` too (reviewer).
 - **Result.** No pixel differs in the small document, with and without the selection, nor in the ten rows of `phase9_m4_form`. In
   `phase5_m2`, `phase5_m3`, `phase9_m1` and `phase9_m2` no pixel differs in the rows that hold the same codes in both and ASCII text.
   Different are: the cursor at the start (WP puts it behind the first codes), `Dec/Align Char` and `Footnote Num Each Pg`, which WP
@@ -606,7 +618,8 @@ zoom is refused: WP zooms late now and then (7 of about 330 pictures).
 | real files, 75 / 150 % | Corel's | 89.22 / 96.94 % | 875 of 885, 673 of 680 |
 
 The difference between the two font rows is what comes from drawing with free faces: 5.5 % of the fixtures' ink and 20.9 % of the
-real files'. In the real files that is not shapes alone: 78 lines stand in other rows, because a free face has another ascent.
+real files'. 78 lines of the real files count as standing in other rows. Their baselines are in WP's rows (they come from the same
+table); the gate looks for the row where the letters cover each other best, and capitals of a free face are higher or lower.
 At 75 % WP's window also shows the next page; the gate compares one page with
 it, so the share is lower than the text deserves. At 130 % the window is scrolled sideways by part of a pixel, which puts many
 columns one pixel off; rows of cells there are not solved (52 of 64 in `phase9_m3`).

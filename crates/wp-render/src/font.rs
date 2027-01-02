@@ -240,6 +240,9 @@ struct GlyphCacheKey {
     stretched: [u32; 2],
 }
 
+/// Below this many pixels per em WP 8.1's window draws bold letters of a face of one width twice.
+const DOUBLED_BELOW_PPEM: u32 = 22;
+
 const LRU_NONE: usize = usize::MAX;
 
 struct LruNode {
@@ -528,6 +531,11 @@ impl FontCatalog {
         if smeared {
             return mono_glyph(&crate::t1::synth::smear_bold(&glyph));
         }
+        // Small bold letters of a face of one width are drawn twice, a pixel apart (live: 10 to 15.5 point, not 16 to 20;
+        // the bold faces with other widths from 6 point on are not).
+        if style.bold && !slanted && ppem < DOUBLED_BELOW_PPEM && self.slots[slot_id].header.is_bold() && self.is_fixed_pitch(style) {
+            return mono_glyph(&glyph.union(&glyph, -1, 0));
+        }
         mono_glyph(&glyph)
     }
 
@@ -581,6 +589,26 @@ impl FontCatalog {
         if let Some((font, name)) = self.symbol_glyph(ch) {
             return Some((font, name, ppem));
         }
+        // WP's symbol fonts are upright and regular, whatever the text is: so is the face that stands in for them.
+        let symbol = || crate::symbols::symbol(ch).filter(|_| self.first_bundled < self.slots.len());
+        let like_wp = symbol().and_then(|_| self.glyph_in(self.first_bundled, ch));
+        let (font, name) = like_wp.or_else(|| self.glyph_in(slot_id, ch)).or_else(|| self.stand_in_glyph(slot_id, ch))?;
+        Some((font, name, ppem))
+    }
+
+    /// A character the font of the text does not have, from the free face nearest to that font or the one with serifs.
+    fn stand_in_glyph(&self, slot_id: usize, ch: char) -> Option<(Rc<crate::t1::Font>, String)> {
+        if ch.is_ascii() || self.first_bundled >= self.slots.len() {
+            return None;
+        }
+        let header = &self.slots[slot_id].header;
+        let style = FontStyle { family: header.font_name.as_str().into(), bold: header.is_bold(), italic: header.is_italic(), ..FontStyle::default() };
+        let near = self.first_bundled + bundled_fonts::face_index(&style);
+        self.glyph_in(near, ch).or_else(|| self.glyph_in(self.first_bundled, ch))
+    }
+
+    /// The glyph of a character in the font of a slot.
+    fn glyph_in(&self, slot_id: usize, ch: char) -> Option<(Rc<crate::t1::Font>, String)> {
         let font = self.t1_font(slot_id)?;
         // WP's names for the two ASCII quotes are those of Adobe's StandardEncoding.
         let wp_name = match ch {
@@ -592,7 +620,7 @@ impl FontCatalog {
             .filter(|n| font.charstrings.contains_key(*n))
             .or_else(|| unicode_to_adobe_glyph_name(ch).filter(|n| font.charstrings.contains_key(*n)))
             .or_else(|| bundled_fonts::extra_glyph_name(ch).filter(|n| font.charstrings.contains_key(*n)))?;
-        Some((font, name.to_string(), ppem))
+        Some((font, name.to_string()))
     }
 
     fn t1_font(&self, slot_id: usize) -> Option<Rc<crate::t1::Font>> {
@@ -1046,9 +1074,7 @@ impl FontCatalog {
         };
         let own = match times_marks(style) {
             Some(marks) => crate::baseline::ascent(style.size_50pt, marks, false),
-            // As in the layout, only bold italic Roman-WP stands higher than upright text.
-            None if style.bold && style.italic && &*style.family == "Roman-WP" => of(style),
-            None => of(&FontStyle { bold: false, italic: false, ..*style }),
+            None => of(&line_face(style)),
         };
         [own, screen_style(style).map_or(own, |drawn| of(&drawn))]
     }
@@ -1419,6 +1445,13 @@ pub(crate) fn screen_style(style: &FontStyle) -> Option<FontStyle> {
 fn is_postscript_font(style: &FontStyle) -> bool {
     OutputDevice::postscript_fonts()
         && [PRINTER_TIMES, PRINTER_UNIVERS, PRINTER_COURIER].iter().any(|face| style.family.starts_with(face))
+}
+
+/// The face whose measures place a line of `style`. Attributes do not move the baseline, except that bold italic text
+/// stands as its italic face says: in lines of 45 sizes from 6 to 28.5 point that mix it with upright text, this gives
+/// WP 8.1's height for all in Roman-WP, Bitstream Arrus and Helve-WP.
+fn line_face(style: &FontStyle) -> FontStyle {
+    FontStyle { bold: false, italic: style.bold && style.italic, ..*style }
 }
 
 /// Height of the capitals in WP's own faces, in thousandths of the size.

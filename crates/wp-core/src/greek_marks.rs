@@ -62,7 +62,7 @@ const CAPITALS: &[(char, &str)] = &[
     ('Υ', "30,660 310,310 590,660;310,310 310,0"),
 ];
 
-/// The capital and the middle of its top, or the middle of a small letter.
+/// The strokes of a capital.
 pub(crate) fn capital(ch: char) -> Option<&'static str> {
     CAPITALS.iter().find(|c| c.0 == ch).map(|c| c.1)
 }

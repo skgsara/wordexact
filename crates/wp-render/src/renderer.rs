@@ -1679,8 +1679,7 @@ impl PageRenderer {
                 let places = |left: i32, right: i32| [wpu_to_screen_x(left), wpu_to_screen_x(page.page_width_wpu - right) - 1];
                 guide_cols = places(page.margin_left_wpu, page.margin_right_wpu);
                 let (mut from, mut cols) = (sheet_y, guide_cols);
-                let steps = if is_draft { &[][..] } else { &page.margin_steps };
-                for &(y, left, right) in steps {
+                for &(y, left, right) in &page.margin_steps {
                     let (y, next) = (wpu_to_screen_y(y), places(left, right));
                     for (i, (x, to)) in cols.into_iter().zip(next).enumerate() {
                         buf.fill_rect_clipped(x, from, 1, y - from, margin_guide, doc_clip);
@@ -2671,7 +2670,8 @@ impl PageRenderer {
                     };
                     if !g.is_space {
                         // WP sets a formula at its exact size, not at whole pixels per em (note 29, section 9.16).
-                        let em = ((i64::from(g.style.size_50pt) * i64::from(render_dpi) * 1000 + 1800) / 3600) as u32;
+                        let em = (i64::from(g.style.size_50pt) * i64::from(render_dpi) * 1000 + 1800) / 3600;
+                        let em = u32::try_from(em).unwrap_or(u32::MAX);
                         let mut put = |bmp: &crate::font::CachedGlyph| {
                             let (x, y) = (gx + i32::from(bmp.bitmap_left), gy - i32::from(bmp.bitmap_top));
                             buf.blit_cached_glyph(x, y, bmp, fg, Some(doc_clip));
@@ -2778,7 +2778,8 @@ impl PageRenderer {
                 }
                 _ => i32::MIN,
             };
-            let text_clip = [doc_clip[0].max(left), doc_clip[1], doc_clip[2], doc_clip[3].min(rows.cut)];
+            // So do rows above it (accents of large letters, the root sign).
+            let text_clip = [doc_clip[0].max(left), doc_clip[1].max(line_top_px), doc_clip[2], doc_clip[3].min(rows.cut)];
             line_columns(line, ground.left_wpu, &px, &mut columns);
             // Raised and lowered letters stand a whole number of rows from the baseline of the line.
             let base = line.baseline_y_wpu;
@@ -2884,8 +2885,8 @@ impl PageRenderer {
             for &[x, y, w, h] in ground.over.0.iter().filter(|_| !standing.in_cell && !line.glyphs.is_empty()) {
                 // Only under the text: a box may stand beside it.
                 let ends = [columns.first(), columns.last()].map(|c| sheet_x.saturating_add(c.copied().unwrap_or(0)));
-                let wide = line.glyphs.last().map_or(0, |g| px(i64::from(g.advance_wpu)) + 2);
-                let under = [text_clip[0].max(ends[0]), doc_clip[1].max(line_top_px), doc_clip[2].min(ends[1] + wide), text_clip[3]];
+                let wide = line.glyphs.last().map_or(0, |g| px(i64::from(g.advance_wpu)).saturating_add(2));
+                let under = [text_clip[0].max(ends[0]), doc_clip[1].max(line_top_px), doc_clip[2].min(ends[1].saturating_add(wide)), text_clip[3]];
                 buf.fill_rect_clipped(x, y, w, h, ground.over.1, under);
             }
         }
@@ -3539,8 +3540,10 @@ fn ascents(catalog: &FontCatalog, line: &LayoutLine) -> Option<([i32; 2], Option
     let ascent = line.baseline_y_wpu - line.y_top_wpu;
     // Bold and italic text of a printer's font moves the ascent a little, and so do several faces in a line, which
     // also make it a little higher. Then, and with several sizes, the line has an ascent of its own.
-    let more = line.line_height_wpu - catalog.line_metrics_wpu(style).line_height_wpu;
-    let is_near = (ascent - own).abs() <= 2 + own / 50;
+    let single = catalog.line_metrics_wpu(style);
+    let more = line.line_height_wpu - single.line_height_wpu;
+    // The layout has another ascent than the window for faces of one width.
+    let is_near = [own, single.ascender_wpu].iter().any(|a| (ascent - a).abs() <= 2 + own / 50);
     let spaced = (is_near && !(-3..=own / 20).contains(&more)).then_some(more > 0);
     let is_simple = is_near && (more == 0 || spaced.is_some());
     Some(([if is_simple { own } else { ascent }, letters], spaced))
@@ -3696,29 +3699,45 @@ fn same_run(a: &wp_core::layout::PositionedGlyph, b: &wp_core::layout::Positione
         && a.highlight_rgb == b.highlight_rgb
 }
 
-/// Rows from the baseline up to the strikeout, by pixels per em. Measured in WP 8.1's window; no rule
-/// was found (note 29, section 6.4). Serif faces as Roman-WP, others as Helve-WP, fixed-pitch ones
-/// as Courier-WP; a few sizes of other faces are one row off.
+/// Rows from the baseline up to the strikeout, by pixels per em, whatever the text and wherever the line stands. Read
+/// from WP 8.1's window in 85 sizes from 6 to 48 point for each of four faces (note 29, section 6.4); other faces with
+/// serifs count as Roman-WP, others as Helve-WP, those of one width as Courier-WP.
 fn strikeout_rows(style: &FontStyle, dpi: u32, fixed: bool) -> i32 {
-    const SERIF: [(i32, i32); 15] = [
-        (9, 3), (11, 4), (18, 5), (21, 6), (25, 7), (27, 8), (33, 9), (36, 10), (39, 12), (50, 14), (55, 16),
-        (61, 17), (66, 19), (72, 20), (77, 22),
+    const SERIF: [(i32, i32); 17] = [
+        (8, 3), (11, 4), (17, 5), (20, 6), (23, 7), (26, 8), (31, 9), (34, 10), (37, 11), (39, 12), (45, 13),
+        (48, 14), (51, 15), (53, 16), (59, 17), (62, 18), (65, 19),
     ];
-    const SANS: [(i32, i32); 19] = [
-        (8, 3), (11, 4), (16, 5), (19, 6), (22, 7), (24, 8), (30, 9), (33, 10), (36, 11), (39, 12), (44, 13),
-        (50, 15), (55, 16), (61, 18), (66, 19), (72, 21), (77, 22), (83, 24), (100, 29),
+    const ARRUS: [(i32, i32); 18] = [
+        (8, 3), (10, 4), (16, 5), (18, 6), (21, 7), (24, 8), (29, 9), (32, 10), (34, 11), (37, 12), (42, 13),
+        (45, 14), (48, 15), (50, 16), (56, 17), (58, 18), (61, 19), (64, 20),
     ];
-    const FIXED: [(i32, i32); 17] = [
-        (9, 3), (12, 4), (19, 5), (22, 6), (25, 7), (30, 8), (36, 9), (39, 10), (41, 11), (44, 12), (50, 13),
-        (55, 14), (61, 16), (66, 17), (72, 18), (77, 20), (83, 21),
+    const SANS: [(i32, i32); 17] = [
+        (8, 3), (11, 4), (16, 5), (19, 6), (22, 7), (24, 8), (30, 9), (32, 10), (35, 11), (38, 12), (43, 13),
+        (46, 14), (50, 15), (53, 16), (58, 17), (61, 18), (64, 19),
+    ];
+    const FIXED: [(i32, i32); 19] = [
+        (8, 2), (9, 3), (12, 4), (19, 5), (22, 6), (25, 7), (28, 8), (34, 9), (37, 10), (41, 11), (44, 12),
+        (50, 13), (54, 14), (57, 15), (60, 16), (66, 17), (72, 18), (77, 20), (83, 21),
     ];
     let em = i32::try_from((u64::from(style.size_50pt) * u64::from(dpi) + 600) / 3600).unwrap_or(i32::MAX);
     let sans = wp_core::base14_font_name(style).starts_with("Helvetica");
-    let table: &[(i32, i32)] = if fixed { &FIXED } else if sans { &SANS } else { &SERIF };
+    let arrus = style.family.starts_with("Bitstream Arrus");
+    // Beyond the sizes measured: the difference of two rounded parts of the size, which gives all but 2 to 9 of the 85.
+    let (table, [upper, more, lower]): (&[(i32, i32)], [i64; 3]) = if fixed {
+        (&FIXED, [3435, 5000, 885])
+    } else if sans {
+        (&SANS, [3590, 3000, 740])
+    } else if arrus {
+        (&ARRUS, [3760, 3000, 765])
+    } else {
+        (&SERIF, [3590, 0, 720])
+    };
     match table.iter().rev().find(|&&(from, _)| from <= em) {
         Some(&(from, rows)) if em - from < 6 => rows,
-        // Beyond the sizes measured, in proportion.
-        _ => (em / 100 * 29 + em % 100 * 29 / 100).max(2),
+        _ => {
+            let em = i64::from(em);
+            i32::try_from((upper * em + more) / 10_000 - lower * em / 10_000).unwrap_or(i32::MAX / 4).max(2)
+        }
     }
 }
 
@@ -3967,7 +3986,8 @@ fn compute_page_geometry(
                     .scale_i32(Wpu(sheet_size_wpu(p).0).to_pixels(config.dpi).max(1))
                     .max(1);
                 let (dx, dy) = page_offset_px(p, config.dpi, zoom_scale);
-                let default_x = ((config.width_px as i32) - paper_w) / 2;
+                // A page that is narrower than the window stands at its left edge, as in WP's (75 %).
+                let default_x = (((config.width_px as i32) - paper_w) / 2).min(0);
                 let sx = config.page_origin_x_px.unwrap_or(default_x) - config.scroll_x_px + dx;
                 let sy = config.page_origin_y_px.unwrap_or(0) - config.scroll_y_px
                     + stack_y[i]
@@ -4022,7 +4042,7 @@ fn compute_page_geometry(
                 .unwrap_or(0);
             let mut rects = Vec::with_capacity(page_count);
             for (i, &(y_start_wpu, pw, sh)) in draft_strips.iter().enumerate() {
-                let default_x = ((config.width_px as i32) - pw) / 2;
+                let default_x = (((config.width_px as i32) - pw) / 2).min(0);
                 let sx = config.page_origin_x_px.unwrap_or(default_x) - config.scroll_x_px;
                 let sy = config.page_origin_y_px.unwrap_or(0) - config.scroll_y_px
                     + draft_stack_y[i]
@@ -4799,6 +4819,20 @@ mod tests {
             let row = px(y + ascent) + rows(y, height, ascent, Some(rule)).shift;
             assert_eq!(row - px(rule), want, "{rule} {height}");
         }
+    }
+
+    /// Rows read from WP's window (100 pixels per inch): sizes in 1/50 point, and above the sizes of the table.
+    #[test]
+    fn strikeouts_stand_in_the_rows_of_wp() {
+        let rows = |family: &str, size_50pt| {
+            let style = FontStyle { family: family.into(), bold: false, italic: false, size_50pt };
+            strikeout_rows(&style, 100, family.starts_with("Courier"))
+        };
+        assert_eq!([600, 625, 825, 850, 950, 1400, 2400].map(|s| rows("Roman-WP", s)), [4, 5, 7, 7, 8, 12, 19]);
+        assert_eq!([600, 675, 800, 1375].map(|s| rows("Helve-WP", s)), [5, 5, 7, 12]);
+        assert_eq!([600, 750, 1200].map(|s| rows("Bitstream Arrus", s)), [5, 7, 10]);
+        assert_eq!([600, 700, 1800].map(|s| rows("Courier-WP", s)), [4, 5, 13]);
+        assert_eq!([2592, 3600].map(|s| rows("Helve-WP", s)), [21, 29]);
     }
 
     /// A line that no other follows keeps what hangs below it.

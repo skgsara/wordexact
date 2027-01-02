@@ -1006,7 +1006,6 @@ pub struct LineLook {
     strokes: Vec<Stroke>,
 }
 
-/// Blend a colour given as red, green, blue and shade percentage with white.
 /// A color and its strength in percent, on white. WP 8.1 drops the fraction (200 of 200 in its window).
 fn shaded(c: &[u8; 4]) -> [u8; 3] {
     let shade = u32::from(c[3].min(100));
