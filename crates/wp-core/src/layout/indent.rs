@@ -126,7 +126,10 @@ pub(super) fn is_ignored(
         let at = line.end_sub(None, avail_sub) / SUB_WPU_PER_WPU;
         let avail = avail_sub / SUB_WPU_PER_WPU;
         let stop = resolve_next_tab_stop(at, space_wpu(state, metrics), margins.0, state, options);
-        if !stop.is_some_and(|(pos, align, _)| pos < avail || pos == avail && align == TabAlign::Right) {
+        let on_line = stop.is_some_and(|(pos, align, _)| pos < avail || pos == avail && align == TabAlign::Right);
+        // Behind text that ends at a tab stop the code goes on in the next line (`67e3`).
+        let behind_aligned = line.iter().any(|it| it.tab_meta.as_ref().is_some_and(|m| m.align == TabAlign::Right));
+        if !on_line && !behind_aligned {
             return true;
         }
     }
