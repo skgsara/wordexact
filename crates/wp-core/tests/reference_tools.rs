@@ -309,6 +309,7 @@ fn generated_page_numbers_can_be_links() {
         for (.., def, _) in doc.hyperlinks() {
             assert!(doc.find_bookmark(&def.bookmark).is_some());
         }
+        assert_eq!(doc.hyperlinks()[0].2.bookmark, "_Page1");
         let packets: Vec<&[u8]> = doc.wpd_prefix().unwrap().packets.iter().filter(|p| p.packet_type == 0x09).map(|p| &p.data[..]).collect();
         assert_eq!(packets[0], [0, 0, 0x0C, 0, 1, 0, 1, 0, 0, 0]);
         assert_eq!(packets.len(), 4);

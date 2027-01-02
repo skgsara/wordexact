@@ -1814,7 +1814,7 @@ impl PrefixPacket {
         } else {
             avail
         };
-        let name = crate::refs::take_name(&mut &*slice);
+        let name = crate::refs::bookmark_name(slice);
         if name.is_empty() && flag != 0x08 && !is_selected {
             return None;
         }

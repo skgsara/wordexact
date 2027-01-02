@@ -5058,7 +5058,7 @@ impl Document {
         self.bookmarks()
             .into_iter()
             .find(|(_, _, d)| {
-                !d.is_quickmark && !d.is_selected_end && (if d.generated { d.name == name } else { d.name.eq_ignore_ascii_case(name) })
+                !d.is_quickmark && !d.is_selected_end && d.name.eq_ignore_ascii_case(name)
             })
             .map(|(idx, _, _)| idx)
     }

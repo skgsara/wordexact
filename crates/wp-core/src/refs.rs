@@ -66,6 +66,15 @@ pub(crate) fn name_bytes(text: &str) -> Vec<u8> {
     out
 }
 
+/// The name of a bookmark or of the one a link leads to. Generate gives its own ones a 1 and a number that is not
+/// text; they are `_Page12` here, which can stand in any file format.
+pub(crate) fn bookmark_name(bytes: &[u8]) -> String {
+    match bytes {
+        [1, 0, lo, hi, ..] => format!("_Page{}", u16::from_le_bytes([*lo, *hi])),
+        mut text => take_name(&mut text),
+    }
+}
+
 /// Read a name written like [`name_bytes`] from the front of `bytes` and skip it.
 pub(crate) fn take_name(bytes: &mut &[u8]) -> String {
     let mut out = String::new();
@@ -212,7 +221,7 @@ pub fn decode(prefix: Option<&WpdPrefix>, code: &RawVariableFunction) -> Option<
         }
         (0xD4, 0x34) => RefCode::LinkBegin(HyperlinkDef {
             target: packet_name(prefix, pid, PACKET_LINK_TARGET),
-            bookmark: packet_name(prefix, ids.get(1).copied(), PACKET_LINK_BOOKMARK),
+            bookmark: bookmark_name(packet_data(prefix, ids.get(1).copied(), PACKET_LINK_BOOKMARK)),
         }),
         (0xD4, 0x36) => RefCode::LinkEnd,
         _ => return None,

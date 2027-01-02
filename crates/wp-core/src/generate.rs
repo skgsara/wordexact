@@ -520,6 +520,8 @@ pub struct Generator {
     base_dir: Option<PathBuf>,
     /// Subdocuments that were links before.
     expanded: Vec<String>,
+    /// Packets and text as they were before that.
+    before: Option<(WpdPrefix, Vec<Token>)>,
 }
 
 impl Generator {
@@ -532,6 +534,7 @@ impl Generator {
         let links = subdocument_paths(doc)[0].clone();
         let mut missing = Vec::new();
         let mut expanded = Vec::new();
+        let before = (!links.is_empty()).then(|| (doc.ensure_wpd_prefix_mut().clone(), body_of(doc)));
         if let (Some(base), false) = (base_dir, links.is_empty()) {
             // A subdocument that cannot be read stays a link.
             match expand_subdocuments(doc, base, None) {
@@ -543,7 +546,7 @@ impl Generator {
         }
         let mut work = Self::start_expanded(doc, base_dir);
         missing.append(&mut work.missing);
-        (work.missing, work.options, work.expanded) = (missing, options, expanded);
+        (work.missing, work.options, work.expanded, work.before) = (missing, options, expanded, before);
         work.base_dir = base_dir.map(Path::to_path_buf);
         if work.done {
             work.condense(doc);
@@ -557,6 +560,10 @@ impl Generator {
         let (Some(base), false, false) = (&self.base_dir, keep, self.expanded.is_empty()) else { return };
         let options = CondenseOptions { discard_unsaved: true, ..CondenseOptions::default() };
         let _ = condense_subdocuments(doc, base, options, Some(&self.expanded));
+        // Nothing new was written: the packets of the subdocuments need not stay either.
+        if let Some((prefix, body)) = self.before.take().filter(|(_, body)| *body == body_of(doc)) {
+            doc.replace_wpd_prefix_and_body(prefix, body);
+        }
     }
 
     fn start_expanded(doc: &mut Document, base_dir: Option<&Path>) -> Self {
@@ -568,7 +575,7 @@ impl Generator {
             }
             _ => false,
         };
-        let mut work = Self { report: GenerateReport::default(), missing: Vec::new(), concordance: Vec::new(), done: false, options: GenerateOptions::default(), base_dir: None, expanded: Vec::new() };
+        let mut work = Self { report: GenerateReport::default(), missing: Vec::new(), concordance: Vec::new(), done: false, options: GenerateOptions::default(), base_dir: None, expanded: Vec::new(), before: None };
         if !doc.tokens().iter().any(changes_text) {
             // Nothing to generate: no need to lay out a long document.
             work.report.passes = 1;
@@ -787,6 +794,10 @@ impl Generator {
         };
         (next_body, report, places)
     }
+}
+
+fn body_of(doc: &Document) -> Vec<Token> {
+    doc.tokens().iter_range(doc.min_cursor()..doc.tokens().len()).cloned().collect()
 }
 
 /// Give every place of `index` the number of a link; returns the tokens of the marks by number.
