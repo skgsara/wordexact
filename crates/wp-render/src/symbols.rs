@@ -43,7 +43,10 @@ pub(crate) fn symbol(ch: char) -> Option<Symbol> {
         for ((set, number), width) in parse(WIDTHS) {
             let Some(ch) = wp_core::wp_extended_char_to_unicode(set, number) else { continue };
             // The em dash has one width too, but is drawn from the font.
-            if ch == '—' || wp_core::unicode_to_wp_extended_char(ch) != Some((set, number)) {
+            // Some signs are in two sets with two widths, and a letter does not tell which was meant. The black
+            // diamond is that of set 5, which real files have more often than that of set 6.
+            let meant = if ch == '◆' { Some((5, 117)) } else { wp_core::unicode_to_wp_extended_char(ch) };
+            if ch == '—' || meant != Some((set, number)) {
                 continue;
             }
             let is_full = (3..=8).contains(&set);
@@ -63,6 +66,7 @@ mod tests {
     fn greek_and_signs_have_the_widths_of_wp() {
         let of = |ch| symbol(ch).map(|s| (s.set, s.number, s.width, s.is_full));
         assert_eq!(of('α'), Some((8, 1, 712, true)));
+        assert_eq!(of('◆'), Some((5, 117, 788, true)));
         assert_eq!(of('┌').map(|s| (s.0, s.2, s.3)), Some((3, 600, true)));
         assert_eq!(of('Б').map(|s| (s.0, s.2, s.3)), Some((10, 636, false)));
         // Of the font itself, and so as wide as that makes them.

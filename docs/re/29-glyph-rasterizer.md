@@ -290,7 +290,7 @@ Rows are counted from the baseline, 0 = first row below it. Lines are 1 px thick
 ### 6.5 Tables (rules measured on one table, rule width 12 WPU; text on two tables at 100 %)
 - Inner and top rules start at round(y/q), y from the page edge. The bottom and right rules end at the rounded outer edge.
 - Thickness by q: 24 to 9 → 1; 8, 7, 6 → 2; 5 → 3; 4 → 4; 3 → 5. No formula is claimed; in use as a table.
-- **The first line of a cell is counted from the rule above it**: its top row is the row of the rule, plus the rule's thickness in pixels, plus the rounded top margin of the row (at 100 %: rule row + 1 + 8). Measured on 5 table rows of two fixtures (11 cell lines): rule rows 183, 214, 282, 363, 394 and baselines at 207, 238, 306, 387, 418, where round(Y/q) would give one row less in four of the five. "Rule row + round((12 + 100)/q)" fits the same data; the two differ only at other zooms. **At other zooms the rule does not hold** (measured 2027-01-01 on two fixtures with tables): without it lines in WP's rows went from 14 to 77 of 100 and 16 to 33 of 41 at 75 %, from 14 to 54 of 64 and 16 to 32 of 35 at 130 %, from 13 to 35 of 52 and 15 to 24 of 35 at 150 %, and from 13 to 26 of 31 and 11 to 23 of 24 at 200 %; at 100 % they fall from 96 to 71 and from 41 to 24. So wordexact uses it at 100 % only. The second line of a cell is an ordinary line (one case). WP's own `?Line` and the baseline in its print agree with wordexact's Y for these lines, so this is a rule of the screen only.
+- (Restated in 9.15, which holds at all zooms.) **The first line of a cell is counted from the rule above it**: its top row is the row of the rule, plus the rule's thickness in pixels, plus the rounded top margin of the row (at 100 %: rule row + 1 + 8). Measured on 5 table rows of two fixtures (11 cell lines): rule rows 183, 214, 282, 363, 394 and baselines at 207, 238, 306, 387, 418, where round(Y/q) would give one row less in four of the five. "Rule row + round((12 + 100)/q)" fits the same data; the two differ only at other zooms. **At other zooms the rule does not hold** (measured 2027-01-01 on two fixtures with tables): without it lines in WP's rows went from 14 to 77 of 100 and 16 to 33 of 41 at 75 %, from 14 to 54 of 64 and 16 to 32 of 35 at 130 %, from 13 to 35 of 52 and 15 to 24 of 35 at 150 %, and from 13 to 26 of 31 and 11 to 23 of 24 at 200 %; at 100 % they fall from 96 to 71 and from 41 to 24. So wordexact uses it at 100 % only. The second line of a cell is an ordinary line (one case). WP's own `?Line` and the baseline in its print agree with wordexact's Y for these lines, so this is a rule of the screen only.
 - Graphics lines were not tested.
 
 ## 7. Open points
@@ -447,7 +447,7 @@ places, so that it is in neither) and made with `WORDEXACT_METRICS=/nonexistent`
   where the pen stands between two pixels.
 - **Superscript and subscript** stand 39 and 21% of the size from the baseline, less the difference of the depths of the
   line and of the small letter: 5 and 2 pixels at 12 point. WP draws an underline of such text on the row of
-  the line's baseline; wordexact draws it under the small letters. Open.
+  the line's baseline, and so does wordexact since 9.15.
 - **Characters that are not in WP's set 0** (accented letters, curly quotes, dashes, signs; everything outside ASCII) are
   drawn smaller than the text: with 85% of its size, on the same baseline, but they take the room of their full
   width. Each stands in a run of its own (6.3). The bitmaps of `é`, the em dash, `©`, `ß` and `ñ` at 14 sizes from 8 to 48
@@ -456,7 +456,7 @@ places, so that it is in neither) and made with `WORDEXACT_METRICS=/nonexistent`
   Characters from WP's symbol fonts were not looked at; they are drawn in the same way.
 - **Reverse video** is shown as plain text and does not break a run.
 - **Cursor**: as high as the line in pixels plus one row (14 lines of 8 to 36 point, 100 and 150%).
-- **Baseline at other zooms.** WP's row is `round(Y / q) + a`, and `a` depends only on the font size and `q` (155 pairs, no
+- **Baseline at other zooms** (superseded by 9.15). WP's row is `round(Y / q) + a`, and `a` depends only on the font size and `q` (155 pairs, no
   contradiction; 18 lines of 6 to 48 point at 12 zooms). No formula for `a` was found. In use: 100, 130 and 200%
   as in 9.10; at other zooms the ascent without half the leading and that half are rounded apart. Of the 18
   lines stand in WP's row, with Corel's fonts: 50%: 18, 60%: 12, 70%: 7, 75%: 16, 80%: 12, 90%: 15, 110%: 9, 130%: 14,
@@ -511,6 +511,8 @@ bold) in Times and in Univers are equal to WP's window in every pixel. As users 
 40% and 65%, 40% and 67%, 47% and 58%. The 14 fixtures use no such font and had not shown it.
 
 ### 9.14 Baseline row by size (reviewer, 2027-01-01)
+(Superseded by 9.15: the rule is found, the table is gone.)
+
 The rows from the top of a line to its baseline were read for 42 to 47 sizes from 6 to 36 point, at 100 and 150%, for Roman-WP,
 Helve-WP, Courier-WP, Bitstream Arrus, and for fonts of a printer with the letters of 9.13. With the top of the line rounded to
 pixels they depend on nothing but the size and the two faces: that of the layout and that of the letters (they never go down as
@@ -525,6 +527,93 @@ enters there; not solved.
 
 Raised and lowered text in the window does *not* go by the face as it does in print (note 9): 0.30 of the size above the
 line in Roman-WP, Helve-WP and Courier-WP alike.
+
+### 9.15 Rows, runs, pages and spaces (2027-01-02)
+Measured with Corel's fonts in WP's window. This replaces the tables of 9.14 and the rule "+1 in cells" of 6.5.
+
+- **Baseline row.** `A` is the ascent of the face that lays out the line, `X` that of the face the letters are drawn in, both in
+  WPU and with the leading: `em + 24 + 12 - depth - ceil(rest / 2)`, where `rest` is the em less cap height and depth (no leading
+  in faces of one width). The baseline stands `round((A + X) / q) - round(A / q)` rows below the first row of the line. No error in
+  857 rows of three faces. Cap heights and depths (`vertical` in `print-faces.txt`) were fitted from the rows of about 45 faces
+  in 138 sizes each.
+- In a cell the rows are counted from the row of the rule above: `round((Y - cell + A + X) / q) - round(A / q)`. It holds at all
+  zooms tried.
+- Line spacing wider than single: `floor(A / q + 3/4)` rows; narrower: `round(A / q)`. Roman-WP only, spacings 0.9, 1.25, 1.5, 2.
+- **Runs** begin anew, counted from the edge of the page, behind every jump and at the point of a decimal tab. They
+  begin anew, added to the rounded length before, behind a font code. The letters of a merge code are a run.
+- **Erasing.** Italic letters and letters WP thickens itself do not erase the one before. Text outside of cells and boxes is cut at the
+  end of its line. Guide lines at the right and below are drawn over the letters. An underline ends with its run.
+- **Justified lines** get their spaces anew for each zoom by the rule of 9.12, with the pixel of that zoom.
+- **Page.** Black edge, black shadow, ground `C1C1C1`. Pages are 108 WPU apart. The strip of a binding is gray `C8C8C8`, and the
+  columns begin behind it.
+- **Face of a printer's font.** WP chooses the screen face for the first description of a font and size in the document and keeps it
+  for later ones.
+- **Underline of raised and lowered text** stands where the line has it without them (12 and 24 point).
+- **Open.** The row of raised letters: right at 12 point, one row off at some sizes above (38 sizes measured; it depends on the place
+  of the line as well, no rule found). Small caps in fonts of a printer. Leader dots in lines with small caps.
+
+### 9.16 Boxes, pictures and equations
+Every length is rounded down from the corner of the box, not from the page. Right and lower lines count from the size rounded up.
+Letters of pictures have sizes that are no whole number of pixels, across and up by themselves. Equations have their exact size
+too, and 3 WPU more room on both sides when they stand in a line. Curves of pictures are halved like those of Outline text. A
+**shade** loses its fraction: `(c * n + 255 * (100 - n)) / 100`, rounded down. Seen in 200 of 200 cell fills and in 24 of 24 box
+fills of color `C86425` (rounding gives 5 of the 24). Highlight follows the same rule in 11 cases against 4. The shade of graphics
+lines has the same code; it was not measured by itself.
+
+### 9.17 Characters of WP's symbol fonts
+WP takes the characters of its sets 1 to 10 from fonts of its own, whatever the font of the text. Their widths were measured
+(`scripts/measure_symbol_widths.py`, `symbols.txt`). Sets 1, 2, 9 and 10 have 85 % of the size, the others the full size. Greek with
+breathings and accents (set 8 from 52 on) is composed of a letter and strokes; numbers 70 to 218 were read from the window. They
+are thickened in bold text and slanted in italic text. Where no font has a character the drawings are our own, so their pixels
+differ from WP's: in `phase9_m3` a few hundred pixels at root, plus-minus, sum and alpha.
+
+### 9.18 Icons in the left margin
+Comments, tab settings (also in notes and before the first line), subdocuments and linked spreadsheets have icons. Place and size are
+WP's; the drawings are our own and differ from WP's in some pixels.
+
+### 9.19 Reveal Codes, selection, handles (2027-01-02)
+Pictures of the pane for eight fixtures, and of a small document with the cursor in three places and with a selection.
+
+- **Names.** WP tells the particulars of a code only while the cursor stands before it. Elsewhere it shows `Just`, `Color`,
+  `Pg Num Pos`, `Def Mark`, `Comment`. Fonts (`Font: Helve-WP`), sizes (`Font Size: 12pt`), styles and merge commands are always told.
+  Tabs are `Hd Center Tab`, `Hd Right Tab`, `Hd Dec Tab`, with `...` for dot leaders. Outline is `Outln`. The codes inside a style are
+  hidden; a paragraph style shows `Style` behind its first code.
+- **Rows** also end at each `Row` and `Cell`, and where a paragraph style ends.
+- **Places.** Two codes share one free column. A space is a diamond 6 columns behind its start. The cursor is 5 x 13 red pixels in a black
+  frame, three rows below the top of the codes, and takes 7 columns. `Select` is a pointed code like others. Selected text has
+  no ground of its own in the pane.
+- **Result.** No pixel differs in the small document, with and without the selection, nor in the ten rows of `phase9_m4_form`. In
+  `phase5_m2`, `phase5_m3`, `phase9_m1` and `phase9_m2` no pixel differs in the rows that hold the same codes in both and ASCII text.
+  Different are: the cursor at the start (WP puts it behind the first codes), `Dec/Align Char` and `Footnote Num Each Pg`, which WP
+  does not show for our files (reason not known), and letters outside ASCII, which are up to a pixel narrower in WP.
+- **Selection on the page** reverses every color: black and white, a red letter becomes `00FFFF`, a guide line `373737`. Selected cells are
+  reversed with the lines around them, once where two cells touch. Compared with two fixtures; no pixel was changed otherwise.
+- **Handles** of a selected box are 7 x 7 pixels outside of a frame around the box and its caption: one pixel more at the left and above, two
+  at the right and below. The middle ones stand around `ceil((a + b) / 2)`. Four boxes, all handles.
+
+### 9.20 Method and figures (2027-01-02)
+`scripts/wp_window.py` goes to the end of the document first, so that WP knows the number of pages. It tells the macro when a picture is
+taken. Three pictures have the cursor in three places; two of them show what is under it. A picture that is nearly that of another
+zoom is refused: WP zooms late now and then (7 of about 330 pictures).
+
+| pictures | fonts | WP's dark pixels also here | lines in WP's rows |
+|---|---|---|---|
+| fixtures, 100 % | Corel's | 99.29 % | 416 of 416 |
+| fixtures, 100 % | as users get it | 93.78 % | 416 of 416 |
+| real files, 100 % | Corel's | 98.09 % | 883 of 883 |
+| real files, 100 % | as users get it | 77.15 % | 805 of 883 |
+| fixtures, 75 / 130 / 150 / 200 % | Corel's | 81.07 / 88.83 / 99.06 / 98.06 % | 412 of 414, 294 of 323, 293 of 296, 220 of 220 |
+| real files, 75 / 150 % | Corel's | 89.22 / 96.94 % | 875 of 885, 673 of 680 |
+
+The difference between the two font rows is what comes from drawing with free faces: 5.5 % of the fixtures' ink and 20.9 % of the
+real files'. In the real files that is not shapes alone: 78 lines stand in other rows, because a free face has another ascent.
+At 75 % WP's window also shows the next page; the gate compares one page with
+it, so the share is lower than the text deserves. At 130 % the window is scrolled sideways by part of a pixel, which puts many
+columns one pixel off; rows of cells there are not solved (52 of 64 in `phase9_m3`).
+
+What is left at 100 % with Corel's fonts: our own icons and signs, letters of a picture (350 pixels), the first row of a page
+when WP's window begins there (WP draws it black, 850 pixels), dates (WP shows today), small caps of printer fonts, single pixels of
+Outline text, and the cursor where it stood in the same place twice.
 
 ## 10. The fill stage as the program does it
 

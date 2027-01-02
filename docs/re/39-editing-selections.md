@@ -101,7 +101,9 @@ Default. *Table* draws the sides of cells that have no line in the document in t
 pixel wide; *Columns* draws a box around every column, from the top of the columns to where they end.
 *Table Gridlines* draws the sides of all cells so and leaves out their own lines and fills. wordexact does
 the same (`crates/wp-render/src/guides.rs`). The rows and columns of a table without lines and of two
-newspaper columns were compared by eye with a capture of WP of the same file, not pixel by pixel.
+newspaper columns were compared with a capture of WP of the same file. The sides of cells are `C8C8C8`, the margins and columns `CCCCCC`.
+At the right and below the table they are the last pixels of its cells. Where a margin changes on the page the guide line steps with
+it. With *Table Gridlines* WP leaves out the lower side of a cell that spans rows (one case); wordexact draws it.
 
 ## 7. Toolbars
 
