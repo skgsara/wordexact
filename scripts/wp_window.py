@@ -96,8 +96,23 @@ def combine(shots: list[Path], out: Path) -> None:
                     "-composite", str(out)], check=True)
 
 
+def not_zoomed(pic: Path) -> bool:
+    """Whether WP had not zoomed yet: the picture is nearly the one of the same page at another zoom."""
+    sha, _, rest = pic.name.split("_", 2)
+    for other in KEPT.glob(f"{sha}_*_{rest}"):
+        r = subprocess.run(["compare", "-metric", "AE", "-crop", "834x783+6+117", str(pic), str(other), "null:"],
+                           capture_output=True, text=True)
+        if other != pic and float(r.stderr.split()[0]) < 400:
+            # A page that is white in both says nothing.
+            dark = subprocess.run(["convert", str(pic), "-crop", "834x783+6+117", "-threshold", "40%", "-negate",
+                                   "-format", "%[fx:mean*w*h]", "info:"], capture_output=True, text=True).stdout
+            if float(dark) > 600:
+                return True
+    return False
+
+
 def capture(wants: list[tuple[Path, int, int]], display: int, cli: Path, reveal: bool = False,
-            name: str | None = None) -> dict:
+            name: str | None = None, tries: int = 3) -> dict:
     """Takes the pictures that are not kept yet. `wants`: (file, zoom in percent, page)."""
     out = {w: key(w[0], w[1], w[2], reveal) for w in wants}
     todo = [w for w in wants if not out[w].is_file()]
@@ -142,6 +157,7 @@ def capture(wants: list[tuple[Path, int, int]], display: int, cli: Path, reveal:
             wp.docker("cp /batch/m.wcm /work/m.wcm; exec setarch x86_64 -R /usr/lib/wp8/wpbin/xwp "
                       f"-display :{display} -macro /work/m.wcm", detach=True)
             wp.xdo("mousemove", str(WIDTH - 5), str(HEIGHT - 5))  # the shadow cursor stays out of the picture
+            late = []
             for n, w in enumerate(todo, 1):
                 # The text cursor is in every picture, so there are three with the cursor in three places.
                 shots = [batch / f"{k}.png" for k in "abc"]
@@ -164,8 +180,15 @@ def capture(wants: list[tuple[Path, int, int]], display: int, cli: Path, reveal:
                         last = now
                     mark.with_suffix(".taken").touch()
                 combine(shots, out[w])
+                if not_zoomed(out[w]):
+                    out[w].unlink()
+                    late.append(w)
     finally:
         shutil.rmtree(batch, ignore_errors=True)
+    if late:
+        if tries == 0:
+            sys.exit(f"WP did not zoom for {late}")
+        capture(late, display, cli, reveal, name, tries - 1)
     return out
 
 
