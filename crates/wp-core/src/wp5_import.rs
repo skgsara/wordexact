@@ -684,19 +684,17 @@ impl Translator<'_> {
         let mut plain = Vec::new();
         let (mut justified, mut has_paper) = (false, false);
         while let Some((code, len)) = read_code(rest) {
-            match code {
-                Code::Var(0xD1, 0x01, body) => {
-                    if let Some(size) = font_size(body) {
-                        let font = self.src.fonts.of_code(body);
-                        self.set_initial_font(&font, body.get(5..23).unwrap_or(&[]), size);
-                    }
+            if let (Code::Var(0xD1, 0x01, body), true) = (&code, src.fonts.first().is_none()) {
+                if let Some(size) = font_size(body) {
+                    let font = self.src.fonts.of_code(body);
+                    self.set_initial_font(&font, body.get(5..23).unwrap_or(&[]), size);
                 }
-                Code::Var(..) => {
-                    justified |= matches!(code, Code::Var(0xD0, 0x06, _));
-                    has_paper |= matches!(code, Code::Var(0xD0, 0x0B, _));
-                    plain.extend_from_slice(&rest[..len]);
-                }
-                _ => {}
+            }
+            // Of the single bytes only those for justification, hyphenation and Widow/Orphan.
+            if matches!(code, Code::Var(..) | Code::Byte(0x81 | 0x82 | 0x8A | 0x9E | 0x9F)) {
+                justified |= matches!(code, Code::Var(0xD0, 0x06, _) | Code::Byte(0x81 | 0x82));
+                has_paper |= matches!(code, Code::Var(0xD0, 0x0B, _));
+                plain.extend_from_slice(&rest[..len]);
             }
             rest = &rest[len..];
         }
@@ -714,6 +712,7 @@ impl Translator<'_> {
         let mut st = Stream::new(&self.initial, self.initial_line);
         self.stream(&plain, &mut st, &mut style);
         self.initial = st.format;
+        self.initial_line = st.line;
         let justification = (!justified).then_some([1]);
         if has_codes {
             style.extend(first);
@@ -1566,6 +1565,7 @@ fn single_byte(b: u8, st: &mut Stream, out: &mut Vec<u8>) {
         0x02 => page_number(out),
         0x0C if st.in_columns => put_token(out, RawVariableFunction::hard_column()),
         0x0C => out.push(0xC7),
+        0x81 | 0x82 => put_nd(out, 0xD3, 0x05, &[u8::from(b == 0x81)]),
         0x83 => out.push(0x88),
         0x86 => put_nd(out, 0xD1, 0x04, &[1]),
         0x87 => {
@@ -1591,6 +1591,8 @@ fn single_byte(b: u8, st: &mut Stream, out: &mut Vec<u8>) {
         0x99 => out.push(0x87),
         0x94 => out.extend_from_slice(&[0x86, 0xBC]),
         0x9A => out.push(0x90),
+        // Hyphenation off and on.
+        0x9E | 0x9F => put_nd(out, 0xD3, 0x06, &[b & 1]),
         0xA0 => out.push(0x81),
         0xA9 => out.push(0x84),
         0xAA => out.extend_from_slice(&[0x84, 0xBC]),

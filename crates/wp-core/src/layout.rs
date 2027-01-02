@@ -2313,6 +2313,12 @@ impl LayoutState {
         self.margin_left_wpu + self.indents.format.left
     }
 
+    /// How far left of that the places of the stops of `set` begin: at the edge of the paper, or where the
+    /// margin was when they were set. A binding offset moves both (61 lines of one file in WP's print).
+    fn tab_origin(&self, set: &crate::codes::TabSetDef) -> i64 {
+        i64::from(if set.relative { i32::from(set.origin_wpu) } else { self.tab_zero_wpu() - self.bound[0] })
+    }
+
     /// Left and right margins of the line that starts here.
     fn line_margins(&self) -> (i32, i32) {
         let (left, right) = self.indents.line();
@@ -3459,7 +3465,7 @@ fn resolve_next_tab_stop(
     let indent = i64::from(line_left_wpu - state.tab_zero_wpu());
     let min_target = cur_wpu + indent + sp_wpu;
     if let Some(ref ts) = state.tab_set {
-        let origin = i64::from(if ts.relative { i32::from(ts.origin_wpu) } else { state.tab_zero_wpu() });
+        let origin = state.tab_origin(ts);
         let next = ts
             .stops
             .iter()

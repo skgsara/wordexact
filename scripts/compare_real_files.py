@@ -588,6 +588,19 @@ def gaps(names: list[str]) -> tuple[str, list[list[str]]]:
     return "".join(letters), out
 
 
+def as_opened(names: list[str]) -> list[str]:
+    """What is left of the codes when WP opens the file its converter wrote: attributes switched on and
+    off, or off and on, with nothing between go, and returns WP puts in front of some codes come.
+    wordexact's import does both, WP's converter does neither."""
+    out: list[str] = []
+    for n in names:
+        if out and {n[:3], out[-1][:3]} == {"F2:", "F3:"} and n[3:] == out[-1][3:]:
+            out.pop()
+        elif n != "B9":
+            out.append(n)
+    return out
+
+
 def code_differences(ours: list[str], wps: list[str]) -> tuple[int, int, collections.Counter]:
     """(WP's codes, codes equal at the same letter, what is missing `-` or extra `+`)."""
     ta, ga = gaps(ours)
@@ -670,7 +683,7 @@ def compare_one(f: dict, cli: Path, tmp: Path) -> dict:
     if f["set"] == "legacy":
         row["graphics_missing"] = sum(b == 0xDF for b, *_ in wp.main) - count[0xDF]
         a, b = squeeze(ours.text()), squeeze(wp.text())
-        total, same, diff = code_differences(ours.names(), wp.names())
+        total, same, diff = code_differences(as_opened(ours.names()), as_opened(wp.names()))
         row["codes"], row["codes_equal"], row["code_diff"] = total, same, dict(diff.most_common(40))
     else:
         a, b = squeeze(shown_text(ours, info)), squeeze(wp.text(notes=False))

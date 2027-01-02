@@ -144,7 +144,7 @@ fn stops(state: &LayoutState, options: &LayoutOptions) -> Vec<i64> {
             .map(|n| n * step)
             .collect();
     };
-    let origin = i64::from(if set.relative { i32::from(set.origin_wpu) } else { state.tab_zero_wpu() });
+    let origin = state.tab_origin(set);
     set.stops.iter().map(|stop| i64::from(stop.pos_wpu)).chain([0]).map(|pos| pos - origin).collect()
 }
 

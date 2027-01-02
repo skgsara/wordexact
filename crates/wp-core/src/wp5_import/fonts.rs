@@ -81,17 +81,16 @@ impl Fonts {
         let Some(metrics) = body.get(5..23) else {
             return Font { name: plain_name("", &[]), descriptor: None };
         };
-        if body.len() < 31 {
+        if body.len() < 31 && !self.windows {
             // WP 5.0 gives the place of the name.
             let at = if body[17] == 0 { 19 } else { 25 };
             let name = body.get(at).and_then(|&i| self.names.get(usize::from(i)));
-            return Font {
-                name: plain_name(name.map_or("", String::as_str), metrics),
-                descriptor: Some(descriptor(metrics)),
-            };
+            let name = name.map_or("", String::as_str);
+            return Font { name: plain_name(name, metrics), descriptor: Some(descriptor(metrics, Some(name))) };
         }
         let entry = if self.windows {
-            word(body, 19).and_then(|i| self.entries.get(usize::from(i)))
+            // WP does not look a font up that has no measures.
+            word(body, 19).filter(|_| metrics[1..8] != [0; 7]).and_then(|i| self.entries.get(usize::from(i)))
         } else {
             self.entries
                 .iter()
@@ -100,7 +99,7 @@ impl Fonts {
         };
         match entry {
             Some(e) => e.font(metrics),
-            None => Font { name: plain_name("", metrics), descriptor: Some(descriptor(metrics)) },
+            None => Font { name: plain_name("", metrics), descriptor: Some(descriptor(metrics, None)) },
         }
     }
 }
@@ -109,7 +108,7 @@ impl Entry {
     fn font(&self, metrics: &[u8]) -> Font {
         Font {
             name: plain_name(&self.name, metrics),
-            descriptor: Some(self.descriptor.clone().unwrap_or_else(|| descriptor(metrics))),
+            descriptor: Some(self.descriptor.clone().unwrap_or_else(|| descriptor(metrics, Some(&self.name)))),
         }
     }
 }
@@ -139,27 +138,42 @@ fn is_fixed_pitch(metrics: &[u8]) -> bool {
 }
 
 /// WP 6-8 descriptor for the 18 bytes of WP 5.1 for DOS: average width, heights, slant, family,
-/// weight, kind and where the font comes from (a printer).
-fn descriptor(metrics: &[u8]) -> Vec<u8> {
-    let (width, family, kind) = if is_fixed_pitch(metrics) {
-        (0x3C, [0x01, 0x39], 0x28)
-    } else if metrics[9] & 0x10 != 0 {
-        (0x29, [0x11, 0x09], 0x18)
-    } else {
-        // Fonts without this bit get the kind of the line printer's face, and WP prints them in Courier.
-        if metrics[11] & 0x10 != 0 { (0x2C, [0x16, 0x41], 0x14) } else { (0x30, [0x16, 0x41], 0x24) }
+/// weight, kind and where the font comes from (a printer). WP knows the family and whether a font is
+/// fixed-pitch only for a font in the list of the file, where its name is `listed`. Read from what WP's converter makes of 90 variants of the bytes.
+fn descriptor(metrics: &[u8], listed: Option<&str>) -> Vec<u8> {
+    let in_list = listed.is_some();
+    let (flags, kinds) = (metrics[8], metrics[9]);
+    let has = |bit: u8| kinds & bit != 0;
+    // Kind of letters and a number that goes with it.
+    let (letters, class) = match () {
+        _ if flags & 0x05 != 0 => (0x1, 0x10),
+        _ if flags & 0x40 != 0 => (0xC, 0x1B),
+        _ if has(0x04) => (0x8, 0x15),
+        _ if has(0x10) => (0x8, 0x11),
+        _ if has(0x02) => (0x8, 0x14),
+        _ if has(0x20) => (0x8, 0x16),
+        _ if has(0x08) => (0x8, 0x10),
+        _ if flags & 0x80 != 0 => (0x8, 0x12),
+        _ => (0x4, 0x10),
     };
-    let class = match metrics[9] {
-        b if b & 0x04 != 0 => 0x15,
-        b if b & 0x10 != 0 => 0x11,
-        _ => 0x10,
+    let sans = kinds & 0x3E == 0 && flags & 0x80 == 0 && metrics[10] & 0x24 == 0;
+    // The fonts without a name that real files have are fixed-pitch in WP if the first bit says so.
+    let fixed = if in_list { metrics[11] & 0x10 == 0 } else { has(0x04) };
+    let (width, family) = match (fixed, sans) {
+        (true, false) => (0x3C, [0x01, 0x39]),
+        (true, true) => (0x30, [0x16, 0x41]),
+        (false, false) => (0x29, [0x11, 0x09]),
+        (false, true) => (0x2C, [0x16, 0x41]),
     };
-    let bold = metrics[11] & 0x20 != 0;
+    let family = if in_list { family } else { [0, 0] };
     let italic = metrics[11] & 0x08 != 0;
+    // Slanted fonts have the bit of bold ones too. There the name decides.
+    let bold = metrics[11] & 0x20 != 0 && (!italic || listed.is_some_and(|name| name.contains("Bold")));
     let mut out = vec![width, 0];
     out.extend_from_slice(&metrics[..8]);
     out.extend_from_slice(&family);
-    out.extend_from_slice(&[0, 0, 0, if bold { 0x90 } else { 0x60 }, u8::from(italic), kind]);
+    let pitch = if fixed { 0x20 } else { 0x10 };
+    out.extend_from_slice(&[0, 0, 0, if bold { 0x90 } else { 0x60 }, u8::from(italic), pitch | letters]);
     out.extend_from_slice(&[class, 0, 0x00, 0x10]);
     out
 }

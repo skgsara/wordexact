@@ -45,7 +45,8 @@ pub fn layout_face(data: &[u8], name: Option<&str>) -> Option<String> {
     }
     let kind = data[17];
     let fixed = kind & 0x20 != 0;
-    let sans = matches!(kind & 0x0F, 1 | 4 | 7);
+    // A script font (0x0C) goes by its family. WP prints `Coronet`, of the family of Arial, in Helvetica.
+    let sans = matches!(kind & 0x0F, 1 | 4 | 7) || kind & 0x0F == 0x0C && data[10..12] == [0x16, 0x41];
     let bold = data[15] >= 0x90;
     let italic = data[16] & 1 != 0;
     if data[20..22] == [0x00, 0x10] {

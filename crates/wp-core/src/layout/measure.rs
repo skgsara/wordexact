@@ -85,7 +85,8 @@ pub(super) fn average_advance_wpu(metrics: &dyn FontMetricsProvider, style: &Fon
 }
 
 /// What Letter and Word Spacing add to a character, in WPU. Both are percentages: of the font's
-/// average letter, and of the space of [`space_sub`]. WP 8.1 rounds down.
+/// average letter, and of the space of [`space_sub`]. WP 8.1 rounds down. In its window a font of the
+/// printer moves in whole dots of 1/300 inch: what is added is then rounded to the nearest 4 WPU.
 pub(super) fn spacing_extra(
     (letter, word): (u16, u16),
     metrics: &dyn FontMetricsProvider,
@@ -98,7 +99,11 @@ pub(super) fn spacing_extra(
         (letter, advance_sub(average_width_em(metrics, style), style.size_50pt))
     };
     let normal = (normal / SUB_WPU_PER_WPU) as i32;
-    (normal * (i32::from(percent) - 100)).div_euclid(100)
+    let extra = (normal * (i32::from(percent) - 100)).div_euclid(100);
+    if (style.family.starts_with("Printer ") || *style.family == *crate::font_choice::LINE_PRINTER) && !OutputDevice::postscript_fonts() {
+        return (extra.abs() + 2) / 4 * 4 * extra.signum();
+    }
+    extra
 }
 
 /// Space above the baseline and below it for a face with cap height `cap_em` and descender depth
