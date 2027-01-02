@@ -603,7 +603,9 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
     // Space between the edge of the box and its content, and around the box.
     let empty = crate::native_graphics::Border::default();
     let border = s.border.as_ref().unwrap_or(&empty);
-    let text = s.text_pid != 0 && s.content != CONTENT_EQUATION;
+    // A box that fits its height to its content is one line high while it has none.
+    let bare = s.height.0 != 0 && s.text_pid == 0 && s.content <= 1 && s.shape.is_none() && s.image_pid == 0;
+    let text = (s.text_pid != 0 || bare) && s.content != CONTENT_EQUATION;
     let auto = |given: [u16; 4], value: i32| {
         // Without its flag WP 8.1 does not use the spacing a border style stores.
         if border.exact_spacing || s.border.is_none() {

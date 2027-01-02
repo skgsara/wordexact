@@ -852,11 +852,11 @@ fn spreadsheet(state: &State, action: &FileAction) -> bool {
 }
 
 fn update_links(state: &State) -> bool {
-    if sheet_link::links(state.borrow().document()).is_empty() {
-        show_error_dialog("Unable to find spreadsheet link");
+    if button_dialog("Update Spreadsheet Link", "Update All Spreadsheet Links?", ["&Yes", "&No"]) != Some(0) {
         return false;
     }
-    if button_dialog("Update Spreadsheet Link", "Update All Spreadsheet Links?", ["&Yes", "&No"]) != Some(0) {
+    if sheet_link::links(state.borrow().document()).is_empty() {
+        show_error_dialog("Unable to find spreadsheet link");
         return false;
     }
     let document = state.borrow().file_path().map(Path::to_path_buf);
@@ -892,7 +892,7 @@ pub fn run(action: FileAction, state: &State) -> bool {
                 }
             }
         }
-        FileAction::VersionRetrieveDocument => pick(state).is_some_and(|p| retrieve(state, &p)),
+        FileAction::VersionRetrieveDocument => file_dialog::choose_file(directory(state).as_deref()).is_some_and(|p| retrieve(state, &p)),
         FileAction::VersionPreferences => {
             let p = prefs(state);
             let usual = own_directory(state, "versions");

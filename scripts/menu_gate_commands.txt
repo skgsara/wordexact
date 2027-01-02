@@ -12,7 +12,7 @@ File > Remote Save... | ft | text | | dialog
 File > Properties > Document Summary... | fry | text | | dialog
 File > Properties > Document Info... | fri | text | | dialog
 File > Version Control > Save Current... | fvs | text | | dialog
-File > Version Control > Retrieve Current... | fvr | text | | dialog
+File > Version Control > Retrieve Current... | fvr | text | | view
 File > Version Control > Retrieve Document... | fvd | text | | dialog
 File > Version Control > Preferences... | fvp | text | | dialog
 File > Document > Subdocument... | fds | text | | dialog
@@ -30,7 +30,7 @@ File > Page Setup > Two-Sided Printing... | fgt | text | | dialog
 File > Print... | fp | text | | dialog
 File > Print Document | fu | text | | view
 File > Internet Publisher... | fi | text | | dialog
-File > Send to > Novell GroupWise... | feg | text | | dialog
+File > Send to > Novell GroupWise... | feg | text | | view
 File > Send to > Mail... | fem | text | | dialog
 File > Send to > HTML... | feh | text | | dialog
 Edit > Undo | eu | text | ctrl+Home shift+End Delete | act
@@ -100,7 +100,7 @@ Insert > Shape > Circle | iac | text | ~ @200,300:400,450 | act
 Insert > Shape > Ellipse | iae | text | ~ @200,300:400,450 | act
 Insert > Shape > Arrow | iaw | text | ~ @200,300:400,450 | act
 Insert > Text Box | ix | text | ctrl+Home ~ n o t e @150,450 | act
-Insert > Comment > Create | imc | text | ctrl+Home ~ n o t e ctrl+F4 | act
+Insert > Comment > Create | imc | text | | view
 Insert > Comment > Edit | ime | parts | ctrl+End | view
 Insert > Comment > Convert to Text | imt | parts | ctrl+End | act
 Insert > Equation... | iu | text | | view
@@ -214,6 +214,6 @@ Program > Open Window... | po | text | | dialog
 Program > Remote Window... | pr | text | | dialog
 Program > Save All | ps | text | ctrl+End space | act
 Program > File Manager... | pf | text | | dialog
-Program > Printer Control... | pc | text | | dialog
+Program > Printer Control... | pc | text | | view
 Program > Exit | pe | text | | view
 Program > Preferences | e | text | | dialog

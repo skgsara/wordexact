@@ -67,7 +67,7 @@ Esc stops drawing. A shape lies over the text. Click it to select it, drag it or
 
 A comment is a note to yourself or others that is not printed.
 
-- **Comment > Create** opens a window for its text.
+- **Comment > Create** opens a window for its text. The bar of that window goes to the previous and the next comment, and puts in your initials, your name, the date or the time. Initials and name are those of **File > Preferences > Environment**.
 - **Comment > Edit** opens the comment before the cursor; so does a double click on its mark.
 - **Comment > Convert to Text** puts its text into the document.
 

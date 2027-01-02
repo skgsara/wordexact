@@ -37,12 +37,23 @@ pub enum BarKind {
     /// The window of a style: its name and description. `own`: these can be changed. `document`: it is the
     /// initial style, which can become that of new documents.
     Style { name: String, about: String, own: bool, document: bool },
+    /// The window of a comment.
+    Comment,
     /// WP's Macro Toolbar: the text of the window is the source of a macro.
     Macro,
     /// A form file of a merge.
     Form,
     /// A data file of a merge.
     Data { table: bool },
+}
+
+/// What the buttons of the comment window write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentStamp {
+    Initials,
+    Name,
+    Date,
+    Time,
 }
 
 /// The lists the fields of a bar offer.
@@ -225,6 +236,7 @@ impl ToolBar {
             let topic = match kind {
                 BarKind::Style { .. } => "format.md",
                 BarKind::Macro => "macros.md",
+                BarKind::Comment => "insert.md#comments",
                 BarKind::Form | BarKind::Data { .. } => "tools.md#merge",
                 _ => "tools.md#reference",
             };
@@ -405,6 +417,24 @@ impl ToolBar {
                 row.button("Merge...", "Join a form with these records", m(M::Perform));
                 row.button("Go to Form", "Show the form file of these records", m(M::OtherFile));
                 self.merge_options(&mut row, true);
+            }
+            BarKind::Comment => {
+                row.button("@<<", "Previous Comment", || Some(T::StepComment { back: true }));
+                row.button("@>>", "Next Comment", || Some(T::StepComment { back: false }));
+                for (stamp, tip) in [
+                    (CommentStamp::Initials, "Put your initials into the comment"),
+                    (CommentStamp::Name, "Put your name into the comment"),
+                    (CommentStamp::Date, "Put today's date into the comment"),
+                    (CommentStamp::Time, "Put the time into the comment"),
+                ] {
+                    row.button(&format!("{stamp:?}"), tip, move || Some(T::StampComment(stamp)));
+                }
+                let dispatch = Rc::clone(&self.dispatch);
+                let mut b = Button::new(row.x, row.y, Row::width("Close"), 24, "Close");
+                b.set_label_size(PX);
+                b.visible_focus(false);
+                b.set_tooltip("Keep the comment and go back to the document");
+                b.set_callback(move |_| dispatch(UiAction::CloseDoc));
             }
             BarKind::Macro => {
                 row.button("Play", "Play the macro in this window", || Some(T::PlayWindow));

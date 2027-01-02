@@ -4,7 +4,7 @@ use crate::icons::{apply_icon, IconId};
 use fltk::app;
 use fltk::button::{Button, CheckButton, RadioRoundButton, ReturnButton};
 use fltk::dialog::{self, FileDialog, FileDialogOptions, FileDialogType};
-use fltk::enums::{Align, Color, Font, FrameType};
+use fltk::enums::{Align, Font, FrameType};
 use fltk::frame::Frame;
 use fltk::group::{Group, Tabs};
 use fltk::input::{Input, IntInput};
@@ -652,60 +652,6 @@ pub fn save_ps_file_dialog(default_name: Option<&str>) -> Option<PathBuf> {
 }
 
 // ---- Phase 5 Milestone 4 Dialogs ----
-
-/// Color and shading for Tools > Highlight.
-pub fn show_highlight_color_dialog(current: ([u8; 3], u8)) -> Option<([u8; 3], u8)> {
-    let color = Rc::new(RefCell::new(current.0));
-    let result = Rc::new(RefCell::new(None));
-    let mut win = Window::default().with_size(300, 115).with_label("Highlight Color");
-    win.make_modal(true);
-
-    let mut swatch = Button::new(75, 22, 32, 24, "Color:");
-    swatch.set_align(Align::Left);
-    let [r, g, b] = current.0;
-    swatch.set_color(Color::from_rgb(r, g, b));
-    let mut shade_in = IntInput::new(215, 22, 60, 24, "Shading %:");
-    shade_in.set_value(&current.1.to_string());
-    let mut ok = ReturnButton::new(122, 68, 76, 26, "OK");
-    let mut cancel = Button::new(206, 68, 76, 26, "Cancel");
-
-    swatch.set_callback({
-        let color = Rc::clone(&color);
-        move |s| {
-            let [r, g, b] = *color.borrow();
-            let picked = fltk::dialog::color_chooser_with_default(
-                "Highlight Color",
-                fltk::dialog::ColorMode::Rgb,
-                (r, g, b),
-            );
-            *color.borrow_mut() = [picked.0, picked.1, picked.2];
-            s.set_color(Color::from_rgb(picked.0, picked.1, picked.2));
-            s.redraw();
-        }
-    });
-    ok.set_callback({
-        let (result, mut w) = (Rc::clone(&result), win.clone());
-        move |_| match shade_in.value().trim().parse::<u8>() {
-            Ok(shade @ 0..=100) => {
-                *result.borrow_mut() = Some((*color.borrow(), shade));
-                w.hide();
-            }
-            _ => show_error_dialog("Shading must be between 0 and 100 percent."),
-        }
-    });
-    cancel.set_callback({
-        let mut w = win.clone();
-        move |_| w.hide()
-    });
-
-    win.end();
-    crate::fit_text::show(&mut win);
-    while win.shown() {
-        app::wait();
-    }
-    let out = *result.borrow();
-    out
-}
 
 /// Ask what to do with a recording that could not be written; `None` throws it away.
 pub fn show_unsaved_recording_dialog(reason: &str) -> Option<PathBuf> {

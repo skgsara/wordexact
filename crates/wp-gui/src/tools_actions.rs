@@ -21,6 +21,9 @@ pub enum ToolsAction {
     /// Show the bar of a tool.
     Bar(BarKind),
     CloseBar,
+    /// The buttons of the comment window.
+    StepComment { back: bool },
+    StampComment(crate::tool_bar::CommentStamp),
     /// A message on the status bar.
     Say(String),
     MarkList(String),
@@ -505,6 +508,19 @@ pub fn run(action: ToolsAction, state: &Rc<RefCell<AppState>>) -> bool {
     state.borrow_mut().next_bar_epoch();
     match action {
         T::Bar(kind) => state.borrow_mut().set_tool_bar(Some(kind)),
+        T::StepComment { back } => {
+            if !state.borrow_mut().step_comment(back) {
+                state.borrow_mut().set_status_message("There is no other comment that way.");
+                return false;
+            }
+        }
+        T::StampComment(stamp) => {
+            let problem = state.borrow_mut().stamp_comment(stamp);
+            if let Some(problem) = problem {
+                dialogs::show_error_dialog(problem);
+                return false;
+            }
+        }
         T::CloseBar => state.borrow_mut().set_tool_bar(None),
         T::Say(message) => state.borrow_mut().set_status_message(message),
         T::MarkList(name) => {

@@ -69,11 +69,44 @@ impl AppState {
             };
             return Some(BarKind::Style { name, about, own, document: style == EditedStyle::Document });
         }
+        if matches!(parent.document.part_at(part.at, false), Some((wp_core::part_text::PartKind::Comment, _))) {
+            return Some(BarKind::Comment);
+        }
         let Some(Token::RawVariable(rv)) = parent.document.tokens().get(part.at).map(|t| t.clone()) else { return None };
         match parent.document.ref_code(&rv)? {
             RefCode::ToaFull { section, short_form, .. } => Some(BarKind::FullForm { short_form, section }),
             _ => None,
         }
+    }
+
+    /// From the window of a comment to that of the next one. `false` if there is none.
+    pub(crate) fn step_comment(&mut self, back: bool) -> bool {
+        let index = self.active_session;
+        let Some((parent, at)) = self.part_parent_index(index).zip(self.sessions[index].part.as_ref().map(|p| p.at)) else { return false };
+        let all = self.sessions[parent].document.comments();
+        let next = if back { all.iter().rev().find(|c| c.0 < at) } else { all.iter().find(|c| c.0 > at) };
+        let Some(next) = next.map(|c| c.0) else { return false };
+        // The comment that closes goes into a packet of its own: its code stays where it is.
+        self.close_document_at(index);
+        self.open_part_view(next, false)
+    }
+
+    /// The initials or the name of the user, or the date or time, as WP writes them into a comment.
+    pub(crate) fn stamp_comment(&mut self, stamp: crate::tool_bar::CommentStamp) -> Option<&'static str> {
+        use crate::tool_bar::CommentStamp as S;
+        let who = &self.preferences().environment;
+        let text = match stamp {
+            S::Initials if who.user_initials.is_empty() => return Some("No initials have been defined in Environment Preferences."),
+            S::Initials => who.user_initials.clone(),
+            S::Name if who.user_name.is_empty() => {
+                std::env::var("USER").or_else(|_| std::env::var("USERNAME")).ok().filter(|n| !n.is_empty())?
+            }
+            S::Name => who.user_name.clone(),
+            S::Date => DateTime::now().format(&wp_core::dates::date_format_from_text("[Month] [Day(#)], [Year(4#)]")),
+            S::Time => DateTime::now().format(&wp_core::dates::date_format_from_text("[Hour(12)]:[Minute(0#)] [AM]")),
+        };
+        self.insert_text(&text);
+        None
     }
 
     /// Select the tokens from `start` to `end` and bring them into view.

@@ -71,6 +71,8 @@ enum Kind {
     Insert,
     /// Insert > Graphics > From File.
     Image,
+    /// A file for a field or a command that only reads it.
+    Choose,
     /// A directory for a field.
     Directory,
 }
@@ -484,6 +486,7 @@ fn show(kind: Kind, start: &Path, preset: &str, quick: &str) -> Shown {
         Kind::Save => "Save As",
         Kind::Manage => "File Manager",
         Kind::Insert => "Insert File",
+        Kind::Choose => "File Browser",
         Kind::Image => "Insert Image",
         Kind::Directory => "Select Directory",
     };
@@ -573,7 +576,7 @@ fn show(kind: Kind, start: &Path, preset: &str, quick: &str) -> Shown {
     let mut ok = ReturnButton::new(12, h - 40, 56, 28, match kind {
         Kind::Open | Kind::Manage => "Open",
         Kind::Insert | Kind::Image => "Insert",
-        Kind::Save | Kind::Directory => "OK",
+        Kind::Save | Kind::Directory | Kind::Choose => "OK",
     });
     let mut cancel = Button::new(226, h - 38, 56, 26, "Cancel");
     let _help = help_button(446, h - 38, 48, 26);
@@ -891,10 +894,7 @@ fn one(kind: Kind, dir: Option<&Path>, quick: &str) -> Option<PathBuf> {
 
 /// A file for a field of another dialog.
 pub fn choose_file(dir: Option<&Path>) -> Option<PathBuf> {
-    match open(dir, "", &mut |_| ()) {
-        Some(Picked::Open(p)) => Some(p),
-        _ => None,
-    }
+    one(Kind::Choose, dir, "")
 }
 
 /// A name under which another dialog saves something.

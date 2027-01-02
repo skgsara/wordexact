@@ -7,14 +7,14 @@
 File > ExpressDocs... | Personal Info | Name:; Title:; Company:; Address:; City/State/Zip:; Phone:; Fax:; OK; Cancel
 File > Open... | Open | Files; Display; Search; Current Selection:; Current Directory:; File List; Directory List; Name Search:; View...; QuickFinder...; Files: 2 = Files:; QuickList; Open; Cancel; Help
 File > Save As... | Save As | Files; Display; Search; Filename/Current Selection:; Current Directory:; File List; Directory List; Name Search:; View...; QuickFinder...; QuickList; File Format:; Save with Password; OK; Cancel; Help
-File > Remote Open... | Remote Open | Hostname:; list of hosts = Hosts; Path and filename:; Open New Document Window; Insert File Into Current Document; OK; Cancel
-File > Remote Save... | Remote Save | Hostname:; list of hosts = Hosts; Path and filename:; OK; Cancel
+File > Remote Open... | Remote Open | Hostname:; list of hosts ! the button beside the field lists the hosts used before; Path and filename:; Open New Document Window; Insert File Into Current Document; OK; Cancel
+File > Remote Save... | Remote Save | Hostname:; list of hosts ! the button beside the field lists the hosts used before; Path and filename:; OK; Cancel
 File > Properties > Document Summary... | Document Summary | Descriptive Name:; Descriptive Type:; Creation Date:; calendar = Calendar; Revision Date:; Author:; Typist:; Subject:; Account:; Keywords:; Abstract:; Configure...; Options; OK; Cancel; Help
 File > Properties > Document Info... | Document Information | Character Count; Word Count; Line Count; Sentence Count; Paragraph Count; Page Count; Average Word Length; Average Words Per Sentence; Maximum Words Per Sentence; OK
 File > Version Control > Save Current... | Version Control Save Current | Make first version permanent; Save file to single location; Max number of Temp versions:; OK; Cancel; Help
-File > Version Control > Retrieve Document... | File Browser | Directories: = Directory List; Files: = File List; Selection: = Current Selection:; OK = Open; Cancel; Help
+File > Version Control > Retrieve Document... | File Browser | Directories: = Directory List; Files: = File List; Selection: = Current Selection:; OK; Cancel; Help
 File > Version Control > Preferences... | Version Control Preferences | Default number of temporary versions:; Default versioning at single location; Path:; directory button = Browse; OK; Cancel; Help
-File > Document > Subdocument... | Include Subdocument | Subdocument Name:; file button = Find...; OK; Cancel; Help
+File > Document > Subdocument... | Include Subdocument | Subdocument Name:; file button = Browse; OK; Cancel; Help
 File > Document > Expand Master... | Expand Master Document | Subdocuments:; Mark All; Clear All; OK; Cancel; Help
 File > Document > Condense Master... | Condense/Save Subdocuments | Subdocuments:; Condense All; Clear Condense; Save All; Clear Save; OK; Cancel; Help
 File > Document > Default Font... | Document Default Font | Font Face; Search/Selection; Font Style; Font Size; The Quick Brown Fox = The Quick Brown Fox; Set as Printer Initial Font ! grey in WP without a printer of its own; OK; Cancel; Help
@@ -94,7 +94,7 @@ Format > Graphics Styles... | Graphics Styles | Box; Line; Border; Fill; Styles:
 Format > Styles... | Style List | Name; Search/Selection; QuickStyle...; Create...; Edit...; Options; Description:; Type:; Location:; Apply; Close; Help
 Tools > Spell Check... | Spell Checker | Check; Dictionaries; Edit; Options; Not found:; Replace With:; Suggestions:; Replace; Skip Once; Skip Always; Add; Suggest; Close; Add To:; Help
 Tools > Thesaurus... | Thesaurus | Dictionary; Edit; History; Word:; Replace; Look Up; Close; Help
-Tools > Grammatik... | Grammatik (U.S. English) | Check; Options; Rule Class:; message; Replace; Skip; Ignore Word; Next Sentence; Add; Close; Help
+Tools > Grammatik... | Grammatik (U.S. English) | Check; Options; Rule Class:; message = word lists; Replace; Skip; Ignore Word; Next Sentence; Add; Close; Help
 Tools > QuickCorrect... | QuickCorrect | QuickCorrect; QuickLinks; Format-As-You-Go; SmartQuotes; Replace:; With:; Add Entry; Delete Entry; Replace words as you type; Correct other mis-typed words when possible; OK; Cancel; Help
 Tools > Language > Settings... | Language | Current Language:; Language:; Disable Writing Tools (in this portion of the text); OK; Cancel; Help
 Tools > Language > Hyphenation... | Line Hyphenation | Hyphenation On; Percent Left:; Percent Right:; picture of the zone = Preview; OK; Cancel; Help
@@ -121,3 +121,47 @@ Edit > Undo/Redo History... | Undo/Redo History | Undo:; Redo:; Undo; Redo; Opti
 Edit > Paste Special... | Paste Special | WordPerfect formatted text; Unformatted Text Only; OK; Cancel; Help
 Insert > Symbol... | Symbols | Set; Number; Symbols:; OK; Insert; Close; Help
 Format > Typesetting > Manual Kerning... | Manual Kerning | Amount; Units; OK; Cancel; Help
+File > New | ok | an empty document: WP opens it in the window, wordexact as another tab
+File > Close | ok | the document goes; WP keeps its control window, wordexact the window with an empty document
+File > Version Control > Retrieve Current... | ok | grey in both until a version is saved; then a list with Perm, number, date, user and comment, Retrieve, Cancel, Help
+File > Print Document | ok | prints at once; without a printer both say so
+File > Send to > Novell GroupWise... | ok | grey in WP without GroupWise, left out here
+Edit > Edit Graphic Box... | ok | the box is selected with its handles and the property bar of boxes
+View > Draft | ok | same picture: no margins, white ground, line at the sides only
+View > Page | ok | same picture
+View > Web Page | ok | the same question with Yes, No, Help and the check mark
+View > Ruler | ok | same bar: dotted margins with their signs, numbers, triangles for tab stops
+View > Shadow Cursor | ok | nothing to see until the mouse moves (checked in test_editing_xvfb.py)
+View > Graphics | ok | boxes become frames; lines stay
+View > Table Gridlines | ok | grey lines in both
+View > Hidden Text | ok | the hidden word shows
+View > Show ¶ | ok | same signs for tabs and line ends
+View > Reveal Codes | ok | same codes at the foot of the window; WP sets the text there in Helvetica, wordexact in the font of the document
+Insert > Comment > Create | ok | an empty window with quarter inch margins and a bar: previous, next, Initials, Name, Date, Time
+Insert > Comment > Edit | ok | the same with the text of the comment
+Insert > Equation... | ok | the same editor: list of commands, Keyword, Symbol, two panes and the line of help
+Tools > Proofread > Off | ok | no marks
+Tools > Proofread > Spell-As-You-Go | ok | the same words are marked
+Tools > Proofread > Grammar-As-You-Go | ok | the same words are marked
+Tools > Proofread > Prompt-As-You-Go | ok | the field in the property bar goes
+Tools > Macro > Pause | ok | grey in both while no macro is recorded
+Tools > Macro > Macro Toolbar | ok | Play, Command Inserter, Save & Compile, Save As, Options
+Tools > Highlight > Print/Show | ok | nothing to see without highlighted text (checked in test_tools_gui_xvfb.py)
+Tools > Reference > List | ok | bar with List, Mark, Define, Close, Generate
+Tools > Reference > Index | ok | bar with Heading, Subheading, Mark, Define, Close, Generate
+Tools > Reference > Cross-Reference | ok | bar with Reference, Target, Mark Reference, Mark Target, Close, Generate
+Tools > Reference > Table of Contents | ok | bar with Mark 1 to 5, Define, Close, Generate
+Tools > Reference > Table of Authorities | ok | bar with Short Form, Mark, Create and Edit Full Form, Define, Close, Generate
+Window > Cascade | ok | WP arranges the windows of the program, wordexact the documents within its window
+Window > Tile Top to Bottom | ok | the same
+Window > Tile Side by Side | ok | the same
+Window > Minimize All | ok | WP asks the window manager, wordexact puts the documents at the foot of its window
+Window > Close All | ok | as File > Close for every document
+Help > Online Help | ok | WP starts a browser for a page of Corel's, wordexact for that of the project after a question
+Program > New Window | ok | a second window with an empty document
+Program > Exit | ok | all windows go
+Tools > Highlight > Color... | Highlight Color | Color:; Shading:; OK; Cancel; Help
+Program > Preferences | Preferences | Display; Environment; Files; Summary; Application Bar; Keyboard; Font; Convert; Colors; Print; Close; Help
+Program > Printer Control... | no | not compared: WP's own program for it does not start here; wordexact shows the printers and jobs of the system
+Insert > Graphics > Draw Picture | no | tools missing
+Insert > Graphics > Chart... | no | looks missing

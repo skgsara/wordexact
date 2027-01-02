@@ -216,7 +216,12 @@ impl Document {
     pub fn part_document(&self, at: usize, caption: bool) -> Option<(PartKind, u16, Document)> {
         let (kind, pid) = self.part_packet(at, caption)?;
         let tokens = self.subdocument_tokens(pid)?;
-        Some((kind, pid, Document::of_part(self.wpd_prefix().cloned(), tokens, *self.page())))
+        let mut page = *self.page();
+        if kind == PartKind::Comment {
+            // WP's window for a comment has margins of a quarter of an inch.
+            (page.margin_left, page.margin_right, page.margin_top, page.margin_bottom) = (crate::Wpu(300), crate::Wpu(300), crate::Wpu(300), crate::Wpu(300));
+        }
+        Some((kind, pid, Document::of_part(self.wpd_prefix().cloned(), tokens, page)))
     }
 
     /// Where the code stands that shows the part kept in packet `pid`: `near` if it is still

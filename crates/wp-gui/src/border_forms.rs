@@ -57,6 +57,18 @@ pub(crate) fn swatch(mut button: Button, start: [u8; 4], changed: Rc<Cell<bool>>
     out
 }
 
+/// WP's Highlight Color dialog: the colour and its shade in percent.
+pub fn highlight_color((rgb, shade): ([u8; 3], u8)) -> Option<([u8; 3], u8)> {
+    let form = Form::new("Highlight Color", 230, 110);
+    form.frame(8, 18, 214, 42, "Color Options");
+    let color = swatch(form.color_button(58, 30, "Color:"), [rgb[0], rgb[1], rgb[2], 100], Rc::default());
+    let shade = form.spin(150, 28, 60, "Shading:", shade.into(), (0, 100));
+    form.run(68).then(|| {
+        let [r, g, b, _] = color.get();
+        ([r, g, b], crate::format_forms::whole(&shade, 0, 100, 100) as u8)
+    })
+}
+
 /// What the Paragraph Border and Page Border dialogs answer.
 pub struct BorderChoice {
     pub looks: BorderFill,

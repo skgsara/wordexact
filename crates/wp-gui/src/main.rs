@@ -2799,7 +2799,7 @@ fn main() {
                 }
                 UiAction::ShowHighlightColorDialog => {
                     let current = st_rc.borrow().highlight_color;
-                    if let Some(color) = dialogs::show_highlight_color_dialog(current) {
+                    if let Some(color) = border_forms::highlight_color(current) {
                         st_rc.borrow_mut().highlight_color = color;
                     }
                 }

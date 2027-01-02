@@ -549,7 +549,7 @@ def compare_dialog(c: Command, seen: list[str]) -> tuple[bool, str, str, str]:
         if reason:
             left_out.append(f"{theirs} ({reason})")
             continue
-        want = norm(mine or theirs)
+        want = norm((mine or theirs).replace("& ", "&& "))
         if not any(n == want or n.startswith(want + " ") or (mine and want in n) for n in names):
             missing.append(theirs)
     ours = rest[0][0].label if rest else "in the document window"
@@ -566,6 +566,7 @@ def compare_act(c: Command) -> tuple[bool, str, str, str]:
     if not (theirs.exists() and ours.exists()):
         return False, "", "", "**no document saved**"
     a, b = (P.show(P.area(f.read_bytes()), full=False) for f in (theirs, ours))
+    b = re.sub(r"/tmp/menu_gate_\w+/", "/work/", b)  # where the documents lay
     a_full, b_full = (P.show(P.area(f.read_bytes()), full=True) for f in (theirs, ours))
     if not P.alike(a, b):
         print(f"{c.path}\n  WP   {a}\n  ours {b}")
