@@ -407,6 +407,18 @@ pub struct AppState {
     recent_fonts: Vec<(String, f64)>,
 }
 
+/// The lines of a word list with some words added and others taken out. All other lines stay as they are.
+fn changed_words(now: &str, added: &[String], gone: &[String]) -> String {
+    let key = |w: &str| w.trim().to_lowercase().replace('\u{2019}', "'");
+    let mut lines: Vec<&str> = now.lines().filter(|l| !gone.iter().any(|w| key(l) == key(w))).collect();
+    for w in added {
+        if !w.trim().is_empty() && !lines.iter().any(|l| key(l) == key(w)) {
+            lines.push(w.trim());
+        }
+    }
+    lines.iter().map(|l| format!("{l}\n")).collect()
+}
+
 impl AppState {
     #[cfg(test)]
     pub fn new(document: Document, config: RenderConfig) -> Self {
@@ -4521,11 +4533,13 @@ impl AppState {
     /// Put words into the file and take others out. Other windows may have changed it since.
     fn keep_user_words(&mut self, added: &[String], gone: &[String]) {
         let Some(path) = self.user_words_path() else { return };
-        let mut all = wp_core::SpellDictionary::empty();
-        all.import_user_dic(&fs::read_to_string(&path).unwrap_or_default());
-        gone.iter().for_each(|w| _ = all.remove_user_word(w));
-        added.iter().for_each(|w| _ = all.add_user_word(w));
-        if let Err(e) = wp_core::atomic_write(&path, all.export_user_dic().as_bytes()) {
+        let now = match fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            now => now,
+        };
+        // A file that cannot be read is left as it is: writing it would lose the words in it.
+        let result = now.and_then(|now| wp_core::atomic_write(&path, changed_words(&now, added, gone).as_bytes()));
+        if let Err(e) = result {
             self.set_status_message(format!("The words count only in this session: {}: {e}", path.display()));
         }
     }

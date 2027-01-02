@@ -67,9 +67,10 @@ impl Document {
         codes.then_some(out)
     }
 
-    fn items(&self) -> Vec<(Range<usize>, Item)> {
-        let (len, mut idx, mut out) = (self.tokens.len(), self.min_cursor(), Vec::new());
-        while idx < len {
+    /// What is seen from `range.start` on, up to the first thing behind `range.end`.
+    fn items(&self, range: Range<usize>) -> Vec<(Range<usize>, Item)> {
+        let (len, mut idx, mut out) = (self.tokens.len(), range.start.max(self.min_cursor()), Vec::new());
+        while idx < len.min(range.end) {
             let at = idx;
             if Self::undo_mark(&self.tokens[at]) == Some(0) {
                 idx = self.undo_text_end(at).unwrap_or(len);
@@ -106,8 +107,51 @@ impl Document {
             let from = if opts.backward { limits.end } else { limits.start };
             return self.find_text(text, from, FindOptions { wrap: false, ..opts }).filter(|f| inside(f) && opts.wrap);
         };
+        self.find_parts(&parts, start, opts, &limits)
+    }
+
+    fn find_parts(&self, parts: &[Part], start: usize, opts: FindOptions, limits: &Range<usize>) -> Option<(usize, usize)> {
+        self.find_parts_in(&self.items(0..self.tokens.len()), parts, start, opts, limits)
+    }
+
+    /// The first match at or behind `start`. Reads only as far as it has to.
+    fn next_match(&self, parts: &[Part], start: usize, opts: FindOptions, limits: &Range<usize>) -> Option<(usize, usize)> {
+        // For whole words the letter in front counts.
+        let mut from = start.max(self.min_cursor());
+        while from > self.min_cursor() && self.tokens[from - 1].is_unseen_mark() {
+            from -= 1;
+        }
+        if from > self.min_cursor() && matches!(self.tokens[from - 1], Token::Char(_)) {
+            from -= 1;
+        }
+        let mut size = 256;
+        loop {
+            let end = from.saturating_add(size).min(limits.end);
+            let items = self.items(from..end);
+            let found = self.find_parts_in(&items, parts, start, FindOptions { wrap: false, backward: false, ..opts }, limits);
+            // At the edge of what was read the next letter is not known.
+            let sure = |f: &(usize, usize)| items.last().is_some_and(|l| l.0.start >= f.1);
+            if end >= limits.end {
+                let all = self.items(from..self.tokens.len().min(limits.end.saturating_add(64)));
+                return self.find_parts_in(&all, parts, start, FindOptions { wrap: false, backward: false, ..opts }, limits);
+            }
+            if found.as_ref().is_some_and(sure) {
+                return found;
+            }
+            size = size.saturating_mul(4);
+        }
+    }
+
+    fn find_parts_in(
+        &self,
+        items: &[(Range<usize>, Item)],
+        parts: &[Part],
+        start: usize,
+        opts: FindOptions,
+        limits: &Range<usize>,
+    ) -> Option<(usize, usize)> {
+        let inside = |span: &(usize, usize)| span.0 >= limits.start && span.1 <= limits.end;
         let fold = |c: char| if opts.case_sensitive { c } else { c.to_lowercase().next().unwrap_or(c) };
-        let items = self.items();
         let is_word = |i: Option<usize>| i.and_then(|i| items.get(i)).is_some_and(|i| matches!(i.1, Item::Char(c) if c.is_alphanumeric() || c == '_'));
         let at = |first: usize| -> Option<(usize, usize)> {
             let mut i = first;
@@ -156,9 +200,15 @@ impl Document {
         let opts = FindOptions { backward: false, wrap: false, ..opts };
         let (mut at, behind) = limits.map_or((self.min_cursor(), 0), |l| (l.start, self.tokens.len().saturating_sub(l.end)));
         let mut count = 0;
+        let parts = self.search_parts(text);
         while count < most {
             let end = self.tokens.len().saturating_sub(behind);
-            let Some((lo, hi)) = self.find_with_codes(text, at, opts, Some(at.min(end)..end)) else { break };
+            let limits = at.min(end)..end;
+            let found = match &parts {
+                Some(parts) => self.next_match(parts, at, opts, &limits),
+                None => self.find_with_codes(text, at, opts, Some(limits)),
+            };
+            let Some((lo, hi)) = found else { break };
             let before = self.tokens.len();
             let (start, new_end) = self.replace_range_with_text(lo, hi, new);
             count += 1;

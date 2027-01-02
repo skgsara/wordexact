@@ -470,7 +470,6 @@ impl PrefixPacket {
         data
     }
 
-    /// Decode a type-`0x30` Style Data packet. Returns `None` for empty/deleted slots (`02 00 ff ff`).
     /// The description of a style, which is empty for WP's own.
     pub fn style_description(&self) -> String {
         let end = |i: usize| self.data.get(i..i + 2).map_or(0, |b| usize::from(u16::from_le_bytes([b[0], b[1]])));
@@ -494,6 +493,7 @@ impl PrefixPacket {
         self.data[6..10].copy_from_slice(&codes.to_le_bytes());
     }
 
+    /// Decode a type-`0x30` Style Data packet. Returns `None` for empty/deleted slots (`02 00 ff ff`).
     pub fn parse_style_data(&self) -> Option<StyleDefinition> {
         if self.packet_type != PACKET_STYLE_DATA || self.data.len() < 40 {
             return None;

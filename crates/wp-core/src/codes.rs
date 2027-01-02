@@ -446,7 +446,6 @@ impl RawVariableFunction {
         RawVariableFunction::new(0xD1, 0x03, body)
     }
 
-    /// Decode Page Number Format packet PID (`0xD1 0x18`, referencing packet type `0x62`).
     /// [`Self::page_number_pos`] in the font of a Desired Font packet, as WP writes it.
     pub fn page_number_pos_in(pos: PageNumberPosition, font_pid: u16, size_50pt: u32) -> Self {
         let mut code = Self::page_number_pos(pos, size_50pt);
@@ -458,6 +457,7 @@ impl RawVariableFunction {
         code
     }
 
+    /// Decode Page Number Format packet PID (`0xD1 0x18`, referencing packet type `0x62`).
     pub fn page_number_format_pid(&self) -> Option<u16> {
         if self.group != 0xD1 || self.subgroup != 0x18 {
             return None;

@@ -90,11 +90,14 @@ impl Document {
     fn can_hide(&self, p: &Paragraph) -> bool {
         p.hidden.is_none()
             && !p.range.is_empty()
+            // Hidden text is kept in the form of the file, which has no place for some letters.
+            && !p.range.clone().any(|i| matches!(self.tokens()[i], Token::Char(c) if !crate::wpd::has_a_place(c)))
             && p.range.clone().all(|i| {
                 let t = self.tokens()[i].clone();
                 !matches!(&t, Token::HardPage)
                     && !matches!(&t, Token::RawVariable(v)
-                        if matches!((v.group, v.subgroup), (0xD4, 0x2A..=0x2C) | (0xD0, 0x0A | 0x0B | 0x11) | (0xD2, 0x02) | (0xD3, 0x0E)) || v.is_hard_page())
+                        if v.is_table_cell() || v.is_table_row() || v.is_table_off() || v.is_hard_page()
+                            || matches!((v.group, v.subgroup), (0xD4, 0x2A..=0x2C) | (0xD2, 0x02) | (0xD3, 0x0E)))
             })
     }
 
@@ -194,6 +197,9 @@ impl Document {
         };
         let places = |r: &Range<usize>| all[r.start].range.start..all[r.end - 1].range.end;
         let (first, second) = (places(&a), places(&b));
+        if !self.has_whole_tables(first.clone()) || !self.has_whole_tables(second.clone()) {
+            return false;
+        }
         let taken = |r: &Range<usize>| -> Vec<Token> { r.clone().map(|i| self.tokens()[i].clone()).collect() };
         let (mut front, mut back) = (taken(&second), taken(&first));
         // The code that starts the outline stays in front of it.
@@ -213,6 +219,22 @@ impl Document {
         self.set_cursor(cursor);
         self.renumber_outline_items();
         true
+    }
+
+    /// Whether no table begins or ends in the middle of `range`, and no cell of one that began before it.
+    fn has_whole_tables(&self, range: Range<usize>) -> bool {
+        let mut inside = false;
+        for t in self.tokens().iter_range(range) {
+            let Token::RawVariable(v) = t else { continue };
+            if v.is_table_def_on() {
+                inside = true;
+            } else if (v.is_table_cell() || v.is_table_row() || v.is_table_off()) && !inside {
+                return false;
+            } else if v.is_table_off() {
+                inside = false;
+            }
+        }
+        !inside
     }
 
     /// QuickSum: the formula WP writes into the cell of the cursor, for the numbers above it or, if there is

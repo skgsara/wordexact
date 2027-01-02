@@ -154,7 +154,6 @@ pub(crate) fn repair_start_record(wpg: &mut [u8]) {
     }
 }
 
-/// Decode a WPG 2.0 file whose records follow at `start`.
 /// What is noted for an editor.
 #[derive(Default)]
 struct Whole {
@@ -164,6 +163,7 @@ struct Whole {
     open: Vec<usize>,
 }
 
+/// Decode a WPG 2.0 file whose records follow at `start`.
 pub(crate) fn decode(bytes: &[u8], start: usize) -> VectorGraphic {
     decode_as(bytes, start, None).0
 }

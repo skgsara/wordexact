@@ -21,7 +21,7 @@ pub enum VectorShape {
         stroke_wpu: i32,
         #[serde(default)]
         arrow_end: bool,
-        #[serde(default)]
+        #[serde(default, alias = "dashed", deserialize_with = "dash_number")]
         dash: u8,
     },
     /// Lines from point to point.
@@ -122,6 +122,20 @@ impl Default for VectorScene {
     }
 }
 
+/// WP's number of a pattern, or whether the line was dashed in the files of earlier versions.
+fn dash_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Dash {
+        Number(u8),
+        Is(bool),
+    }
+    Ok(match Dash::deserialize(d)? {
+        Dash::Number(n) => n,
+        Dash::Is(on) => if on { 3 } else { 0 },
+    })
+}
+
 /// Groups in groups deeper than this are taken apart.
 const MOST_NESTED: usize = 16;
 
@@ -129,6 +143,34 @@ const MOST_NESTED: usize = 16;
 pub type Area = [i32; 4];
 
 impl VectorShape {
+    /// Keep every place and length within what a picture can have, so that nothing computed from them overflows.
+    fn keep_within(&mut self, most: i32) {
+        let keep = |all: &mut [&mut i32]| all.iter_mut().for_each(|v| **v = (**v).clamp(-most, most));
+        let places = |points: &mut [[i32; 2]]| points.iter_mut().flatten().for_each(|v| *v = (*v).clamp(-most, most));
+        match self {
+            Self::Line { x0, y0, x1, y1, stroke_wpu, .. } => keep(&mut [x0, y0, x1, y1, stroke_wpu]),
+            Self::Rect { x, y, w, h, radius_wpu, stroke_wpu, .. } => keep(&mut [x, y, w, h, radius_wpu, stroke_wpu]),
+            Self::Ellipse { cx, cy, rx, ry, stroke_wpu, .. } => keep(&mut [cx, cy, rx, ry, stroke_wpu]),
+            Self::Arc { cx, cy, rx, ry, start_deg10, end_deg10, stroke_wpu, .. } => {
+                keep(&mut [cx, cy, rx, ry, start_deg10, end_deg10, stroke_wpu]);
+            }
+            Self::Polyline { points, stroke_wpu, .. } | Self::Polygon { points, stroke_wpu, .. } => {
+                keep(&mut [stroke_wpu]);
+                places(points);
+            }
+            Self::Curve { start, segments, stroke_wpu, .. } => {
+                keep(&mut [stroke_wpu]);
+                places(std::slice::from_mut(start));
+                segments.iter_mut().flatten().for_each(|v| *v = (*v).clamp(-most, most));
+            }
+            Self::Text { x, y, size_50pt, .. } => {
+                keep(&mut [x, y]);
+                *size_50pt = (*size_50pt).min(36_000);
+            }
+            Self::Group { shapes } => shapes.iter_mut().for_each(|s| s.keep_within(most)),
+        }
+    }
+
     /// The area a shape takes, without the width of its line.
     pub fn area(&self) -> Area {
         let around = |points: &mut dyn Iterator<Item = [i32; 2]>| {
@@ -453,11 +495,8 @@ pub(crate) fn write_shapes<W: ShapeWriter>(w: &mut W, shapes: &[VectorShape], de
     for shape in shapes {
         match shape {
             VectorShape::Group { shapes } if depth < MOST_NESTED => w.group(shape.area(), &mut |w| write_shapes(w, shapes, depth + 1)),
-            VectorShape::Group { shapes } => {
-                // Deeper than any program makes them.
-                let flat: Vec<VectorShape> = shapes.iter().filter(|s| !matches!(s, VectorShape::Group { .. })).cloned().collect();
-                write_shapes(w, &flat, depth);
-            }
+            // Deeper than any program makes them: the shapes stand in the group around it.
+            VectorShape::Group { shapes } => write_shapes(w, shapes, depth),
             _ => shape.primitives().iter().enumerate().for_each(|(i, p)| w.object(p, if i == 0 { shape.dash() } else { 0 })),
         }
     }
@@ -476,7 +515,9 @@ impl VectorScene {
     }
 
     pub fn to_wpg2_bytes(&self) -> Vec<u8> {
-        crate::wpg2::encode_shapes(self)
+        let mut scene = self.clone();
+        scene.shapes.iter_mut().for_each(|s| s.keep_within(1_000_000));
+        crate::wpg2::encode_shapes(&scene)
     }
 
     pub fn from_wpg2_bytes(bytes: &[u8]) -> Option<Self> {
@@ -486,7 +527,9 @@ impl VectorScene {
             if val.get("kind")?.as_str()? != "vector_scene" {
                 return None;
             }
-            return serde_json::from_value(val.get("data")?.clone()).ok();
+            let old: Self = serde_json::from_value(val.get("data")?.clone()).ok()?;
+            // The numbers of a file can be anything; those of the picture are within its format.
+            return Self::from_wpg2_bytes(&old.to_wpg2_bytes());
         }
         let whole = crate::wpg2::decode_whole(bytes)?;
         let mut shapes: Vec<Vec<VectorShape>> = Vec::new();

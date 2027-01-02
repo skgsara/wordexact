@@ -381,19 +381,22 @@ static FILES: Mutex<Vec<FileRead>> = Mutex::new(Vec::new());
 const LARGEST_FILE: u64 = 64 << 20;
 
 impl SharedGraphic {
-    /// A picture that is a file. Read again only when the file has changed.
+    /// A picture that is a file. Read again only when the file has changed. Files of the system that claim to be
+    /// empty, some of which make a reader wait, are not opened: a document names the file.
     pub fn on_disk(name: &str) -> Option<Self> {
         // A document must not make Windows sign in at another computer.
         if cfg!(windows) && name.starts_with(['\\', '/']) && name[1..].starts_with(['\\', '/']) {
             return None;
         }
-        let about = std::fs::metadata(name).ok().filter(|m| m.is_file() && m.len() <= LARGEST_FILE)?;
+        let about = std::fs::metadata(name).ok().filter(|m| m.is_file() && (1..=LARGEST_FILE).contains(&m.len()))?;
         let key = (about.modified().ok(), about.len());
         let mut files = FILES.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(f) = files.iter().find(|f| f.0 == name && (f.1, f.2) == key) {
             return Self::from_encoded(&f.3);
         }
-        let bytes: Arc<[u8]> = std::fs::read(name).ok()?.into();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(name).ok()?, LARGEST_FILE), &mut bytes).ok()?;
+        let bytes: Arc<[u8]> = bytes.into();
         files.retain(|f| f.0 != name);
         if files.len() >= 8 {
             files.remove(0);

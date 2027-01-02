@@ -18,7 +18,7 @@ impl TablePlace {
     pub fn cell(&self, name: &str) -> Option<usize> {
         let name = name.split([':', '.']).next()?.trim();
         let letters = name.chars().take_while(char::is_ascii_alphabetic).count();
-        let column = name[..letters].bytes().fold(0usize, |n, b| n * 26 + usize::from(b.to_ascii_uppercase() - b'A') + 1);
+        let column = name[..letters].bytes().fold(0usize, |n, b| n.saturating_mul(26).saturating_add(usize::from(b.to_ascii_uppercase() - b'A') + 1));
         let row: usize = name[letters..].parse().ok()?;
         let cells = self.rows.get(row.checked_sub(1)?)?;
         let column = column.checked_sub(1)?;
@@ -89,7 +89,6 @@ impl Document {
 
     /// Give a bookmark another name. Links to it follow.
     pub fn rename_bookmark(&mut self, old: &str, new: &str) -> bool {
-        let range = self.bookmark_range(old);
         let Some(at) = self.find_bookmark(old) else { return false };
         let cursor = self.cursor;
         let links: Vec<_> = self
@@ -101,6 +100,8 @@ impl Document {
         for begin in links.into_iter().rev() {
             self.rename_link(begin, new);
         }
+        // Where they are after the links have changed.
+        let range = self.bookmark_range(old);
         let at = self.find_bookmark(old).unwrap_or(at);
         self.delete_bookmark(old);
         match range {
@@ -117,21 +118,27 @@ impl Document {
     /// Let the link whose first code is at `begin` lead to another bookmark.
     fn rename_link(&mut self, begin: usize, bookmark: &str) {
         let Some(link) = self.hyperlinks().into_iter().find(|l| l.0 == begin) else { return };
-        let inner = self.expansion_end(begin).unwrap_or(begin + 1);
-        let length = link.3.chars().count();
-        self.set_cursor(inner);
-        self.remove_hyperlink_at(begin);
         let def = crate::codes::HyperlinkDef { bookmark: bookmark.to_string(), ..link.2 };
-        self.apply_hyperlink_to_range(&def, begin, begin + length);
+        self.replace_link(begin, &def);
+    }
+
+    /// Give the text of the link that begins at `begin` another link. The text can have codes in it.
+    fn replace_link(&mut self, begin: usize, def: &crate::codes::HyperlinkDef) {
+        let text = self.expansion_end(begin).unwrap_or(begin + 1);
+        let end_code = |t: &Token| {
+            let Token::RawVariable(v) = t else { return false };
+            matches!(self.ref_code(v), Some(crate::refs::RefCode::LinkEnd | crate::refs::RefCode::LinkBegin(_)))
+        };
+        let stop = (text..self.tokens.len()).find(|&i| end_code(&self.tokens[i])).unwrap_or(self.tokens.len());
+        self.remove_hyperlink_at(begin);
+        self.apply_hyperlink_to_range(def, begin, begin + (stop - text));
     }
 
     /// Let the link at the cursor lead somewhere else.
     pub fn change_hyperlink_at_cursor(&mut self, def: &crate::codes::HyperlinkDef) -> bool {
         let at = self.cursor;
         let Some(link) = self.hyperlinks().into_iter().find(|l| (l.0..=l.1).contains(&at)) else { return false };
-        let length = link.3.chars().count();
-        self.remove_hyperlink_at(link.0);
-        self.apply_hyperlink_to_range(def, link.0, link.0 + length);
+        self.replace_link(link.0, def);
         true
     }
 
