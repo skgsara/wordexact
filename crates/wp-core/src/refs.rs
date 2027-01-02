@@ -25,6 +25,9 @@ pub const PACKET_LINK_BOOKMARK: u8 = 0x17;
 
 /// WP's system styles for links and generated text.
 const STYLE_HYPERTEXT: u32 = 0x97;
+/// The two character styles of Format in a page of the Web.
+pub(crate) const STYLE_MONOSPACED: u32 = 0xCC;
+pub(crate) const STYLE_CUSTOM_HTML: u32 = 0xCD;
 const STYLE_TOC_1: u32 = 0x98;
 const STYLE_INDEX_1: u32 = 0x9D;
 const STYLE_INDEX_2: u32 = 0x9E;
@@ -46,6 +49,8 @@ pub(crate) fn system_style_name(id: u32) -> Option<&'static str> {
         STYLE_INDEX_2 => "Index2",
         STYLE_LIST => "List",
         STYLE_TOA => "TableOfAuth",
+        STYLE_MONOSPACED => "Monospaced",
+        STYLE_CUSTOM_HTML => "Custom HTML",
         _ => return None,
     })
 }
@@ -485,6 +490,8 @@ fn system_style_hash(id: u32) -> [u8; 2] {
         0x9C => [0x4A, 0xED],
         0x9D => [0x0A, 0x63],
         0x9F => [0x48, 0xDD],
+        STYLE_MONOSPACED => [0x8A, 0xA8],
+        STYLE_CUSTOM_HTML => [0x86, 0xB7],
         _ => [0xC6, 0x0C],
     }
 }
@@ -519,6 +526,11 @@ impl WpdPrefix {
 
     /// WP's own system style `id`, with the contents WP 8.1 gives it.
     fn ensure_ref_style(&mut self, id: u32) -> StyleDefinition {
+        self.ensure_style_with(id, 0)
+    }
+
+    /// [`Self::ensure_ref_style`]; `face` is the font of the style for letters of one width.
+    pub(crate) fn ensure_style_with(&mut self, id: u32, face: u16) -> StyleDefinition {
         let find = |prefix: &Self| {
             prefix
                 .packets
@@ -533,6 +545,12 @@ impl WpdPrefix {
         let (parts, kind): ([Vec<u8>; 4], [u8; 2]) = if id == STYLE_HYPERTEXT {
             let (on, off) = (encode(&link_style_on()), encode(&link_style_off()));
             ([on, Vec::new(), Vec::new(), off], [2, 0x03])
+        } else if id == STYLE_MONOSPACED {
+            let face = encode(&[Token::RawVariable(RawVariableFunction::font_face(face, 600))]);
+            ([face.clone(), Vec::new(), Vec::new(), face], [2, 0x03])
+        } else if id == STYLE_CUSTOM_HTML {
+            let all = [Attribute::Redline, Attribute::DoubleUnderline];
+            ([encode(&all.map(Token::AttrOn)), Vec::new(), Vec::new(), encode(&all.map(Token::AttrOff))], [2, 0x13])
         } else {
             let [before, on, after] = system_style_parts(id).map(|t| encode(&t));
             ([before, on, after, Vec::new()], [3, 0x1F])

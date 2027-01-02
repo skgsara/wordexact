@@ -610,6 +610,12 @@ def web_page(s):
     """View > Web Page: the codes WP puts into the style the document begins with (docs/re/39, section 15)."""
     s.text("First line\nSecond line with some words")
     s.send(cmd="set_web_page", on=True)
+    s.send(cmd="set_web_page_properties", title="My page", base="https://example.org/", background=[250, 240, 230])
+    for html in (False, True):
+        s.send(cmd="set_web_style", custom_html=html)
+        s.text("<hr>" if html else "one width")
+        s.send(cmd="move_cursor", direction="doc_end")
+        s.text(" and ")
 
 
 def quick_typing(s):

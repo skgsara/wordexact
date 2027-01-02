@@ -238,6 +238,9 @@ impl DocumentSession {
 
     fn apply_view_to_config(&self, cfg: &mut RenderConfig) {
         cfg.view_mode = self.view();
+        if let Some(c) = self.document.web_colors().filter(|_| cfg.view_mode == ViewMode::WebPage) {
+            cfg.web_ground = [c.background[0], c.background[1], c.background[2], 255];
+        }
         cfg.zoom_percent = self.zoom_percent;
         cfg.show_reveal_codes = self.show_reveal_codes;
         cfg.reveal_codes_ratio_bps = self.reveal_codes_ratio_bps;
@@ -1974,35 +1977,6 @@ impl AppState {
     }
 
     #[cfg(test)]
-    pub fn insert_image_box(
-        &mut self,
-        image_bytes: &[u8],
-        def: wp_core::GraphicsBoxDef,
-        caption: Option<&str>,
-    ) -> Result<(), String> {
-        let cap_toks: Option<Vec<Token>> = caption
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().map(Token::Char).collect());
-        let mut err_out = None;
-        let area = self.selected_area();
-        self.edit_with_undo(|doc, sel| {
-            select::take_out(&area, doc, sel);
-            if let Err(e) = doc.insert_image_box(image_bytes, def, cap_toks.as_deref()) {
-                err_out = Some(e.to_string());
-            }
-        });
-        if let Some(e) = err_out {
-            self.set_status_message(format!("Image error: {e}"));
-            return Err(e);
-        }
-        self.active_mut().dirty = true;
-        self.active_mut().preferred_x_wpu = None;
-        self.note_activity();
-        self.set_status_message("Inserted image box");
-        self.re_render_at_caret();
-        Ok(())
-    }
-
     pub fn insert_graphics_line(&mut self, vertical: bool) {
         let area = self.selected_area();
         self.apply_m1_edit("Inserted graphics line", |doc, sel| {
@@ -2685,14 +2659,6 @@ impl AppState {
     }
 
     #[cfg(test)]
-    pub fn define_counter(&mut self, def: &wp_core::CounterPacketDef) {
-        let def = def.clone();
-        self.apply_m1_edit(format!("Defined Counter: {}", def.name), move |doc, sel| {
-            *sel = None;
-            doc.define_counter(&def);
-        });
-    }
-
     pub fn insert_counter_op(&mut self, name: &str, level: u8, action: CounterAction) {
         let name = name.to_string();
         self.apply_m1_edit(format!("Counter {name} L{level}"), move |doc, sel| {

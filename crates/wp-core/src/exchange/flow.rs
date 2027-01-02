@@ -154,6 +154,7 @@ pub fn of_document(doc: &Document) -> Flow {
     }
     Flow {
         summary: doc.document_summary().unwrap_or_default(),
+        web: doc.web_colors().filter(|_| doc.is_web_page()).map(|c| (c, doc.web_title().1)),
         font: Some(w.font),
         blocks: w.blocks,
         widow: doc.tokens().iter().any(|t| matches!(t, Token::RawVariable(f) if f.widow_orphan() == Some(true))),

@@ -688,7 +688,7 @@ fn scp(from: &str, to: &str) -> Result<(), String> {
 }
 
 /// A new directory for a file on its way, which nobody else can look into or has put there.
-fn private_directory() -> Result<PathBuf, String> {
+pub(crate) fn private_directory() -> Result<PathBuf, String> {
     for n in 0..1000 {
         let dir = std::env::temp_dir().join(format!("wordexact-remote-{}-{n}", std::process::id()));
         #[allow(unused_mut)]

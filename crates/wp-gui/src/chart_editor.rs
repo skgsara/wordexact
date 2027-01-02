@@ -304,6 +304,8 @@ mod tests {
         // A row taken away, and a new one with its own color.
         let mut cells = cells_of(&chart, (SIDE, SIDE));
         cells[3] = vec![String::new(); SIDE];
+        assert_eq!(read_cells(&cells, &chart).1.len(), 4);
+        cells[4] = vec![String::new(); SIDE];
         assert_eq!(read_cells(&cells, &chart).1.len(), 2);
         cells[4][0] = "West".into();
         cells[4][1] = "-1.5".into();

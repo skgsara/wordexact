@@ -76,7 +76,7 @@ pub mod proofing;
 pub mod reference_tools;
 pub mod refs;
 pub mod selection;
-mod web_page;
+pub mod web_page;
 mod table_edit;
 pub mod stroke_signs;
 pub mod style_contents;

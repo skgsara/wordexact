@@ -82,6 +82,16 @@ A setting from this menu holds from the cursor on, to the next setting of its ki
 - **Envelope...** makes an envelope from the address in the letter, with a US postal bar code if you like.
 - **Labels...** lays out sheets of labels.
 
+## Pages of the Web
+<!-- index: Monospaced; Custom HTML; HTML Document Properties; Text/Background Colors; title of a web page; web page colors -->
+
+These commands are in the Format menu while **View > Web Page** is on.
+
+- **Monospaced** shows the selected text, or what you type next, in letters of one width.
+- **Custom HTML** marks text that goes into the published page as it is, for HTML of your own. It is red and underlined twice.
+- **Title...** gives the page a title of its own; otherwise the first heading is the title. Base URL is the address from which the links of the page start.
+- **Text/Background Colors...** sets the colors of the page and of its links. The window shows the background.
+
 ## Styles
 <!-- index: Styles; Create Style; styles; headings -->
 

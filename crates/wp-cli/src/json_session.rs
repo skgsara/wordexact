@@ -536,6 +536,20 @@ pub enum Command {
         token_index: usize,
         chart: wp_core::ChartSpec,
     },
+    /// Format > Monospaced or Custom HTML in a page of the Web, for what is typed next.
+    SetWebStyle {
+        #[serde(default)]
+        custom_html: bool,
+    },
+    /// Title, base address and background of a page of the Web.
+    SetWebPageProperties {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        base: String,
+        #[serde(default)]
+        background: Option<[u8; 3]>,
+    },
     /// Table > SpeedFormat: one of WP's 40 looks by its place in the list.
     SpeedFormat {
         look: usize,
@@ -3487,6 +3501,17 @@ impl JsonSession {
                 let chart = wp_core::ChartSpec { wp_settings: old.wp_settings, ..chart };
                 let ok = self.doc.set_box_picture(token_index, Some(&chart.to_wpg2_bytes()));
                 Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::SetWebStyle { custom_html } => {
+                let at = self.doc.cursor();
+                let ok = self.doc.set_web_style(custom_html, at, at);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::SetWebPageProperties { title, base, background } => {
+                let now = self.doc.web_colors().filter(|_| self.doc.is_web_page()).ok_or("no page of the Web")?;
+                self.doc.set_web_title(title.as_deref(), &base);
+                self.doc.set_web_colors(&wp_core::web_page::WebColors { background: background.unwrap_or(now.background), ..now });
+                Ok(serde_json::json!({ "ok": true }))
             }
             Command::SpeedFormat { look, clear } => {
                 let look = wp_core::document::table_styles::TABLE_LOOKS.get(look).ok_or("no such look")?;

@@ -38,11 +38,12 @@
 **Watermark...** puts large, light text behind the pages. It works as a header does; Shading sets how dark it is.
 
 ## Graphics
-<!-- index: Insert Image Box; Custom Box; picture; image; WP Draw; drawing; Chart Editor; chart; Equation Editor; Equation Font; equation; Insert Text Box; text box; lines, horizontal and vertical -->
+<!-- index: Insert Image Box; Custom Box; picture; image; WP Draw; drawing; Chart Editor; Chart Options; chart; curve; freehand; group; rotate; Equation Editor; Equation Font; equation; Insert Text Box; text box; lines, horizontal and vertical -->
 
 - **Graphics > From File...** puts in a picture (F11): WPG, PNG, JPEG, BMP, TIFF, EPS or WMF.
-- **Graphics > Draw Picture** opens a drawing program. Choose a tool at the left and draw with the mouse; Select moves a shape or pulls it larger at a corner. Line and Fill choose the colors, Arrange > Front and Back the order. WordPerfect can open the drawing in its own WP Draw, and drawings made there open here.
-- **Graphics > Chart...** draws a chart from the numbers you type into a sheet: names of the columns above, names of the rows at the left. The arrow button takes the values of the table the cursor is in. WordPerfect's own charts open here too, and ours in WordPerfect.
+- **Graphics > Draw Picture** opens a drawing program. Choose a tool at the left and draw with the mouse; Select moves a shape or pulls it larger at a corner. Curve, Closed Curve, Line and Polygon take a click for each point and end with a double click; Freehand follows the mouse; Elliptical Arc is a quarter of an ellipse. Line and Fill choose the colors, Width and Style the line. Ctrl and a click, or an area drawn with the mouse, choose more than one shape. Arrange puts them in front or behind, makes a group of them or takes it apart, and flips them; Edit > Rotate lets you turn them at a corner. WordPerfect can open the drawing in its own WP Draw, and drawings made there open here.
+- **Graphics > Chart...** draws a chart from the numbers you type into a sheet: names of the columns above, names of the rows at the left. The arrow button takes the values of the table the cursor is in. WordPerfect's own charts open here too, and ours in WordPerfect. **Options...** has what WordPerfect's chart editor offers: depth, lying bars, bars before, beside or on each other or as parts of a hundred, the place of the legend, names and values, the grid, the ends of the axis, and the colors.
+- **Horizontal Line** is in this menu itself while the document is a page of the Web; otherwise it is under Shape.
 - **Graphics > Custom Box...** puts in an empty box of a style you choose from a list; the text beside the list says what the style gives. In a box for text you can type at once.
 - **Shape > Horizontal Line** draws a line from margin to margin (Ctrl+F11), **Shape > Vertical Line** one from top to bottom.
 - **Text Box** puts in an empty box with the cursor in it (Alt+F11). Type its text, then click beside the box. To change the text later, click on it.

@@ -87,6 +87,9 @@ pub enum UiAction {
     Edit(crate::edit_actions::EditAction),
     /// Commands of `graphics_actions`.
     Graphics(crate::graphics_actions::GraphicsAction),
+    Web(crate::web_forms::WebAction),
+    /// Show what has changed.
+    Refresh,
     ShowLineHeightDialog,
     ShowForcePageDialog,
     ShowParagraphFormatDialog,
@@ -407,6 +410,13 @@ fn draw_shadow(place: ShadowPlace, ox: i32, oy: i32) {
         let from = if back < 0 { tip - 6 } else { tip + 4 };
         draw::draw_rectf(from, middle - 1, 3, 3);
     };
+    if place.align == ShadowAlign::Mark {
+        // Short strokes at both ends, as of an insertion mark.
+        for end in [y, y + place.height - 1] {
+            fltk::draw::draw_line(x - 2, end, x + 2, end);
+        }
+        return;
+    }
     if place.align != ShadowAlign::Left {
         arrow(x + 10, -1);
     }

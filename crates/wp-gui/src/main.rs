@@ -67,6 +67,7 @@ mod tools_actions;
 mod table_dialogs;
 mod toolbars;
 mod widget_dump;
+mod web_forms;
 mod windows;
 mod wp_dialogs;
 
@@ -518,6 +519,20 @@ fn save_png_creating_parent(state: &AppState, out: &Path) -> Result<(), String> 
         .map_err(|e| format!("Failed to write {}: {e}", out.display()))
 }
 
+/// Put the commands of `entries` into a bar: those of Help, or all others.
+fn fill_menus(bar: &mut MenuBar, entries: Vec<menus::MenuEntry>, help: bool, dispatch: &Rc<dyn Fn(UiAction)>) {
+    for entry in entries.into_iter().filter(|e| e.path.starts_with("&Help/") == help) {
+        // The Ctrl of WP's menus is the Command key on a Mac.
+        let key = if cfg!(target_os = "macos") && entry.key.contains(Shortcut::Ctrl) {
+            (entry.key ^ Shortcut::Ctrl) | Shortcut::Command
+        } else {
+            entry.key
+        };
+        let (d, action) = (Rc::clone(dispatch), entry.action);
+        bar.add(entry.path, key, entry.flags, move |_| d(action.clone()));
+    }
+}
+
 /// FLTK finds a menu item only by its path as it was added, `&` marks included.
 fn find_menu_item(menu: &MenuBar, path: &str) -> Option<fltk::menu::MenuItem> {
     menu.find_item(&menus::real_path(path))
@@ -635,6 +650,8 @@ struct ChromeHandles {
     syncing_chrome: Rc<Cell<bool>>,
     last_styles_sig: Rc<RefCell<Vec<String>>>,
     last_window_menu_sig: Rc<RefCell<Vec<String>>>,
+    /// The menus are those of a page of the Web.
+    web_menus: Rc<Cell<bool>>,
     last_tabs_shown: Rc<Cell<bool>>,
     last_mdi_mode: Rc<Cell<MdiMode>>,
     dispatch: Rc<dyn Fn(UiAction)>,
@@ -1219,6 +1236,21 @@ impl ChromeHandles {
         }
         set_menu_checked(&mut self.menu, "View/Show Comments", show_comments);
         set_menu_checked(&mut self.menu, "View/Show \u{b6}", show_symbols);
+        // A page of the Web has menus of its own, as in WP. Not while one of them is open or runs its command.
+        let web = view_mode == ViewMode::WebPage;
+        if self.web_menus.get() != web {
+            self.web_menus.set(web);
+            let (mut menu, dispatch, listed) = (self.menu.clone(), Rc::clone(&self.dispatch), Rc::clone(&self.last_window_menu_sig));
+            app::add_timeout3(0.0, move |_| {
+                menu.clear();
+                let entries = if web { menus::web_menu_entries() } else { menus::menu_entries() };
+                fill_menus(&mut menu, entries, false, &dispatch);
+                listed.borrow_mut().clear();
+                CHROME_SIG.with(|s| s.borrow_mut().clear());
+                menu.redraw();
+                dispatch(UiAction::Refresh);
+            });
+        }
         set_menu_checked(
             &mut self.menu,
             "View/Page",
@@ -2522,6 +2554,10 @@ fn main() {
                     let action = if edit { GraphicsAction::Box(BoxCommand::Edit) } else { GraphicsAction::FindBox };
                     need_full_redraw |= graphics_actions::run(action, &st_rc);
                 }
+                UiAction::Refresh => need_redraw = true,
+                UiAction::Web(action) => {
+                    need_full_redraw = web_forms::run(action, &st_rc);
+                }
                 UiAction::Graphics(action) => {
                     need_full_redraw |= graphics_actions::run(action, &st_rc);
                 }
@@ -3487,35 +3523,8 @@ fn main() {
 
     root_col.end();
 
-    // Wire classic WordPerfect 8.1 8-menu bar.
-    let accel = if cfg!(target_os = "macos") {
-        Shortcut::Command
-    } else {
-        Shortcut::Ctrl
-    };
-    let add_item = |menu: &mut MenuBar,
-                    label: &str,
-                    shortcut: Shortcut,
-                    flags: MenuFlag,
-                    action: UiAction| {
-        let d = Rc::clone(&dispatch);
-        menu.add(label, shortcut, flags, move |_| d(action.clone()));
-    };
-
-    for entry in menus::menu_entries() {
-        let bar = if entry.path.starts_with("&Help/") {
-            &mut help_menu
-        } else {
-            &mut menu
-        };
-        // The Ctrl of WP's menus is the Command key on a Mac.
-        let key = if accel != Shortcut::Ctrl && entry.key.contains(Shortcut::Ctrl) {
-            (entry.key ^ Shortcut::Ctrl) | accel
-        } else {
-            entry.key
-        };
-        add_item(bar, entry.path, key, entry.flags, entry.action);
-    }
+    fill_menus(&mut menu, menus::menu_entries(), false, &dispatch);
+    fill_menus(&mut help_menu, menus::menu_entries(), true, &dispatch);
 
     // Wire toolbar callbacks.
     let bind_btn = |btn: &mut Button, action: UiAction| {
@@ -3732,6 +3741,7 @@ fn main() {
         syncing_chrome,
         last_styles_sig,
         last_window_menu_sig,
+        web_menus: Rc::new(Cell::new(false)),
         last_tabs_shown,
         last_mdi_mode,
         dispatch: Rc::clone(&dispatch),

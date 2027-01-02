@@ -719,7 +719,7 @@ mod tests {
     #[test]
     fn every_menu_command_is_explained() {
         let mut missing = Vec::new();
-        for entry in menu_entries() {
+        for entry in menu_entries().into_iter().chain(crate::menus::web_menu_entries()) {
             let path = plain_path(&entry.path.replace("&&", "\u{1}")).replace('\u{1}', "&").replace("\\/", "\u{2}");
             let mut parts: Vec<String> = path.split('/').map(|p| p.replace('\u{2}', "/")).collect();
             let menu = parts.remove(0).to_lowercase();
@@ -737,6 +737,8 @@ mod tests {
     fn dialogs_find_their_topics() {
         for (title, target) in [
             ("Font", "format.md#font"),
+            ("HTML Document Properties", "format.md#pages-of-the-web"),
+            ("Chart Options", "insert.md#graphics"),
             ("Margins", "file.md#page-setup"),
             ("Print", "file.md#print-and-export"),
             ("Find and Replace", "edit.md#find"),

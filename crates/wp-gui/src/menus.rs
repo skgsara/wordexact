@@ -55,10 +55,47 @@ pub fn real_path(path: &str) -> String {
     thread_local! {
         static PATHS: std::collections::HashMap<String, &'static str> = menu_entries()
             .iter()
+            .chain(web_menu_entries().iter())
             .map(|e| (plain_path(e.path), e.path))
             .collect();
     }
     PATHS.with(|m| m.get(path).map(|p| (*p).to_string()).unwrap_or_else(|| path.to_string()))
+}
+
+/// The menus while the document is a page of the Web: what such a page cannot have is gone, and WP's commands for
+/// it are there.
+pub fn web_menu_entries() -> Vec<MenuEntry> {
+    use UiAction as A;
+    use crate::web_forms::WebAction as W;
+    const GONE: [&str; 20] = [
+        "File/Page Setup/", "View/Two Pages", "View/Ruler", "View/Guidelines...", "View/Shadow Cursor", "View/Hidden Text",
+        "View/Show Comments", "Insert/Floating Cell...", "Insert/Header", "Insert/Watermark...", "Insert/Shape/", "Insert/New Page",
+        "Format/Line/", "Format/Paragraph/", "Format/Page/", "Format/Margins...", "Format/Make It Fit...", "Format/Keep Text",
+        "Format/Typesetting/", "Format/Envelope...",
+    ];
+    const ALSO_GONE: [&str; 3] = ["Format/Labels...", "Format/QuickFormat...", "Format/Graphics Styles..."];
+    let (none, normal) = (Shortcut::None, MenuFlag::Normal);
+    let gone = |path: &str| GONE.iter().chain(&ALSO_GONE).any(|g| path.starts_with(g));
+    let mut out = Vec::new();
+    for entry in menu_entries().into_iter().filter(|e| !gone(&plain_path(e.path))) {
+        let path = plain_path(entry.path);
+        out.push(entry);
+        let mut add = |path, key, flags, action| out.push(MenuEntry { path, key, flags, action });
+        match &*path {
+            "Format/Font..." => add("Fo&rmat/&Monospaced", none, MenuFlag::MenuDivider, A::Web(W::Monospaced)),
+            "Format/Justification/All" => {
+                add("Fo&rmat/Custom &HTML", none, normal, A::Web(W::CustomHtml));
+                add("Fo&rmat/&Title...", none, normal, A::Web(W::Title));
+                add("Fo&rmat/T&ext\\/Background Colors...", none, MenuFlag::MenuDivider, A::Web(W::Colors));
+            }
+            "View/Zoom..." => add("&View/View in Web &Browser", none, normal, A::Web(W::Browser)),
+            "Insert/Graphics/Custom Box..." => {
+                add("&Insert/&Horizontal Line", Shortcut::Ctrl | f(11), normal, A::InsertGraphicsLine(false));
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Every command of the menu bar, top to bottom. Help comes last and goes into its own bar at

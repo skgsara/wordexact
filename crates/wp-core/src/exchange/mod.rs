@@ -85,6 +85,8 @@ pub struct Flow {
     pub widow: bool,
     /// How footnotes and endnotes are numbered, if not 1, 2, 3.
     pub note_methods: [Option<PageNumberMethod>; 2],
+    /// Colors and base address of a document that is a page of the Web.
+    pub web: Option<(crate::web_page::WebColors, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
