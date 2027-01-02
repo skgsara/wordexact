@@ -143,7 +143,7 @@ ASCII = dict(zip("space exclam quotedbl numbersign dollar percent ampersand quot
                  "question at bracketleft backslash bracketright asciicircum underscore quoteleft braceleft bar braceright "
                  "asciitilde".split(), " !\"#$%&'()*+,-./0123456789:;<=>?@[\\]^_`{|}~"))
 CHARACTERS: dict[str, str] = {}
-OWN_QUOTES = {b"\x81": "\u2019", b"\x8d": "\u2018"}  # codes of wordexact's print for WP's glyphs
+OWN_QUOTES = {b"\x81": "\u2019"}  # a code of wordexact's print for WP's glyph
 
 
 def encoding(data: bytes) -> dict[int, str]:

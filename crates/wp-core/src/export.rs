@@ -774,9 +774,9 @@ fn format_byte_literal(byte: u8) -> String {
     s
 }
 
-/// Codes, free in WinAnsiEncoding, for the glyphs with which WP prints the typographic single quotes in
-/// the fonts of a PostScript printer (`docs/re/09`): `’` with the straight and `‘` with the curly apostrophe.
-const PRINTED_QUOTES: [(u8, &str, char); 2] = [(0x81, "quotesingle", '’'), (0x8D, "quoteright", '‘')];
+/// A code, free in WinAnsiEncoding, for the glyph with which WP prints the typographic apostrophe in
+/// the fonts of a PostScript printer (`docs/re/09`).
+const PRINTED_QUOTES: [(u8, &str, char); 1] = [(0x81, "quotesingle", '’')];
 
 /// The string of a letter of the text.
 fn format_text_glyph(ch: char, style: &FontStyle) -> String {
@@ -1086,7 +1086,7 @@ enum ResolvedFont {
 const CURLY_QUOTES: [(u8, &str); 2] = [(39, "quoteright"), (96, "quoteleft")];
 const QUOTES_TO_UNICODE: &str = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
 /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /WEQuotesToUnicode def\n\
-/CMapType 2 def\n1 begincodespacerange\n<20> <FF>\nendcodespacerange\n4 beginbfchar\n<27> <0027>\n<60> <0060>\n<81> <2019>\n<8D> <2018>\n\
+/CMapType 2 def\n1 begincodespacerange\n<20> <FF>\nendcodespacerange\n3 beginbfchar\n<27> <0027>\n<60> <0060>\n<81> <2019>\n\
 endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
 
 /// Codes whose glyph is not that of WinAnsiEncoding, in every font.
@@ -1408,7 +1408,6 @@ fn export_postscript_pages(
     ps.push_str("    dup 138 /Scaron put\n");
     ps.push_str("    dup 139 /guilsinglleft put\n");
     ps.push_str("    dup 140 /OE put\n");
-    ps.push_str("    dup 141 /quoteright put\n");
     ps.push_str("    dup 142 /Zcaron put\n");
     ps.push_str("    dup 145 /quoteleft put\n");
     ps.push_str("    dup 146 /quoteright put\n");

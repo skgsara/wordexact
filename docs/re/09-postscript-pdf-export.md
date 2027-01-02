@@ -100,9 +100,12 @@ its own faces as bitmaps at 300 dpi ("soft fonts") and uses the fonts of the pri
   there (2,100 leaders in soft fonts and 1,600 in printer fonts, 2027-01-02). In a printer font the dots are one
   text whose exact widths add up.
 - **ASCII quotes**: `'` and `` ` `` are the curly ones of Adobe's StandardEncoding, as wide as these (333 in Times,
-  not the 180 of `quotesingle`). The typographic ones change places: character 4,28 (`’`) is printed with the
-  straight `quotesingle`, 180 wide in Times, and 4,29 (`‘`) with `quoteright` (30 files of the corpus, no exception).
-  wordexact prints them all so; in a PDF the text keeps the characters of the document.
+  not the 180 of `quotesingle`). The typographic apostrophe, character 4,28 (`’`), is printed with the
+  straight `quotesingle`, 180 wide in Times (30 files of the corpus, no exception). wordexact prints them so; in a
+  PDF the text keeps the characters of the document. 4,29 (`‘`) is not taken from Times but from WP's typographic
+  symbols, and so are the apostrophes of set 1 (1,9 to 1,13; 1,9 is 340 wide). Found by printing all characters
+  of sets 1, 4, 5, 6 and 8, each between two letters in Times. Not done: WP also takes `ł`, `ı`, `ﬁ`, `ﬂ`, the minus 6,0
+  and the spacing accents 1,15 to 1,22 from Times.
 - **Shadow**: the letter in its colour, a twentieth of the size lower and further right, and over it a white
   one with an outline in the colour.
 - **Letters of no printer font** (Cyrillic and others) come from WP's symbol fonts and advance by whole dots, also

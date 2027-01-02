@@ -121,7 +121,7 @@ fn see_symbols(items: &[PendingItem]) {
     }
     let mut own = OWN_SPACES.get();
     for (ch, style, _) in items.iter().filter_map(|it| it.glyph.as_ref()) {
-        if crate::export::unicode_to_winansi_opt(*ch).is_none() && !ch.is_control() && !matches!(ch, '\u{25cf}' | 'μ' | '≥') {
+        if (*ch == '‘' || crate::export::unicode_to_winansi_opt(*ch).is_none()) && !ch.is_control() && !matches!(ch, '\u{25cf}' | 'μ' | '≥') {
             own = true;
         } else if !is_printer_face(&style.family) && *ch != ' ' {
             own = false;
@@ -202,7 +202,8 @@ fn unit(item: &PendingItem) -> i64 {
 
 /// Whether a character is in no font of the printer. WP prints it from its own symbol fonts, as bitmaps.
 fn is_from_symbol_font(ch: char) -> bool {
-    !ch.is_ascii()
+    // The opening single quote too, though these fonts have one (all 1,057 characters of five sets printed).
+    ch == '‘' || !ch.is_ascii()
         && crate::export::unicode_to_winansi_opt(ch).is_none()
         && crate::export::unicode_to_adobe_symbol(ch).is_none()
 }

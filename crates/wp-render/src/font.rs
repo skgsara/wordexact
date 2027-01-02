@@ -1348,7 +1348,7 @@ impl FontMetricsProvider for FontCatalog {
             return width;
         }
         let lacks = || wp_core::export::unicode_to_winansi_opt(ch).is_none() && wp_core::export::unicode_to_adobe_symbol(ch).is_none();
-        if is_postscript_font(style) && !ch.is_ascii() && lacks() {
+        if is_postscript_font(style) && (ch == '‘' || !ch.is_ascii() && lacks()) {
             // In no font of the printer, its Symbol included: WP prints such a character from its own symbol fonts.
             let family = match wp_core::base14_font_name(style).as_bytes()[0] {
                 b'H' => "Helve-WP",
@@ -1363,11 +1363,14 @@ impl FontMetricsProvider for FontCatalog {
         if is_line_printer(style) {
             return LINE_PRINTER_WIDTH_EM;
         }
+        if ch == 'ʼ' && !self.is_fixed_pitch(style) {
+            return 340; // character 1,9 in WP's print, from its own symbols
+        }
         // The ASCII quotes are the curly ones of Adobe's StandardEncoding; the typographic apostrophe is
         // printed as the straight one.
         let ch = match ch {
             _ if !is_postscript_font(style) => ch,
-            '\'' | '‘' => '’',
+            '\'' => '’',
             '’' => '\'',
             '`' => '‘',
             _ => ch,
