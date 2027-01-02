@@ -2864,6 +2864,8 @@ impl PageRenderer {
                 let gy = row_of(g.baseline_y_wpu);
                 let fg = ink_of(g);
                 if g.underline || g.double_underline {
+                    // Raised and lowered letters have it under the line, not under themselves.
+                    let gy = row_of(base);
                     // One pixel thick in the second row below the baseline, from the start of
                     // the glyph to the start of the next one inclusive; double: also the fourth
                     // (note 29, section 6.4).
@@ -4944,6 +4946,29 @@ mod tests {
         // one pixel thick even at 36 pt.
         assert_eq!(extra(&single), vec![last_text_row + 2]);
         assert_eq!(extra(&double), vec![last_text_row + 2, last_text_row + 4]);
+        // Under raised and lowered letters it stands where it would without them (WP's window, 12 and 24 point).
+        for shift in [Attribute::Superscript, Attribute::Subscript] {
+            let mut doc = Document::new();
+            doc.insert_font_size(1200);
+            doc.insert_str("H");
+            doc.insert_token(Token::AttrOn(Attribute::Underline));
+            doc.insert_str("HHHHHHHHHHHHHHHHHHHH");
+            let config = RenderConfig { width_px: 600, height_px: 300, ..RenderConfig::default() };
+            let long_row = |doc: &Document| {
+                let buffer = renderer.render(doc, &config);
+                let black = |row: &[u8]| row.chunks_exact(4).filter(|p| p[..3] == [0; 3]).count();
+                let rows: Vec<usize> = buffer.as_bytes().chunks_exact(2400).map(black).collect();
+                (100..300).max_by_key(|&y| rows[y]).unwrap()
+            };
+            let level = long_row(&doc);
+            let mut shifted = Document::new();
+            shifted.insert_font_size(1200);
+            shifted.insert_str("H");
+            shifted.insert_token(Token::AttrOn(Attribute::Underline));
+            shifted.insert_token(Token::AttrOn(shift));
+            shifted.insert_str("HHHHHHHHHHHHHHHHHHHHHHHHHHHHHH");
+            assert_eq!(long_row(&shifted), level, "{shift:?}");
+        }
         // It runs from the start of the first letter to the end of the last advance.
         let line = single.last().unwrap();
         let text = plain.last().unwrap();
