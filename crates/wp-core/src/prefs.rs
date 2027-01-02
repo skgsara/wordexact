@@ -862,7 +862,7 @@ impl Default for ProofingPrefs {
             quick_correct_words: Vec::new(),
             check_duplicate_words: true,
             check_irregular_caps: true,
-            ignore_words_with_numbers: true,
+            ignore_words_with_numbers: false,
             ignore_all_caps: true,
             user_dictionary_path: String::new(),
         }

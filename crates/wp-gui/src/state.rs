@@ -243,6 +243,7 @@ impl DocumentSession {
         cfg.view_mode = self.view();
         if let Some(c) = self.document.web_colors().filter(|_| cfg.view_mode == ViewMode::WebPage) {
             cfg.web_ground = [c.background[0], c.background[1], c.background[2], 255];
+            cfg.web_ink = c.text;
         }
         cfg.zoom_percent = self.zoom_percent;
         cfg.show_reveal_codes = self.show_reveal_codes;

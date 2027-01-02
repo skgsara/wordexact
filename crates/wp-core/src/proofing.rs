@@ -46,7 +46,7 @@ impl Default for SpellCheckOptions {
         Self {
             check_duplicate_words: true,
             check_irregular_caps: true,
-            ignore_words_with_numbers: true,
+            ignore_words_with_numbers: false,
             ignore_all_caps: true,
         }
     }

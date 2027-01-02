@@ -325,6 +325,8 @@ pub struct RenderConfig {
     pub view_mode: ViewMode,
     /// Background of a page of the Web.
     pub web_ground: [u8; 4],
+    /// Its color for text without one of its own.
+    pub web_ink: [u8; 3],
     pub raster_mode: RasterMode,
     pub show_margin_guides: bool,
     pub show_cursor: bool,
@@ -380,6 +382,7 @@ impl Default for RenderConfig {
             reveal_codes_ratio_bps: 2800,
             view_mode: ViewMode::PageDirect,
             web_ground: WEB_GROUND,
+            web_ink: [0; 3],
             raster_mode: RasterMode::Monochrome,
             show_margin_guides: true,
             show_cursor: false,
@@ -1548,6 +1551,7 @@ impl PageRenderer {
         let render_dpi = scale.text_dpi(config.dpi);
         let is_draft = config.view_mode.is_continuous();
         let is_web = config.view_mode == ViewMode::WebPage;
+        let ink = if is_web { [config.web_ink[0], config.web_ink[1], config.web_ink[2], 255] } else { ink };
         let (paper, paper_border) = if is_web { (config.web_ground, config.web_ground) } else { (paper, paper_border) };
         let is_multipage_direct = config.view_mode == ViewMode::PageDirect && page_count > 1;
         let is_multipage_draft = is_draft && page_count > 1;

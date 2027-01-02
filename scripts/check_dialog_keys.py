@@ -24,6 +24,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gate_phase14_menus as G
 from gui_widgets import Row, read_rows
 
+# They open no dialog with a title: the codes of the style stand in the window, and a message says that there is no link.
+NOT_HERE = ("File > Document > Current Document Style...", "Insert > Spreadsheet/Database > Edit Link...")
 USED = {"Input", "Choice", "Check", "Radio", "Button", "Default", "Toggle", "MenuButton", "List"}
 
 
@@ -58,7 +60,7 @@ class Keys(G.Ours):
         # Something in a list or field is a part of it.
         want = {place(r): r for r in window[1:] if r.kind in USED and r.active and r.focus
                 # The arrows beside a number do what its field does with the arrow keys.
-                and (r.label or r.kind not in ("Button", "MenuButton") or r.w > 24)}
+                and (r.entries or r.kind != "MenuButton") and (r.label or r.kind not in ("Button", "MenuButton") or r.w > 24)}
         seen: list = []
         if not any(r.focus == 2 for r in window):
             self.found.append("no control has the keyboard at first")
@@ -86,7 +88,7 @@ def main() -> int:
     ap.add_argument("--only", default="")
     ap.add_argument("--show", action="store_true")
     args = ap.parse_args()
-    rows = [c for c in G.commands(None) if c.kind == "dialog" and re.search(args.only, c.path)]
+    rows = [c for c in G.commands(None) if c.kind == "dialog" and c.path not in NOT_HERE and re.search(args.only, c.path)]
     docs, out = G.make_documents(), G.KEPT / "keys"
     out.mkdir(parents=True, exist_ok=True)
     todo: queue.Queue = queue.Queue()
