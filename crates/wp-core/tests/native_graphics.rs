@@ -738,7 +738,7 @@ fn watermarks_are_shaded_and_centered_by_their_codes_only() {
 #[test]
 fn the_wpg_start_record_counts_its_attribute_records_only() {
     let line = |i: i32| wp_core::VectorShape::Line {
-        x0: i * 50, y0: 0, x1: i * 50, y1: 100, stroke_rgb: [0; 3], stroke_wpu: 20, arrow_end: false, dashed: false,
+        x0: i * 50, y0: 0, x1: i * 50, y1: 100, stroke_rgb: [0; 3], stroke_wpu: 20, arrow_end: false, dash: 0,
     };
     let scene = wp_core::VectorScene {
         width_wpu: 2000,

@@ -19,6 +19,7 @@ pub mod dates;
 pub mod document;
 pub mod document_settings;
 pub mod draw_object;
+pub mod drawing;
 pub mod drop_cap;
 pub mod equation;
 pub mod exchange;

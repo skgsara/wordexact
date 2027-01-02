@@ -11,6 +11,7 @@ use fltk::menu::{Choice, MenuBar, MenuFlag};
 use fltk::prelude::*;
 use fltk::window::Window;
 use wp_core::native_graphics::Border;
+use wp_core::drawing::Area;
 use wp_core::{Document, VectorScene, VectorShape};
 
 use crate::format_forms::Form;
@@ -19,7 +20,7 @@ use crate::state::AppState;
 /// The page of WP Draw: 11 by 8.5 inches.
 const PAGE: (i32, i32) = (13_200, 10_200);
 /// Room for the page on the screen, in pixels.
-const VIEW: (i32, i32) = (594, 460);
+const VIEW: (i32, i32) = (594, 470);
 /// Corners of a polygon closer than this end it.
 const CLOSE_PX: i32 = 6;
 
@@ -27,28 +28,44 @@ const CLOSE_PX: i32 = 6;
 enum Tool {
     Select,
     Text,
+    Curve,
+    ClosedCurve,
+    Freehand,
     Line,
     Arrow,
     Polygon,
     Rectangle,
     Rounded,
     Ellipse,
+    Arc,
     Circle,
 }
 
-const TOOLS: [(Tool, &str); 9] = [
+const TOOLS: [(Tool, &str); 13] = [
     (Tool::Select, "Select"),
     (Tool::Text, "Text"),
+    (Tool::Curve, "Curve"),
+    (Tool::ClosedCurve, "Closed Curve"),
+    (Tool::Freehand, "Freehand"),
     (Tool::Line, "Line"),
     (Tool::Arrow, "Arrow"),
     (Tool::Polygon, "Polygon"),
     (Tool::Rectangle, "Rectangle"),
     (Tool::Rounded, "Rounded Rectangle"),
     (Tool::Ellipse, "Ellipse"),
+    (Tool::Arc, "Elliptical Arc"),
     (Tool::Circle, "Circle"),
 ];
-/// Widths of lines in the list, in points.
-const WIDTHS: [i32; 6] = [1, 2, 3, 5, 8, 12];
+
+impl Tool {
+    /// Drawn by clicking point after point; a double click ends it.
+    fn by_points(self) -> bool {
+        matches!(self, Self::Curve | Self::ClosedCurve | Self::Line | Self::Polygon)
+    }
+}
+
+/// Widths of lines in the list, in points. WP Draw starts with the thinnest line there is.
+const WIDTHS: [i32; 7] = [0, 1, 2, 3, 5, 8, 12];
 
 /// Line and fill of new shapes.
 #[derive(Debug, Clone, Copy)]
@@ -56,57 +73,7 @@ struct Look {
     line: Option<[u8; 3]>,
     fill: Option<[u8; 3]>,
     width: i32,
-}
-
-/// Left, top, right and bottom.
-type Area = [i32; 4];
-
-fn area_of(shape: &VectorShape) -> Area {
-    match shape {
-        VectorShape::Line { x0, y0, x1, y1, .. } => [*x0.min(x1), *y0.min(y1), *x0.max(x1), *y0.max(y1)],
-        VectorShape::Rect { x, y, w, h, .. } => [*x, *y, x + w, y + h],
-        VectorShape::Ellipse { cx, cy, rx, ry, .. } => [cx - rx, cy - ry, cx + rx, cy + ry],
-        VectorShape::Polygon { points, .. } => points.iter().fold([i32::MAX, i32::MAX, i32::MIN, i32::MIN], |a, p| {
-            [a[0].min(p[0]), a[1].min(p[1]), a[2].max(p[0]), a[3].max(p[1])]
-        }),
-        VectorShape::Text { x, y, text, size_50pt, .. } => {
-            let em = (size_50pt / 3) as i32;
-            let width = (text.chars().count() as i64 * i64::from(em) * 55 / 100).min(1_000_000) as i32;
-            [*x, y - em * 7 / 10, x + width, y + em * 2 / 10]
-        }
-    }
-}
-
-/// Carry every point of a shape from one area to another. Text only moves, and grows with the height.
-fn fit(shape: &mut VectorShape, from: Area, to: Area) {
-    let along = |v: i32, i: usize| {
-        let (old, new) = (i64::from((from[i + 2] - from[i]).max(1)), i64::from(to[i + 2] - to[i]));
-        (i64::from(to[i]) + i64::from(v - from[i]) * new / old) as i32
-    };
-    match shape {
-        VectorShape::Line { x0, y0, x1, y1, .. } => {
-            (*x0, *y0, *x1, *y1) = (along(*x0, 0), along(*y0, 1), along(*x1, 0), along(*y1, 1));
-        }
-        VectorShape::Rect { x, y, w, h, .. } => {
-            let (a, b) = ([along(*x, 0), along(*y, 1)], [along(*x + *w, 0), along(*y + *h, 1)]);
-            (*x, *y) = (a[0].min(b[0]), a[1].min(b[1]));
-            (*w, *h) = ((b[0] - a[0]).abs().max(1), (b[1] - a[1]).abs().max(1));
-        }
-        VectorShape::Ellipse { cx, cy, rx, ry, .. } => {
-            let (a, b) = ([along(*cx - *rx, 0), along(*cy - *ry, 1)], [along(*cx + *rx, 0), along(*cy + *ry, 1)]);
-            (*cx, *cy) = ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2);
-            (*rx, *ry) = (((b[0] - a[0]) / 2).abs().max(1), ((b[1] - a[1]) / 2).abs().max(1));
-        }
-        VectorShape::Polygon { points, .. } => {
-            points.iter_mut().for_each(|p| *p = [along(p[0], 0), along(p[1], 1)]);
-        }
-        VectorShape::Text { x, y, size_50pt, .. } => {
-            let (x_new, y_new) = (along(*x, 0), along(*y, 1));
-            let (old, new) = (i64::from((from[3] - from[1]).max(1)), i64::from((to[3] - to[1]).abs()));
-            *size_50pt = (i64::from(*size_50pt) * new / old).clamp(100, 36_000) as u32;
-            (*x, *y) = (x_new, y_new);
-        }
-    }
+    dash: u8,
 }
 
 /// The shape that a tool draws from one point to another.
@@ -115,28 +82,61 @@ fn drawn(tool: Tool, [x0, y0]: [i32; 2], [x1, y1]: [i32; 2], look: Look) -> Opti
     if w.max(h) < 40 {
         return None;
     }
-    let (fill_rgb, stroke_rgb, stroke_wpu) = (look.fill, look.line, look.width);
+    let (fill_rgb, stroke_rgb, stroke_wpu, dash) = (look.fill, look.line, look.width, look.dash);
     Some(match tool {
         Tool::Line | Tool::Arrow => VectorShape::Line {
             x0, y0, x1, y1, stroke_wpu,
             stroke_rgb: look.line.unwrap_or_default(),
             arrow_end: tool == Tool::Arrow,
-            dashed: false,
+            dash,
         },
         Tool::Rectangle | Tool::Rounded => {
             let radius_wpu = if tool == Tool::Rounded { w.min(h) / 6 } else { 0 };
-            VectorShape::Rect { x, y, w: w.max(1), h: h.max(1), radius_wpu, fill_rgb, stroke_rgb, stroke_wpu }
+            VectorShape::Rect { x, y, w: w.max(1), h: h.max(1), radius_wpu, fill_rgb, stroke_rgb, stroke_wpu, dash }
         }
         Tool::Ellipse => VectorShape::Ellipse {
-            cx: x + w / 2, cy: y + h / 2, rx: (w / 2).max(1), ry: (h / 2).max(1), fill_rgb, stroke_rgb, stroke_wpu,
+            cx: x + w / 2, cy: y + h / 2, rx: (w / 2).max(1), ry: (h / 2).max(1), fill_rgb, stroke_rgb, stroke_wpu, dash,
         },
+        // A quarter of an ellipse that leaves the first point level and reaches the last one upright, as in WP.
+        Tool::Arc => {
+            let (left, up) = (x1 < x0, y1 < y0);
+            let start_deg10 = match (left, up) {
+                (false, true) => 2700,
+                (true, true) => 1800,
+                (true, false) => 900,
+                (false, false) => 0,
+            };
+            VectorShape::Arc {
+                cx: x0, cy: y1, rx: w.max(1), ry: h.max(1), start_deg10, end_deg10: start_deg10 + 900, pie: false, fill_rgb: None,
+                stroke_rgb, stroke_wpu, dash,
+            }
+        }
         // From its middle.
         Tool::Circle => {
             let r = (f64::from(w).hypot(f64::from(h)) as i32).max(1);
-            VectorShape::Ellipse { cx: x0, cy: y0, rx: r, ry: r, fill_rgb, stroke_rgb, stroke_wpu }
+            VectorShape::Ellipse { cx: x0, cy: y0, rx: r, ry: r, fill_rgb, stroke_rgb, stroke_wpu, dash }
         }
-        Tool::Select | Tool::Text | Tool::Polygon => return None,
+        Tool::Select | Tool::Text | Tool::Polygon | Tool::Curve | Tool::ClosedCurve | Tool::Freehand => return None,
     })
+}
+
+/// The shape of a tool that is drawn by points.
+fn through(tool: Tool, points: Vec<[i32; 2]>, look: Look) -> Option<VectorShape> {
+    let (fill_rgb, stroke_rgb, stroke_wpu, dash) = (look.fill, look.line, look.width, look.dash);
+    let line = look.line.unwrap_or_default();
+    match (tool, points.len()) {
+        (Tool::Curve | Tool::ClosedCurve, 2..) => {
+            let closed = tool == Tool::ClosedCurve && points.len() > 2;
+            VectorShape::curve_through(&points, closed, fill_rgb, Some(line), stroke_wpu, dash)
+        }
+        (Tool::Polygon, 3..) => Some(VectorShape::Polygon { points, fill_rgb, stroke_rgb, stroke_wpu, dash }),
+        (Tool::Line, 2) => {
+            let ([x0, y0], [x1, y1]) = (points[0], points[1]);
+            Some(VectorShape::Line { x0, y0, x1, y1, stroke_rgb: line, stroke_wpu, arrow_end: false, dash })
+        }
+        (Tool::Line | Tool::Freehand, 2..) => Some(VectorShape::Polyline { points, stroke_rgb: line, stroke_wpu, dash }),
+        _ => None,
+    }
 }
 
 /// What the mouse is doing.
@@ -146,11 +146,18 @@ enum Drag {
     Move([i32; 2]),
     /// The corner opposite the one held.
     Size([i32; 2]),
+    /// Turning, from this place of the mouse.
+    Turn([i32; 2]),
+    /// An area whose shapes are to be chosen.
+    Choose([i32; 2]),
 }
 
 struct Editor {
     scene: VectorScene,
-    chosen: Option<usize>,
+    /// The chosen shapes, in their order.
+    chosen: Vec<usize>,
+    /// The corners of the chosen shapes turn them.
+    turning: bool,
     tool: Tool,
     look: Look,
     drag: Option<Drag>,
@@ -163,7 +170,7 @@ struct Editor {
 }
 
 impl Editor {
-    fn change(&mut self, f: impl FnOnce(&mut Vec<VectorShape>, &mut Option<usize>)) {
+    fn change(&mut self, f: impl FnOnce(&mut Vec<VectorShape>, &mut Vec<usize>)) {
         let old = self.scene.shapes.clone();
         f(&mut self.scene.shapes, &mut self.chosen);
         if old != self.scene.shapes {
@@ -173,45 +180,76 @@ impl Editor {
                 self.undo.remove(0);
             }
         }
-        self.chosen = self.chosen.filter(|i| *i < self.scene.shapes.len());
+        let count = self.scene.shapes.len();
+        self.chosen.retain(|i| *i < count);
+        self.chosen.sort_unstable();
     }
 
     fn step(&mut self, back: bool) {
         let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
         if let Some(shapes) = from.pop() {
             to.push(std::mem::replace(&mut self.scene.shapes, shapes));
-            self.chosen = None;
+            self.chosen.clear();
         }
     }
 
-    /// The topmost shape at a place, allowing for `near`.
-    fn hit(&self, [x, y]: [i32; 2], near: i32) -> Option<usize> {
-        self.scene.shapes.iter().rposition(|s| {
-            let a = area_of(s);
-            let inside = x >= a[0] - near && x <= a[2] + near && y >= a[1] - near && y <= a[3] + near;
-            match s {
-                VectorShape::Line { x0, y0, x1, y1, .. } if inside => {
-                    let (dx, dy) = (i64::from(x1 - x0), i64::from(y1 - y0));
-                    let cross = dx * i64::from(y - y0) - dy * i64::from(x - x0);
-                    cross.abs() <= i64::from(near) * ((dx * dx + dy * dy) as u64).isqrt() as i64
-                }
-                _ => inside,
-            }
-        })
+    /// Put a new shape on top and choose it.
+    fn add(&mut self, shape: Option<VectorShape>) {
+        let Some(shape) = shape else { return };
+        self.change(|s, chosen| {
+            s.push(shape);
+            *chosen = vec![s.len() - 1];
+        });
     }
 
-    /// The area that the chosen shape has, or gets if the mouse is let go now.
-    fn moved(&self) -> Option<(usize, Area, Area)> {
-        let i = self.chosen?;
-        let from = area_of(&self.scene.shapes[i]);
+    /// The area of the chosen shapes together.
+    fn chosen_area(&self) -> Option<Area> {
+        let areas = self.chosen.iter().filter_map(|i| self.scene.shapes.get(*i)).map(VectorShape::area);
+        areas.reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+    }
+
+    /// The topmost shape at a place, allowing for `near`.
+    fn hit(&self, at: [i32; 2], near: i32) -> Option<usize> {
+        self.scene.shapes.iter().rposition(|s| hits(s, at, near))
+    }
+
+    /// The area that the chosen shapes have, and the one they get if the mouse is let go now.
+    fn moved(&self) -> Option<(Area, Area)> {
+        let from = self.chosen_area()?;
         let [x, y] = self.at;
         let to = match self.drag? {
             Drag::Move([x0, y0]) => [from[0] + x - x0, from[1] + y - y0, from[2] + x - x0, from[3] + y - y0],
             Drag::Size([ox, oy]) => [x.min(ox), y.min(oy), x.max(ox).max(x.min(ox) + 20), y.max(oy).max(y.min(oy) + 20)],
-            Drag::New(_) => return None,
+            Drag::New(_) | Drag::Turn(_) | Drag::Choose(_) => return None,
         };
-        Some((i, from, to))
+        Some((from, to))
     }
+
+    /// The middle and the angle by which the mouse turns the chosen shapes, in tenths of a degree.
+    fn turn(&self) -> Option<([i32; 2], i32)> {
+        let Some(Drag::Turn(from)) = self.drag else { return None };
+        let a = self.chosen_area()?;
+        let middle = [(a[0] + a[2]) / 2, (a[1] + a[3]) / 2];
+        let angle = |p: [i32; 2]| f64::from(middle[1] - p[1]).atan2(f64::from(p[0] - middle[0])).to_degrees() * 10.0;
+        Some((middle, ((angle(self.at) - angle(from)).round() as i32).rem_euclid(3600)))
+    }
+}
+
+/// Whether a shape is hit: an open line on its way, others within their area.
+fn hits(shape: &VectorShape, [x, y]: [i32; 2], near: i32) -> bool {
+    let a = shape.area();
+    let inside = x >= a[0] - near && x <= a[2] + near && y >= a[1] - near && y <= a[3] + near;
+    let open = match shape {
+        VectorShape::Line { .. } | VectorShape::Polyline { .. } | VectorShape::Arc { pie: false, .. } | VectorShape::Curve { closed: false, .. } => true,
+        VectorShape::Group { shapes } => return inside && shapes.iter().any(|s| hits(s, [x, y], near)),
+        _ => false,
+    };
+    inside && (!open || shape.outline().windows(2).any(|l| {
+        let (dx, dy) = (f64::from(l[1][0] - l[0][0]), f64::from(l[1][1] - l[0][1]));
+        let (px, py) = (f64::from(x - l[0][0]), f64::from(y - l[0][1]));
+        let t = ((px * dx + py * dy) / (dx * dx + dy * dy).max(1.0)).clamp(0.0, 1.0);
+        (px - t * dx).hypot(py - t * dy) <= f64::from(near)
+    }))
 }
 
 /// Ask for the text of a label.
@@ -250,10 +288,16 @@ fn edit(st: &Rc<RefCell<AppState>>, start: VectorScene) -> Option<VectorScene> {
     label(swatch_y + 28, "Fill:");
     let mut fill = Button::new(50, swatch_y + 28, 30, 22, None);
     let mut no_fill = Button::new(84, swatch_y + 28, 36, 22, "Off");
-    label(swatch_y + 56, "Width:");
-    let mut width = Choice::new(50, swatch_y + 56, 70, 22, None);
-    width.add_choice(&WIDTHS.map(|p| format!("{p} pt")).join("|"));
+    let mut width = Choice::new(50, swatch_y + 56, 70, 22, "Width:");
+    width.set_label_size(12);
+    width.add_choice(&WIDTHS.map(|p| if p == 0 { "Thin".to_string() } else { format!("{p} pt") }).join("|"));
     width.set_value(0);
+    let mut dash = Choice::new(50, swatch_y + 84, 70, 22, "Style:");
+    dash.set_label_size(12);
+    dash.set_tooltip("The pattern of the line, with the numbers of WordPerfect");
+    let names: Vec<String> = (0..wp_core::draw_object::DASH_STYLES).map(|n| if n == 0 { "Solid".into() } else { format!("Dash {n}") }).collect();
+    dash.add_choice(&names.join("|"));
+    dash.set_value(0);
     let (sw, sh) = (start.width_wpu.max(1), start.height_wpu.max(1));
     // WPU for each pixel, in thousandths.
     let scale = (i64::from(sw) * 1000 / i64::from(VIEW.0)).max(i64::from(sh) * 1000 / i64::from(VIEW.1)).max(1);
@@ -267,9 +311,11 @@ fn edit(st: &Rc<RefCell<AppState>>, start: VectorScene) -> Option<VectorScene> {
 
     let ed = Rc::new(RefCell::new(Editor {
         scene: start,
-        chosen: None,
+        chosen: Vec::new(),
+        turning: false,
         tool: Tool::Select,
-        look: Look { line: Some([0; 3]), fill: Some([255, 255, 255]), width: 17 },
+        // What WP Draw starts with.
+        look: Look { line: Some([0; 3]), fill: Some([0, 0, 255]), width: 1, dash: 0 },
         drag: None,
         at: [0, 0],
         corners: Vec::new(),
@@ -333,7 +379,7 @@ fn edit(st: &Rc<RefCell<AppState>>, start: VectorScene) -> Option<VectorScene> {
             fltk::draw::push_clip(x0, y0, w, h);
             fltk::draw::set_draw_color(Color::Black);
             let p = |q: [i32; 2]| (x0 + px(q[0]), y0 + px(q[1]));
-            if let (Some(Drag::New(from)), to) = (ed.drag, ed.at) {
+            if let (Some(Drag::New(from) | Drag::Choose(from)), to) = (ed.drag, ed.at) {
                 let ((ax, ay), (bx, by)) = (p(from), p(to));
                 match ed.tool {
                     Tool::Line | Tool::Arrow => fltk::draw::draw_line(ax, ay, bx, by),
@@ -344,16 +390,27 @@ fn edit(st: &Rc<RefCell<AppState>>, start: VectorScene) -> Option<VectorScene> {
                 let ((ax, ay), (bx, by)) = (p(l[0]), p(l[1]));
                 fltk::draw::draw_line(ax, ay, bx, by);
             }
-            if let Some(last) = ed.corners.last() {
+            if let Some(last) = ed.corners.last().filter(|_| ed.tool != Tool::Freehand) {
                 let ((ax, ay), (bx, by)) = (p(*last), p(ed.at));
                 fltk::draw::draw_line(ax, ay, bx, by);
             }
-            if let Some(i) = ed.chosen {
-                let a = ed.moved().map_or_else(|| area_of(&ed.scene.shapes[i]), |m| m.2);
+            if let Some((middle, angle)) = ed.turn() {
+                for shape in ed.chosen.iter().filter_map(|i| ed.scene.shapes.get(*i)) {
+                    let points = shape.turned(middle, angle).outline();
+                    for l in points.windows(2) {
+                        let ((ax, ay), (bx, by)) = (p(l[0]), p(l[1]));
+                        fltk::draw::draw_line(ax, ay, bx, by);
+                    }
+                }
+            } else if let Some(a) = ed.moved().map(|m| m.1).or_else(|| ed.chosen_area()) {
                 let ((ax, ay), (bx, by)) = (p([a[0], a[1]]), p([a[2], a[3]]));
                 fltk::draw::draw_rect(ax, ay, (bx - ax).max(1), (by - ay).max(1));
                 for (x, y) in [(ax, ay), (bx, ay), (ax, by), (bx, by)] {
-                    fltk::draw::draw_rectf(x - 3, y - 3, 7, 7);
+                    if ed.turning {
+                        fltk::draw::draw_pie(x - 4, y - 4, 9, 9, 0.0, 360.0);
+                    } else {
+                        fltk::draw::draw_rectf(x - 3, y - 3, 7, 7);
+                    }
                 }
             }
             fltk::draw::pop_clip();
@@ -371,23 +428,40 @@ fn edit(st: &Rc<RefCell<AppState>>, start: VectorScene) -> Option<VectorScene> {
                     e.at = at;
                     match e.tool {
                         Tool::Select => {
-                            // A corner of the chosen shape, or else a shape.
-                            let held = e.chosen.and_then(|i| {
-                                let a = area_of(&e.scene.shapes[i]);
+                            // A corner of the chosen shapes, or else a shape.
+                            let held = e.chosen_area().and_then(|a| {
                                 let corners = [[a[0], a[1]], [a[2], a[1]], [a[0], a[3]], [a[2], a[3]]];
                                 let by = |c: &[i32; 2]| (c[0] - at[0]).abs() <= near && (c[1] - at[1]).abs() <= near;
                                 corners.iter().position(by).map(|n| corners[3 - n])
                             });
-                            e.drag = match held {
-                                Some(opposite) => Some(Drag::Size(opposite)),
-                                None => {
-                                    e.chosen = e.hit(at, near);
-                                    e.chosen.map(|_| Drag::Move(at))
+                            let hit = e.hit(at, near);
+                            e.drag = match (held, hit) {
+                                (Some(_), _) if e.turning => Some(Drag::Turn(at)),
+                                (Some(opposite), _) => Some(Drag::Size(opposite)),
+                                // Ctrl adds a shape to the chosen ones, or takes it away.
+                                (None, Some(i)) if app::is_event_ctrl() => {
+                                    if let Some(n) = e.chosen.iter().position(|c| *c == i) {
+                                        e.chosen.remove(n);
+                                    } else {
+                                        e.chosen.push(i);
+                                    }
+                                    None
+                                }
+                                (None, Some(i)) => {
+                                    if !e.chosen.contains(&i) {
+                                        (e.chosen, e.turning) = (vec![i], false);
+                                    }
+                                    Some(Drag::Move(at))
+                                }
+                                (None, None) => {
+                                    e.chosen.clear();
+                                    e.turning = false;
+                                    Some(Drag::Choose(at))
                                 }
                             };
                             if app::event_clicks() {
                                 e.drag = None;
-                                let text = e.chosen.and_then(|i| match &e.scene.shapes[i] {
+                                let text = e.chosen.first().copied().and_then(|i| match &e.scene.shapes[i] {
                                     VectorShape::Text { text, size_50pt, .. } => Some((i, text.clone(), *size_50pt)),
                                     _ => None,
                                 });
@@ -409,43 +483,35 @@ fn edit(st: &Rc<RefCell<AppState>>, start: VectorScene) -> Option<VectorScene> {
                             if let Some((text, size_50pt)) = ask_text("", 1200) {
                                 let mut e = ed.borrow_mut();
                                 let rgb = e.look.line.unwrap_or_default();
-                                e.change(|s, chosen| {
-                                    s.push(VectorShape::Text { x: at[0], y: at[1], text, size_50pt, rgb, bold: false });
-                                    *chosen = Some(s.len() - 1);
-                                });
+                                e.add(Some(VectorShape::Text { x: at[0], y: at[1], text, size_50pt, rgb, bold: false }));
                                 drop(e);
                                 redraw();
                             }
                         }
-                        Tool::Polygon => {
+                        tool if tool.by_points() => {
                             let close = |c: Option<&[i32; 2]>| {
                                 c.is_some_and(|c| {
                                     (c[0] - at[0]).abs() <= real(CLOSE_PX) && (c[1] - at[1]).abs() <= real(CLOSE_PX)
                                 })
                             };
-                            // Twice at the last corner, or at the first one, ends it.
-                            if close(e.corners.first()) || close(e.corners.last()) {
-                                let points = std::mem::take(&mut e.corners);
-                                let look = e.look;
-                                if points.len() > 2 {
-                                    e.change(|s, chosen| {
-                                        s.push(VectorShape::Polygon {
-                                            points,
-                                            fill_rgb: look.fill,
-                                            stroke_rgb: look.line,
-                                            stroke_wpu: look.width,
-                                        });
-                                        *chosen = Some(s.len() - 1);
-                                    });
-                                }
+                            e.chosen.clear();
+                            // Twice at the last corner, or at the first one of an area, ends it.
+                            let round = matches!(tool, Tool::Polygon | Tool::ClosedCurve) && close(e.corners.first());
+                            if round || close(e.corners.last()) {
+                                let (points, look) = (std::mem::take(&mut e.corners), e.look);
+                                e.add(through(tool, points, look));
                                 drop(e);
                                 redraw();
                             } else {
                                 e.corners.push(at);
                             }
                         }
+                        Tool::Freehand => {
+                            e.chosen.clear();
+                            e.corners = vec![at];
+                        }
                         _ => {
-                            e.chosen = None;
+                            e.chosen.clear();
                             e.drag = Some(Drag::New(at));
                         }
                     }
@@ -455,6 +521,9 @@ fn edit(st: &Rc<RefCell<AppState>>, start: VectorScene) -> Option<VectorScene> {
                 Event::Drag | Event::Move => {
                     let mut e = ed.borrow_mut();
                     e.at = at;
+                    if ev == Event::Drag && e.tool == Tool::Freehand && e.corners.last().is_some_and(|c| *c != at) {
+                        e.corners.push(at);
+                    }
                     if e.drag.is_some() || !e.corners.is_empty() {
                         f.redraw();
                     }
@@ -463,14 +532,30 @@ fn edit(st: &Rc<RefCell<AppState>>, start: VectorScene) -> Option<VectorScene> {
                 Event::Released => {
                     let mut e = ed.borrow_mut();
                     e.at = at;
-                    if let Some((i, from, to)) = e.moved().filter(|m| m.1 != m.2) {
-                        e.change(|s, _| fit(&mut s[i], from, to));
+                    if let Some((from, to)) = e.moved().filter(|m| m.0 != m.1) {
+                        e.change(|s, chosen| chosen.iter().for_each(|i| s[*i].fit(from, to)));
+                    } else if let Some((middle, angle)) = e.turn().filter(|t| t.1 != 0) {
+                        e.change(|s, chosen| chosen.iter().for_each(|i| s[*i] = s[*i].turned(middle, angle)));
+                    } else if let Some(Drag::Choose([x, y])) = e.drag {
+                        let a = [x.min(at[0]), y.min(at[1]), x.max(at[0]), y.max(at[1])];
+                        let within = |s: &VectorShape| {
+                            let b = s.area();
+                            b[0] >= a[0] && b[1] >= a[1] && b[2] <= a[2] && b[3] <= a[3]
+                        };
+                        e.chosen = e.scene.shapes.iter().enumerate().filter(|(_, s)| within(s)).map(|(i, _)| i).collect();
                     } else if let Some(Drag::New(from)) = e.drag {
-                        if let Some(shape) = drawn(e.tool, from, at, e.look) {
-                            e.change(|s, chosen| {
-                                s.push(shape);
-                                *chosen = Some(s.len() - 1);
-                            });
+                        let shape = drawn(e.tool, from, at, e.look);
+                        e.add(shape);
+                    } else if e.tool == Tool::Freehand {
+                        let (points, look) = (std::mem::take(&mut e.corners), e.look);
+                        e.add(through(Tool::Freehand, points, look));
+                    } else if let (true, [from]) = (e.tool.by_points(), &e.corners[..]) {
+                        // A line that was drawn by pulling the mouse is done.
+                        let far = (from[0] - at[0]).abs().max((from[1] - at[1]).abs()) > real(CLOSE_PX);
+                        if e.tool == Tool::Line && far {
+                            let (points, look) = (vec![*from, at], e.look);
+                            e.corners.clear();
+                            e.add(through(Tool::Line, points, look));
                         }
                     }
                     e.drag = None;
@@ -487,7 +572,7 @@ fn edit(st: &Rc<RefCell<AppState>>, start: VectorScene) -> Option<VectorScene> {
         let (ed, buttons, canvas) = (ed.clone(), buttons.clone(), canvas.clone());
         Rc::new(move |tool| {
             let mut e = ed.borrow_mut();
-            (e.tool, e.drag) = (tool, None);
+            (e.tool, e.drag, e.turning) = (tool, None, false);
             e.corners.clear();
             buttons.iter().zip(TOOLS).for_each(|(b, t)| b.clone().set_value(t.0 == tool));
             canvas.clone().redraw();
@@ -503,19 +588,7 @@ fn edit(st: &Rc<RefCell<AppState>>, start: VectorScene) -> Option<VectorScene> {
         Rc::new(move |look| {
             let mut e = ed.borrow_mut();
             e.look = look;
-            if let Some(i) = e.chosen {
-                e.change(|s, _| match &mut s[i] {
-                    VectorShape::Line { stroke_rgb, stroke_wpu, .. } => {
-                        (*stroke_rgb, *stroke_wpu) = (look.line.unwrap_or(*stroke_rgb), look.width);
-                    }
-                    VectorShape::Text { rgb, .. } => *rgb = look.line.unwrap_or(*rgb),
-                    VectorShape::Rect { fill_rgb, stroke_rgb, stroke_wpu, .. }
-                    | VectorShape::Ellipse { fill_rgb, stroke_rgb, stroke_wpu, .. }
-                    | VectorShape::Polygon { fill_rgb, stroke_rgb, stroke_wpu, .. } => {
-                        (*fill_rgb, *stroke_rgb, *stroke_wpu) = (look.fill, look.line, look.width);
-                    }
-                });
-            }
+            e.change(|s, chosen| chosen.iter().for_each(|i| s[*i].set_look(look.line, look.fill, look.width, look.dash)));
             drop(e);
             show_look();
             redraw();
@@ -545,7 +618,14 @@ fn edit(st: &Rc<RefCell<AppState>>, start: VectorScene) -> Option<VectorScene> {
         width.set_callback(move |c| {
             let points = usize::try_from(c.value()).ok().and_then(|i| WIDTHS.get(i)).copied().unwrap_or(1);
             let look = ed.borrow().look;
-            set_look(Look { width: points * 1200 / 72, ..look });
+            set_look(Look { width: (points * 1200 / 72).max(1), ..look });
+        });
+    }
+    {
+        let (ed, set_look) = (ed.clone(), set_look.clone());
+        dash.set_callback(move |c| {
+            let look = ed.borrow().look;
+            set_look(Look { dash: u8::try_from(c.value()).unwrap_or(0), ..look });
         });
     }
 
@@ -561,63 +641,81 @@ fn edit(st: &Rc<RefCell<AppState>>, start: VectorScene) -> Option<VectorScene> {
     let (plain, last) = (MenuFlag::Normal, MenuFlag::MenuDivider);
     type Act = fn(&mut Editor);
     let flip = |e: &mut Editor, across: bool| {
-        e.change(|s, chosen| {
-            let Some(i) = *chosen else { return };
-            let a = area_of(&s[i]);
-            let turn = |v: i32, n: usize| a[n] + a[n + 2] - v;
-            match &mut s[i] {
-                VectorShape::Line { x0, y0, x1, y1, .. } => {
-                    if across {
-                        (*x0, *x1) = (turn(*x0, 0), turn(*x1, 0));
-                    } else {
-                        (*y0, *y1) = (turn(*y0, 1), turn(*y1, 1));
-                    }
-                }
-                VectorShape::Polygon { points, .. } => points.iter_mut().for_each(|p| {
-                    let n = usize::from(!across);
-                    p[n] = turn(p[n], n);
-                }),
-                // The same both ways round.
-                VectorShape::Rect { .. } | VectorShape::Ellipse { .. } | VectorShape::Text { .. } => {}
-            }
-        });
+        let Some(area) = e.chosen_area() else { return };
+        e.change(|s, chosen| chosen.iter().for_each(|i| s[*i].flip(area, across)));
     };
-    let acts: [(&str, Shortcut, MenuFlag, Act); 7] = [
+    /// Take the chosen shapes out, in their order.
+    fn take(s: &mut Vec<VectorShape>, chosen: &[usize]) -> Vec<VectorShape> {
+        let mut out: Vec<VectorShape> = chosen.iter().rev().map(|i| s.remove(*i)).collect();
+        out.reverse();
+        out
+    }
+    let acts: [(&str, Shortcut, MenuFlag, Act); 11] = [
         ("&File/C&lear\t", none, last, |e| e.change(|s, _| s.clear())),
         ("&Edit/&Undo\t", ctrl | 'z', plain, |e| e.step(true)),
         ("&Edit/&Redo\t", ctrl | 'y', last, |e| e.step(false)),
-        ("&Edit/&Delete\t", Shortcut::from_key(Key::Delete), plain, |e| {
+        ("&Edit/&Delete\t", Shortcut::from_key(Key::Delete), last, |e| {
             e.change(|s, chosen| {
-                if let Some(i) = chosen.take() {
-                    s.remove(i);
-                }
+                take(s, chosen);
+                chosen.clear();
             });
         }),
-        ("&Edit/Dupl&icate\t", ctrl | 'd', plain, |e| {
+        ("&Edit/R&otate\t", none, plain, |e| {
+            // The corners turn the chosen shapes until something else is chosen.
+            e.turning = !e.turning && !e.chosen.is_empty();
+        }),
+        ("&Edit/Dupl&icate\t", ctrl | 'd', last, |e| {
             e.change(|s, chosen| {
-                let Some(i) = *chosen else { return };
-                let (mut copy, from) = (s[i].clone(), area_of(&s[i]));
-                fit(&mut copy, from, from.map(|v| v + 300));
-                s.push(copy);
-                *chosen = Some(s.len() - 1);
+                let mut copies: Vec<VectorShape> = chosen.iter().map(|i| s[*i].clone()).collect();
+                copies.iter_mut().for_each(|c| {
+                    let from = c.area();
+                    c.fit(from, from.map(|v| v + 300));
+                });
+                *chosen = (s.len()..s.len() + copies.len()).collect();
+                s.append(&mut copies);
             });
+        }),
+        ("&Edit/&Select All\t", ctrl | 'a', plain, |e| {
+            e.chosen = (0..e.scene.shapes.len()).collect();
+            e.turning = false;
         }),
         ("&Arrange/&Front\t", none, plain, |e| {
             e.change(|s, chosen| {
-                if let Some(i) = *chosen {
-                    let shape = s.remove(i);
-                    s.push(shape);
-                    *chosen = Some(s.len() - 1);
-                }
+                let mut shapes = take(s, chosen);
+                *chosen = (s.len()..s.len() + shapes.len()).collect();
+                s.append(&mut shapes);
             });
         }),
         ("&Arrange/&Back\t", none, last, |e| {
             e.change(|s, chosen| {
-                if let Some(i) = *chosen {
-                    let shape = s.remove(i);
-                    s.insert(0, shape);
-                    *chosen = Some(0);
+                let shapes = take(s, chosen);
+                *chosen = (0..shapes.len()).collect();
+                s.splice(0..0, shapes);
+            });
+        }),
+        ("&Arrange/&Group\t", none, plain, |e| {
+            if e.chosen.len() > 1 {
+                e.change(|s, chosen| {
+                    let at = chosen[chosen.len() - 1] + 1 - chosen.len();
+                    let shapes = take(s, chosen);
+                    s.insert(at, VectorShape::Group { shapes });
+                    *chosen = vec![at];
+                });
+            }
+        }),
+        ("&Arrange/&Ungroup\t", none, last, |e| {
+            e.change(|s, chosen| {
+                let mut free = Vec::new();
+                for i in std::mem::take(chosen).into_iter().rev() {
+                    if let VectorShape::Group { shapes } = &s[i] {
+                        let shapes = shapes.clone();
+                        let more = shapes.len() - 1;
+                        free.iter_mut().for_each(|n| *n += more);
+                        free.extend(i..=i + more);
+                        s.splice(i..=i, shapes);
+                    }
                 }
+                *chosen = free;
             });
         }),
     ];
@@ -683,17 +781,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shapes_are_carried_to_another_area() {
-        let look = Look { line: Some([0; 3]), fill: None, width: 17 };
-        for (tool, _) in TOOLS.iter().filter(|t| !matches!(t.0, Tool::Select | Tool::Text | Tool::Polygon | Tool::Circle)) {
+    fn a_tool_draws_within_the_way_of_the_mouse() {
+        let look = Look { line: Some([0; 3]), fill: None, width: 17, dash: 0 };
+        for (tool, _) in TOOLS.iter().filter(|t| !t.0.by_points() && !matches!(t.0, Tool::Select | Tool::Text | Tool::Freehand | Tool::Circle)) {
             let mut shape = drawn(*tool, [1000, 2000], [3000, 2600], look).unwrap();
-            let from = area_of(&shape);
+            let from = shape.area();
             assert_eq!(from, [1000, 2000, 3000, 2600], "{tool:?}");
-            fit(&mut shape, from, [0, 0, 4000, 300]);
-            assert_eq!(area_of(&shape), [0, 0, 4000, 300], "{tool:?}");
+            shape.fit(from, [0, 0, 4000, 300]);
+            assert_eq!(shape.area(), [0, 0, 4000, 300], "{tool:?}");
         }
-        assert!(drawn(Tool::Line, [5, 5], [6, 6], look).is_none());
+        assert!(drawn(Tool::Arrow, [5, 5], [6, 6], look).is_none());
         let circle = drawn(Tool::Circle, [1000, 1000], [1300, 1400], look).unwrap();
-        assert_eq!(area_of(&circle), [500, 500, 1500, 1500]);
+        assert_eq!(circle.area(), [500, 500, 1500, 1500]);
+    }
+
+    /// An arc runs from the first point of the mouse to the last, whichever way.
+    #[test]
+    fn arcs_join_both_points() {
+        let look = Look { line: Some([0; 3]), fill: None, width: 17, dash: 0 };
+        for to in [[1600, 600], [400, 600], [400, 1400], [1600, 1400]] {
+            let points = drawn(Tool::Arc, [1000, 1000], to, look).unwrap().outline();
+            let ends = [points[0], points[points.len() - 1]];
+            for p in [[1000, 1000], to] {
+                assert!(ends.iter().any(|e| (e[0] - p[0]).abs() <= 2 && (e[1] - p[1]).abs() <= 2), "{to:?} {ends:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn open_lines_are_hit_on_their_way_only() {
+        let look = Look { line: Some([0; 3]), fill: None, width: 17, dash: 0 };
+        let bent = through(Tool::Line, vec![[0, 0], [1000, 0], [1000, 1000]], look).unwrap();
+        assert!(hits(&bent, [500, 20], 50) && hits(&bent, [980, 700], 50) && !hits(&bent, [500, 500], 50));
+        let group = VectorShape::Group { shapes: vec![bent] };
+        assert!(hits(&group, [500, 20], 50) && !hits(&group, [500, 500], 50));
     }
 }

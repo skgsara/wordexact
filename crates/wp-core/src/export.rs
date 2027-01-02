@@ -4656,6 +4656,7 @@ mod tests {
                 fill_rgb: Some([200, 220, 250]),
                 stroke_rgb: Some([20, 40, 100]),
                 stroke_wpu: 18,
+                dash: 0,
             }],
         };
         doc.insert_vector_box(&scene, vec_def, None);

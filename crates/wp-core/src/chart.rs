@@ -4,281 +4,11 @@
 //! WPG 2.0 vector drawings and charts are bit-identical across all 9 platforms.
 
 use crate::graphics::{
-    decode_wpg2, encode_wpg2, integer_sin_cos_1024, VectorGraphic, VectorPrimitive,
+    decode_wpg2, integer_sin_cos_1024, VectorGraphic, VectorPrimitive,
 };
 use serde::{Deserialize, Serialize};
 
-/// Editable shape inside a clean-room `VectorScene`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum VectorShape {
-    Line {
-        x0: i32,
-        y0: i32,
-        x1: i32,
-        y1: i32,
-        stroke_rgb: [u8; 3],
-        stroke_wpu: i32,
-        #[serde(default)]
-        arrow_end: bool,
-        #[serde(default)]
-        dashed: bool,
-    },
-    Rect {
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        #[serde(default)]
-        radius_wpu: i32,
-        fill_rgb: Option<[u8; 3]>,
-        stroke_rgb: Option<[u8; 3]>,
-        stroke_wpu: i32,
-    },
-    Ellipse {
-        cx: i32,
-        cy: i32,
-        rx: i32,
-        ry: i32,
-        fill_rgb: Option<[u8; 3]>,
-        stroke_rgb: Option<[u8; 3]>,
-        stroke_wpu: i32,
-    },
-    Polygon {
-        points: Vec<[i32; 2]>,
-        fill_rgb: Option<[u8; 3]>,
-        stroke_rgb: Option<[u8; 3]>,
-        stroke_wpu: i32,
-    },
-    Text {
-        x: i32,
-        y: i32,
-        text: String,
-        size_50pt: u32,
-        rgb: [u8; 3],
-        #[serde(default)]
-        bold: bool,
-    },
-}
-
-/// Editable clean-room vector drawing scene (`xwpdraw` equivalent).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VectorScene {
-    pub width_wpu: i32,
-    pub height_wpu: i32,
-    #[serde(default)]
-    pub bg_rgb: Option<[u8; 3]>,
-    pub shapes: Vec<VectorShape>,
-}
-
-impl Default for VectorScene {
-    fn default() -> Self {
-        Self {
-            width_wpu: 3000,
-            height_wpu: 2000,
-            bg_rgb: Some([255, 255, 255]),
-            shapes: Vec::new(),
-        }
-    }
-}
-
-impl VectorScene {
-    /// The shapes as a picture.
-    pub fn to_vector_graphic(&self) -> VectorGraphic {
-        let mut primitives = Vec::new();
-        for shape in &self.shapes {
-            match shape {
-                VectorShape::Line {
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    stroke_rgb,
-                    stroke_wpu,
-                    arrow_end,
-                    dashed,
-                } => {
-                    primitives.push(VectorPrimitive::Line {
-                        x0: *x0,
-                        y0: *y0,
-                        x1: *x1,
-                        y1: *y1,
-                        stroke_rgb: *stroke_rgb,
-                        stroke_wpu: (*stroke_wpu).max(1),
-                        dashed: *dashed,
-                    });
-                    if *arrow_end {
-                        primitives.push(arrow_head([*x0, *y0], [*x1, *y1], *stroke_rgb, *stroke_wpu));
-                    }
-                }
-                VectorShape::Rect {
-                    x,
-                    y,
-                    w,
-                    h,
-                    radius_wpu,
-                    fill_rgb,
-                    stroke_rgb,
-                    stroke_wpu,
-                } => {
-                    primitives.push(VectorPrimitive::Rect {
-                        x: *x,
-                        y: *y,
-                        w: (*w).max(1),
-                        h: (*h).max(1),
-                        radius_wpu: (*radius_wpu).max(0),
-                        fill_rgb: *fill_rgb,
-                        stroke_rgb: *stroke_rgb,
-                        stroke_wpu: (*stroke_wpu).max(1),
-                    });
-                }
-                VectorShape::Ellipse {
-                    cx,
-                    cy,
-                    rx,
-                    ry,
-                    fill_rgb,
-                    stroke_rgb,
-                    stroke_wpu,
-                } => {
-                    primitives.push(VectorPrimitive::Ellipse {
-                        cx: *cx,
-                        cy: *cy,
-                        rx: (*rx).max(1),
-                        ry: (*ry).max(1),
-                        fill_rgb: *fill_rgb,
-                        stroke_rgb: *stroke_rgb,
-                        stroke_wpu: (*stroke_wpu).max(1),
-                    });
-                }
-                VectorShape::Polygon {
-                    points,
-                    fill_rgb,
-                    stroke_rgb,
-                    stroke_wpu,
-                } => {
-                    if !points.is_empty() {
-                        primitives.push(VectorPrimitive::Polygon {
-                            points: points.clone(),
-                            closed: true,
-                            fill_rgb: *fill_rgb,
-                            stroke_rgb: *stroke_rgb,
-                            stroke_wpu: (*stroke_wpu).max(1),
-                        });
-                    }
-                }
-                VectorShape::Text {
-                    x,
-                    y,
-                    text,
-                    size_50pt,
-                    rgb,
-                    bold,
-                } => {
-                    primitives.push(VectorPrimitive::Text {
-                        x: *x,
-                        y: *y,
-                        text: text.clone(),
-                        size_50pt: (*size_50pt).max(100),
-                        rgb: *rgb,
-                        bold: *bold,
-                    });
-                }
-            }
-        }
-        VectorGraphic {
-            width_wpu: self.width_wpu.max(120),
-            height_wpu: self.height_wpu.max(120),
-            bg_rgb: self.bg_rgb,
-            primitives,
-            meta_json: None,
-        }
-    }
-
-    pub fn to_wpg2_bytes(&self) -> Vec<u8> {
-        encode_wpg2(&self.to_vector_graphic())
-    }
-
-    pub fn from_wpg2_bytes(bytes: &[u8]) -> Option<Self> {
-        let vg = decode_wpg2(bytes).ok()?;
-        // Earlier versions of wordexact kept the shapes in a record of their own.
-        if let Some(val) = vg.meta_json.as_deref().and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok()) {
-            if val.get("kind")?.as_str()? != "vector_scene" {
-                return None;
-            }
-            return serde_json::from_value(val.get("data")?.clone()).ok();
-        }
-        Self::of_picture(&vg)
-    }
-
-    /// The shapes of any drawing, WP's included. `None`: it has parts that are no shapes, such as bitmaps,
-    /// or that a [`VectorShape`] cannot hold.
-    pub fn of_picture(vg: &VectorGraphic) -> Option<Self> {
-        let mut shapes = Vec::new();
-        for p in &vg.primitives {
-            match p.clone() {
-                // One of the pieces of a dashed line, whose ends and pattern are not known here.
-                VectorPrimitive::Line { dashed: true, .. } => return None,
-                VectorPrimitive::Line { x0, y0, x1, y1, stroke_rgb, stroke_wpu, dashed } => {
-                    shapes.push(VectorShape::Line { x0, y0, x1, y1, stroke_rgb, stroke_wpu, arrow_end: false, dashed });
-                }
-                VectorPrimitive::Rect { x, y, w, h, radius_wpu, fill_rgb, stroke_rgb, stroke_wpu } => {
-                    shapes.push(VectorShape::Rect { x, y, w, h, radius_wpu, fill_rgb, stroke_rgb, stroke_wpu });
-                }
-                VectorPrimitive::Ellipse { cx, cy, rx, ry, fill_rgb, stroke_rgb, stroke_wpu } => {
-                    shapes.push(VectorShape::Ellipse { cx, cy, rx, ry, fill_rgb, stroke_rgb, stroke_wpu });
-                }
-                VectorPrimitive::Polygon { points, closed: true, fill_rgb, stroke_rgb, stroke_wpu } => {
-                    if let Some(VectorShape::Line { x0, y0, x1, y1, stroke_rgb, stroke_wpu, arrow_end, .. }) = shapes.last_mut() {
-                        if *p == arrow_head([*x0, *y0], [*x1, *y1], *stroke_rgb, *stroke_wpu) {
-                            *arrow_end = true;
-                            continue;
-                        }
-                    }
-                    shapes.push(VectorShape::Polygon { points, fill_rgb, stroke_rgb, stroke_wpu });
-                }
-                VectorPrimitive::Polygon { points, stroke_rgb: Some(stroke_rgb), stroke_wpu, .. } => {
-                    for l in points.windows(2) {
-                        let ([x0, y0], [x1, y1]) = (l[0], l[1]);
-                        let (arrow_end, dashed) = (false, false);
-                        shapes.push(VectorShape::Line { x0, y0, x1, y1, stroke_rgb, stroke_wpu, arrow_end, dashed });
-                    }
-                }
-                VectorPrimitive::Text { x, y, text, size_50pt, rgb, bold } => {
-                    shapes.push(VectorShape::Text { x, y, text, size_50pt, rgb, bold });
-                }
-                _ => return None,
-            }
-        }
-        // A rectangle over the whole picture is its background.
-        let mut bg_rgb = vg.bg_rgb;
-        if let Some(VectorShape::Rect { x: 0, y: 0, w, h, radius_wpu: 0, fill_rgb: Some(rgb), stroke_rgb: None, .. }) = shapes.first() {
-            if (*w, *h) == (vg.width_wpu, vg.height_wpu) {
-                bg_rgb = Some(*rgb);
-                shapes.remove(0);
-            }
-        }
-        Some(Self { width_wpu: vg.width_wpu, height_wpu: vg.height_wpu, bg_rgb, shapes })
-    }
-}
-
-/// The head of an arrow that ends at `b`.
-fn arrow_head(a: [i32; 2], b: [i32; 2], rgb: [u8; 3], stroke_wpu: i32) -> VectorPrimitive {
-    let [dx, dy] = [0, 1].map(|i| i64::from(b[i] - a[i]));
-    let len = isqrt_i64(dx * dx + dy * dy).max(1);
-    let long = (i64::from(stroke_wpu.max(12)) * 6).clamp(80, 220);
-    let wide = long * 2 / 3;
-    let base = [i64::from(b[0]) - dx * long / len, i64::from(b[1]) - dy * long / len];
-    let side = [-dy * wide / (2 * len), dx * wide / (2 * len)];
-    let corner = |sign: i64| [(base[0] + sign * side[0]) as i32, (base[1] + sign * side[1]) as i32];
-    VectorPrimitive::Polygon {
-        points: vec![b, corner(1), corner(-1)],
-        closed: true,
-        fill_rgb: Some(rgb),
-        stroke_rgb: Some(rgb),
-        stroke_wpu: 12,
-    }
-}
+pub use crate::drawing::{VectorScene, VectorShape};
 
 /// Supported chart types compiled deterministically to WPG 2.0 vector graphics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -896,7 +626,7 @@ pub fn parse_milli_int(s: &str) -> i64 {
     if neg { -out } else { out }
 }
 
-fn isqrt_i64(n: i64) -> i64 {
+pub(crate) fn isqrt_i64(n: i64) -> i64 {
     if n <= 0 {
         return 0;
     }
@@ -938,6 +668,7 @@ mod tests {
                     fill_rgb: Some([220, 232, 248]),
                     stroke_rgb: Some([40, 80, 140]),
                     stroke_wpu: 12,
+                    dash: 0,
                 },
                 VectorShape::Line {
                     x0: 900,
@@ -947,7 +678,7 @@ mod tests {
                     stroke_rgb: [0, 0, 0],
                     stroke_wpu: 12,
                     arrow_end: true,
-                    dashed: false,
+                    dash: 0,
                 },
             ],
         };

@@ -140,16 +140,16 @@ fn equations_of_enormous_size_are_errors() {
     assert!(set("SCALESYM 300 a").is_ok());
 }
 
-/// The pieces of dashed lines are no lines of their own: what the editor cannot keep it does not open.
+/// The pieces of dashed lines are no lines of their own.
 #[test]
-fn a_drawing_with_dashed_lines_is_kept_or_not_opened() {
-    let line = |dashed| VectorShape::Line {
-        x0: 0, y0: 0, x1: 3000, y1: 1500, stroke_rgb: [0; 3], stroke_wpu: 24, arrow_end: false, dashed,
+fn a_drawing_with_dashed_lines_is_kept() {
+    let line = |dash| VectorShape::Line {
+        x0: 0, y0: 0, x1: 3000, y1: 1500, stroke_rgb: [0; 3], stroke_wpu: 24, arrow_end: false, dash,
     };
-    let scene = |dashed| VectorScene { width_wpu: 4000, height_wpu: 2000, bg_rgb: None, shapes: vec![line(dashed)] };
-    assert_eq!(VectorScene::from_wpg2_bytes(&scene(false).to_wpg2_bytes()), Some(scene(false)));
-    let again = VectorScene::from_wpg2_bytes(&scene(true).to_wpg2_bytes());
-    assert!(again.is_none_or(|s| s == scene(true)));
+    let scene = |dash| VectorScene { width_wpu: 4000, height_wpu: 2000, bg_rgb: None, shapes: vec![line(dash)] };
+    for dash in [0, 3] {
+        assert_eq!(VectorScene::from_wpg2_bytes(&scene(dash).to_wpg2_bytes()), Some(scene(dash)));
+    }
 }
 
 /// Anything a macro or a file says about a box has to be laid out without an overflow.

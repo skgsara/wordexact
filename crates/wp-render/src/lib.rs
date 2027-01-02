@@ -1005,6 +1005,7 @@ mod tests {
                 fill_rgb: Some([196, 74, 54]),
                 stroke_rgb: Some([0, 0, 0]),
                 stroke_wpu: 18,
+                dash: 0,
             }],
         };
         doc.insert_vector_box(
