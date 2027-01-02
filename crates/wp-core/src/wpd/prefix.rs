@@ -475,7 +475,8 @@ impl PrefixPacket {
         if self.packet_type != PACKET_STYLE_DATA || self.data.len() < 40 {
             return None;
         }
-        if self.data[0..6] != [0x01, 0x00, 0x00, 0x00, 0x04, 0x00] {
+        // Bytes 2 and 3 name the style the Enter key goes on with.
+        if self.data[0..2] != [1, 0] || self.data[4..6] != [4, 0] {
             return None;
         }
         let off_codes = usize::try_from(u32::from_le_bytes(self.data[6..10].try_into().ok()?)).ok()?;

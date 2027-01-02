@@ -68,9 +68,15 @@ impl Document {
 
     /// The next place with the text `wanted` that has the format `like`.
     pub fn find_formatted(&self, wanted: &str, like: &TextFormat, from: usize, opts: FindOptions) -> Option<(usize, usize)> {
-        let mut at = from;
+        let (mut at, mut around) = (from, opts.wrap);
         loop {
-            let found = self.find_with_codes(wanted, at, FindOptions { wrap: false, ..opts })?;
+            let Some(found) = self.find_with_codes(wanted, at, FindOptions { wrap: false, ..opts }) else {
+                if !std::mem::take(&mut around) {
+                    return None;
+                }
+                at = if opts.backward { self.tokens().len() } else { self.min_cursor() };
+                continue;
+            };
             if like.is_empty() || like.holds(self, found) {
                 return Some(found);
             }

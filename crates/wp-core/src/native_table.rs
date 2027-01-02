@@ -177,6 +177,7 @@ impl NumberType {
         }
         let is_zero = !text.contains(|c: char| ('1'..='9').contains(&c));
         Some(match () {
+            _ if flags & 0x80 != 0 => format!("{text} {}", if value >= 0.0 || is_zero { "CR" } else { "DR" }),
             _ if value >= 0.0 || is_zero => text,
             _ if flags & 0x40 != 0 => format!("({text})"),
             _ => format!("-{text}"),
@@ -605,6 +606,19 @@ impl CellCode {
         self.gate(0x88)?.first_chunk::<3>().map(|b| NumberType(*b))
     }
 
+    pub(crate) fn set_number_type(&mut self, number: NumberType) {
+        let [a, b, c] = number.0;
+        self.set_gate(0x88, Some(vec![a, b, c, 1]));
+    }
+
+    /// The formula or number of another cell; references move along.
+    pub(crate) fn take_content_of(&mut self, other: &Self) {
+        self.set_content(other.content().map(<[u8]>::to_vec));
+        for gate in [0x89, 0x8C] {
+            self.set_gate(gate, other.gate(gate).map(<[u8]>::to_vec));
+        }
+    }
+
     pub fn set_number_format(&mut self, format: CellNumberFormat) {
         if self.number_type().unwrap_or_default().decode() == format {
             return;
@@ -960,6 +974,12 @@ impl ColumnFormat {
         rv.non_deletable_and_deletable()
             .and_then(|(nd, _)| nd.get(14..17)?.try_into().ok())
             .map_or_else(NumberType::default, NumberType)
+    }
+
+    pub(crate) fn set_number_type(rv: &mut RawVariableFunction, number: NumberType) {
+        if rv.non_deletable_and_deletable().is_some_and(|(nd, _)| nd.len() >= 17) {
+            rv.patch_non_deletable(14, &number.0);
+        }
     }
 
     /// Change `rv` to this format, keeping the details that have no field here.

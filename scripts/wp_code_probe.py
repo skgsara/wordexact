@@ -88,16 +88,17 @@ def show(s: bytes, full: bool = False, undo: bool = False) -> str:
 def alike(a: str, b: str) -> bool:
     """Equal but for what WP does by itself: a capital at the start of a sentence, line ends of its own (CF, D0 01;
     B9 behind a border; E2 00 and B0 for lines beside a box), the long form of a line end (D0 04 for CC, both a Hard Return;
-    05 and 06 where a column or page ends with it) and the marks of its spelling check (9B, 9C, A2, A3, BC). Its QuickCorrect also bends quotation marks, and it writes automatic
+    05 and 06 where a column or page ends with it), the short forms of row, cell and table end (C5, C6, BF) and the marks of its spelling check (9B, 9C, A2, A3, BC), 9A in front of text from a file. Its QuickCorrect also bends quotation marks, and it writes automatic
     dates anew when it opens a file."""
     def plain(t: str) -> str:
         t = re.sub(r"<8C><88>(?=<D0 04)", "", t).replace("<8C>", "")
-        t = re.sub(r"<(9B|9C|A2|A3|BC|B9|B0|E2 00[^>]*)>", "", t)
+        t = re.sub(r"<(9A|9B|9C|A2|A3|BC|B9|B0|E2 00[^>]*)>", "", t)
         t = re.sub(r"<F0 1[CD] 04 F0>", "'", re.sub(r"<F0 (1F|20) 04 F0>", '"', t))
         t = re.sub(r"(<D4 20[^>]*>).*?(?=<D4 21)", r"\1", t)
         t = re.sub(r"<DD 08[^>]*>(<[^>]*>)*<DD 09[^>]*>$", "", t)  # WP closes the last style only when it needs to
         t = re.sub(r"<D0 0[456][^>]*>", "|", t)
         t = re.sub(r"<CF>|<D0 01[^>]*>", "_", t)
+        t = re.sub(r"<D0 (0A|0B|11)[^>]*>", lambda m: {"0A": "<C6>", "0B": "<C5>", "11": "<BF>"}[m[1]], t)
         return re.sub(r"<[^>]*>|[^<]", lambda m: m[0] if m[0][0] == "<" else m[0].lower(), t)
     return plain(a) == plain(b)
 
@@ -144,11 +145,11 @@ def run(cases, display: int, name: str, out: Path, cli: Path, stall: float, extr
         wp.name = name
         first = 1
         while first <= len(cases):
-            source = HEAD
-            for k in range(first, len(cases) + 1):
+            source, stop = HEAD, min(len(cases), first + 24)  # xwp ends by itself when a macro is too long
+            for k in range(first, stop + 1):
                 label, file, body = cases[k - 1]
                 source += f'FileOpen ("/batch/in/{k}.wp")\n' if file else "FileNew ()\n"
-                source += f'{body}\nFileSave ("/batch/out/{k}.wpd"; WordPerfect_60!; Yes!)\n'
+                source += f'{body}\nSelectOff ()\nFileSave ("/batch/out/{k}.wpd"; WordPerfect_60!; Yes!)\n'
                 source += "" if label.endswith("!") else "Close (No!)\n"
             (batch / "m.src").write_text(source)
             done = subprocess.run([str(cli), "encode-macro", "--src", str(batch / "m.src"),
@@ -157,8 +158,8 @@ def run(cases, display: int, name: str, out: Path, cli: Path, stall: float, extr
                 sys.exit(f"encode-macro: {done.stderr}")
             wp.docker(f"cp /batch/m.wcm /work/m.wcm; exec setarch x86_64 -R /usr/lib/wp8/wpbin/xwp "
                       f"-display :{display} -macro /work/m.wcm", detach=True)
-            last = time.monotonic()
-            while first <= len(cases):
+            last, began = time.monotonic(), first
+            while first <= stop:
                 saved = batch / "out" / f"{first}.wpd"
                 if saved.is_file() and saved.stat().st_size > 16:
                     time.sleep(0.25)
@@ -166,9 +167,10 @@ def run(cases, display: int, name: str, out: Path, cli: Path, stall: float, extr
                     first, last = first + 1, time.monotonic()
                     continue
                 if compiler_error(display):
+                    time.sleep(1.5)  # another message can stand in front of it
                     wp.shot(out / "compile.png")
                     sys.exit(f"WP cannot compile the macro, see {out}/compile.png")
-                allowed = stall + (10 if last and first == 1 else 0)
+                allowed = stall + (10 if first == began else 0)
                 if not wp.alive() or time.monotonic() - last > allowed:
                     wp.shot(out / f"stall_{first}.png")
                     found[names[first - 1]] = None

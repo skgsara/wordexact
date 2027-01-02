@@ -93,9 +93,15 @@ fn searches_stop_call_and_place_the_cursor_as_in_wp() {
 #[test]
 fn undo_takes_back_what_wp_takes_back() {
     for (source, want) in [
-        ("Type (\"a\")\nHardReturn ()\nType (\"b\")\nUndo ()", "a\nb"),
-        ("Type (\"a\")\nPosLineBeg ()\nType (\"b\")\nUndo ()\nType (\"x\")", "bxa"),
-        ("Type (\"a\")\nPosLineBeg ()\nType (\"b\")\nUndo ()\nUndo ()\nType (\"x\")", "xa"),
+        // Texts that WP's QuickCorrect leaves alone: a letter it makes a capital is a step of its own.
+        ("Type (\"Q a\")\nHardReturn ()\nType (\"b\")\nUndo ()\nType (\"x\")", "x"),
+        ("Type (\"Q a\")\nPosLineBeg ()\nType (\"b\")\nUndo ()\nType (\"x\")", "xQ a"),
+        ("Type (\"Q a\")\nPosLineBeg ()\nType (\"b\")\nUndo ()\nUndo ()\nType (\"x\")", "x"),
+        ("Type (\"Q a\")\nUndo ()\nRedo ()\nType (\"x\")", "Q ax"),
+        ("Type (\"Q a\")\nUndo ()\nType (\"b\")\nRedo ()", "b"),
+        ("Type (\"Q a\")\nAttributeAppearanceOn (Bold!)\nType (\"b\")\nUndo ()\nType (\"x\")", "x"),
+        ("Type (\"Q abc\")\nDeleteCharPrevious ()\nDeleteCharPrevious ()\nUndo ()", "Q abc"),
+        ("Type (\"Q abc\")\nSelectWord ()\nType (\"X\")\nUndo ()", "Q abc"),
         ("Type (\"a\")\nLineSpacing (2.0)\nType (\"b\")\nUndo ()", "a"),
         ("Type (\"one two\")\nPosLineBeg ()\nDeleteWord ()\nUndo ()\nType (\"X\")", "oneX two"),
     ] {
@@ -119,7 +125,7 @@ fn text_goes_into_notes_headers_and_styles_until_they_are_left() {
     let parts: Vec<String> = (0..doc.tokens().len()).filter_map(|i| Some(doc.part_text(i)?.1)).collect();
     assert_eq!(parts, ["Yhead"], "a macro that ends inside keeps what it wrote");
 
-    let style = "StyleCreate (\"Mine\"; ParagraphStyle!)\nStyleEditBegin (\"Mine\"; CurrentDoc!)\nAttributeAppearanceOn (Bold!)\nStyleEditEnd (Save!)\nType (\"x\")";
+    let style = "StyleCreate (\"Mine\"; ParagraphStyle!)\nStyleEditBegin (\"Mine\"; CurrentDoc!)\nStyleCodes (WithoutOffCodes!; CurrentDoc!)\nAttributeAppearanceOn (Bold!)\nSubstructureExit ()\nStyleEditEnd (Save!)\nType (\"x\")";
     let (doc, run) = play_with(style, "[]");
     run.unwrap();
     assert_eq!(doc.plain_text(), "x");
@@ -284,8 +290,8 @@ fn styles_from_the_text_and_numbers_without_an_outline() {
     assert_eq!(doc.plain_text(), "one\na.two\nb.three");
     assert!(doc.outline_definitions().is_empty());
 
-    let (doc, _) = play_with("Type (\"one\")\nAttributeAppearanceOn (Bold!)\nType (\"two\")\nUndo ()\nType (\"X\")", "[]");
-    assert_eq!(doc.plain_text(), "oneX");
+    let (doc, _) = play_with("LineSpacing (2.0)\nType (\"Q a\")\nAttributeAppearanceOn (Bold!)\nType (\"two\")\nUndo ()\nType (\"X\")", "[]");
+    assert_eq!(doc.plain_text(), "X");
     assert!(!doc.tokens().iter().any(|t| matches!(t, Token::AttrOn(_) | Token::AttrOff(_))));
     // A font with its size is two codes: text typed over the block takes both away.
     let (doc, _) = play_with("Type (\"one two\")\nPosDocTop ()\nSelectWordNext ()\nFont (\"Courier\"; Size: 20)\nType (\"x\")", "[]");

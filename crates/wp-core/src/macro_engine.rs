@@ -1795,7 +1795,7 @@ enum Flow {
     Jump(String),
 }
 
-struct Interpreter {
+pub(crate) struct Interpreter {
     vars: BTreeMap<String, MacroValue>,
     arrays: BTreeMap<String, BTreeMap<String, MacroValue>>,
     labels: BTreeMap<String, Vec<Stmt>>,
@@ -1808,7 +1808,9 @@ struct Interpreter {
     /// Cells, rectangles and tabular columns.
     selection: crate::macro_select::Selection,
     /// `SelectMode (On!)`: cursor commands extend the block until it is switched off.
-    select_mode: bool,
+    pub(crate) select_mode: bool,
+    /// Where the cursor was before the last command that moved it.
+    pub(crate) cursor_before: Option<usize>,
     /// What the block was made of, as `?BlockActive` tells it: 1 for characters, 2 for words and so on.
     select_unit: i64,
     /// `Typeover (On!)`: typed letters take the place of those behind the cursor.
@@ -1825,7 +1827,9 @@ struct Interpreter {
     replacements: usize,
     /// What `EditCopy` or `EditCut` took, with the packets its codes name. It is pasted while the
     /// clipboard still holds its text.
-    copied: Option<(String, crate::CopiedText, Option<crate::wpd::WpdPrefix>)>,
+    pub(crate) copied: Option<(String, crate::CopiedText, Option<crate::wpd::WpdPrefix>)>,
+    /// The clipboard was put together by `Append`.
+    pub(crate) appended: bool,
     /// For `PosLineUp` and `PosLineDown`, see `macro_layout::move_by_line`.
     line_goal: Option<(usize, i32)>,
     graphics: Option<crate::macro_graphics::Draft>,
@@ -1840,8 +1844,12 @@ struct Interpreter {
     merge_joined: bool,
     dialogs: Vec<crate::macro_dialogs::Draft>,
     /// Notes, headers and styles the macro is inside of.
-    parts: Vec<crate::macro_parts::Part>,
-    box_text: Option<crate::macro_parts::BoxText>,
+    pub(crate) parts: Vec<crate::macro_parts::Part>,
+    /// The style between `StyleEditBegin` and `StyleEditEnd`, with what it was before.
+    pub(crate) edited_style: Option<crate::macro_styles::Edited>,
+    pub(crate) box_text: Option<crate::macro_parts::BoxText>,
+    /// What `SortType`, `SortKeys` and the like have set.
+    pub(crate) sort: Option<crate::merge::SortOptions>,
     /// What `PrintCopies` has set.
     copies: u16,
     search: SearchSettings,
@@ -1852,7 +1860,7 @@ struct Interpreter {
     /// Where a command sends the macro.
     jump: Option<(String, bool)>,
     /// States before changes, kept only for a macro that has an `Undo` command.
-    undo: Option<MacroUndo>,
+    undo: Option<crate::macro_undo::MacroUndo>,
 }
 
 /// What `SearchCaseSensitive`, `MatchPositionAfter` and the like have set.
@@ -1861,6 +1869,8 @@ struct SearchSettings {
     case_sensitive: bool,
     whole_word: bool,
     in_selection: bool,
+    /// `SearchWrap (Yes!)`: go on at the other end of the document.
+    wrap: bool,
     /// The format the text must have, and the one the new text gets.
     like: TextFormat,
     new: TextFormat,
@@ -1877,35 +1887,6 @@ enum MatchPlace {
     Extend,
     Before,
     After,
-}
-
-/// A document before a change.
-struct Before {
-    /// The document it belongs to: each open document, and each note or header while the macro is
-    /// inside of it, is undone by itself.
-    of: u64,
-    doc: Document,
-    /// One `Undo` more is needed for it.
-    more: bool,
-}
-
-/// The states that `Undo` keeps together have no more codes than this, but for the last one.
-const UNDO_TOKENS: usize = 8_000_000;
-
-#[derive(Default)]
-struct MacroUndo {
-    states: Vec<Before>,
-    last: LastChange,
-}
-
-/// What the command before did.
-#[derive(Default, Clone, Copy, PartialEq)]
-enum LastChange {
-    /// A move, a deletion, or nothing yet.
-    #[default]
-    Other,
-    Code,
-    Typing,
 }
 
 /// Whether the macro has a command of this name anywhere.
@@ -1934,6 +1915,10 @@ impl Interpreter {
             on_error: None,
             last_selection: None,
             selection: Default::default(),
+            edited_style: None,
+            sort: None,
+            cursor_before: None,
+            appended: false,
             select_mode: false,
             select_unit: 1,
             typeover: false,
@@ -1964,7 +1949,7 @@ impl Interpreter {
             on_not_found: None,
             not_found_off: false,
             jump: None,
-            undo: uses_command(&program.statements, "Undo").then(MacroUndo::default),
+            undo: uses_command(&program.statements, "Undo").then(Default::default),
         }
     }
 
@@ -2238,22 +2223,21 @@ impl Interpreter {
             }
             Stmt::Command { name, args } => {
                 self.commands_executed += 1;
-                let kept = self.undo.as_ref().map(|u| (u.states.len(), u.last, (host.document().doc_id(), host.document().revision())));
-                self.keep_for_undo(name, host);
+                let kept = self.undo.as_mut().map(|u| u.keep(name, host));
                 let setting = crate::code_place::code_of_command(&name.to_ascii_lowercase());
                 let was = (host.document().doc_id(), host.document().revision());
+                let from = host.document().cursor();
                 let block = host.selection_anchor().is_some_and(|a| a != host.document().cursor());
                 self.exec_command(name, args, host)?;
+                if name.get(..3).is_some_and(|n| n.eq_ignore_ascii_case("pos")) {
+                    self.cursor_before = Some(from);
+                }
                 if let Some((group, subgroup)) = setting.filter(|_| !block && was != (host.document().doc_id(), host.document().revision())) {
                     let layout = host.laid_out();
                     host.document_mut().settle_new_code(group, subgroup, layout.as_deref());
                 }
-                if let (Some((states, last, revision)), Some(undo)) = (kept, &mut self.undo) {
-                    if undo.states.len() > states && (host.document().doc_id(), host.document().revision()) == revision {
-                        // Nothing was changed: there is nothing to take back.
-                        undo.states.truncate(states);
-                        undo.last = last;
-                    }
+                if let (Some(mark), Some(undo)) = (kept, &mut self.undo) {
+                    undo.settle(mark, host);
                 }
                 match self.jump.take() {
                     Some((label, true)) => self.exec_stmt(&Stmt::Call(label), host),
@@ -2264,56 +2248,8 @@ impl Interpreter {
         }
     }
 
-    /// Keep the document as it is before the command `name` changes it, if the macro has `Undo`.
-    fn keep_for_undo(&mut self, name: &str, host: &dyn MacroHost) {
-        let Some(undo) = &mut self.undo else { return };
-        let name = name.to_ascii_lowercase();
-        let now = |more: bool| Before { of: host.document().doc_id(), doc: host.document().clone(), more };
-        if name == "undo" || name.starts_with("pos") || name.starts_with("select") {
-            undo.last = LastChange::Other;
-        } else if matches!(&name[..], "type" | "typechar" | "hardreturn" | "tab" | "hardspace") {
-            if undo.last != LastChange::Typing {
-                // Live WP 8.1 takes typed text back at once only behind a code that was put in just
-                // before; otherwise its first `Undo` does nothing.
-                undo.states.push(now(undo.last == LastChange::Other));
-            }
-            undo.last = LastChange::Typing;
-        } else {
-            undo.states.push(now(false));
-            undo.last = if name.starts_with("delete") { LastChange::Other } else { LastChange::Code };
-        }
-        let mut left = UNDO_TOKENS;
-        let kept = undo.states.iter().rev().take(100).take_while(|s| {
-            let fits = left > 0;
-            left = left.saturating_sub(s.doc.tokens().len());
-            fits
-        });
-        let over = undo.states.len() - kept.count();
-        undo.states.drain(..over);
-    }
-
-    fn undo_change(&mut self, host: &mut dyn MacroHost) {
-        let Some(undo) = &mut self.undo else { return };
-        let id = host.document().doc_id();
-        let Some(at) = undo.states.iter().rposition(|s| s.of == id) else { return };
-        if std::mem::take(&mut undo.states[at].more) {
-            return;
-        }
-        let before = undo.states.remove(at);
-        host.set_selection_anchor(None);
-        let doc = host.document_mut();
-        doc.go_back_to(&before.doc);
-        // Attribute codes with nothing between them go too.
-        while let (Some(Token::AttrOn(on)), Some(Token::AttrOff(off))) = (doc.cursor().checked_sub(1).and_then(|i| doc.tokens().get(i)), doc.tokens().get(doc.cursor())) {
-            if on != off {
-                break;
-            }
-            doc.delete_range(doc.cursor() - 1, doc.cursor() + 1);
-        }
-    }
-
     /// A search or a command found nothing.
-    fn not_found(&mut self, what: &str) -> Result<(), MacroError> {
+    pub(crate) fn not_found(&mut self, what: &str) -> Result<(), MacroError> {
         match &self.on_not_found {
             Some(target) => self.jump = Some(target.clone()),
             None if self.not_found_off => {}
@@ -2383,6 +2319,22 @@ impl Interpreter {
         Ok(out)
     }
 
+    /// Note something the engine does not know, each once.
+    pub(crate) fn say_unknown(&mut self, what: String) {
+        if !self.unknown_commands.contains(&what) {
+            self.messages.push(format!("unknown command {what}: skipped"));
+            self.unknown_commands.push(what);
+        }
+    }
+
+    pub(crate) fn set_variable(&mut self, name: &str, value: MacroValue) {
+        self.vars.insert(name.to_ascii_lowercase(), value);
+    }
+
+    pub(crate) fn drop_variable(&mut self, name: &str) {
+        self.vars.remove(&name.to_ascii_lowercase());
+    }
+
     fn assign(&mut self, target: crate::macro_dialogs::Target, value: MacroValue) {
         match target.key {
             Some(key) => drop(self.arrays.entry(target.name).or_default().insert(key, value)),
@@ -2393,7 +2345,7 @@ impl Interpreter {
     /// Commands that need the variables among their arguments. `false` if `name` is none of them.
     fn run_with_variables(&mut self, name: &str, raw: &[CallArg], args: &[(Option<String>, MacroValue)], host: &mut dyn MacroHost) -> Result<bool, MacroError> {
         use crate::macro_dialogs as d;
-        if !(name.starts_with("xdialog") || matches!(name, "getstring" | "fileexists" | "discard" | "numstr")) {
+        if !(name.starts_with("xdialog") || matches!(name, "getstring" | "fileexists" | "directoryexists" | "environmentget" | "discard" | "numstr")) {
             return Ok(false);
         }
         let given = d::Given { variables: self.targets(raw, host)?, values: args };
@@ -2412,6 +2364,18 @@ impl Interpreter {
                 let there = Path::new(&given.text(&["filename"], 1)).exists();
                 if let Some(target) = given.target(&["variable"], 0) {
                     self.assign(target, MacroValue::Bool(there));
+                }
+            }
+            "directoryexists" => {
+                let there = Path::new(&given.text(&["directory"], 1)).is_dir();
+                if let Some(target) = given.target(&["variable"], 0) {
+                    self.assign(target, MacroValue::Bool(there));
+                }
+            }
+            "environmentget" => {
+                let value = std::env::var(given.text(&["envvariable"], 1)).unwrap_or_default();
+                if let Some(target) = given.target(&["macrovariable"], 0) {
+                    self.assign(target, MacroValue::Str(value));
                 }
             }
             // The old form of the function: the variable, the decimals, the number.
@@ -2478,8 +2442,7 @@ impl Interpreter {
     fn search(&mut self, backward: bool, host: &mut dyn MacroHost) -> Result<(), MacroError> {
         let doc = host.document();
         let cursor = doc.cursor();
-        // `SearchWrap` has no effect on a macro in live WP 8.1: behind the last match the search fails.
-        let options = FindOptions { backward, wrap: false, case_sensitive: self.search.case_sensitive, whole_word: self.search.whole_word };
+        let options = FindOptions { backward, wrap: self.search.wrap, case_sensitive: self.search.case_sensitive, whole_word: self.search.whole_word };
         let block = host.selection_anchor().map(|a| (a.min(cursor), a.max(cursor))).filter(|_| self.search.in_selection);
         let from = match block {
             Some((lo, hi)) => if backward { hi } else { lo },
@@ -3012,7 +2975,7 @@ impl Interpreter {
 
     /// A cursor command ends a block unless `SelectMode (On!)` holds it: then the block grows
     /// or shrinks with the cursor, as in WP 8.1.
-    fn before_cursor_command(&mut self, host: &mut dyn MacroHost) {
+    pub(crate) fn before_cursor_command(&mut self, host: &mut dyn MacroHost) {
         if !self.select_mode {
             host.set_selection_anchor(None);
         }
@@ -3047,6 +3010,7 @@ impl Interpreter {
         let (text, copied) = (doc.plain_text_range(lo, hi), doc.copied_range(lo, hi));
         let prefix = if copied.is_plain() { None } else { doc.wpd_prefix().cloned() };
         host.clipboard_set(&text);
+        self.appended = false;
         self.copied = Some((text, copied, prefix));
     }
 
@@ -3161,7 +3125,7 @@ impl Interpreter {
         }
     }
 
-    fn exec_command(
+    pub(crate) fn exec_command(
         &mut self,
         name: &str,
         raw_args: &[CallArg],
@@ -3170,7 +3134,7 @@ impl Interpreter {
         let lower = name.to_ascii_lowercase();
         // These have the variable of a control or an answer among their arguments, and `Application` has
         // words that are no variables.
-        self.unset_allowed = lower.starts_with("xdialog") || matches!(&lower[..], "getstring" | "fileexists" | "discard" | "numstr" | "application");
+        self.unset_allowed = lower.starts_with("xdialog") || matches!(&lower[..], "getstring" | "fileexists" | "directoryexists" | "environmentget" | "discard" | "numstr" | "application");
         let args = self.eval_args(raw_args, host);
         self.unset_allowed = false;
         let mut args = crate::macro_params::in_order(&lower, args?);
@@ -3277,6 +3241,9 @@ impl Interpreter {
             if crate::macro_graphics::run(&mut self.graphics, &lower, &args, host.document_mut()) {
                 return Ok(());
             }
+        }
+        if self.style_command(&lower, &args, host)? || self.wider(&lower, raw_args, &args, host)? {
+            return Ok(());
         }
         match lower.as_str() {
             "application" | "comment" | "macrocommandinserter" | "local" | "global" => {}
@@ -3413,14 +3380,6 @@ impl Interpreter {
                 } else if host.show_reveal_codes() || crate::macro_layout::step_to_letter(host.document_mut(), true) {
                     host.document_mut().delete_forward();
                 }
-            }
-            "deleteword" => {
-                let doc = host.document();
-                let (s, e) = doc.word_bounds_at(doc.cursor());
-                if s != e {
-                    host.document_mut().delete_range(s, e);
-                }
-                host.set_selection_anchor(None);
             }
             "deletetoendofline" => {
                 let cur = host.document().cursor();
@@ -4127,6 +4086,8 @@ impl Interpreter {
                     if only.is_none() && self.selection.paste(host) {
                         return Ok(());
                     }
+                    // A word gets a space where it would touch another, but not what `Append` has put together.
+                    let start = (!self.appended).then(|| host.document().cursor());
                     match &self.copied {
                         Some((of, copied, prefix)) if *of == text && only == Some(false) => {
                             let codes: crate::CopiedText =
@@ -4145,6 +4106,9 @@ impl Interpreter {
                             let text: crate::CopiedText = Self::typed_tokens(&text).collect();
                             host.document_mut().insert_copied_from(None, &text);
                         }
+                    }
+                    if let Some(start) = start {
+                        crate::space_pasted_words(host.document_mut(), start);
                     }
                 }
             }
@@ -4172,7 +4136,7 @@ impl Interpreter {
             "matchextendselection" => self.search.place = MatchPlace::Extend,
             "matchpositionbefore" => self.search.place = MatchPlace::Before,
             "matchpositionafter" => self.search.place = MatchPlace::After,
-            "searchwrap" => {}
+            "searchwrap" => self.search.wrap = Self::arg(&args, &["state"], 0).is_none_or(MacroValue::as_bool),
             // Yes or No; then the attributes, the name of the font and its family, or the size.
             "matchwithattributes" | "matchwithfont" | "matchwithfontsize" | "replacewithattributes" | "replacewithfont" | "replacewithfontsize" => {
                 let on = Self::arg(&args, &["state"], 0).is_none_or(MacroValue::as_bool);
@@ -4194,7 +4158,12 @@ impl Interpreter {
             "notfound" => {
                 self.not_found_off = Self::arg(&args, &["state"], 0).is_some_and(|v| v.as_string().to_ascii_lowercase().starts_with("off"));
             }
-            "undo" => self.undo_change(host),
+            "undo" | "redo" => {
+                // WP stops with a message when there is nothing left to take back.
+                if !self.undo.as_mut().is_some_and(|u| u.step(lower == "undo", host)) {
+                    host.log_message(&format!("{name}: there is nothing to {}", if lower == "undo" { "take back" } else { "do again" }));
+                }
+            }
             "blockoff" => host.set_selection_anchor(None),
             // Only the person starts programs.
             "appexecute" => self.messages.push(format!("AppExecute: {} was not started", Self::arg(&args, &["commandline"], 0).map(MacroValue::as_string).unwrap_or_default())),
@@ -4361,36 +4330,6 @@ impl Interpreter {
                 if s < e {
                     host.document_mut().delete_range(s, e);
                 }
-            }
-            "selectsentence" => {
-                let doc = host.document();
-                let min = doc.min_cursor();
-                let len = doc.tokens().len();
-                let cur = doc.cursor();
-                let mut s = cur;
-                while s > min {
-                    match doc.tokens().get(s - 1).map(Token::typed).as_deref() {
-                        Some(Token::HardReturn | Token::HardPage) => break,
-                        Some(Token::Char('.' | '!' | '?')) => break,
-                        _ => s -= 1,
-                    }
-                }
-                while s < len && matches!(doc.tokens().get(s), Some(Token::Char(' '))) {
-                    s += 1;
-                }
-                let mut e = cur;
-                while e < len {
-                    match doc.tokens().get(e).map(Token::typed).as_deref() {
-                        Some(Token::HardReturn | Token::HardPage) => break,
-                        Some(Token::Char('.' | '!' | '?')) => {
-                            e += 1;
-                            break;
-                        }
-                        _ => e += 1,
-                    }
-                }
-                host.set_selection_anchor((s != e).then_some(s));
-                host.document_mut().set_cursor(e);
             }
             "selectparagraph" => {
                 // With its hard return.
@@ -4688,7 +4627,7 @@ impl Interpreter {
                             .unwrap_or(1),
                     },
                     "counterdisplay" => CounterAction::Display,
-                    _ => CounterAction::IncreaseAndDisplay,
+                    _ => CounterAction::Increase,
                 };
                 host.document_mut().insert_counter_op(&name, level, action);
             }
@@ -5298,6 +5237,10 @@ impl Interpreter {
                 let lbl_doc = build_labels_document(&preset.spec(), &entries)
                     .map_err(|e| MacroError::RuntimeError(format!("LabelsCreate: {e}")))?;
                 host.set_document(lbl_doc);
+            }
+            "sort" if self.sort.is_some() => {
+                let opts = self.sort.clone().unwrap_or_default();
+                let _ = sort_document(host.document_mut(), &opts);
             }
             "sort" => {
                 let record_type = Self::arg(&args, &["type", "recordtype"], 0)

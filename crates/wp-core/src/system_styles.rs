@@ -161,6 +161,16 @@ impl Document {
         pid.is_some_and(|pid| self.turn_style_on(pid, block))
     }
 
+    /// The packet of the system style `number`, added if the document has none.
+    pub(crate) fn system_style_packet(&mut self, number: u8) -> Option<u16> {
+        if let 68..=72 = number {
+            return Some(self.ensure_builtin_heading_style(number - 67));
+        }
+        let pid = add(self.ensure_wpd_prefix_mut(), number);
+        self.note_prefix_mutated();
+        pid
+    }
+
     /// What a new header, footer or watermark holds in live WP 8.1: its style around the style of the document.
     /// `which`: header A and B, footer A and B, watermark A and B.
     pub(crate) fn header_start(&mut self, which: u8) -> Vec<Token> {

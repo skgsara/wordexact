@@ -121,6 +121,10 @@ impl Document {
                 tokens.remove(0);
             }
         }
+        // What is still on at the end goes on with the text that gets the style.
+        while matches!(tokens.last(), Some(Token::AttrOff(_))) {
+            tokens.pop();
+        }
         let held = |p: &crate::wpd::prefix::WpdPrefix| edited.wpd_prefix().is_none_or(|e| p.holds_packets_of(e, &tokens));
         if !self.wpd_prefix().is_some_and(held) {
             if let Some(source) = edited.wpd_prefix() {

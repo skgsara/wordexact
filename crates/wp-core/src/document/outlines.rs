@@ -203,6 +203,24 @@ impl Document {
         self.level_style_codes_here().map(|(_, level)| level)
     }
 
+    /// Give the item at the cursor these numbers, from the first level on, or its own level if there is only
+    /// one: the code stands in front of the item with the numbers used before (live WP 8.1).
+    pub fn set_outline_numbers(&mut self, numbers: &[u32]) -> bool {
+        let Some((codes, level)) = self.level_style_codes_here().filter(|_| !numbers.is_empty()) else { return false };
+        let numbers = &numbers[..numbers.len().min(8)];
+        let first = if numbers.len() == 1 { level - 1 } else { 0 };
+        let mut nd = vec![numbers.len() as u8, first];
+        for (i, n) in numbers.iter().enumerate() {
+            let used = if i + 1 == numbers.len() { n.saturating_sub(1) } else { *n };
+            nd.extend((used.min(0xFFFF) as u16).to_le_bytes());
+        }
+        let code = RawVariableFunction::from_nd(0xD8, 0x06, &nd);
+        self.splice_tokens_raw(codes.start, codes.start, vec![Token::RawVariable(code)]);
+        self.cursor += 1;
+        self.renumber_outline_items();
+        true
+    }
+
     /// Whether the cursor stands at the start of an item's text.
     pub fn is_at_item_start(&self) -> bool {
         let shown = |r: std::ops::Range<usize>| self.tokens.iter_range(r).any(|t| t.to_plain_text().is_some());
@@ -213,6 +231,9 @@ impl Document {
     /// text it moves the item down and leaves an empty line in front of it.
     pub fn press_enter_key(&mut self) {
         let Some((codes, level)) = self.level_style_codes_here() else {
+            if self.enter_key_of_style() {
+                return;
+            }
             return self.insert_token(Token::HardReturn);
         };
         let end = (codes.end..self.tokens.len())

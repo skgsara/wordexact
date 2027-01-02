@@ -183,31 +183,17 @@ pub(crate) fn run(
             let Some(at) = at else { return Some(false) };
             enter(parts, host, Place::Code(at))
         }
-        "styleeditbegin" => {
-            let style = word(0);
-            let doc = host.document_mut();
-            let edited = match &style[..] {
-                "doc" | "docstyle" | "documentstyle" => Some(EditedStyle::Document),
-                _ => {
-                    let wanted = args.0.first().map(|a| a.1.as_string()).unwrap_or_default();
-                    let plain = style.strip_suffix("style").unwrap_or(&style).to_string();
-                    let known = doc.styles().into_iter().find(|s| s.name.eq_ignore_ascii_case(&wanted) || s.name.to_lowercase().replace(' ', "") == plain);
-                    known.map(|s| EditedStyle::Style(s.pid))
-                }
-            };
-            edited.is_some_and(|e| enter(parts, host, Place::Style(e)))
-        }
-        "styleeditend" => {
-            let keep = word(0) != "cancel";
-            if !matches!(parts.last(), Some(Part { place: Place::Style(_), .. })) {
-                return Some(true);
-            }
-            leave(parts, host, keep, text)
-        }
-        // Which half of the codes is shown; ours are both in the same text.
-        "stylecodes" => true,
         _ => return None,
     })
+}
+
+/// Go into the codes of a style.
+pub(crate) fn enter_style(parts: &mut Vec<Part>, host: &mut dyn MacroHost, style: EditedStyle) -> bool {
+    enter(parts, host, Place::Style(style))
+}
+
+pub(crate) fn in_style(parts: &[Part]) -> bool {
+    matches!(parts.last(), Some(Part { place: Place::Style(_), .. }))
 }
 
 /// Enter the full form that was just marked.

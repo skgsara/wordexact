@@ -2810,7 +2810,7 @@ impl RawVariableFunction {
         self.group == 0xDB && self.subgroup == 0x86
     }
 
-    fn from_nd(group: u8, subgroup: u8, nd: &[u8]) -> Self {
+    pub(crate) fn from_nd(group: u8, subgroup: u8, nd: &[u8]) -> Self {
         let len = (nd.len().min(u16::MAX as usize)) as u16;
         let [l0, l1] = len.to_le_bytes();
         let mut body = Vec::with_capacity(3 + nd.len());

@@ -28,6 +28,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod outlines;
 mod block_edit;
 mod cell_block;
+mod table_cells;
+pub(crate) use table_cells::NumbersOf;
 pub use cell_block::{CellBlock, CellCopy, CopiedCells, DeleteTable};
 pub(crate) use block_edit::nested_tables_as_text;
 pub use block_edit::DEFAULT_HIGHLIGHT;

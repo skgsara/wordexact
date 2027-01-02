@@ -53,6 +53,10 @@ pub mod macro_measure;
 mod macro_more;
 mod macro_params;
 mod macro_print;
+mod macro_undo;
+mod macro_wider;
+mod macro_styles;
+mod style_properties;
 mod macro_parts;
 mod macro_refs;
 mod as_you_go;
@@ -169,6 +173,7 @@ pub use gap_buffer::GapBuffer;
 pub use selection::{delete_words, space_pasted_words, SelectKind, SelectShape};
 pub use macro_layout::{move_by_character, step_to_letter, LayoutMemory, MacroLayout};
 pub use token_buffer::TokenBuffer;
+pub use style_properties::{StyleEnter, StyleProperties};
 pub use undo::{PrefixDelta, TokenPatch, UndoEntry, UndoLog};
 pub use export::{
     base14_font_name, char_to_winansi, export_pdf, export_pdf_document, export_pdf_with_options,
