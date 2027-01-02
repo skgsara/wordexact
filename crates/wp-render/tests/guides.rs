@@ -7,7 +7,8 @@ use wp_render::{Guides, PageRenderer, RenderConfig};
 fn gray(doc: &Document, config: &RenderConfig) -> usize {
     let view = PageRenderer::new().render_with_metrics(doc, config);
     let [r, g, b] = config.margin_guide_rgb;
-    view.buffer.as_bytes().chunks(4).filter(|p| p[..3] == [r, g, b]).count()
+    // Those of tables are a little darker.
+    view.buffer.as_bytes().chunks(4).filter(|p| p[..3] == [r, g, b] || p[..3] == [200; 3]).count()
 }
 
 #[test]

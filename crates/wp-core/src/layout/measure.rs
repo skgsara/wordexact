@@ -34,7 +34,7 @@ pub(super) fn space_sub(metrics: &dyn FontMetricsProvider, style: &FontStyle) ->
 
 /// What justification adds to the spaces of a line.
 ///
-/// WP counts it in pixels of its window at 100 % (12 WPU): the width of the line less that of its
+/// WP counts it in pixels of its window (12 WPU at 100 %, by which the lines are laid out): the width of the line less that of its
 /// text, each rounded to whole pixels, divided among the spaces in 1/256 pixel, rounded towards 0.
 /// The spaces before a letter then move it by whole WPU, rounded towards 0. Found from the columns of 4,000
 /// letters in 56 justified lines of WP's window, all of which it gives.
@@ -44,15 +44,26 @@ pub(super) struct SpaceExtra {
     each: i64,
     /// Spaces that get 1/3000 WPU more, when `unit` is that.
     more: i64,
-    in_pixels: bool,
+    /// WPU to a pixel, if `unit` is 1/256 pixel.
+    pixel: Option<i64>,
 }
 
 impl SpaceExtra {
     /// For text `text` WPU wide with `spaces` spaces in a line `room` WPU wide.
     pub(super) fn of_line(room: i32, text: i32, spaces: i64) -> Self {
-        let pixels = |wpu: i32| (i64::from(wpu) + 6).div_euclid(12);
+        Self::in_window(room, text, spaces, 12)
+    }
+
+    /// The same in a window with `pixel` WPU to a pixel.
+    pub(super) fn in_window(room: i32, text: i32, spaces: i64, pixel: i64) -> Self {
+        let pixels = |wpu: i32| (2 * i64::from(wpu) + pixel).div_euclid(2 * pixel);
         let missing = pixels(room) - pixels(text);
-        Self { each: if spaces > 0 { missing * 256 / spaces } else { 0 }, more: 0, in_pixels: true }
+        Self { each: if spaces > 0 { missing * 256 / spaces } else { 0 }, more: 0, pixel: Some(pixel) }
+    }
+
+    /// WPU that `spaces` spaces get together, when counted in pixels.
+    pub(super) fn before(&self, spaces: i64) -> i64 {
+        spaces * self.each * self.pixel.unwrap_or(0) / 256
     }
 
     /// Exactly `total_sub` in all.
@@ -60,7 +71,7 @@ impl SpaceExtra {
         if spaces == 0 {
             return Self::default();
         }
-        Self { each: total_sub.div_euclid(spaces), more: total_sub.rem_euclid(spaces), in_pixels: false }
+        Self { each: total_sub.div_euclid(spaces), more: total_sub.rem_euclid(spaces), pixel: None }
     }
 
     pub(super) fn is_none(&self) -> bool {
@@ -69,9 +80,8 @@ impl SpaceExtra {
 
     /// For the space number `index` of the line, counted from 0.
     pub(super) fn of_space(&self, index: i64) -> i64 {
-        if self.in_pixels {
-            let before = |spaces: i64| spaces * self.each * 12 / 256;
-            return (before(index + 1) - before(index)) * SUB_WPU_PER_WPU;
+        if self.pixel.is_some() {
+            return (self.before(index + 1) - self.before(index)) * SUB_WPU_PER_WPU;
         }
         self.each + i64::from(index < self.more)
     }
@@ -143,8 +153,9 @@ const PRINTER_TIMES_DEPTH: [(u32, [i32; 3]); 18] = [
     (1800, [4, 8, 14]), (2000, [4, 8, 15]), (2400, [4, 10, 18]), (3000, [5, 12, 22]),
 ];
 
-/// See [`PRINTER_TIMES_DEPTH`]. Other faces are measured like their regular one; only the bold
-/// italic of Roman-WP stands a little higher (in WP's print: 1, 2, 4 WPU at 12, 24 and 48 point).
+/// See [`PRINTER_TIMES_DEPTH`]. Other faces are measured like their regular one; only the bold italic of Roman-WP stands
+/// a little higher and that of Bitstream Arrus a little lower, in the window and in print. Read with `?Line` from lines
+/// that mix it with upright text in 45 sizes from 6 to 28.5 point; Helve-WP has no difference.
 fn style_depth(style: &FontStyle) -> i32 {
     // Asked for every character, and nearly always for the style of the one before.
     thread_local!(static LAST: Cell<Option<(FontStyle, i32)>> = const { Cell::new(None) });
@@ -171,10 +182,16 @@ fn style_depth_of(style: &FontStyle) -> i32 {
         let scaled = i64::from(depths[column]) * i64::from(style.size_50pt);
         return div_round_i64(scaled, i64::from(size.max(1))) as i32;
     }
-    if column == 2 && style.family.starts_with("Roman-WP") {
-        return -((style.size_50pt / 600) as i32);
+    // Cap height and depth of the regular and the italic face: bold italic text stands as the italic one says.
+    const MIXED: [(&str, [(i32, i32); 2]); 2] =
+        [("Roman-WP", [(662, 210), (661, 197)]), ("Bitstream Arrus", [(729, 289), (729, 294)])];
+    match MIXED.iter().find(|(name, _)| column == 2 && style.family.starts_with(name)) {
+        Some((_, marks)) => {
+            let [regular, italic] = marks.map(|(cap, depth)| line_split(style.size_50pt, cap, depth, false).0);
+            regular - italic
+        }
+        None => 0,
     }
-    0
 }
 
 /// A font's answers, remembered while one page is laid out: text asks for the same few styles
@@ -514,5 +531,16 @@ mod tests {
         for (size, wpu) in [(600, 67), (500, 56), (200, 22), (2400, 267)] {
             assert_eq!(space_sub(&FallbackMetrics, &style(size)), wpu * SUB_WPU_PER_WPU);
         }
+    }
+
+    /// Lines of upright and bold italic text in WP 8.1: how much higher than one of upright text alone.
+    #[test]
+    fn bold_italic_text_makes_a_mixed_line_higher() {
+        let more = |family: &str, size_50pt| {
+            style_depth_of(&FontStyle { family: family.into(), bold: true, italic: true, size_50pt })
+        };
+        assert_eq!([375, 400, 550, 600, 650, 700, 1000, 1025, 1275].map(|s| more("Roman-WP", s)), [0, -1, -2, -1, -2, -1, -1, -3, -3]);
+        assert_eq!([500, 550, 650, 700, 1250].map(|s| more("Bitstream Arrus", s)), [1, 1, 0, 1, 2]);
+        assert_eq!(more("Helve-WP", 1000), 0);
     }
 }

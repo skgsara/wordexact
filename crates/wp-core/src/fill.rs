@@ -33,8 +33,92 @@ pub struct FillPattern {
     pub bg: [u8; 3],
 }
 
-/// `true` where a pattern has its foreground color. `None` for the pictorial patterns (tiles,
-/// shingles, waves and the like), which wordexact shows as a tint.
+/// The patterns that are little pictures. WP's are artwork and are not copied: these are drawn by rules of our own,
+/// repeat every 16 pixels as WP's do and read as the same thing.
+fn picture_dot(number: u8, x: i32, y: i32) -> Option<bool> {
+    // Twice the way from the middle of the nearest arch in rows `high` pixels apart, every other row moved by half.
+    let arch = |x: i32, y: i32, wide: i32, high: i32| {
+        let row = y.div_euclid(high);
+        let across = (x + row.rem_euclid(2) * wide / 2).rem_euclid(wide);
+        (2 * across + 1 - wide, 2 * y.rem_euclid(high) + 1)
+    };
+    let round = |(x, y): (i32, i32)| x * x + y * y;
+    Some(match number {
+        // Bricks on a slope.
+        19 => {
+            let (rise, fall) = (x + y, x - y);
+            rise.rem_euclid(8) == 0 || (fall + 8 * rise.div_euclid(8)).rem_euclid(16) < 2
+        }
+        // Scales of a fish: round edges that hang down.
+        20 => {
+            let (across, down) = arch(x, y, 16, 8);
+            match across.abs() {
+                15 => down < 8,
+                13 => (7..11).contains(&down),
+                11 => (9..13).contains(&down),
+                9 | 7 => (11..15).contains(&down),
+                _ => down > 12,
+            }
+        }
+        // Cells of a honeycomb.
+        21 => {
+            let (x, y) = (x.rem_euclid(16), y.rem_euclid(8));
+            match if y < 4 { y } else { 8 - y } {
+                0 => (5..11).contains(&x),
+                1 => x == 4 || x == 11,
+                4 => !(3..13).contains(&x),
+                _ => x == 3 || x == 12,
+            }
+        }
+        // Small clouds.
+        22 => {
+            let (across, down) = arch(x, y, 8, 6);
+            match across.abs() {
+                7 => down > 4,
+                5 => down == 3,
+                _ => down == 1,
+            }
+        }
+        // A wire fence: steep wires that are twisted where they cross.
+        23 => {
+            let (x, y) = (x.rem_euclid(8), y.rem_euclid(16));
+            let wire = (if y < 8 { y } else { 15 - y }) / 2;
+            x == wire || x == 7 - wire || wire == 3 && (3..5).contains(&x)
+        }
+        // Woven bands.
+        24 => {
+            let (rise, fall) = (x + y, x - y);
+            let over = (rise.div_euclid(8) + fall.div_euclid(8)).rem_euclid(2) == 0;
+            (if over { rise } else { fall }).rem_euclid(4) < 2
+        }
+        // Balls with a light on them.
+        26 => {
+            let moved = 8 * y.div_euclid(8).rem_euclid(2);
+            let (x, y) = (2 * (x + moved).rem_euclid(16) - 7, 2 * y.rem_euclid(8) - 7);
+            round((x, y)) <= 62 && round((x + 3, y + 3)) > 4
+        }
+        // Waves that are about to break.
+        30 => {
+            let row = y.div_euclid(8);
+            let (x, y) = ((x + 8 * row.rem_euclid(2)).rem_euclid(16), y.rem_euclid(8));
+            match x {
+                0..=9 => y == 6 - x / 2,
+                10 | 11 => y == 1,
+                12 => y == 2 || y == 5,
+                13 => y == 3 || y == 6,
+                _ => y == 7,
+            }
+        }
+        // A wall of round stones.
+        31 => {
+            let (across, down) = arch(x, y, 16, 8);
+            round((across, 16 - down)) > 220
+        }
+        _ => return None,
+    })
+}
+
+/// `true` where a pattern has its foreground color. `None` for a number WP does not have.
 fn pattern_dot(number: u8, x: i32, y: i32) -> Option<bool> {
     let on = |v: i32, period: i32, width: i32| v.rem_euclid(period) < width;
     let plus = |x: i32, y: i32| {
@@ -70,7 +154,7 @@ fn pattern_dot(number: u8, x: i32, y: i32) -> Option<bool> {
         }
         28 => plus(x, y) || plus(x + 8, y + 8),
         29 => x.rem_euclid(8) > y.rem_euclid(8),
-        _ => return None,
+        _ => return picture_dot(number, x, y),
     })
 }
 
@@ -82,14 +166,18 @@ fn pattern_share(number: u8) -> u32 {
         3 | 9 | 11 | 13 | 15 => 13,
         4 | 6 | 29 => 44,
         5 | 7 => 23,
-        18..=20 | 25 => 34,
-        21 | 22 => 21,
-        23 | 30 => 18,
-        24 => 47,
-        26 => 36,
+        18 | 25 => 34,
+        19 => 23,
+        20 => 28,
+        21 => 19,
+        22 => 29,
+        23 => 25,
+        24 => 50,
+        26 => 37,
+        30 => 14,
         27 => 52,
         28 => 35,
-        31 => 37,
+        31 => 33,
         _ => 100,
     }
 }

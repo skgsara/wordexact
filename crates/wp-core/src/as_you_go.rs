@@ -430,7 +430,7 @@ mod tests {
             assert_eq!(doc.plain_text(), "\nX");
         }
         for (keys, text) in [
-            ("*\titem\nsecond", "● item|● second"),
+            ("*\titem\nsecond", "∙ item|∙ second"),
             ("-\titem\nsecond", "– item|– second"),
             ("1.\tfirst\nsecond", "1. First|2. Second"),
             ("c)\tfirst\nsecond", "c) first|d) second"),

@@ -32,12 +32,6 @@ impl Selected {
         (!spans.is_empty()).then_some(Self { spans, shape })
     }
 
-    /// Whether the letter of token `at` is selected.
-    pub(crate) fn holds(&self, at: usize) -> bool {
-        let next = self.spans.partition_point(|&(lo, _)| lo <= at);
-        next.checked_sub(1).is_some_and(|i| at < self.spans[i].1)
-    }
-
     /// The selected places of `page`.
     pub(crate) fn places(&self, page: &PageLayout) -> Vec<Reversed> {
         let text = |line, rect| Reversed { rect, line: Some(line), is_cell: false };
@@ -56,7 +50,7 @@ impl Selected {
                     .map(|r| {
                         let line = &page.lines[r.line_index];
                         let right = if goes_on(line, hi) { page.page_width_wpu - line.margin_right_wpu } else { r.x_end_wpu };
-                        text(r.line_index, [r.x_start_wpu, r.y_top_wpu, right.max(r.x_end_wpu), r.y_top_wpu + r.line_height_wpu])
+                        text(r.line_index, [r.x_start_wpu, r.y_top_wpu, right.max(r.x_start_wpu), r.y_top_wpu + r.line_height_wpu])
                     })
                     .collect()
             }
@@ -120,7 +114,8 @@ mod tests {
                     // The last black column of the block: the letter begins behind it.
                     let row = rect.y + view.scale.wpu_to_px(line.y_top_wpu, config.dpi);
                     let black = |x: i32| view.buffer.get_pixel(x as u32, row as u32) == [0, 0, 0, 255];
-                    let Some(end) = (0..1999).rev().find(|&x| black(x)).map(|x| x + 1) else { panic!("no block") };
+                    // On the page: its edge and shadow are black too.
+                    let Some(end) = (rect.x..rect.x + rect.w).rev().find(|&x| black(x)).map(|x| x + 1) else { panic!("no block") };
                     assert_eq!(
                         plain.hit_test_point(end, y, 0),
                         CanvasHit::Document { token_index: g.token_index },

@@ -58,6 +58,11 @@ impl LayoutLine {
         self.part.as_ref().map(|p| p.pid)
     }
 
+    /// The same, if the part begins with this line.
+    pub fn first_of_part(&self) -> Option<u16> {
+        self.part.as_ref().filter(|p| p.start == 0).map(|p| p.pid)
+    }
+
     fn with_own_numbers(mut self) -> Self {
         if let Some(part) = &self.part {
             (self.start_token, self.end_token) = (part.start, part.end);
@@ -183,6 +188,7 @@ impl DocumentLayout {
                     measured: Vec::new(),
                     boxes: Vec::new(),
                     cell: None,
+                    spread: None,
                     ..last.clone()
                 };
                 page.lines.push(next);
@@ -252,6 +258,7 @@ impl PageLayout {
             grown_wpu: 0,
             measured: Vec::new(),
             cell: None,
+            spread: None,
             part: None,
         }
     }

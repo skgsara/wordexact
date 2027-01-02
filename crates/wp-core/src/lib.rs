@@ -93,6 +93,8 @@ pub mod refs;
 pub mod selection;
 pub mod web_page;
 mod table_edit;
+pub mod greek_marks;
+mod icon_signs;
 pub mod stroke_signs;
 pub mod style_contents;
 mod system_styles;

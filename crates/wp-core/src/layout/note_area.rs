@@ -43,7 +43,7 @@ pub(super) fn separator_rules(
 const CONTINUES: &str = "(continued...)";
 const CONTINUED: &str = "(...continued)";
 
-/// What writes them, in the initial font.
+/// What writes them, in the font in which the note begins.
 pub(super) struct Messages<'a> {
     pub(super) doc: &'a Document,
     pub(super) state: &'a LayoutState,
@@ -53,14 +53,16 @@ pub(super) struct Messages<'a> {
 }
 
 impl Messages<'_> {
-    fn line(&self, text: &str) -> Option<LayoutLine> {
+    fn line(&self, text: &str, first: &LayoutLine) -> Option<LayoutLine> {
+        let begins = first.glyphs.iter().find(|g| g.baseline_y_wpu == first.baseline_y_wpu).map(|g| &g.style);
+        let font = begins.map_or(self.font, |style| (style.family.as_str(), style.size_50pt));
         let tokens: Vec<Token> = text.chars().map(Token::Char).collect();
         layout_subdocument_lines(
             self.doc,
             &tokens,
             self.state,
-            self.font.0,
-            self.font.1,
+            font.0,
+            font.1,
             1,
             1,
             0,
@@ -83,7 +85,7 @@ impl Messages<'_> {
         if goes_on && head.len() < 3 {
             return;
         }
-        if let Some(mut message) = self.line(CONTINUES).filter(|_| head.len() > 1) {
+        if let Some(mut message) = self.line(CONTINUES, &first).filter(|_| head.len() > 1) {
             let mut last = head.remove(head.len() - 1);
             let end = message.glyphs.last().map_or(0, |g| g.x_wpu + g.advance_wpu);
             let by = self.state.page_width_wpu - last.margin_right_wpu - end;
@@ -99,9 +101,12 @@ impl Messages<'_> {
             shift_lines_y(std::slice::from_mut(&mut last), up);
             tail.insert(0, last);
         }
-        let Some(mut message) = self.line(CONTINUED) else { return };
-        // The raised number the note begins with.
-        let number = first.glyphs.iter().take_while(|g| g.baseline_y_wpu < first.baseline_y_wpu);
+        let Some(mut message) = self.line(CONTINUED, &first) else { return };
+        // The raised number the note begins with, and the spaces before it.
+        let raised = |g: &&crate::layout::PositionedGlyph| g.baseline_y_wpu < first.baseline_y_wpu;
+        let spaces = first.glyphs.iter().take_while(|g| g.is_space && !raised(g)).count();
+        let has_number = first.glyphs.get(spaces).is_some_and(|g| raised(&g));
+        let number = first.glyphs.iter().enumerate().take_while(|(i, g)| has_number && (*i < spaces || raised(g))).map(|(_, g)| g);
         let mut glyphs: Vec<_> = number.cloned().collect();
         let start = glyphs.last().map_or(first.x_start_wpu, |g| g.x_wpu + g.advance_wpu);
         let by = start - message.glyphs.first().map_or(0, |g| g.x_wpu);

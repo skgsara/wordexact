@@ -101,7 +101,9 @@ Default. *Table* draws the sides of cells that have no line in the document in t
 pixel wide; *Columns* draws a box around every column, from the top of the columns to where they end.
 *Table Gridlines* draws the sides of all cells so and leaves out their own lines and fills. wordexact does
 the same (`crates/wp-render/src/guides.rs`). The rows and columns of a table without lines and of two
-newspaper columns were compared by eye with a capture of WP of the same file, not pixel by pixel.
+newspaper columns were compared with a capture of WP of the same file. The sides of cells are `C8C8C8`, the margins and columns `CCCCCC`.
+At the right and below the table they are the last pixels of its cells. Where a margin changes on the page the guide line steps with
+it. With *Table Gridlines* WP leaves out the lower side of a cell that spans rows (one case); wordexact draws it.
 
 ## 7. Toolbars
 
@@ -295,7 +297,7 @@ output (`cvt`) and its print:
 
 Seen in WP: a warning, *Web View*, that formatting can be lost, with *Do not show me this message next time I choose Web
 View*, Yes and No. Then a gray (`C0C0C0`) ground, text as wide as the window with margins of 0.1 inch, no page ends, and
-about 200 WPU above every paragraph. Another view brings the document back.
+220 WPU above every paragraph. Another view brings the document back.
 
 The saved file of a Web page differs from the one before in three places:
 
@@ -308,8 +310,10 @@ The saved file of a Web page differs from the one before in three places:
 Page view took the codes out again.
 
 wordexact writes the same codes (`crates/wp-core/src/web_page.rs`) and shows a file with this byte as a Web page. The
-rows of WP's own file stand at the same heights to one pixel for each paragraph, measured from a capture, and the lines are
-as wide to 8 pixels of 806.
+space between two paragraphs is 220 WPU whatever the size of the letters: nine paragraphs of each of 8, 10, 12, 18, 24 and
+36 point stand as far from each other as in WP's window, to one pixel over the whole run (2027-01-02). The nine lines of
+`phase2_gate.wpd` stand in WP's rows. Not explained: in the six documents that begin with a font size code all lines stand
+4 to 10 pixels lower in WP, by the same amount from the first line to the last.
 
 Differences:
 
@@ -330,3 +334,8 @@ Differences:
   Publishing writes title, base and colors, and custom HTML as it stands.
 - WP asks for name and format at the first Save. wordexact saves the file as it is.
 - Notes and headers are edited in a window of their own, as in Draft view.
+
+## Narrow pages and the draft view (reviewer, 2027-01-02)
+A page narrower than the window stands at its left edge in WP (75 %, page view and draft view), and now here too. In the draft view
+WP's guide lines step where a margin changes, as in the page view; wordexact does the same. Not done: WP's draft view has white
+ground instead of a page with edges, and shows the text of a comment in a gray band between the lines.

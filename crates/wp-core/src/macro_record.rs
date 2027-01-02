@@ -494,8 +494,8 @@ fn cell(a: &crate::TableCellStyle, b: &crate::TableCellStyle, out: &mut Vec<Stri
             Some(rgb) => {
                 // A grey is one of WP's fills: the document keeps the color it makes.
                 let pct = if b.shading_pct == 0 { 100 } else { i32::from(b.shading_pct) };
-                let mixed = rgb.map(|c| ((i32::from(c) * pct + 255 * (100 - pct) + 50) / 100) as u8);
-                let grey = (1..=10).map(|p| p * 10).find(|p| mixed == [((255 * (100 - p) + 50) / 100) as u8; 3]);
+                let mixed = rgb.map(|c| ((i32::from(c) * pct + 255 * (100 - pct)) / 100) as u8);
+                let grey = (1..=10).map(|p| p * 10).find(|p| mixed == [((255 * (100 - p)) / 100) as u8; 3]);
                 out.push(match (grey, rgb) {
                     (Some(p), _) => format!("TableCellFillStyle (FillPattern: Fill{p}!)"),
                     (None, [r, g, bl]) => format!("TableCellFillColors (\"\"; {r}; {g}; {bl}; {pct}; \"\"; {r}; {g}; {bl}; {pct})"),

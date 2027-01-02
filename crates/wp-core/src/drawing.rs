@@ -467,7 +467,7 @@ impl VectorShape {
                 vec![VectorPrimitive::PolyCurve { start, segments, closed, fill_rgb, stroke_rgb, stroke_wpu: stroke_wpu.max(1) }]
             }
             Self::Text { x, y, text, size_50pt, rgb, bold } => {
-                vec![VectorPrimitive::Text { x, y, text, size_50pt: size_50pt.max(100), rgb, bold }]
+                vec![VectorPrimitive::Text { x, y, text, size_50pt: size_50pt.max(100), rgb, outline_rgb: None, bold }]
             }
             Self::Polyline { .. } | Self::Polygon { .. } | Self::Curve { .. } | Self::Group { .. } => Vec::new(),
         }
@@ -581,7 +581,8 @@ fn shape_of(p: &VectorPrimitive, dash: u8) -> Option<VectorShape> {
         VectorPrimitive::PolyCurve { start, segments, closed, fill_rgb, stroke_rgb, stroke_wpu } => {
             VectorShape::Curve { start, segments, closed, fill_rgb, stroke_rgb, stroke_wpu, dash }
         }
-        VectorPrimitive::Text { x, y, text, size_50pt, rgb, bold } => VectorShape::Text { x, y, text, size_50pt, rgb, bold },
+        // Letters with an outline of their own cannot be kept.
+        VectorPrimitive::Text { x, y, text, size_50pt, rgb, bold, outline_rgb: None } => VectorShape::Text { x, y, text, size_50pt, rgb, bold },
         _ => return None,
     })
 }

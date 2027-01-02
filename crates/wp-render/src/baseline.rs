@@ -1,150 +1,66 @@
 //! Pixel rows from the top of a line of text to its baseline in WP 8.1's window.
 //!
-//! No formula was found that gives WP's row from the height and depth of a face, so for Roman-WP, Helve-WP, Courier-WP,
-//! Bitstream Arrus and the fonts of a printer it is a table, as for the strikeout: the first font size (1/50 point) with each number of
-//! rows. Measured on 2027-01-01 with one line in each of 42 to 47 sizes from 6 to 36 point (note 29, section 9.14). The
-//! row depends on the size, the zoom, the face of the layout and the face the letters come from, not on where the line stands.
+//! With A the ascent of the face by which the line is laid out and X that of the face its letters come from, both in
+//! WPU with the leading of the line, the baseline is `round(A + X) - round(A)` rows below the first row of the line,
+//! each rounded to pixels on its own. Measured on 2027-01-02 with a line of text in each of 4200 combinations of a
+//! face and a size (`docs/re/29-glyph-rasterizer.md`, section 9.15).
 
-use wp_core::font_choice::{PRINTER_COURIER, PRINTER_TIMES, PRINTER_UNIVERS};
-use wp_core::layout::FontStyle;
+use wp_core::afm::WP81_AUTO_LEADING_WPU;
 
-/// The change lies between two measured sizes, half a point apart up to 20 point; the middle is taken.
-type Steps = &'static [(u16, u8)];
+/// Ascent in WPU of a face with the cap height and descender depth `(cap, depth)`, in 1/1000 em. What the letters
+/// leave free is halved above and below. Faces of one width have no leading.
+pub(crate) fn ascent(size_50pt: u32, (cap, depth): (i32, i32), fixed_pitch: bool) -> i32 {
+    let em = (size_50pt / 3) as i32;
+    let wpu = |v: i32| ((i64::from(v) * i64::from(size_50pt) + 1500) / 3000) as i32;
+    let (cap, depth) = (wpu(cap), wpu(depth));
+    let rest = em - cap - depth;
+    let leading = if fixed_pitch { 0 } else { WP81_AUTO_LEADING_WPU };
+    em + leading + leading / 2 - depth - rest.div_euclid(2) - rest.rem_euclid(2)
+}
 
-const ROMAN_100: Steps = &[
-    (280, 9), (338, 10), (388, 11), (438, 12), (488, 13), (538, 14), (588, 15), (638, 16), (688, 17), (738, 18),
-    (788, 19), (838, 20), (888, 21), (938, 22), (988, 23), (1038, 24), (1075, 25), (1138, 26), (1175, 27),
-    (1238, 28), (1275, 29), (1338, 30), (1375, 31), (1438, 32), (1475, 34), (1550, 36), (1650, 38), (1750, 40),
-];
-const ROMAN_150: Steps = &[
-    (280, 13), (313, 15), (363, 16), (413, 18), (463, 19), (513, 21), (563, 22), (613, 24), (663, 25), (713, 27),
-    (763, 28), (813, 30), (863, 31), (888, 32), (913, 33), (963, 34), (988, 35), (1013, 36), (1038, 37), (1075, 38),
-    (1138, 40), (1175, 41), (1238, 43), (1275, 44), (1338, 46), (1388, 47), (1513, 53), (1650, 56),
-];
-const HELVE_100: Steps = &[
-    (280, 10), (338, 11), (388, 12), (438, 13), (488, 14), (563, 15), (613, 16), (663, 17), (713, 18), (738, 19),
-    (763, 20), (813, 21), (863, 22), (913, 23), (963, 24), (1013, 25), (1075, 26), (1138, 27), (1175, 28),
-    (1238, 29), (1275, 31), (1338, 32), (1375, 33), (1438, 34), (1475, 35), (1550, 36), (1650, 38), (1750, 41),
-];
-const HELVE_150: Steps = &[
-    (280, 14), (313, 15), (363, 17), (413, 18), (463, 20), (513, 21), (538, 22), (588, 24), (638, 25), (663, 26),
-    (713, 28), (763, 29), (813, 31), (863, 32), (888, 33), (938, 35), (988, 36), (1038, 37), (1075, 39), (1113, 40),
-    (1175, 43), (1238, 44), (1275, 46), (1338, 47), (1388, 50), (1513, 55), (1650, 57),
-];
-const COURIER_100: Steps = &[
-    (280, 6), (313, 7), (363, 8), (413, 9), (463, 10), (513, 11), (588, 12), (613, 13), (638, 12), (663, 13),
-    (713, 14), (763, 15), (813, 16), (863, 17), (913, 18), (963, 19), (1013, 20), (1075, 21), (1113, 22),
-    (1175, 23), (1213, 24), (1238, 25), (1275, 26), (1338, 27), (1375, 28), (1438, 29), (1475, 30), (1550, 32),
-    (1650, 34), (1750, 36),
-];
-const COURIER_150: Steps = &[
-    (280, 9), (338, 11), (413, 13), (438, 14), (513, 16), (563, 17), (613, 19), (663, 20), (713, 22), (763, 23),
-    (788, 24), (813, 25), (888, 27), (938, 28), (988, 30), (1038, 31), (1075, 33), (1138, 34), (1175, 36),
-    (1275, 38), (1313, 39), (1375, 41), (1413, 42), (1513, 47), (1650, 50),
-];
-const ARRUS_100: Steps = &[
-    (280, 9), (338, 10), (388, 11), (413, 12), (463, 13), (538, 14), (588, 15), (638, 16), (688, 17), (713, 18),
-    (763, 19), (838, 20), (888, 21), (938, 22), (988, 23), (1013, 24), (1075, 25), (1138, 26), (1175, 27),
-    (1238, 28), (1275, 29), (1313, 30), (1375, 31), (1438, 32), (1475, 33), (1550, 35), (1650, 37), (1750, 39),
-];
-const ARRUS_150: Steps = &[
-    (280, 13), (313, 15), (363, 16), (388, 17), (438, 18), (488, 19), (513, 21), (563, 22), (613, 24), (663, 25),
-    (713, 26), (738, 27), (788, 29), (813, 30), (863, 31), (913, 33), (963, 34), (1013, 35), (1038, 36), (1075, 38),
-    (1113, 39), (1175, 40), (1213, 42), (1275, 43), (1313, 44), (1338, 45), (1388, 48), (1513, 52), (1650, 56),
-];
-const TIMES_ROMAN_100: Steps = &[
-    (280, 9), (338, 10), (388, 11), (438, 12), (488, 13), (538, 14), (588, 15), (638, 16), (688, 17), (713, 18),
-    (788, 19), (838, 20), (863, 21), (938, 22), (988, 23), (1013, 24), (1075, 25), (1138, 26), (1175, 27),
-    (1238, 28), (1275, 29), (1313, 30), (1375, 31), (1438, 32), (1475, 33), (1550, 35), (1650, 37), (1750, 39),
-];
-const TIMES_ROMAN_150: Steps = &[
-    (280, 13), (313, 15), (363, 16), (388, 17), (413, 18), (463, 19), (488, 20), (513, 21), (563, 22), (613, 24),
-    (663, 25), (688, 26), (713, 27), (763, 28), (788, 29), (813, 30), (863, 31), (913, 33), (963, 34), (988, 35),
-    (1013, 36), (1075, 38), (1113, 39), (1175, 41), (1213, 42), (1275, 44), (1313, 45), (1388, 48), (1513, 53),
-    (1650, 56),
-];
-const TIMES_DUTCH_150: Steps = &[
-    (280, 13), (313, 14), (338, 15), (363, 16), (388, 17), (438, 18), (488, 20), (538, 21), (588, 22), (613, 23),
-    (638, 24), (688, 26), (738, 27), (788, 29), (838, 30), (888, 31), (913, 32), (938, 33), (988, 35), (1038, 36),
-    (1075, 38), (1138, 39), (1175, 41), (1238, 42), (1275, 44), (1338, 45), (1388, 47), (1513, 53), (1650, 56),
-];
-const UNIVERS_100: Steps = &[
-    (280, 9), (338, 10), (388, 11), (438, 12), (488, 14), (538, 15), (613, 16), (663, 17), (713, 18), (763, 19),
-    (813, 20), (863, 21), (913, 22), (963, 23), (1013, 24), (1075, 25), (1113, 26), (1175, 27), (1238, 28),
-    (1275, 29), (1338, 30), (1375, 31), (1438, 32), (1475, 34), (1550, 36), (1650, 38), (1750, 39),
-];
-const UNIVERS_150: Steps = &[
-    (280, 13), (313, 14), (338, 16), (388, 17), (438, 18), (463, 19), (488, 20), (538, 21), (563, 22), (588, 23),
-    (638, 24), (663, 25), (688, 26), (713, 27), (763, 28), (788, 29), (813, 30), (863, 31), (913, 33), (963, 34),
-    (1013, 35), (1038, 37), (1075, 38), (1138, 40), (1175, 41), (1238, 42), (1275, 44), (1313, 45), (1388, 48),
-    (1513, 53), (1650, 56),
-];
-const ROMAN_DUTCH_100: Steps = &[
-    (280, 9), (338, 10), (388, 11), (438, 12), (488, 13), (538, 14), (588, 15), (638, 16), (688, 17), (738, 18),
-    (788, 19), (838, 20), (888, 21), (938, 22), (988, 23), (1038, 24), (1075, 25), (1138, 26), (1175, 27),
-    (1238, 28), (1275, 29), (1338, 30), (1375, 31), (1438, 32), (1475, 33), (1550, 35), (1650, 37), (1750, 39),
-];
-const ROMAN_DUTCH_150: Steps = &[
-    (280, 13), (313, 14), (338, 15), (363, 16), (413, 17), (438, 18), (463, 19), (513, 21), (563, 22), (613, 24),
-    (663, 25), (713, 27), (763, 28), (813, 30), (863, 31), (913, 33), (963, 34), (1013, 36), (1075, 37), (1113, 38),
-    (1138, 39), (1175, 40), (1213, 41), (1238, 42), (1275, 43), (1313, 44), (1338, 45), (1388, 47), (1513, 52),
-    (1650, 55),
-];
-const HELVE_ZURICH_100: Steps = &[
-    (280, 10), (338, 11), (388, 12), (438, 13), (488, 14), (563, 15), (613, 16), (663, 18), (713, 19), (763, 20),
-    (813, 21), (863, 22), (913, 23), (963, 24), (1013, 25), (1075, 26), (1113, 27), (1138, 28), (1175, 29),
-    (1238, 30), (1275, 31), (1338, 32), (1375, 33), (1438, 34), (1475, 35), (1550, 37), (1650, 39), (1750, 41),
-];
-const HELVE_ZURICH_150: Steps = &[
-    (280, 14), (313, 15), (363, 17), (413, 18), (463, 20), (488, 21), (538, 22), (588, 24), (613, 25), (663, 26),
-    (713, 28), (738, 29), (788, 30), (813, 31), (838, 32), (888, 33), (938, 35), (963, 36), (1013, 37), (1075, 40),
-    (1138, 41), (1175, 43), (1213, 44), (1275, 46), (1313, 47), (1338, 48), (1388, 50), (1513, 55), (1650, 57),
-];
+/// Rows from the top of a line with the ascent `line` to the baseline of letters with the ascent `letters`.
+/// `len_px` rounds a length to pixels.
+pub(crate) fn rows(line: i32, letters: i32, len_px: &impl Fn(i32) -> i32) -> i32 {
+    len_px(line.saturating_add(letters)) - len_px(line)
+}
 
-/// Rows from the top of a line to the baseline of text in `style`, at 100 or 150 %, for the sizes measured.
-pub(crate) fn rows_to_baseline(style: &FontStyle, zoom: i32) -> Option<i32> {
-    let family = style.family.as_str();
-    let of = |name: &str| family.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
-    let screen = style.family.screen();
-    let (at_100, at_150) = match screen {
-        None if of("Roman-WP") => (ROMAN_100, ROMAN_150),
-        None if of("Helve-WP") => (HELVE_100, HELVE_150),
-        None if of("Courier-WP") => (COURIER_100, COURIER_150),
-        None if of("Bitstream Arrus") => (ARRUS_100, ARRUS_150),
-        // It has two sizes only; 12 point needs no correction.
-        None if of(PRINTER_COURIER) && style.size_50pt == 500 && zoom == 100 => return Some(9),
-        Some("Dutch 766") if of(PRINTER_TIMES) => (TIMES_ROMAN_100, TIMES_DUTCH_150),
-        Some(_) if of(PRINTER_TIMES) => (TIMES_ROMAN_100, TIMES_ROMAN_150),
-        Some(_) if of(PRINTER_UNIVERS) => (UNIVERS_100, UNIVERS_150),
-        Some("Dutch 766") if of("Roman-WP") => (ROMAN_DUTCH_100, ROMAN_DUTCH_150),
-        Some("Roman-WP") if of("Roman-WP") => (ROMAN_100, ROMAN_150),
-        Some("Zurich") if of("Helve-WP") => (HELVE_ZURICH_100, HELVE_ZURICH_150),
-        _ => return None,
-    };
-    let (steps, most) = match zoom {
-        100 => (at_100, 1800),
-        150 => (at_150, 1700),
-        _ => return None,
-    };
-    let size = style.size_50pt;
-    if !(280..=most).contains(&size) {
-        return None;
+/// The same where the spacing of the lines is not single; the letters do not matter then. Measured in Roman-WP with
+/// spacings of 0.9, 1.25, 1.5 and 2, each in 75 sizes, at 100 and 150 %.
+pub(crate) fn rows_spaced(line: i32, is_wide: bool, len_px: &impl Fn(i32) -> i32) -> i32 {
+    if is_wide {
+        // A fourth of a pixel is enough to go to the next row.
+        (crate::rules::round_down(len_px, line.saturating_mul(4)) + 3).div_euclid(4)
+    } else {
+        len_px(line)
     }
-    steps.iter().rev().find(|&&(from, _)| u32::from(from) <= size).map(|&(_, rows)| i32::from(rows))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Sizes in 1/50 point at which WP's window has another number of rows, at 100 %.
     #[test]
     fn rows_are_those_of_wp() {
-        let rows = |family: &str, size_50pt, zoom| {
-            rows_to_baseline(&FontStyle { family: family.into(), bold: false, italic: false, size_50pt }, zoom)
+        let px = |v: i32| (v + 6).div_euclid(12);
+        let of = |face, size| {
+            let a = ascent(size, face, false);
+            rows(a, a, &px)
         };
-        assert_eq!([600, 625, 650].map(|s| rows("Roman-WP", s, 100)), [Some(15), Some(15), Some(16)]);
-        assert_eq!([500, 650, 700].map(|s| rows("Helve-WP", s, 100)), [Some(14), Some(16), Some(17)]);
-        assert_eq!([600, 1000].map(|s| rows("Courier-WP", s, 150)), [Some(17), Some(30)]);
-        assert_eq!((rows("Roman-WP", 600, 75), rows("Roman-WP", 5000, 100), rows("Zurich", 600, 100)), (None, None, None));
+        let roman = |size| of((662, 210), size);
+        assert_eq!([319, 321, 323, 325, 335].map(roman), [10, 9, 10, 9, 10]);
+        assert_eq!([505, 507, 509, 511, 519, 533].map(roman), [13, 14, 13, 14, 13, 14]);
+        assert_eq!([600, 700, 900, 1200].map(roman), [15, 17, 21, 27]);
+        let helve = |size| of((718, 207), size);
+        assert_eq!([628, 630, 632, 634, 642, 654].map(helve), [16, 17, 16, 17, 16, 17]);
+        // Letters of another face in a line of Roman-WP, and a face of one width.
+        let (line, letters) = (ascent(1500, (662, 210), false), ascent(1500, (685, 250), false));
+        assert_eq!((rows(line, line, &px), rows(line, letters, &px)), (34, 33));
+        // Wider and narrower spacing.
+        let spaced = |size, wide| rows_spaced(ascent(size, (662, 210), false), wide, &px);
+        assert_eq!([424, 436, 472, 522].map(|s| spaced(s, true)), [12, 12, 13, 14]);
+        assert_eq!([412, 424, 466, 478].map(|s| spaced(s, false)), [11, 12, 12, 13]);
+        let courier = ascent(500, (564, 154), true);
+        assert_eq!((courier, rows(courier, courier, &px)), (117, 10));
     }
 }

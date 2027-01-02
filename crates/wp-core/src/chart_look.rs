@@ -165,7 +165,7 @@ fn line(a: [i32; 2], b: [i32; 2]) -> VectorPrimitive {
 }
 
 fn text(x: i32, y: i32, text: &str, size_50pt: u32, bold: bool) -> VectorPrimitive {
-    VectorPrimitive::Text { x, y, text: text.to_string(), size_50pt, rgb: BLACK, bold }
+    VectorPrimitive::Text { x, y, text: text.to_string(), size_50pt, rgb: BLACK, outline_rgb: None, bold }
 }
 
 /// The color of a side away from the light.

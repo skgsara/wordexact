@@ -221,11 +221,11 @@ impl Pen<'_> {
         let t = at(if item.bold { 12 } else { 8 });
         let p = |px: i32, py: i32| (x + at(px), y + at(py));
         let lines: &[&[(i32, i32)]] = match (set, n) {
-            (6, 227) => &[&[(30, 57), (102, 57)]],
-            (6, 226) => &[&[(24, 62), (100, 62)], &[(62, 24), (62, 100)]],
-            (6, 228) => &[&[(28, 45), (102, 45)], &[(28, 75), (102, 75)]],
+            (6, 227) => &[&[(32, 60), (108, 60)]],
+            (6, 226) => &[&[(28, 60), (104, 60)], &[(68, 24), (68, 96)]],
+            (6, 228) => &[&[(32, 44), (108, 44)], &[(32, 76), (108, 76)]],
             (6, 14) => &[&[(24, 32), (100, 32)], &[(24, 60), (100, 60)], &[(24, 88), (100, 88)]],
-            (6, 1) => &[&[(12, 8), (108, 8)], &[(12, 68), (108, 68)], &[(60, 24), (60, 114)]],
+            (6, 1) => &[&[(12, 12), (108, 12)], &[(12, 72), (108, 72)], &[(60, 28), (60, 116)]],
             (6, 42) => &[&[(20, 84), (100, 84)], &[(20, 36), (100, 36)], &[(60, -4), (60, 72)]],
             (6, 39) => &[&[(22, 34), (90, 102)], &[(22, 102), (90, 34)]],
             (6, 2) => &[&[(94, 94), (22, 58), (94, 22)], &[(20, 4), (96, 4)]],
@@ -420,12 +420,12 @@ impl Pen<'_> {
             let top = pieces.iter().filter(|p| p.0 != 255).map(|p| p.1.y + scale(measure(p.0).0, p.1.size_y, SIZE));
             let ceiling = pieces.iter().filter(|p| p.0 == 255).map(|p| p.1.y).max().unwrap_or(0);
             let top = top.max().unwrap_or(bottom).max(ceiling);
-            return self.delimiter(&shape, item.x + 7, measure(main.0).1, bottom, top);
+            return self.delimiter(&shape, pieces.len() > 1, item.x + 7, measure(main.0).1, bottom, top);
         }
         self.operator(n, item, big);
     }
 
-    fn delimiter(&mut self, shape: &Shape, x: i32, w: i32, bottom: i32, top: i32) {
+    fn delimiter(&mut self, shape: &Shape, is_tall: bool, x: i32, w: i32, bottom: i32, top: i32) {
         let h = top - bottom;
         // A curve through points in percent of the sign, read from the left or mirrored.
         let curve = |points: &[(i32, i32)], left: bool| -> Vec<(i32, i32)> {
@@ -456,6 +456,12 @@ impl Pen<'_> {
                 self.strokes(&points, thin);
                 self.strokes(&points[2..4], thick);
                 self.strokes(&points[7..9], thick);
+            }
+            Shape::Bracket(left) if is_tall => {
+                // Put together from pieces it is higher than these. Measured in WP's print.
+                let (up, arm) = (x + if left { 3 } else { 33 }, x + if left { 36 } else { -1 });
+                let (low, high) = (bottom - 7, top + 40);
+                self.strokes(&[(arm, high), (up, high), (up, low), (arm, low)], 7);
             }
             Shape::Bracket(left) => self.strokes(&curve(&[(100, 100), (0, 100), (0, 0), (100, 0)], left), 8),
             Shape::DoubleBracket(left) => {
@@ -620,6 +626,7 @@ fn positioned(ch: char, style: &FontStyle, x: i32, baseline: i32, advance: i32) 
         reverse_video: false,
         color_rgb: [0, 0, 0],
         highlight_rgb: None,
+        run: crate::layout::RunStart::GoesOn,
         underline_offset_wpu: 24,
         underline_thickness_wpu: 12,
         strikeout_offset_wpu: 0,

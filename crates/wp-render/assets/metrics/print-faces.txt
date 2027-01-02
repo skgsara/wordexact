@@ -5,8 +5,9 @@
 # numbers: nothing here was taken from a font file or a font metrics file, and such widths must not
 # be added. See docs/re/27-line-breaking.md, section 6.
 #
-# "vertical 722 270" gives a cap height and a depth that lead to WP's baseline at every size; only their
-# difference counts. "0,33 333 408" gives the widths of WP character set 0, numbers 33, 34 and so on.
+# "vertical 662 210" gives a cap height and a depth that lead to WP's baseline at every size, in print and, with
+# the rows read from the window in 138 sizes (docs/re/29-glyph-rasterizer.md, section 9.15), on the screen.
+# "0,33 333 408" gives the widths of WP character set 0, numbers 33, 34 and so on.
 # "like" names the face that has the characters which WP takes from its symbol fonts.
 
 face WP Symbols Roman-WP
@@ -340,7 +341,7 @@ face WP Symbols Roman-WP Bold
 10,240 504 558 594 464 497 726 552 612 682 783
 
 face Roman-WP
-vertical 722 270
+vertical 662 210
 like WP Symbols Roman-WP
 1,26 722
 1,28 722
@@ -369,7 +370,7 @@ like WP Symbols Roman-WP
 4,78 278
 
 face Roman-WP Bold
-vertical 742 263
+vertical 682 203
 like WP Symbols Roman-WP
 1,26 722
 1,28 722
@@ -398,7 +399,7 @@ like WP Symbols Roman-WP
 4,78 250
 
 face Roman-WP Italic
-vertical 720 257
+vertical 661 197
 like WP Symbols Roman-WP
 1,26 611
 1,28 611
@@ -427,7 +428,7 @@ like WP Symbols Roman-WP
 4,78 278
 
 face Roman-WP BoldItalic
-vertical 735 270
+vertical 663 198
 like WP Symbols Roman-WP
 1,26 667
 1,28 667
@@ -456,7 +457,7 @@ like WP Symbols Roman-WP
 4,78 250
 
 face Helve-WP
-vertical 753 243
+vertical 718 207
 like WP Symbols Helve-WP
 1,26 667
 1,28 667
@@ -485,7 +486,7 @@ like WP Symbols Helve-WP
 4,78 360
 
 face Helve-WP Bold
-vertical 778 261
+vertical 718 201
 like WP Symbols Helve-WP
 1,26 711
 1,28 711
@@ -514,7 +515,7 @@ like WP Symbols Helve-WP
 4,78 355
 
 face Helve-WP Italic
-vertical 753 243
+vertical 718 207
 like WP Symbols Helve-WP
 1,26 667
 1,28 667
@@ -543,7 +544,7 @@ like WP Symbols Helve-WP
 4,78 360
 
 face Helve-WP BoldItalic
-vertical 778 261
+vertical 718 201
 like WP Symbols Helve-WP
 1,26 711
 1,28 711
@@ -573,7 +574,7 @@ like WP Symbols Helve-WP
 
 face Courier-WP
 fixed
-vertical 684 274
+vertical 564 154
 like WP Symbols Courier-WP
 0,33 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600
 0,53 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600
@@ -608,7 +609,7 @@ like WP Symbols Courier-WP
 
 face Courier-WP Bold
 fixed
-vertical 635 230
+vertical 575 170
 like WP Symbols Courier-WP
 0,33 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600
 0,53 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600
@@ -643,7 +644,7 @@ like WP Symbols Courier-WP
 
 face Courier-WP Italic
 fixed
-vertical 684 274
+vertical 564 154
 like WP Symbols Courier-WP
 0,33 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600
 0,53 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600
@@ -678,7 +679,7 @@ like WP Symbols Courier-WP
 
 face Courier-WP BoldItalic
 fixed
-vertical 635 230
+vertical 575 170
 like WP Symbols Courier-WP
 0,33 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600
 0,53 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600
@@ -712,7 +713,7 @@ like WP Symbols Courier-WP
 4,78 600
 
 face Bitstream Arrus
-vertical 669 229
+vertical 729 289
 like WP Symbols Roman-WP
 1,51 297
 1,53 297
@@ -738,7 +739,7 @@ like WP Symbols Roman-WP
 4,78 391
 
 face Bitstream Arrus Bold
-vertical 669 229
+vertical 729 289
 like WP Symbols Roman-WP
 1,51 334
 1,53 334
@@ -764,7 +765,7 @@ like WP Symbols Roman-WP
 4,78 413
 
 face Bitstream Arrus Italic
-vertical 685 250
+vertical 729 294
 like WP Symbols Roman-WP
 1,51 286
 1,53 286
@@ -790,7 +791,7 @@ like WP Symbols Roman-WP
 4,78 391
 
 face Bitstream Arrus Bold Italic
-vertical 684 251
+vertical 693 260
 like WP Symbols Roman-WP
 1,51 322
 1,53 322
@@ -816,7 +817,7 @@ like WP Symbols Roman-WP
 4,78 413
 
 face Humanist 521 Condensed
-vertical 733 277
+vertical 683 227
 like WP Symbols Helve-WP
 1,51 187
 1,53 187
@@ -842,7 +843,7 @@ like WP Symbols Helve-WP
 4,78 195
 
 face Humanist 521 Bold Condensed
-vertical 733 277
+vertical 683 227
 like WP Symbols Helve-WP
 1,51 237
 1,53 237
@@ -868,7 +869,7 @@ like WP Symbols Helve-WP
 4,78 186
 
 face Humanist 521 Light
-vertical 733 277
+vertical 683 227
 like WP Symbols Helve-WP
 0,33 252 269 769 505 864 618 139 279 279 442 834 252 333 252 278 505 505 505 505 505
 0,53 505 505 505 505 505 252 252 834 834 834 318 1000 566 546 679 731 493 447 715 725
@@ -899,7 +900,7 @@ like WP Symbols Helve-WP
 4,78 333
 
 face Zurich
-vertical 755 225
+vertical 720 190
 like WP Symbols Helve-WP
 0,33 370 300 769 553 984 606 154 315 315 528 834 277 331 277 301 553 553 553 553 553
 0,53 553 553 553 553 553 370 370 834 834 834 491 1000 713 641 662 718 604 550 744 714
@@ -930,7 +931,7 @@ like WP Symbols Helve-WP
 4,78 365
 
 face Zurich Bold
-vertical 755 225
+vertical 720 190
 like WP Symbols Helve-WP
 0,33 382 331 769 553 984 648 172 331 331 537 834 277 348 277 439 553 553 553 553 553
 0,53 553 553 553 553 553 382 382 834 834 834 495 1000 701 661 697 721 600 550 770 715
@@ -961,7 +962,7 @@ like WP Symbols Helve-WP
 4,78 365
 
 face Zurich Bold Italic
-vertical 755 225
+vertical 720 190
 like WP Symbols Helve-WP
 0,33 382 331 769 553 983 667 172 332 332 537 834 277 365 277 439 553 553 553 553 553
 0,53 553 553 553 553 553 382 382 834 834 834 495 1000 701 667 706 718 602 581 755 716
@@ -992,7 +993,7 @@ like WP Symbols Helve-WP
 4,78 365
 
 face University Roman
-vertical 669 266
+vertical 639 236
 like WP Symbols Roman-WP
 0,33 213 325 769 410 622 674 166 284 284 407 834 213 278 213 299 616 275 372 376 377
 0,53 362 421 359 411 421 213 213 834 834 834 385 986 419 506 558 626 360 333 684 444
@@ -1023,7 +1024,7 @@ like WP Symbols Roman-WP
 4,78 182
 
 face Bitstream Oz Handicraft
-vertical 791 225
+vertical 761 195
 like WP Symbols Roman-WP
 0,33 208 288 769 289 539 454 149 222 222 301 834 174 199 174 285 308 229 296 280 345
 0,53 262 332 275 308 317 189 189 834 834 834 259 1000 317 334 280 323 280 264 329 352
@@ -1054,7 +1055,7 @@ like WP Symbols Roman-WP
 4,78 151
 
 face Elegant Garamond
-vertical 640 231
+vertical 564 155
 like WP Symbols Roman-WP
 0,33 269 331 769 454 741 583 170 343 343 500 834 227 340 227 288 454 454 454 454 454
 0,53 454 454 454 454 454 264 264 834 834 834 449 986 620 613 685 764 637 590 750 824
@@ -1085,7 +1086,7 @@ like WP Symbols Roman-WP
 4,78 299
 
 face Classical Garamond Bold Italic
-vertical 709 248
+vertical 699 237
 like WP Symbols Roman-WP
 0,33 334 339 769 556 927 895 174 398 398 463 834 278 329 278 278 556 556 556 556 556
 0,53 556 556 556 556 556 301 301 834 834 834 440 986 701 623 735 763 635 580 787 796
@@ -1116,7 +1117,7 @@ like WP Symbols Roman-WP
 4,78 367
 
 face American Garamond Bold
-vertical 658 254
+vertical 615 212
 like WP Symbols Roman-WP
 0,33 269 335 769 505 824 712 172 350 350 500 834 252 331 252 273 505 505 505 505 505
 0,53 505 505 505 505 505 269 269 834 834 834 384 986 632 658 623 769 548 549 731 768
@@ -1147,7 +1148,7 @@ like WP Symbols Roman-WP
 4,78 333
 
 face Baker Signet
-vertical 620 259
+vertical 641 280
 like WP Symbols Roman-WP
 0,33 262 288 769 523 613 611 149 264 264 500 834 262 331 262 278 523 523 523 523 523
 0,53 523 523 523 523 523 262 262 834 834 834 352 1000 606 537 593 685 495 440 671 637
@@ -1178,7 +1179,7 @@ like WP Symbols Roman-WP
 4,78 345
 
 face Bernhard Modern
-vertical 728 255
+vertical 711 239
 like WP Symbols Roman-WP
 0,33 301 328 769 551 812 692 169 301 301 338 834 275 338 275 292 551 551 551 551 551
 0,53 551 551 551 551 551 299 299 834 834 834 481 986 690 685 685 757 683 662 773 812
@@ -1209,7 +1210,7 @@ like WP Symbols Roman-WP
 4,78 364
 
 face Bernhard Modern Bold
-vertical 730 249
+vertical 737 256
 like WP Symbols Roman-WP
 0,33 338 335 769 583 812 757 172 319 319 329 834 292 338 292 292 583 583 583 583 583
 0,53 583 583 583 583 583 315 315 834 834 834 500 986 703 745 734 778 725 677 834 858
@@ -1240,7 +1241,7 @@ like WP Symbols Roman-WP
 4,78 385
 
 face Caslon Openface
-vertical 812 254
+vertical 706 148
 like WP Symbols Roman-WP
 0,33 412 328 769 539 690 794 169 361 361 500 834 247 396 247 278 539 539 539 539 539
 0,53 539 539 539 539 539 247 247 834 834 834 523 986 862 690 764 771 720 648 826 852
@@ -1302,7 +1303,7 @@ like WP Symbols Roman-WP
 4,78 309
 
 face Onyx
-vertical 752 238
+vertical 722 208
 like WP Symbols Roman-WP
 0,33 218 335 769 338 537 495 172 222 222 440 834 169 329 169 370 338 338 338 338 338
 0,53 338 338 338 338 338 169 169 834 834 834 329 986 356 394 329 398 375 375 375 417
@@ -1333,7 +1334,7 @@ like WP Symbols Roman-WP
 4,78 223
 
 face Ribbon 131 Bold
-vertical 749 252
+vertical 723 226
 like WP Symbols Roman-WP
 0,33 200 328 769 400 603 767 169 437 437 329 834 200 218 200 182 400 400 400 400 400
 0,53 400 400 400 400 400 200 200 834 834 834 277 986 713 603 566 874 568 602 603 747
@@ -1364,7 +1365,7 @@ like WP Symbols Roman-WP
 4,78 264
 
 face Engravers' Gothic
-vertical 775 236
+vertical 750 211
 like WP Symbols Helve-WP
 0,33 333 278 769 667 843 618 144 273 273 500 834 333 257 333 278 667 667 667 667 667
 0,53 667 667 667 667 667 333 333 834 834 834 361 1000 588 653 604 632 546 495 618 616
@@ -1424,7 +1425,7 @@ like WP Symbols Roman-WP
 4,78 154
 
 face Bank Gothic Medium
-vertical 756 240
+vertical 750 234
 like WP Symbols Helve-WP
 0,33 384 300 769 773 799 824 154 331 331 500 834 331 330 331 278 773 773 773 773 773
 0,53 773 773 773 773 773 331 331 834 834 834 662 1000 771 794 800 847 755 671 854 880
@@ -1453,7 +1454,7 @@ like WP Symbols Helve-WP
 4,78 510
 
 face Aachen
-vertical 771 222
+vertical 743 194
 like WP Symbols Helve-WP
 0,33 303 331 769 606 787 626 172 387 387 417 834 303 382 303 324 606 606 606 606 606
 0,53 606 606 606 606 606 303 303 834 834 834 556 1000 597 644 604 637 616 590 604 678
@@ -1516,7 +1517,7 @@ like WP Symbols Courier-WP
 4,78 500
 
 face Century-WP
-vertical 783 248
+vertical 723 188
 like WP Symbols Roman-WP
 0,33 296 389 556 556 834 815 204 333 333 500 606 278 333 278 278 556 581 556 556 582
 0,53 556 556 556 556 556 278 278 606 606 606 444 737 722 722 722 778 722 667 778 834
@@ -1550,7 +1551,7 @@ like WP Symbols Roman-WP
 4,78 278
 
 face Bodoni-WP Bold
-vertical 674 233
+vertical 668 226
 like WP Symbols Roman-WP
 0,33 313 500 541 673 819 896 250 363 363 501 520 323 366 314 200 672 672 667 659 673
 0,53 688 678 671 675 673 314 323 500 520 500 475 667 795 834 721 862 762 729 800 913
@@ -1584,7 +1585,7 @@ like WP Symbols Roman-WP
 4,78 336
 
 face Dutch 766
-vertical 685 250
+vertical 676 241
 like WP Symbols Roman-WP
 0,33 278 331 769 491 887 715 170 398 398 500 834 244 389 244 273 491 491 491 491 491
 0,53 491 491 491 491 491 278 278 834 834 834 442 986 611 641 720 780 646 625 787 789
@@ -1615,7 +1616,7 @@ like WP Symbols Roman-WP
 4,78 324
 
 face Humanist 521
-vertical 733 277
+vertical 683 227
 like WP Symbols Helve-WP
 0,33 252 300 769 505 959 652 154 315 315 442 834 252 338 252 282 505 505 505 505 505
 0,53 505 505 505 505 505 252 252 834 834 834 313 1000 623 580 694 741 544 503 708 734
@@ -1646,7 +1647,7 @@ like WP Symbols Helve-WP
 4,78 333
 
 face Humanist 521 Bold
-vertical 733 277
+vertical 683 227
 like WP Symbols Helve-WP
 0,33 324 331 769 545 972 726 172 362 362 505 834 272 343 272 285 545 545 545 545 545
 0,53 545 545 545 545 545 272 272 834 834 834 398 1000 721 676 699 772 574 546 742 780
@@ -1677,7 +1678,7 @@ like WP Symbols Helve-WP
 4,78 360
 
 face Humanist 521 Italic
-vertical 733 277
+vertical 683 227
 like WP Symbols Helve-WP
 0,33 252 300 769 505 959 671 154 338 338 442 834 252 338 252 282 505 505 505 505 505
 0,53 505 505 505 505 505 252 252 834 834 834 322 1000 521 528 569 662 521 477 644 725
@@ -1708,7 +1709,7 @@ like WP Symbols Helve-WP
 4,78 333
 
 face Humanist 521 Bold Italic
-vertical 733 277
+vertical 683 227
 like WP Symbols Helve-WP
 0,33 328 331 769 535 972 741 172 366 366 505 834 268 330 267 285 535 535 535 535 535
 0,53 535 535 535 535 535 267 267 834 834 834 405 1000 585 640 685 736 570 498 728 745
@@ -1739,7 +1740,7 @@ like WP Symbols Helve-WP
 4,78 353
 
 face Dutch 823
-vertical 691 220
+vertical 690 220
 like WP Symbols Roman-WP
 0,33 320 331 769 568 878 822 170 346 346 500 834 284 329 284 278 568 568 568 568 568
 0,53 568 568 568 568 568 302 302 834 834 834 492 986 657 752 700 782 722 653 785 851

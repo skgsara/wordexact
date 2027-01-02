@@ -133,29 +133,37 @@ struct FontEntry {
     screen: Option<&'static str>,
 }
 
+/// Every font name there has been, and the one asked for last.
+static FONTS: std::sync::Mutex<BTreeMap<&'static str, Vec<&'static FontEntry>>> = std::sync::Mutex::new(BTreeMap::new());
+thread_local!(static LAST_FONT: std::cell::Cell<Option<FontName>> = const { std::cell::Cell::new(None) });
+
 impl FontName {
+    /// The font `name`. The text of another `FontName` gives that very font back, with its face for the window.
     pub fn new(name: &str) -> Self {
-        Self::drawn_in(name, None)
+        let is_it = |e: &FontEntry| std::ptr::eq(e.name, name);
+        if let Some(last) = LAST_FONT.get().filter(|l| is_it(l.0)) {
+            return last;
+        }
+        let all = FONTS.lock().unwrap_or_else(|e| e.into_inner());
+        let same = all.get(name).and_then(|entries| entries.iter().find(|e| is_it(e)).copied());
+        drop(all);
+        same.map_or_else(|| Self::drawn_in(name, None), Self)
     }
 
     /// The face `name` for the layout, drawn in the window with the letters of `screen`.
     pub fn drawn_in(name: &str, screen: Option<&'static str>) -> Self {
-        use std::cell::Cell;
-        use std::sync::Mutex;
-        static ALL: Mutex<BTreeMap<&'static str, Vec<&'static FontEntry>>> = Mutex::new(BTreeMap::new());
-        thread_local!(static LAST: Cell<Option<FontName>> = const { Cell::new(None) });
         let screen = screen.filter(|s| *s != name);
-        if let Some(last) = LAST.get().filter(|l| l.0.name == name && l.0.screen == screen) {
+        if let Some(last) = LAST_FONT.get().filter(|l| l.0.name == name && l.0.screen == screen) {
             return last;
         }
-        let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = FONTS.lock().unwrap_or_else(|e| e.into_inner());
         let known = all.get(name).and_then(|entries| entries.iter().find(|e| e.screen == screen).copied());
         let found = Self(known.unwrap_or_else(|| {
             let entry: &'static FontEntry = Box::leak(Box::new(FontEntry { name: Box::leak(name.into()), screen }));
             all.entry(entry.name).or_default().push(entry);
             entry
         }));
-        LAST.set(Some(found));
+        LAST_FONT.set(Some(found));
         found
     }
 
@@ -594,6 +602,52 @@ pub struct PositionedGlyph {
     /// Color behind highlighted text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highlight_rgb: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "RunStart::goes_on")]
+    pub run: RunStart,
+}
+
+/// Whether the window counts the pixel columns of a line anew at a letter, apart from a change of its looks
+/// (`docs/re/29-glyph-rasterizer.md`, section 9.15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RunStart {
+    #[default]
+    GoesOn,
+    /// Behind a font code, also one that changes nothing: from the end of the letters before it.
+    Font,
+    /// At the point of a decimal tab: from the edge of the page.
+    Point,
+}
+
+impl RunStart {
+    fn goes_on(&self) -> bool {
+        *self == Self::GoesOn
+    }
+}
+
+/// See [`PageLayout::margin_steps`].
+fn margin_steps(tokens: &TokenBuffer, range: std::ops::Range<usize>, lines: &[LayoutLine], page: (i32, i32), bound: [i32; 4]) -> Vec<(i32, i32, i32)> {
+    let (mut now, mut steps) = (page, Vec::<(i32, i32, i32)>::new());
+    for t in range {
+        match &*tokens[t].typed() {
+            Token::MarginLeft(w) => now.0 = w.0 + bound[0],
+            Token::MarginRight(w) => now.1 = w.0 + bound[1],
+            _ => continue,
+        }
+        // A code in a line with text before it counts from the next one.
+        let goes = |l: &&LayoutLine| l.glyphs.first().map_or(l.end_token, |g| g.token_index) > t;
+        let Some(line) = lines.iter().find(goes) else { break };
+        if steps.last().is_some_and(|s| s.0 == line.y_top_wpu) {
+            steps.pop();
+        }
+        if steps.last().map_or(page, |s| (s.1, s.2)) != now {
+            steps.push((line.y_top_wpu, now.0, now.1));
+        }
+    }
+    steps
+}
+
+fn is_zero_sides(sides: &[i32; 4]) -> bool {
+    *sides == [0; 4]
 }
 
 fn is_black_rgb(rgb: &[u8; 3]) -> bool {
@@ -635,6 +689,9 @@ pub struct LayoutLine {
     /// The table cell whose first line on the page this is.
     #[serde(skip)]
     pub cell: Option<Box<CellPlace>>,
+    /// For a justified line: how its spaces were widened.
+    #[serde(skip)]
+    pub spread: Option<Spread>,
     /// For a line of a header, footer, note, text box or caption (`on_page.rs`).
     #[serde(skip)]
     pub(crate) part: Option<Box<on_page::PartLine>>,
@@ -647,6 +704,35 @@ pub struct CellPlace {
     top_wpu: i32,
     width_wpu: i32,
     height_wpu: i32,
+}
+
+/// How the spaces of a justified line were widened. The window does it anew for its zoom ([`Spread::before`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spread {
+    /// Room for the text behind the last tab, its own width, and its spaces.
+    room_wpu: i32,
+    text_wpu: i32,
+    spaces: i32,
+}
+
+impl Spread {
+    /// How far the letters behind each number of spaces are moved in a window with `wpu_per_px` WPU to a pixel.
+    pub fn before(&self, wpu_per_px: i32) -> impl Fn(usize) -> i32 {
+        let extra = measure::SpaceExtra::in_window(self.room_wpu, self.text_wpu, i64::from(self.spaces), i64::from(wpu_per_px));
+        move |spaces| extra.before(spaces as i64) as i32
+    }
+
+    pub fn spaces(&self) -> usize {
+        self.spaces as usize
+    }
+}
+
+impl CellPlace {
+    /// Left, top, right and bottom of the cell on the page, given its first line.
+    pub fn rect(&self, line: &LayoutLine) -> [i32; 4] {
+        let (x, y) = (line.margin_left_wpu + self.left_wpu, line.y_top_wpu + self.top_wpu);
+        [x, y, x + self.width_wpu, y + self.height_wpu]
+    }
 }
 
 impl LayoutLine {
@@ -869,6 +955,9 @@ pub struct PageLayout {
     /// Text for a PostScript printer, each to be sent before the letter of a token.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub printer_commands: Vec<(usize, crate::typesetting::PrinterCommand)>,
+    /// The binding offset, which is part of the margins: left, right, top, bottom.
+    #[serde(default, skip_serializing_if = "is_zero_sides")]
+    pub binding_wpu: [i32; 4],
     /// Redlined text is marked in the margin; on paper it has no color then.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub redline_in_margin: bool,
@@ -882,6 +971,9 @@ pub struct PageLayout {
     /// Left, top, right and bottom of each column of text, for the guidelines of the window.
     #[serde(skip)]
     pub column_frames: Vec<[i32; 4]>,
+    /// Where the left or right margin changes on the page: top of the line, and the margins from there on.
+    #[serde(skip)]
+    pub margin_steps: Vec<(i32, i32, i32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub watermark_lines: Arc<Vec<LayoutLine>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1403,8 +1495,7 @@ impl PageLayout {
     pub fn cells(&self) -> impl Iterator<Item = (usize, [i32; 4])> + '_ {
         self.lines.iter().filter_map(|l| {
             let c = l.cell.as_ref()?;
-            let (x, y) = (l.margin_left_wpu + c.left_wpu, l.y_top_wpu + c.top_wpu);
-            Some((l.start_token, [x, y, x + c.width_wpu, y + c.height_wpu]))
+            Some((l.start_token, c.rect(l)))
         })
     }
 
@@ -1644,9 +1735,14 @@ struct LayoutState {
     hzone_left_pct: u8,
     /// Right hyphenation zone in 1/256 of the line width.
     hzone_right_256: u8,
-    /// Binding offset, already part of the left margin.
     /// Binding offset for odd pages: the edge (0 left, 1 right, 2 top, 3 bottom) and its width.
     binding: (u8, i32),
+    /// Faces in which the window draws the fonts of a printer so far: name in the layout, size, face. And the
+    /// packet of the font in use.
+    screen_faces: Arc<Vec<(FontName, u32)>>,
+    font_pid: u16,
+    /// Counts the codes for a face and for small capitals, to tell letters with one between them.
+    font_codes: u8,
     /// What the binding offset adds to the margins now, in the same order.
     bound: [i32; 4],
     /// Widths of letters and spaces in percent of the normal ones.
@@ -1864,6 +1960,9 @@ impl LayoutState {
             hzone_right_256: DEFAULT_HZONE_RIGHT_256,
             binding: (0, 0),
             bound: [0; 4],
+            font_codes: 0,
+            screen_faces: Arc::default(),
+            font_pid: 0,
             letter_word_spacing: (100, 100),
             fixed_line_wpu: 0,
             leading_wpu: 0,
@@ -2021,6 +2120,35 @@ impl LayoutState {
             -div_round_i64(raise, SUB_WPU_PER_WPU) as i32
         } else {
             div_round_i64(raise * 543, SUB_WPU_PER_WPU * 1000) as i32
+        }
+    }
+
+    /// The font `name` of packet `pid`. WP chooses the letters for the window once for each font of the printer and size: another
+    /// description of the same font gets the letters of the first one, and another size of a description keeps them
+    /// (live: 20 lines in three documents).
+    fn drawn_as_before(&mut self, name: FontName, size_50pt: Option<u32>, pid: u16) -> FontName {
+        let is_same = std::mem::replace(&mut self.font_pid, pid) == pid && self.base_family.as_str() == name.as_str();
+        if name.screen().is_none() && (self.screen_faces.is_empty() || !name.starts_with("Printer ")) {
+            self.font_pid = 0;
+            return name;
+        }
+        let size = size_50pt.unwrap_or(self.base_size_50pt);
+        let known = self.screen_faces.iter().find(|(n, s)| *s == size && n.as_str() == name.as_str()).map(|(n, _)| *n);
+        let name = if is_same { self.base_family } else { known.unwrap_or(name) };
+        self.keep_screen_face(name, size);
+        name
+    }
+
+    /// Small capitals begin and end a run of columns, also where capitals and figures look the same inside and outside.
+    fn begin_run_at(&mut self, attr: Attribute) {
+        if attr == Attribute::SmallCaps {
+            self.font_codes = self.font_codes.wrapping_add(1);
+        }
+    }
+
+    fn keep_screen_face(&mut self, name: FontName, size_50pt: u32) {
+        if name.screen().is_some() && !self.screen_faces.iter().any(|(n, s)| *s == size_50pt && n.as_str() == name.as_str()) {
+            Arc::make_mut(&mut self.screen_faces).push((name, size_50pt));
         }
     }
 
@@ -2408,15 +2536,14 @@ impl LayoutState {
             Token::AttrOn(attr) => {
                 let slot = &mut self.attr_counts[attr.to_wpd_code() as usize];
                 *slot = slot.saturating_add(1);
+                self.begin_run_at(*attr);
                 true
             }
             Token::RawFixed { code: 0xFB, payload } => {
                 // Highlight: color and its strength in percent.
                 if let ([r, g, b, shade], false) = (&payload[..], self.hides_highlight) {
                     let (r, g, b, shade) = (*r, *g, *b, *shade);
-                    let pct = u32::from(shade.min(100));
-                    let mix = |c: u8| ((u32::from(c) * pct + 255 * (100 - pct) + 50) / 100) as u8;
-                    self.highlight_rgb = Some([mix(r), mix(g), mix(b)]);
+                    self.highlight_rgb = Some(crate::native_graphics::tint([r, g, b], shade));
                 }
                 true
             }
@@ -2427,6 +2554,7 @@ impl LayoutState {
             Token::AttrOff(attr) => {
                 let slot = &mut self.attr_counts[attr.to_wpd_code() as usize];
                 *slot = slot.saturating_sub(1);
+                self.begin_run_at(*attr);
                 true
             }
             Token::RawVariable(raw) => {
@@ -2438,7 +2566,7 @@ impl LayoutState {
                         .and_then(|p| p.packet_by_id(pid))
                         .and_then(|pkt| pkt.layout_face())
                     {
-                        self.base_family = name;
+                        self.base_family = self.drawn_as_before(name, raw.font_size_50pt(), pid);
                         handled = true;
                     }
                 }
@@ -2446,6 +2574,9 @@ impl LayoutState {
                 // 10 point and that has no size code is shown in 12 point), but for the one with flags 0x87:
                 // `336216fd04e5` has a size code of 10 point before such a one of 11 and goes on in 11.
                 let by_face = raw.subgroup == 0x1A && raw.flags() != Some(0x87);
+                if raw.subgroup == 0x1A {
+                    self.font_codes = self.font_codes.wrapping_add(1);
+                }
                 if let Some(sz) = raw.font_size_50pt().filter(|_| !by_face) {
                     // WP 8.1 writes some size changes as a pair with flags 0x87 and 0x86. The
                     // second one brings back the size from before the first, whatever size it
@@ -2465,6 +2596,8 @@ impl LayoutState {
                         }
                         _ => self.base_size_50pt = sz.max(50),
                     }
+                    // Another size of the same font keeps its letters.
+                    self.keep_screen_face(self.base_family, self.base_size_50pt);
                     handled = true;
                 }
                 if let Some(leading) = raw.leading_adjustment() {
@@ -2761,6 +2894,8 @@ struct Decorations {
     shadow: bool,
     color_rgb: [u8; 3],
     highlight_rgb: Option<[u8; 3]>,
+    /// See `LayoutState::font_codes`.
+    font_codes: u8,
 }
 
 impl Decorations {
@@ -2770,6 +2905,7 @@ impl Decorations {
             return Self {
                 color_rgb,
                 highlight_rgb: state.highlight_rgb,
+                font_codes: state.font_codes,
                 ..Self::default()
             };
         }
@@ -2783,6 +2919,7 @@ impl Decorations {
             shadow: state.has(Attribute::Shadow),
             color_rgb: state.effective_text_color(),
             highlight_rgb: state.highlight_rgb,
+            font_codes: state.font_codes,
         }
     }
 }
@@ -3063,6 +3200,7 @@ fn finalize_line_core(
     let mut x_offset_wpu = 0i32;
     let mut extra_per_letter_sub = 0i64;
     let mut space_extra = measure::SpaceExtra::default();
+    let mut spread = None;
     // Only what stands behind the last tab is justified.
     let just_from = items[..vis_end].iter().rposition(PendingItem::is_room).map_or(0, |i| i + 1);
     let space_count = items[just_from..vis_end]
@@ -3090,6 +3228,8 @@ fn finalize_line_core(
                 space_extra = if extra_per_letter_sub > 0 {
                     measure::SpaceExtra::exact(slack_sub, space_count)
                 } else {
+                    let of_line = Spread { room_wpu: avail_w_wpu, text_wpu: vis_w_wpu, spaces: space_count as i32 };
+                    spread = (space_count > 0 && !printed::active()).then_some(of_line);
                     measure::SpaceExtra::of_line(avail_w_wpu, vis_w_wpu, space_count)
                 };
             }
@@ -3122,6 +3262,9 @@ fn finalize_line_core(
         run_sub = p.offset;
     }
 
+    // The character that the decimal tab before it aligns.
+    let mut point = None;
+    let mut font_codes = None;
     for (i, it) in items.iter().enumerate() {
         let gx = ml + div_round_i64(run_sub, SUB_WPU_PER_WPU) as i32;
         if let Some(ctok) = cursor_tok {
@@ -3165,6 +3308,9 @@ fn finalize_line_core(
             stretched = true;
         }
 
+        if it.kind == PendingKind::Tab {
+            point = it.tab_meta.as_ref().filter(|t| t.align == crate::codes::TabAlign::Decimal).map(|t| t.decimal_align_char);
+        }
         if i < vis_end {
             if let Some(ref tm) = it.tab_meta {
                 if tm.dot_leader && tm.dot_step_wpu > 0 {
@@ -3221,6 +3367,7 @@ fn finalize_line_core(
                             strikeout_offset_wpu: tm.dot_lm.strikeout_offset_wpu,
                             color_rgb: tm.dot_dec.color_rgb,
                             highlight_rgb: tm.dot_dec.highlight_rgb,
+                            run: RunStart::GoesOn,
                         });
                         dx += dot_step;
                     }
@@ -3262,7 +3409,16 @@ fn finalize_line_core(
                     strikeout_offset_wpu: bars.2,
                     color_rgb: dec.color_rgb,
                     highlight_rgb: dec.highlight_rgb,
+                    run: if point == Some(ch) {
+                        RunStart::Point
+                    } else if font_codes.is_some_and(|n| n != dec.font_codes) {
+                        RunStart::Font
+                    } else {
+                        RunStart::GoesOn
+                    },
                 });
+                font_codes = Some(dec.font_codes);
+                point = point.filter(|p| *p != ch);
             }
         }
         if i < vis_end {
@@ -3382,6 +3538,7 @@ fn finalize_line_core(
         grown_wpu: 0,
         measured: Vec::new(),
         cell: None,
+        spread,
         part: None,
     });
 
@@ -3410,6 +3567,7 @@ fn make_merge_pending_item(
     if let Some((_, _, dec)) = &mut item.glyph {
         dec.color_rgb = MERGE_CODE_RGB;
     }
+    space_letters(&mut item, state, metrics);
     // A line can also end before the parameters and after the closing bracket.
     item.can_break_after |= ch == '(' || ch == ')';
     item
@@ -3639,7 +3797,9 @@ fn build_tab_meta(
     metrics: &dyn FontMetricsProvider,
 ) -> TabMeta {
     let (dot_ch, dot_style, _) = state.effective_style_and_offset(state.dot_leader_char);
-    let dot_em = metrics.char_width_em(&dot_style, dot_ch) as i64;
+    // In the window a dot is as wide as the letters there have it.
+    let drawn = dot_style.family.screen().filter(|_| !printed::active()).and_then(|_| metrics.drawn_width_em(&dot_style, dot_ch));
+    let dot_em = i64::from(drawn.unwrap_or_else(|| metrics.char_width_em(&dot_style, dot_ch)));
     printed::note_width(metrics, &dot_style, dot_ch, dot_em as i32);
     let dot_adv_wpu = div_round_i64(dot_em * dot_style.size_50pt as i64, SUB_WPU_PER_WPU) as i32;
     let dot_step_wpu =
@@ -3766,6 +3926,18 @@ fn make_tab_pending_item(
     make_tab_pending_item_with_action(token_index, cur_sub_wpu, line_left_wpu, state, metrics, options, None)
 }
 
+/// Widen or narrow a letter or space by the code for letter and word spacing.
+fn space_letters(item: &mut PendingItem, state: &LayoutState, metrics: &dyn FontMetricsProvider) {
+    if state.letter_word_spacing != (100, 100) {
+        if let Some((ch, style, _)) = &item.glyph {
+            let extra = spacing_extra(state.letter_word_spacing, metrics, style, *ch == ' ');
+            let width = (item.advance_wpu + extra).max(0);
+            item.advance_wpu = width;
+            item.sub_wpu_width = i64::from(width) * SUB_WPU_PER_WPU;
+        }
+    }
+}
+
 /// The next part of the line that `tok` gives, if any.
 fn make_token_pending_item(
     tok: &Token,
@@ -3779,14 +3951,7 @@ fn make_token_pending_item(
 ) -> Option<PendingItem> {
     let mut item =
         unspaced_token_item(tok, token_index, cur_sub_wpu, line_left_wpu, state, metrics, options, last_char)?;
-    if state.letter_word_spacing != (100, 100) {
-        if let Some((ch, style, _)) = &item.glyph {
-            let extra = spacing_extra(state.letter_word_spacing, metrics, style, *ch == ' ');
-            let width = (item.advance_wpu + extra).max(0);
-            item.advance_wpu = width;
-            item.sub_wpu_width = i64::from(width) * SUB_WPU_PER_WPU;
-        }
-    }
+    space_letters(&mut item, state, metrics);
     if state.underlines != GapUnderline::default() {
         state.underlines.apply(&mut item, state);
     }
@@ -4025,7 +4190,7 @@ fn unspaced_token_item(
                 token_index,
                 kind: PendingKind::Glyph,
                 sub_wpu_width: sub_w,
-                drawn_less_sub: 0,
+                drawn_less_sub: drawn::narrower_by(metrics, &style, draw_ch, sub_w),
                 advance_wpu: div_round_i64(sub_w, SUB_WPU_PER_WPU) as i32,
                 y_shift_wpu,
                 line_metrics: lm,
@@ -4222,6 +4387,9 @@ fn layout_subdocument(
         hzone_right_256: DEFAULT_HZONE_RIGHT_256,
         binding: page_state.binding,
         bound: page_state.bound,
+        font_codes: 0,
+        screen_faces: page_state.screen_faces.clone(),
+        font_pid: page_state.font_pid,
         letter_word_spacing: (100, 100),
         fixed_line_wpu: 0,
         leading_wpu: 0,
@@ -4965,6 +5133,9 @@ fn build_page_number_line(
         hzone_right_256: DEFAULT_HZONE_RIGHT_256,
         binding: (0, 0),
         bound: [0; 4],
+        font_codes: 0,
+        screen_faces: Arc::default(),
+        font_pid: 0,
         letter_word_spacing: (100, 100),
         fixed_line_wpu: 0,
         leading_wpu: 0,
@@ -6675,6 +6846,26 @@ fn clip_cell(cell: &mut Rc<RegionLayoutOutput>, bottom_wpu: i32) {
     });
 }
 
+/// Top and foot of the boxes that the guidelines draw around columns. They end with their text; the room WP
+/// leaves below is not theirs. Each row of parallel columns has its own. `all`: top and foot of the whole.
+fn column_rooms(lines: &[LayoutLine], kind: crate::codes::ColumnType, all: (i32, i32)) -> Vec<(i32, i32)> {
+    use crate::codes::ColumnType;
+    let mut spans: Vec<(i32, i32)> = lines.iter().map(|l| (l.y_top_wpu, l.y_top_wpu + l.line_height_wpu)).collect();
+    let foot = spans.iter().map(|s| s.1).max().unwrap_or(all.1);
+    if !matches!(kind, ColumnType::Parallel | ColumnType::ParallelBlockProtect) {
+        return vec![(all.0, foot)];
+    }
+    spans.sort_unstable();
+    let mut rooms: Vec<(i32, i32)> = vec![(all.0, all.0)];
+    for (top, bottom) in spans {
+        match rooms.last_mut() {
+            Some(room) if top <= room.1 || room.1 == all.0 => room.1 = room.1.max(bottom),
+            _ => rooms.push((top, bottom)),
+        }
+    }
+    rooms
+}
+
 /// The cells of the rows on one page, for finding neighbours.
 struct TableGrid {
     /// Rows from top to bottom.
@@ -6731,6 +6922,39 @@ impl TableGrid {
             end += 1;
         }
         end
+    }
+
+    /// For both ends of each side of the cell in the rows `k..=end` and columns `c0..c1`: whether the line
+    /// across that end goes on into the neighbour behind the side.
+    fn crossings(&self, tbl: &ParsedTable, k: usize, end: usize, (c0, c1): (usize, usize), columns: usize) -> [[bool; 2]; 4] {
+        // A line between the cells of row `k` stands at the left edge of column `c`.
+        let upright = |k: Option<usize>, c: usize| {
+            k.and_then(|k| self.rows.get(k)).is_some_and(|&r| {
+                c == 0 || c == columns || tbl.rows[r].cells.iter().any(|cell| cell.col_idx == c)
+            })
+        };
+        // A cell with a line of its own there, one stroke thick, has none that goes on.
+        let is_thin = |k: Option<usize>, c: usize, side: usize| {
+            k.and_then(|k| self.rows.get(k).zip(self.origins.get(k))).is_some_and(|(&r, origins)| {
+                let at = tbl.rows[r].cells.iter().position(|x| (x.col_idx..x.col_idx + x.col_span).contains(&c));
+                let look = at.and_then(|i| self.looks.get(origins.get(i)?));
+                look.is_some_and(|l| matches!(&l.sides[side], Side::Line(l) if l.is_one_stroke()))
+            })
+        };
+        // The cell in column `c` of row `k` begins there, or the table ends above it.
+        let level = |k: usize, c: Option<usize>| {
+            c.filter(|&c| c < columns && !is_thin(Some(k), c, TOP) && !is_thin(k.checked_sub(1), c, BOTTOM)).is_some_and(|c| {
+                self.rows.get(k).is_none_or(|&r| {
+                    k == 0 || tbl.rows[r].cells.iter().any(|x| (x.col_idx..x.col_idx + x.col_span).contains(&c) && !x.covered_from_above)
+                })
+            })
+        };
+        let mut out = [[false; 2]; 4];
+        out[TOP] = [upright(k.checked_sub(1), c0), upright(k.checked_sub(1), c1)];
+        out[BOTTOM] = [upright(Some(end + 1), c0), upright(Some(end + 1), c1)];
+        out[LEFT] = [level(k, c0.checked_sub(1)), level(end + 1, c0.checked_sub(1))];
+        out[RIGHT] = [level(k, Some(c1)), level(end + 1, Some(c1))];
+        out
     }
 
     /// The pieces of a horizontal side between the columns `c0..c1` next to grid row `k`.
@@ -7155,18 +7379,21 @@ fn layout_table_on_page(
                 neighbors[LEFT].push((y, y1, side(at.checked_sub(1), RIGHT)));
                 neighbors[RIGHT].push((y, y1, side(Some(at + 1), LEFT)));
             }
-            // The fill begins inside the border of the table, with the lines of the cells (WP's print).
-            let inset = tbl.look.draw_lines(&CellFrame { rect, look, neighbors }, &mut sink.rules);
+            // The fill begins inside the border of the table, with the lines of the cells (WP's print); the room
+            // between the strokes of a line stays free.
+            let crossed = grid.crossings(tbl, k, end, (c0, c1), num_cols);
+            let frame = CellFrame { rect, look, neighbors, crossed };
             if let Some(rgb) = look.fill.unwrap_or(tbl.look.fill) {
-                let (x, y) = (rect[0] + inset[LEFT], ry + inset[TOP]);
+                let [left, top, right, bottom] = tbl.look.inside(&frame);
                 sink.fills.push(LayoutRect {
-                    x_wpu: x,
-                    y_wpu: y,
-                    width_wpu: (rect[2] - inset[RIGHT] - x).max(1),
-                    height_wpu: (by1 - inset[BOTTOM] - y).max(1),
+                    x_wpu: left,
+                    y_wpu: top,
+                    width_wpu: (right - left).max(1),
+                    height_wpu: (bottom - top).max(1),
                     rgb,
                 });
             }
+            tbl.look.draw_lines(&frame, &mut sink.rules);
 
             // A cell that started on an earlier page goes on where it stopped.
             let from = carried_from(origin.0, origin.1);
@@ -8734,6 +8961,8 @@ fn layout_single_page(
                 last_break_footnotes_len = page_footnotes.len();
                 state.table_resume = None;
                 state.parallel_resume.clear();
+                // The columns end with their text; the room WP leaves below is not theirs.
+                let rooms = column_rooms(&out.lines, active_col.col_type, (y_top_wpu, out.end_y_wpu));
                 let base_li = lines.len();
                 for (k, mut l) in out.lines.into_iter().enumerate() {
                     l.line_index = base_li + k;
@@ -8750,12 +8979,12 @@ fn layout_single_page(
                 column_notes.lines.extend(out.notes.lines);
                 column_notes.rules.extend(out.notes.rules);
                 column_notes.rest.extend(out.notes.rest);
-                let frame = |(x, w): (i32, i32)| [x, y_top_wpu, x + w, out.end_y_wpu + below];
+                let frame = |(x, w): (i32, i32)| rooms.iter().map(move |r| [x, r.0, x + w, r.1]);
                 column_frames.extend(active_col.resolve_columns(
                     state.margin_left_wpu,
                     state.margin_right_wpu,
                     state.page_width_wpu,
-                ).into_iter().map(frame));
+                ).into_iter().flat_map(frame));
                 y_top_wpu = out.end_y_wpu + below;
                 if out.overflowed {
                     page_ended_by_overflow = true;
@@ -9636,6 +9865,8 @@ fn layout_single_page(
                     );
                     line_start_footnotes_len = page_footnotes.len();
                     last_break_footnotes_len = page_footnotes.len();
+                    // The columns end with their text; the room WP leaves below is not theirs.
+                    let rooms = column_rooms(&out.lines, col_def.col_type, (y_top_wpu, out.end_y_wpu));
                     let base_li = lines.len();
                     for (k, mut l) in out.lines.into_iter().enumerate() {
                         l.line_index = base_li + k;
@@ -9652,12 +9883,12 @@ fn layout_single_page(
                     column_notes.lines.extend(out.notes.lines);
                     column_notes.rules.extend(out.notes.rules);
                     column_notes.rest.extend(out.notes.rest);
-                    let frame = |(x, w): (i32, i32)| [x, y_top_wpu, x + w, out.end_y_wpu + below];
+                    let frame = |(x, w): (i32, i32)| rooms.iter().map(move |r| [x, r.0, x + w, r.1]);
                     column_frames.extend(col_def.resolve_columns(
                         state.margin_left_wpu,
                         state.margin_right_wpu,
                         state.page_width_wpu,
-                    ).into_iter().map(frame));
+                    ).into_iter().flat_map(frame));
                     y_top_wpu = out.end_y_wpu + below;
                     if out.overflowed {
                         page_ended_by_overflow = true;
@@ -10412,6 +10643,7 @@ fn layout_single_page(
                             grown_wpu: 0,
             measured: Vec::new(),
             cell: None,
+            spread: None,
             part: None,
                         });
                         y_top_wpu += l.height_wpu;
@@ -11341,8 +11573,19 @@ fn layout_single_page(
             line_numbers.extend(marker.marks(others.into_iter().flatten(), redline::has_redline, own));
         }
 
+        // Indents stand away from the margins too, and cells and columns have their own.
+        let margins = (page_margin_left, page_margin_right);
+        let has_others = column_frames.is_empty() && lines.iter().any(|l| (l.margin_left_wpu, l.margin_right_wpu) != margins);
+        let margin_steps = if has_others && !state.is_web {
+            margin_steps(tokens, page_start_tok..next_page_start_tok, &lines, margins, state.bound)
+        } else {
+            Vec::new()
+        };
+
         // Center Current Page applies strictly to the single page where it was active.
         next_page_state.center_current_page = false;
+        // It only tells letters of one line apart. Kept, a new font code would make every later page look changed.
+        next_page_state.font_codes = 0;
         if let (Some(slot), Some(grid)) = (sheet_slot, next_page_state.sheet) {
             if next_page_state.sheet == state.sheet {
                 next_page_state.sheet_index = (slot.index + 1) % grid.pages().max(1);
@@ -11367,6 +11610,7 @@ fn layout_single_page(
                 header_separator_y_wpu: chrome.header_separator_y_wpu,
                 footer_separator_y_wpu: chrome.footer_separator_y_wpu,
                 other_lines: Vec::new(),
+                margin_steps,
                 column_frames,
                 initial_font_family: initial_font_family.to_string(),
                 initial_size_50pt,
@@ -11375,6 +11619,7 @@ fn layout_single_page(
                 page_number_line: chrome.page_number_line,
                 line_numbers,
                 redline_in_margin,
+                binding_wpu: state.bound,
                 printer_commands: crate::typesetting::commands_in(
                     doc,
                     page_start_tok..next_page_start_tok,

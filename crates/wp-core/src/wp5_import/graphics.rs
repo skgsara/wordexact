@@ -320,7 +320,7 @@ mod tests {
         assert_eq!((read[0].h_flags, read[0].v_flags, read[0].length, read[0].thickness), (9, 2, 1500, 20));
         assert_eq!((read[1].h_flags, read[1].v_flags, read[1].h_offset, read[1].v_offset), (0, 0, 1300, 1400));
         assert_eq!((read[2].vertical, read[2].h_flags, read[2].length, read[2].thickness), (true, 5, 20, 1500));
-        assert_eq!(read[0].rgb, [128; 3]);
+        assert_eq!(read[0].rgb, [127; 3]);
     }
 
     #[test]
@@ -337,7 +337,7 @@ mod tests {
         assert_eq!((text_of(&prefix, b.text_pid), text_of(&prefix, b.caption_pid)), ("Inside".into(), "Title".into()));
         assert_eq!((b.h_flags, b.v_flags, b.wrap), (9, 1, 0));
         assert_eq!((b.width, b.height, b.v_offset), ((0, 1800), (0, 900), 540));
-        assert_eq!((b.fill, b.caption_flags), (Some([128; 3]), 0x62));
+        assert_eq!((b.fill, b.caption_flags), (Some([127; 3]), 0x62));
         let edges = b.border.unwrap().edges.map(|e| e.map(|l| (l.lines.len(), l.lines[0].dash)));
         assert_eq!(edges, [None, Some((2, 0)), Some((1, 4)), None]);
     }

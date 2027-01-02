@@ -190,7 +190,7 @@ pub fn vector_scene() -> VectorGraphic {
                 stroke_rgb, stroke_wpu: 12,
             },
             VectorPrimitive::Text {
-                x: 200, y: 1500, text: "Hello WPG".into(), size_50pt: 600, rgb: [0; 3], bold: true,
+                x: 200, y: 1500, text: "Hello WPG".into(), size_50pt: 600, rgb: [0; 3], outline_rgb: None, bold: true,
             },
             VectorPrimitive::Raster { x: 1200, y: 1200, w: 400, h: 200, raster },
         ],

@@ -370,7 +370,7 @@ bitmaps: they have the same size at every zoom, and stand at the place of their 
 | centre on margins | a diamond of two nested outlines | 10 x 7 | as a tab; the code stands at the left margin, not at the centred text |
 | flush right | an arrow to a bar | 9 x 7 | as a tab, where the code stands |
 
-Nothing is drawn for a hard page, a soft return or a back tab. The left margin guideline is drawn
+Nothing is drawn for a hard page or a soft return. The left margin guideline is drawn
 over a mark that starts at the margin (its left column is hidden there). With dot leaders, WP also
 puts a square into each gap between the dots. A soft hyphen shows as a filled square over the
 place where it stands.
@@ -383,9 +383,12 @@ space, a tab, an indent and a hard return are in the same pixels. On the lines w
 text is one row lower than WP's (a known fault of the canvas, not of the marks) the marks are one
 row lower with the text. Where wordexact's letters are a column off, a mark behind them is too.
 
-Not done: the squares between leader dots and at a soft hyphen; marks in headers, footers, notes
-and table cells (only body lines are marked); whether WP marks a double indent like an indent was
-not looked at (wordexact does). Where two indents follow each other without text between them and
+Spaces in headers, footers and notes are marked too, and in cells the marks move with the letters (2027-01-02, two fixtures). An advance
+is a plus with an arrow, 10 x 5; before an advance down it stands at the old height. An indent followed by a back tab shows
+nothing. WP shows a tab arrow for a back tab at the margin the line was moved out from; wordexact shows none. In those
+captures words marked by the spelling checker stand up to a pixel elsewhere, as note 29 (6.3) says; they begin a run of their own.
+
+Not done: the squares between leader dots and at a soft hyphen; marks in text boxes (not looked at in WP). Where two indents follow each other without text between them and
 the tab stops are not the default ones, the second mark can stand at the wrong stop (the layout
 tells where a left tab ends, not where an indent ends).
 

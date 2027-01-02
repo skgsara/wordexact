@@ -12,13 +12,6 @@ pub struct PixelBuffer {
     data: Vec<u8>,
 }
 
-/// Corners of the polygon that stands for an ellipse on the screen. Either number is no more than a quarter of a
-/// pixel off at these sizes. Which one has more pixels in common with WP's window was seen for circles and
-/// ellipses of 11, 27, 42 and 50 to 100 pixels; the differences are a dozen pixels.
-fn ellipse_corners(rx: i32, ry: i32) -> usize {
-    if matches!(rx.max(ry), 20..32 | 50..) { 72 } else { 36 }
-}
-
 impl PixelBuffer {
     /// Fallibly allocate a new RGBA8 pixel buffer initialized to opaque white.
     ///
@@ -490,13 +483,40 @@ impl PixelBuffer {
             let (from, width) = (row_l + 1, row_r - row_l - 1);
             let inside = if row == 1 { hi } else if row == h - 2 { shadow } else { face };
             self.fill_rect_clipped(from, py, width, 1, inside, clip);
+            if row == 1 && !left_pointed && !right_pointed {
+                self.fill_rect_clipped(from, py, 1, 1, face, clip);
+            }
+            if row == h - 2 && !left_pointed {
+                self.fill_rect_clipped(from, py, 1, 1, hi, clip);
+            }
             if row == 1 || row == h - 2 {
                 continue;
             }
             // Light falls on the slopes that look up.
-            let (upper, lower) = (inset > 0 && row < h / 2, inset > 0 && row > h / 2);
+            let (upper, lower) = (inset > 0 && row < h / 2, row > h / 2 + 1);
             self.fill_rect_clipped(from, py, 1, 1, if left_pointed && lower { shadow } else { hi }, clip);
-            self.fill_rect_clipped(row_r - 1, py, 1, 1, if right_pointed && upper { hi } else { shadow }, clip);
+            self.fill_rect_clipped(row_r - 1, py, 1, 1, if right_pointed && upper || !left_pointed && !right_pointed && row == 2 { hi } else { shadow }, clip);
+        }
+    }
+
+    /// Reverse the colors inside `rects` (left, top, right, bottom), once where they overlap.
+    pub(crate) fn reverse_rects(&mut self, rects: &[[i32; 4]], clip: [i32; 4]) {
+        let clip = [clip[0].max(0), clip[1].max(0), clip[2].min(self.width as i32), clip[3].min(self.height as i32)];
+        let top = rects.iter().map(|r| r[1]).min().unwrap_or(0).max(clip[1]);
+        let bottom = rects.iter().map(|r| r[3]).max().unwrap_or(0).min(clip[3]);
+        let mut spans = Vec::new();
+        for y in top..bottom {
+            spans.clear();
+            spans.extend(rects.iter().filter(|r| r[1] <= y && y < r[3]).map(|r| (r[0].max(clip[0]), r[2].min(clip[2]))));
+            spans.sort_unstable();
+            let mut done = clip[0];
+            for &(from, to) in &spans {
+                for x in from.max(done)..to {
+                    let at = (y as usize * self.width as usize + x as usize) * 4;
+                    self.data[at..at + 3].iter_mut().for_each(|v| *v = 255 - *v);
+                }
+                done = done.max(to);
+            }
         }
     }
 
@@ -548,15 +568,16 @@ impl PixelBuffer {
         if cx1 <= cx0 || cy1 <= cy0 {
             return;
         }
+        // As WP does it, a pixel of the picture begins at its place rounded down (note 29, section 9.15).
         let sw = src_w as i64;
         let sh = src_h as i64;
         let dwi = dw as i64;
         let dhi = dh as i64;
         for py in cy0..cy1 {
-            let sy = ((((py - dy) as i64) * sh) / dhi).clamp(0, sh - 1) as usize;
+            let sy = ((((py - dy + 1) as i64) * sh - 1) / dhi).clamp(0, sh - 1) as usize;
             let row_off = sy * (src_w as usize);
             for px in cx0..cx1 {
-                let sx = ((((px - dx) as i64) * sw) / dwi).clamp(0, sw - 1) as usize;
+                let sx = ((((px - dx + 1) as i64) * sw - 1) / dwi).clamp(0, sw - 1) as usize;
                 let idx = (row_off + sx) * 4;
                 let a = src_rgba[idx + 3];
                 if a > 0 {
@@ -586,38 +607,21 @@ impl PixelBuffer {
     ) {
         let th = thickness.max(1);
         let half_lo = (th - 1) / 2;
-        let mut cx = x0;
-        let mut cy = y0;
-        let dx = (x1 - x0).abs();
-        let dy = -(y1 - y0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
-        let sy = if y0 < y1 { 1 } else { -1 };
-        let mut err = dx + dy;
-        let mut guard = (dx.saturating_add(dy.abs()).saturating_add(4)).min(65_536);
-
-        loop {
-            let at_end = cx == x1 && cy == y1;
-            if !open_end || !at_end || (x0, y0) == (x1, y1) {
-                if th == 1 {
-                    if cx >= clip[0] && cx < clip[2] && cy >= clip[1] && cy < clip[3] {
-                        self.blend_pixel(cx, cy, rgba, rgba[3]);
-                    }
-                } else {
-                    self.fill_rect_clipped(cx - half_lo, cy - half_lo, th, th, rgba, clip);
+        // As WP's window does it: one pixel for each step of the longer way, halves go away from the start.
+        let (dx, dy) = (i64::from(x1) - i64::from(x0), i64::from(y1) - i64::from(y0));
+        let steps = dx.abs().max(dy.abs()).min(65_536);
+        let at = |from: i32, d: i64, i: i64| {
+            from.saturating_add(((2 * d.abs() * i + steps) / (2 * steps.max(1)) * d.signum()) as i32)
+        };
+        let last = if open_end && steps > 0 { steps - 1 } else { steps };
+        for i in 0..=last {
+            let (cx, cy) = (at(x0, dx, i), at(y0, dy, i));
+            if th == 1 {
+                if cx >= clip[0] && cx < clip[2] && cy >= clip[1] && cy < clip[3] {
+                    self.blend_pixel(cx, cy, rgba, rgba[3]);
                 }
-            }
-            if at_end || guard <= 0 {
-                break;
-            }
-            guard -= 1;
-            let e2 = err.saturating_mul(2);
-            if e2 >= dy {
-                err += dy;
-                cx += sx;
-            }
-            if e2 <= dx {
-                err += dx;
-                cy += sy;
+            } else {
+                self.fill_rect_clipped(cx - half_lo, cy - half_lo, th, th, rgba, clip);
             }
         }
     }
@@ -738,41 +742,6 @@ impl PixelBuffer {
                 }
             }
         }
-    }
-
-    /// Pure-integer filled ellipse clipped to `clip`.
-    pub fn fill_ellipse_clipped(
-        &mut self,
-        cx: i32,
-        cy: i32,
-        rx: i32,
-        ry: i32,
-        rgba: [u8; 4],
-        clip: [i32; 4],
-    ) {
-        if rx <= 0 || ry <= 0 {
-            return;
-        }
-        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, ellipse_corners(rx, ry));
-        self.fill_polygon_clipped(&pts, rgba, clip);
-    }
-
-    /// Pure-integer stroked ellipse clipped to `clip`.
-    pub fn stroke_ellipse_clipped(
-        &mut self,
-        cx: i32,
-        cy: i32,
-        rx: i32,
-        ry: i32,
-        thickness: i32,
-        rgba: [u8; 4],
-        clip: [i32; 4],
-    ) {
-        if rx <= 0 || ry <= 0 {
-            return;
-        }
-        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, ellipse_corners(rx, ry));
-        self.stroke_polyline_clipped(&pts, true, thickness, rgba, false, clip);
     }
 }
 

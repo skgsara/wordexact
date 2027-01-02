@@ -509,8 +509,9 @@ fn missing_character(ch: char) -> Option<Missing> {
     like.or_else(|| crate::stroke_signs::stroke_sign(ch).map(Missing::Strokes))
 }
 
-/// The polylines of a drawn character in hundredths of a point, and the width of their pen.
-fn stroke_lines(sign: &crate::stroke_signs::StrokeSign, x_c: i64, y_c: i64, size_c: i64, bold: bool) -> Vec<(Vec<(i64, i64)>, i64)> {
+/// The polylines of a drawn character in hundredths of a point, the width of their pen, and whether they are
+/// filled and whether they are paper.
+fn stroke_lines(sign: &crate::stroke_signs::StrokeSign, x_c: i64, y_c: i64, size_c: i64, bold: bool) -> Vec<(Vec<(i64, i64)>, i64, bool, bool)> {
     let pen = if bold { 80 } else { 42 };
     let at = |em: i32| (i64::from(em) * size_c).div_euclid(1000);
     let lines = sign.strokes.iter().map(|stroke| {
@@ -518,7 +519,7 @@ fn stroke_lines(sign: &crate::stroke_signs::StrokeSign, x_c: i64, y_c: i64, size
         if points.len() == 1 {
             points.push(points[0]);
         }
-        (points, at(if stroke.dot { pen * 3 / 2 } else { pen }).max(1))
+        (points, at(if stroke.dot { pen * 3 / 2 } else if stroke.filled { pen / 4 } else { pen }).max(1), stroke.filled, stroke.paper)
     });
     lines.collect()
 }
@@ -1873,6 +1874,7 @@ fn equation_as_layout_line(
         grown_wpu: 0,
         measured: Vec::new(),
         cell: None,
+        spread: None,
         part: None,
         line_index: 0,
         start_token: 0,
@@ -2344,6 +2346,7 @@ fn render_ps_graphics_box(
                         size_50pt,
                         rgb,
                         bold,
+                        ..
                     } => {
                         let (style, _x_c, y_c, size_c, runs) =
                             vector_text_runs(gbox, vw, vh, page_height_wpu, *x, *y, text, *size_50pt, *bold);
@@ -2676,14 +2679,15 @@ fn render_ps_lines<'a>(
                 // The comment says which character this is, for scripts that read the file.
                 let _ = writeln!(ps, "% U+{:04X} {} {}", u32::from(g.ch), fmt_centipt(x_c), fmt_centipt(y_c));
                 ps.push_str("gsave 1 setlinecap 1 setlinejoin\n");
-                for (points, pen) in stroke_lines(sign, x_c, y_c, size_c, g.style.bold || g.style.family.contains("Bold")) {
+                for (points, pen, filled, paper) in stroke_lines(sign, x_c, y_c, size_c, g.style.bold || g.style.family.contains("Bold")) {
                     let _ = writeln!(ps, "{} setlinewidth", fmt_centipt(pen));
                     for (i, (x, y)) in points.iter().enumerate() {
                         let op = if i == 0 { "moveto" } else { "lineto" };
                         let start = if i == 0 { "newpath " } else { "" };
                         let _ = writeln!(ps, "{start}{} {} {op}", fmt_centipt(*x), fmt_centipt(*y));
                     }
-                    ps.push_str("stroke\n");
+                    let paint = if filled { "closepath gsave fill grestore stroke" } else { "stroke" };
+                    let _ = if paper { writeln!(ps, "gsave 1 setgray {paint} grestore") } else { writeln!(ps, "{paint}") };
                 }
                 ps.push_str("grestore\n");
                 continue;
@@ -3163,6 +3167,7 @@ fn render_pdf_graphics_box(
                         size_50pt,
                         rgb,
                         bold,
+                        ..
                     } => {
                         let (style, _x_c, y_c, size_c, runs) =
                             vector_text_runs(gbox, vw, vh, page_height_wpu, *x, *y, text, *size_50pt, *bold);
@@ -3625,13 +3630,17 @@ fn render_pdf_lines<'a>(
                 }
                 emit_pdf_rgb(content, cur_rgb, fg_rgb);
                 content.push_str("q 1 J 1 j\n");
-                for (points, pen) in stroke_lines(sign, x_c, y_c, size_c, g.style.bold || g.style.family.contains("Bold")) {
+                for (points, pen, filled, paper) in stroke_lines(sign, x_c, y_c, size_c, g.style.bold || g.style.family.contains("Bold")) {
+                    if paper {
+                        content.push_str("q 1 g 1 G ");
+                    }
                     let _ = write!(content, "{} w", fmt_centipt(pen));
                     for (i, (x, y)) in points.iter().enumerate() {
                         let op = if i == 0 { 'm' } else { 'l' };
                         let _ = write!(content, " {} {} {op}", fmt_centipt(*x), fmt_centipt(*y));
                     }
-                    content.push_str(" S\n");
+                    content.push_str(if filled { " b" } else { " S" });
+                    content.push_str(if paper { " Q\n" } else { "\n" });
                 }
                 content.push_str("Q\n");
             }

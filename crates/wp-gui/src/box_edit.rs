@@ -52,14 +52,15 @@ impl Grip {
     }
 }
 
+/// Around the outline `r` of a box, where WP 8.1 has them.
 fn handles(r: DirtyRect) -> [(i32, i32, Grip); 8] {
-    let xs = [r.x - HANDLE_PX, r.x + (r.w - HANDLE_PX) / 2, r.x + r.w];
-    let ys = [r.y - HANDLE_PX, r.y + (r.h - HANDLE_PX) / 2, r.y + r.h];
+    let xs = [r.x - HANDLE_PX, r.x + (r.w + 1 - HANDLE_PX).div_euclid(2), r.x + r.w];
+    let ys = [r.y - HANDLE_PX, r.y + (r.h + 1 - HANDLE_PX).div_euclid(2), r.y + r.h];
     let places = [(0, 0), (1, 0), (2, 0), (0, 1), (2, 1), (0, 2), (1, 2), (2, 2)];
     places.map(|(i, j)| (xs[i], ys[j], Grip { left: i == 0, right: i == 2, top: j == 0, bottom: j == 2 }))
 }
 
-/// Draw the handles of a selected box, with the canvas at `(ox, oy)`.
+/// Draw the handles around the outline of a selected box, with the canvas at `(ox, oy)`.
 pub fn draw_handles(r: DirtyRect, ox: i32, oy: i32) {
     draw::set_draw_color(Color::Black);
     for (x, y, _) in handles(r) {
@@ -109,12 +110,12 @@ impl AppState {
 
     /// What the mouse would do to the selected box at this place.
     pub fn grip_at_px(&self, x: i32, y: i32) -> Option<Grip> {
-        let (_, r) = self.selected_box()?;
+        let (at, r) = self.selected_box()?;
         if !matches!(self.hit_test(x, y), CanvasHit::Document { .. }) {
             return None;
         }
         let on = |(hx, hy, _): &(i32, i32, Grip)| contains(DirtyRect { x: *hx, y: *hy, w: HANDLE_PX, h: HANDLE_PX }, x, y);
-        let handle = handles(r).into_iter().find(on).map(|h| h.2);
+        let handle = handles(self.rendered().box_outline_px(at).unwrap_or(r)).into_iter().find(on).map(|h| h.2);
         handle.or(contains(r, x, y).then(Grip::default))
     }
 
@@ -293,6 +294,10 @@ mod tests {
         assert_eq!(st.grip_at_px(r.x + 5, r.y + 5), Some(Grip::default()));
         let corner = Grip { right: true, bottom: true, ..Grip::default() };
         assert_eq!(st.grip_at_px(r.x + r.w + 2, r.y + r.h + 2), Some(corner));
+        // As in WP's window for a box of 175 x 104 pixels at (575, 231) with a caption of 39 more.
+        let places = handles(DirtyRect { x: 574, y: 230, w: 178, h: 146 }).map(|(x, y, _)| (x, y));
+        let wp = [(567, 223), (660, 223), (752, 223), (567, 300), (752, 300), (567, 376), (660, 376), (752, 376)];
+        assert_eq!(places, wp);
 
         st.drag_selected_box(Grip::default(), 100, 40, 0, 0);
         let (_, moved) = st.selected_box().unwrap();

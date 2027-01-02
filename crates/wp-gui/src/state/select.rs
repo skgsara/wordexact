@@ -582,6 +582,6 @@ mod tests {
             }
         }
         let lines: Vec<String> = s.rendered().document_layout.pages[0].lines.iter().map(|l| l.text()).collect();
-        assert_eq!(lines, ["\u{25cf}one", "\u{25cf}sub", "1.First", "2.Second"]);
+        assert_eq!(lines, ["\u{2219}one", "\u{2219}sub", "1.First", "2.Second"]);
     }
 }

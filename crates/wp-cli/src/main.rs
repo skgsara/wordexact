@@ -332,6 +332,12 @@ enum Subcommands {
         /// Whole pixels per em. Alternatively give --size-50pt and --dpi.
         #[arg(long)]
         ppem: Option<u32>,
+        /// Thousandths of a pixel per em, for sizes between whole pixels
+        #[arg(long)]
+        em_1000: Option<u32>,
+        /// The same across, if it is another one
+        #[arg(long)]
+        across_1000: Option<u32>,
         /// Size in 1/50 pt (600 = 12 pt).
         #[arg(long)]
         size_50pt: Option<u32>,
@@ -349,6 +355,12 @@ enum Subcommands {
         /// Also give the hinted outlines as polygons, in 1/65536 pixel.
         #[arg(long)]
         outlines: bool,
+        /// The line of the Outline attribute instead of the filled glyph.
+        #[arg(long)]
+        contour: bool,
+        /// Flatness of curves in 1/65536 pixel, for study.
+        #[arg(long)]
+        flatness: Option<i32>,
         /// Leave out the clean-up of small sizes (note 29, section 4.4), to see what it does.
         #[arg(long)]
         no_cleanup: bool,
@@ -1292,17 +1304,26 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 }))?
             );
         }
-        Subcommands::GlyphDump { pfb, ppem, size_50pt, dpi, codes, glyphs, slanted, outlines, no_cleanup } => {
+        Subcommands::GlyphDump { pfb, ppem, em_1000, across_1000, size_50pt, dpi, codes, glyphs, slanted, outlines, contour, flatness, no_cleanup } => {
             use wp_render::t1;
             let bytes = fs::read(&pfb)?;
             let font = t1::Font::parse(&bytes).ok_or("not a readable Type 1 font")?;
             let ppem = match (ppem, size_50pt) {
                 (Some(p), _) => p,
                 (None, Some(s)) => t1::hints::Scale::ppem_for(s, dpi),
+                (None, None) if em_1000.is_some() => 0,
                 (None, None) => return Err("give --ppem or --size-50pt".into()),
             };
-            let mut sized = t1::SizedFont::new(&font, ppem, slanted).ok_or("pixels per em out of range (1..=400)")?;
+            let sized = match em_1000 {
+                Some(em) => match across_1000 {
+                    Some(across) => t1::SizedFont::stretched(&font, across, em),
+                    None => t1::hints::Scale::exact(em, slanted).map(|s| t1::SizedFont::at(&font, s)),
+                },
+                None => t1::SizedFont::new(&font, ppem, slanted),
+            };
+            let mut sized = sized.ok_or("pixels per em out of range (1..=400)")?;
             sized.clean = !no_cleanup;
+            sized.hints.tolerance = flatness.unwrap_or(sized.hints.tolerance);
             let mut wanted: Vec<(String, String)> = Vec::new();
             if let Some(names) = glyphs {
                 wanted.extend(names.split(',').filter(|n| !n.is_empty()).map(|n| (n.to_string(), n.to_string())));
@@ -1321,7 +1342,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let mut out = serde_json::Map::new();
             for (key, name) in wanted {
-                let Some(bm) = sized.rasterize(&name) else { continue };
+                let Some(bm) = (if contour { sized.contour(&name) } else { sized.rasterize(&name) }) else { continue };
                 let mut entry = serde_json::json!({
                     "name": name, "w": bm.width, "h": bm.height, "left": bm.left, "top": bm.top,
                     "rows": bm.hex_rows(),

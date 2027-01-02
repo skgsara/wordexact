@@ -3685,6 +3685,8 @@ impl AppState {
         self.macro_recorder
             .record(RecordedAction::RevealCodes(next));
         self.note_activity();
+        // The window over the pane has another height now; the caret must come into that one.
+        self.re_render();
         self.clamp_scroll();
         self.re_render_at_caret();
     }
@@ -5483,23 +5485,9 @@ impl AppState {
             let target_y = if is_fit {
                 0
             } else {
-                // The same steps as the canvas: a whole number of WPU per pixel.
-                let zoom_scale = if s.zoom_percent != 100 {
-                    12.0 / (wp_render::ScaleRatio::wpu_per_pixel(s.zoom_percent) as f32)
-                } else {
-                    1.0
-                };
-                let mut ty = 0i32;
-                for (i, p) in pages.iter().enumerate() {
-                    if i == page_idx {
-                        break;
-                    }
-                    let ph = ((Wpu(p.page_height_wpu).to_pixels(self.config.dpi) as f32)
-                        * zoom_scale)
-                        .round() as i32;
-                    ty += ph + wp_render::INTER_PAGE_GAP_PX;
-                }
-                ty
+                // The same places as on the canvas.
+                let scale = wp_render::ScaleRatio::from_percent(s.zoom_percent);
+                wp_render::page_tops_px(pages, self.config.dpi, scale)[page_idx]
             };
             (tok, disp_num, target_y, is_fit)
         };
@@ -6415,6 +6403,20 @@ mod tests {
     }
 
     #[test]
+    fn the_caret_stays_in_view_when_the_pane_opens() {
+        let mut state = test_state("", false);
+        let high = state.rendered().split_y_px as i32;
+        while state.rendered().cursor_screen_rect().is_some_and(|(_, y, _, h)| y + 2 * h < high) {
+            state.insert_token(Token::HardReturn);
+            state.flush_render();
+        }
+        state.toggle_reveal_codes();
+        let (_, y, _, h) = state.rendered().cursor_screen_rect().unwrap();
+        let split = state.rendered().split_y_px as i32;
+        assert!(split < high && y >= 0 && y + h <= split, "{y} {h} {split} {high}");
+    }
+
+    #[test]
     fn typing_editing_and_undo_redo_work() {
         let mut state = test_state("", true);
         state.insert_text("Hello ");
@@ -7137,9 +7139,10 @@ mod tests {
         state.new_document_tab();
         assert_eq!(state.active_document_index(), 1);
         let ink = |b: &PixelBuffer| b.as_bytes().chunks_exact(4).filter(|p| p[..3] == [0, 0, 0]).count();
-        let first = state.render_inactive_view(0, 900, 300).unwrap();
-        let second = state.render_inactive_view(1, 900, 300).unwrap();
-        assert_eq!((first.width(), first.height()), (900, 300));
+        // As wide as the page, whose edge is black.
+        let first = state.render_inactive_view(0, 850, 300).unwrap();
+        let second = state.render_inactive_view(1, 850, 300).unwrap();
+        assert_eq!((first.width(), first.height()), (850, 300));
         assert!(ink(&first) > 50, "the text of the first document");
         assert_eq!(ink(&second), 0, "the empty second document");
         assert_ne!(state.document_stamp(0), state.document_stamp(1));

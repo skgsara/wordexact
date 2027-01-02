@@ -11,7 +11,6 @@ const SNAP: Fx = 23040;
 /// Everything that depends on the size only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scale {
-    pub ppem: u32,
     /// Pixels per font unit.
     pub m: Fx,
     /// Font units per pixel.
@@ -28,10 +27,15 @@ pub struct Scale {
 impl Scale {
     /// `ppem` whole pixels per em, 1..=400.
     pub fn new(ppem: u32, slanted: bool) -> Option<Scale> {
-        if ppem == 0 || ppem > 2000 {
+        Self::exact(ppem.checked_mul(1000)?, slanted)
+    }
+
+    /// The same for a size that is no whole number of pixels: `em_1000` thousandths of a pixel per em.
+    pub fn exact(em_1000: u32, slanted: bool) -> Option<Scale> {
+        if em_1000 == 0 || em_1000 > 2_000_000 {
             return None;
         }
-        let m = ((65536i64 * ppem as i64 + 500) / 1000) as Fx;
+        let m = ((65536i64 * em_1000 as i64 + 500_000) / 1_000_000) as Fx;
         if m < 2 {
             return None;
         }
@@ -39,12 +43,11 @@ impl Scale {
         let mut shear = 0;
         if slanted {
             // C = round(ppem * 15.2961), in 1/65536 px per unit.
-            shear = ((ppem as i64 * 152961 + 5000) / 10000) as Fx;
+            shear = ((em_1000 as i64 * 152961 + 5_000_000) / 10_000_000) as Fx;
             em += mul((1000i64 * shear as i64).min(i32::MAX as i64) as Fx, 22046) as i64;
         }
         let em = em.min(i32::MAX as i64) as Fx;
         Some(Scale {
-            ppem,
             m,
             inv_m: div(ONE, m),
             em,
@@ -229,6 +232,8 @@ impl WidthTable {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FontHints {
     pub scale: Scale,
+    /// Across, if the letters of a picture are drawn wider or narrower than they are; else the same.
+    pub across: Scale,
     pub zones: Vec<Zone>,
     pub blue_scale: Fx,
     pub blue_shift: Fx,
@@ -238,10 +243,17 @@ pub struct FontHints {
     /// Standard device width S of note 29, section 2.5.
     pub std_width: Fx,
     pub thin: bool,
+    /// How far a line may lie from the curve it stands for.
+    pub tolerance: Fx,
 }
 
 impl FontHints {
     pub fn new(p: &Private, scale: Scale) -> FontHints {
+        Self::stretched(p, scale, scale)
+    }
+
+    /// `across`: the scale of x, `scale`: that of y.
+    pub fn stretched(p: &Private, scale: Scale, across: Scale) -> FontHints {
         let mut zones = Vec::new();
         for (k, pair) in p.blue_values.chunks_exact(2).enumerate() {
             zones.push((pair[0].min(pair[1]), pair[0].max(pair[1]), k == 0));
@@ -261,7 +273,7 @@ impl FontHints {
         let std_hw = p.std_hw.or(p.stroke_width.filter(|w| p.std_hw.is_none() && p.std_vw.is_none() && *w >= 20 * ONE && *w <= 400 * ONE));
         let std_vw = p.std_vw.or(p.stroke_width.filter(|w| p.std_hw.is_none() && p.std_vw.is_none() && *w >= 20 * ONE && *w <= 400 * ONE));
         let (table_h, dh) = WidthTable::build(std_hw, &p.stem_snap_h, &scale);
-        let (table_v, dv) = WidthTable::build(std_vw, &p.stem_snap_v, &scale);
+        let (table_v, dv) = WidthTable::build(std_vw, &p.stem_snap_v, &across);
         // Family zones (note 29, section 2.3): each device value of a zone gives way to the
         // nearest value of the same kind among the family zones of its type, if that is less
         // than a pixel away.
@@ -324,7 +336,9 @@ impl FontHints {
             (false, false) => (0, 0),
         };
         FontHints {
+            tolerance: super::flatten::tolerance(scale.em),
             scale,
+            across,
             zones,
             blue_scale,
             blue_shift: p.blue_shift.unwrap_or(7 * ONE),
@@ -381,18 +395,19 @@ impl<'a> Hinter<'a> {
     }
 
     /// Section 3.3: the half width a stem is drawn with.
-    fn drawn_half(&self, half: Fx, d: Fx, f: Fx) -> Fx {
+    fn drawn_half(s: &Scale, half: Fx, d: Fx, f: Fx) -> Fx {
         let r = round(f);
         if r > ONE && d >= r - 20480 && d <= r - 8192 {
             return half;
         }
         let width = if r <= ONE { 57344 } else { f.clamp(r - 20480, r - 8192) };
-        self.fh.scale.inv(width) >> 1
+        s.inv(width) >> 1
     }
 
     /// Section 3.1: a stem that no zone holds.
-    fn free_stem(&self, lo: Fx, hi: Fx, table: &WidthTable) -> Stem {
-        let s = &self.fh.scale;
+    fn free_stem(&self, lo: Fx, hi: Fx, horizontal: bool) -> Stem {
+        let fh = self.fh;
+        let (s, table) = if horizontal { (&fh.scale, &fh.table_h) } else { (&fh.across, &fh.table_v) };
         let w = hi - lo;
         let half = w >> 1;
         let c = lo + half;
@@ -401,7 +416,7 @@ impl<'a> Hinter<'a> {
         let n = round_int(f).max(1);
         let dc = s.dev(c);
         let centre = if n % 2 == 0 { round(dc) } else { floor(dc) + HALF };
-        Stem { c, half, nc: s.inv(centre), nhalf: self.drawn_half(half, d, f), locked: false }
+        Stem { c, half, nc: s.inv(centre), nhalf: Self::drawn_half(s, half, d, f), locked: false }
     }
 
     /// Section 3.2: a horizontal stem with an edge in an alignment zone.
@@ -444,7 +459,7 @@ impl<'a> Hinter<'a> {
                 };
                 let half_n = (n as i64 * HALF as i64) as Fx;
                 let centre = if z.bottom { p + half_n } else { p - half_n };
-                return Some(Stem { c, half, nc: s.inv(centre), nhalf: self.drawn_half(half, d, f), locked: true });
+                return Some(Stem { c, half, nc: s.inv(centre), nhalf: Self::drawn_half(s, half, d, f), locked: true });
             }
         }
         None
@@ -454,7 +469,7 @@ impl<'a> Hinter<'a> {
         if !self.enabled() {
             return;
         }
-        let stem = self.zone_stem(lo, hi).unwrap_or_else(|| self.free_stem(lo, hi, &self.fh.table_h));
+        let stem = self.zone_stem(lo, hi).unwrap_or_else(|| self.free_stem(lo, hi, true));
         insert(&mut self.h, stem);
     }
 
@@ -462,7 +477,7 @@ impl<'a> Hinter<'a> {
         if !self.enabled() {
             return;
         }
-        let mut stem = self.free_stem(lo, hi, &self.fh.table_v);
+        let mut stem = self.free_stem(lo, hi, false);
         if lo == hi {
             // A stem without width stays without width: only its place is fitted (note 29,
             // section 9.9; seen on one glyph of one face at three sizes).
@@ -476,8 +491,7 @@ impl<'a> Hinter<'a> {
         if !self.enabled() {
             return;
         }
-        let table = if horizontal { &self.fh.table_h } else { &self.fh.table_v };
-        let mut stems: Vec<Stem> = edges.iter().map(|&(lo, hi)| self.free_stem(lo, hi, table)).collect();
+        let mut stems: Vec<Stem> = edges.iter().map(|&(lo, hi)| self.free_stem(lo, hi, horizontal)).collect();
         stems.sort_by_key(|s| s.c);
         let (g1, g2) = (stems[1].nc - stems[0].nc, stems[2].nc - stems[1].nc);
         let g = if stems[2].c - stems[0].c < stems[2].nc - stems[0].nc { g1.min(g2) } else { g1.max(g2) };
@@ -497,8 +511,8 @@ impl<'a> Hinter<'a> {
     }
 
     fn build(&mut self, horizontal: bool) {
-        let scale = self.fh.scale;
-        let spread = self.spread && scale.small && !self.replaced;
+        let scale = if horizontal { self.fh.scale } else { self.fh.across };
+        let spread = self.spread && self.fh.scale.small && !self.replaced;
         let axis = if horizontal { &mut self.h } else { &mut self.v };
         if axis.built {
             return;

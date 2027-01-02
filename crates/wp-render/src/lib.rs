@@ -10,11 +10,13 @@ mod ft_ffi;
 pub mod local_time;
 pub mod renderer;
 mod rules;
+mod reveal;
 mod sheet;
 mod link_icons;
 mod guides;
 mod select;
 pub mod show_symbols;
+mod symbols;
 pub mod t1;
 
 pub use guides::Guides;
@@ -26,6 +28,7 @@ pub use font::{
     GRAY_LOAD_FLAGS, MONO_LOAD_FLAGS,
 };
 pub use ft_ffi::FtError;
+pub use sheet::page_tops_px;
 pub use renderer::{
     reveal_codes_split_y, CanvasHit, DirtyRect, PageRenderer, PageScreenRect, RenderConfig,
     RenderedView, RevealHitBox, RowsMoved, ScaleRatio, ViewMode, INTER_PAGE_GAP_PX,
@@ -160,18 +163,21 @@ mod tests {
         assert!(sel.show_reveal_codes);
         assert_eq!(sel.divider_height_px, 12);
 
-        // Reveal Codes pane must contain the crimson [Select] marker border (176, 0, 0, 255)
-        // and slate-blue selection backdrop (184, 204, 228, 255).
-        assert!(sel
-            .buffer
-            .as_bytes()
-            .chunks_exact(4)
-            .any(|px| px == [176, 0, 0, 255]));
-        assert!(sel
-            .buffer
-            .as_bytes()
-            .chunks_exact(4)
-            .any(|px| px == [184, 204, 228, 255]));
+        // As in WP's window: the page is reversed where it is selected, and the pane shows [Select] in the
+        // colors of the other codes, without a ground behind the letters.
+        let split = (sel.split_y_px * 850 * 4) as usize;
+        let dark = |r: &RenderedView, pane: bool| {
+            let (page, rest) = r.buffer.as_bytes().split_at(split);
+            let part = if pane { rest } else { page };
+            part.chunks_exact(4).filter(|p| p[..3] == [0; 3]).count()
+        };
+        assert!(dark(&sel, false) > dark(&unsel, false) + 300);
+        assert!(dark(&sel, true) > dark(&unsel, true));
+        let colors = |r: &RenderedView| {
+            let pane = r.buffer.as_bytes()[split..].chunks_exact(4).map(|p| p.to_vec());
+            pane.collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(colors(&sel), colors(&unsel));
 
         // Hit-testing divider returns SplitDivider.
         assert_eq!(
@@ -228,20 +234,19 @@ mod tests {
         assert_eq!(view_gap.page_rects.len(), 2);
         assert_eq!(view_gap.total_content_h_px, 1100 * 2 + INTER_PAGE_GAP_PX);
 
-        // At viewport y = 50 (content y = 1100), verify the 9 px gap (5 black + 3 #C1C1C1 + 1 black).
+        // At viewport y = 50 (content y = 1100), verify the 9 px gap (5 black + 4 #C1C1C1) and the black first row of page 2.
         let sample_x = (view_gap.page_rects[0].x + 20) as u32;
         for row in 0..5 {
             assert_eq!(view_gap.buffer.get_pixel(sample_x, 50 + row), [0, 0, 0, 255]);
         }
-        for row in 5..8 {
+        for row in 5..9 {
             assert_eq!(
                 view_gap.buffer.get_pixel(sample_x, 50 + row),
                 [193, 193, 193, 255]
             );
         }
-        assert_eq!(view_gap.buffer.get_pixel(sample_x, 58), [0, 0, 0, 255]);
-        // First pixel of Page 2 at y = 59 is white paper.
-        assert_eq!(view_gap.buffer.get_pixel(sample_x, 59), [255, 255, 255, 255]);
+        assert_eq!(view_gap.buffer.get_pixel(sample_x, 59), [0, 0, 0, 255]);
+        assert_eq!(view_gap.buffer.get_pixel(sample_x, 60), [255, 255, 255, 255]);
 
         // Page 2 targeting in PageDirect puts Page 2 top at viewport y=0.
         let cfg_p2 = RenderConfig {
@@ -256,9 +261,10 @@ mod tests {
         assert_eq!(view_p2.page_rects[1].y, 0);
         // Header separator line (#CCCCCC) present below Page 2 header.
         let sep_wpu = view_p2.layout.header_separator_y_wpu.unwrap();
-        let sep_px = wp_core::Wpu(sep_wpu).to_pixels(100) as u32;
+        // In the last row of the header's room, from margin to margin.
+        let sep_px = wp_core::Wpu(sep_wpu).to_pixels(100) as u32 - 1;
         assert_eq!(
-            view_p2.buffer.get_pixel(20, sep_px),
+            view_p2.buffer.get_pixel(120, sep_px),
             [204, 204, 204, 255]
         );
         // Hit-testing Page 2 line 0 glyph 0 hits token index of 'S' in "Second".
@@ -334,7 +340,7 @@ mod tests {
             &doc,
             &RenderConfig {
                 width_px: 850,
-                height_px: 568,
+                height_px: 1100,
                 dpi: 100,
                 show_reveal_codes: true,
                 show_cursor: false,
@@ -922,17 +928,13 @@ mod tests {
         assert_eq!(view.layout.comments.len(), 1);
         assert_eq!(view.layout.hyperlinks.len(), 1);
 
-        // Verify #FFFFC8 Motif comment bubble pixel exists and comment_at_px hits it.
-        assert!(view
-            .buffer
-            .as_bytes()
-            .chunks_exact(4)
-            .any(|px| px == [255, 255, 200, 255]));
+        // The icon of the comment stands at the left edge of the paper, in the middle of the line, where it can
+        // be clicked.
         let cm = &view.layout.comments[0];
         let rect = &view.page_rects[0];
-        let ml_x = rect.x + wp_core::Wpu(view.layout.margin_left_wpu).to_pixels(100);
-        let bx = (ml_x - 24).max(rect.x + 2) + 4;
-        let by = rect.y + wp_core::Wpu(cm.y_top_wpu).to_pixels(100) + 4;
+        let (bx, by) = (rect.x + 6, rect.y + wp_core::Wpu(cm.y_top_wpu).to_pixels(100) + 7);
+        let blue = |v: &RenderedView| (0..20).any(|dx| v.buffer.get_pixel((rect.x + dx) as u32, by as u32) == [0, 0, 200, 255]);
+        assert!(blue(&view));
         let hit_cm = view.comment_at_px(bx, by).expect("expected comment bubble hit");
         assert_eq!(hit_cm.comment_pid, cm.comment_pid);
 
@@ -942,11 +944,7 @@ mod tests {
             ..cfg
         };
         let view_nocm = renderer.render_with_metrics(&doc, &cfg_nocm);
-        assert!(!view_nocm
-            .buffer
-            .as_bytes()
-            .chunks_exact(4)
-            .any(|px| px == [255, 255, 200, 255]));
+        assert!(!blue(&view_nocm));
         assert!(view_nocm.comment_at_px(bx, by).is_none());
 
         // Verify hyperlink button hit-testing and raised bevel presence.

@@ -322,7 +322,7 @@ class Editing(P.Phase14):
         codes, _ = self.saved(g, doc)
         # As live WP 8.1 wrote them: the tab in front of `1.` stays, now behind the number.
         for part in ("[Graph Line", "\u201cThe 3[Suprscpt On]rd[Suprscpt Off]\u201d \u2013 [Hypertext",
-                     "[Para Style][Tab]\u25cf[Hd Left Ind]sub", "].[Hd Left Ind][Tab]First", "].[Hd Left Ind]Second"):
+                     "[Para Style][Tab]\u2219[Hd Left Ind]sub", "].[Hd Left Ind][Tab]First", "].[Hd Left Ind]Second"):
             assert part in codes, (part, codes)
         g.choose("Tools/QuickCorrect...")
         wid = g.dialog("QuickCorrect", 5.0)

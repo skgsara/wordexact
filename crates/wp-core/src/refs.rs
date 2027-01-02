@@ -953,7 +953,7 @@ impl LinkCodes {
 pub const END_OF_ALIGNED_TEXT: u8 = 0x88;
 
 /// Tells which tokens Reveal Codes does not show because they belong to a code before them: WP
-/// shows each end of a link and a whole cross-reference as one code.
+/// shows each end of a link, a whole cross-reference and a note as one code.
 #[derive(Debug, Default)]
 pub struct HiddenCodes {
     until: Option<(u8, u8)>,
@@ -988,7 +988,8 @@ impl HiddenCodes {
             }
             return !tok.is_line_break();
         }
-        if matches!(code, (0xD4, 0x34 | 0x36) | (0xD5, 0x00..=0x11)) && code.1 & 1 == 0 || code == (0xD1, 0x16) {
+        // The raised number of a footnote or endnote belongs to its code too.
+        if matches!(code, (0xD4, 0x34 | 0x36) | (0xD5, 0x00..=0x11) | (0xD7, 0x00..=0x03)) && code.1 & 1 == 0 || code == (0xD1, 0x16) {
             self.until = Some((code.0, code.1 + 1));
         }
         // The end of a run of due delayed codes whose begin is gone.

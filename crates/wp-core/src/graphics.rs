@@ -198,7 +198,11 @@ pub enum VectorPrimitive {
         y: i32,
         text: String,
         size_50pt: u32,
+        /// The color the letters are filled with.
         rgb: [u8; 3],
+        /// The color of a line around them, if it is another one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outline_rgb: Option<[u8; 3]>,
         bold: bool,
     },
     Raster {
@@ -1203,7 +1207,7 @@ pub fn decode_wpg1(bytes: &[u8]) -> Result<VectorGraphic, GraphicsError> {
                             text: txt,
                             size_50pt: 500,
                             rgb: pal[line_color as usize],
-                            bold: false,
+                            outline_rgb: None, bold: false,
                         });
                     }
                 }
@@ -1975,7 +1979,7 @@ pub fn decode_wpg2(bytes: &[u8]) -> Result<VectorGraphic, GraphicsError> {
                             text: txt,
                             size_50pt: text_size_50pt,
                             rgb: text_rgb,
-                            bold: text_bold,
+                            outline_rgb: None, bold: text_bold,
                         });
                     }
                 }
@@ -3566,7 +3570,7 @@ pub fn decode_eps(bytes: &[u8]) -> Result<DecodedGraphic, GraphicsError> {
                         text: s,
                         size_50pt: 500,
                         rgb: cur_rgb,
-                        bold: false,
+                        outline_rgb: None, bold: false,
                     });
                 }
                 _ => {}
@@ -3838,7 +3842,7 @@ mod tests {
                     text: "Hello WPG".into(),
                     size_50pt: 600,
                     rgb: [0, 0, 0],
-                    bold: true,
+                    outline_rgb: None, bold: true,
                 },
             ],
             meta_json: Some("{\"kind\":\"test\"}".into()),

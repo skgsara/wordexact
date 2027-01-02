@@ -253,7 +253,7 @@ pub(crate) fn run(
         }
         "tablefill" => {
             let shade = fill_percent(&word_at(args, 0)).map(i32::from);
-            let fill_rgb = shade.map(|p| [((255 * (100 - p) + 50) / 100) as u8; 3]);
+            let fill_rgb = shade.map(|p| [(255 * (100 - p) / 100) as u8; 3]);
             doc.set_table_format(&TableFormat { fill_rgb, ..TableFormat::default() });
         }
         "tableposition" => {

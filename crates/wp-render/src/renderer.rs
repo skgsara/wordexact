@@ -1,6 +1,6 @@
 //! Software page and Reveal Codes split-pane renderer driven by `wp-core` WPU layout.
 
-use crate::rules::{rule_pixels, Screen};
+use crate::rules::{box_rule_pixels, rule_pixels, Screen};
 use crate::buffer::PixelBuffer;
 use crate::font::{FontCatalog, RasterMode};
 use crate::sheet::{
@@ -10,11 +10,11 @@ use wp_core::merge_codes::MergeCode;
 use std::path::PathBuf;
 use wp_core::layout::{
     equation_origin_wpu, layout_document_pages, DocumentLayout, FontMetricsProvider, FontStyle,
-    LayoutBoxContent, LayoutGraphicsBox, LayoutLine, LayoutOptions, LayoutRule, OutputDevice, PageLayout,
+    LayoutBoxContent, LayoutGraphicsBox, LayoutLine, LayoutOptions, OutputDevice, PageLayout, RunStart,
     PagedLayout,
 };
 use wp_core::{
-    arc_polygon_points, rounded_rect_polygon_points, subdivide_cubic_bezier, Attribute,
+    arc_polygon_points, rounded_rect_polygon_points, Attribute,
     BoxWrapType, DecodedGraphic, Document, StyleMarkerKind, Token, VectorPrimitive, Wpu,
 };
 
@@ -160,9 +160,13 @@ fn workspace_color(config: &RenderConfig) -> [u8; 4] {
         ViewMode::WebPage => config.web_ground,
         // Draft has no paper: the window is white, as in WP.
         ViewMode::Draft => [255, 255, 255, 255],
+        ViewMode::PageDirect => [193, 193, 193, 255],
         _ => [211, 211, 211, 255],
     }
 }
+
+/// Guide lines of tables are a little darker than those of the margins.
+const TABLE_GUIDE: [u8; 4] = [200, 200, 200, 255];
 
 /// The ground of a page of the Web.
 const WEB_GROUND: [u8; 4] = [0xC0, 0xC0, 0xC0, 255];
@@ -602,7 +606,7 @@ impl RenderedView {
         let text_dpi = i128::from(self.scale.text_dpi(self.dpi.max(1)));
         let px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, text_dpi, 1200) };
         let mut columns = Vec::new();
-        run_columns(&line.glyphs, &px, &mut columns);
+        line_columns(line, 0, &px, &|v| self.scale.wpu_to_px(v, self.dpi), &mut columns);
         if x <= *columns.first()? {
             return None;
         }
@@ -745,8 +749,20 @@ impl RenderedView {
     /// Every graphics box of the text on the screen: its token and its place in canvas pixels, the
     /// topmost box last.
     pub fn boxes_px(&self) -> Vec<(usize, DirtyRect)> {
+        self.box_rects_px().map(|(at, r, _)| (at, r)).collect()
+    }
+
+    /// What the handles of a selected box stand around: the box with its caption, one pixel more at the left and
+    /// above, two at the right and below. Measured in WP's window (note 29, section 9.19).
+    pub fn box_outline_px(&self, at: usize) -> Option<DirtyRect> {
+        let (_, r, [above, below]) = self.box_rects_px().filter(|b| b.0 == at).last()?;
+        Some(DirtyRect { x: r.x - 1, y: r.y - above - 1, w: r.w + 3, h: above + below + 3 })
+    }
+
+    /// The box of each code with what it takes above and below its upper edge, the caption with it.
+    fn box_rects_px(&self) -> impl Iterator<Item = (usize, DirtyRect, [i32; 2])> + '_ {
         let px = |wpu: i32| self.scale.wpu_to_px(wpu, self.dpi);
-        let on_page = |r: &PageScreenRect| {
+        let on_page = move |r: &PageScreenRect| {
             let page = self.document_layout.pages.get(r.page_index);
             let (x, y, top) = (r.x, r.y, r.content_y_offset_wpu);
             page.into_iter().flat_map(|p| &p.graphics_boxes).filter(|b| b.token_index > 0).map(move |b| {
@@ -756,10 +772,13 @@ impl RenderedView {
                     w: px(b.width_wpu),
                     h: px(b.height_wpu),
                 };
-                (b.token_index, rect)
+                let caption = || b.caption_lines.iter();
+                let above = caption().map(|l| b.y_wpu - l.y_top_wpu).max().unwrap_or(0).max(0);
+                let below = caption().map(|l| l.y_top_wpu + l.line_height_wpu - b.y_wpu).max().unwrap_or(0);
+                (b.token_index, rect, [px(above), px(below.max(b.height_wpu))])
             })
         };
-        self.page_rects.iter().flat_map(on_page).collect()
+        self.page_rects.iter().flat_map(on_page)
     }
 
     /// Return the `LayoutComment` whose left-margin Motif bubble contains `(px_x, px_y)`, if any.
@@ -775,7 +794,7 @@ impl RenderedView {
         let page = self.document_layout.pages.get(rect.page_index)?;
         for cm in &page.comments {
             let (bx, by, bw, bh) =
-                comment_bubble_rect(&rect, cm, page.margin_left_wpu, self.dpi, self.scale);
+                comment_bubble_rect(&rect, cm, page, self.dpi, self.scale);
             if px_x >= bx && px_x < bx + bw && px_y >= by && px_y < by + bh {
                 return Some(cm.clone());
             }
@@ -787,15 +806,19 @@ impl RenderedView {
 fn comment_bubble_rect(
     rect: &PageScreenRect,
     cm: &wp_core::LayoutComment,
-    margin_left_wpu: i32,
+    page: &PageLayout,
     dpi: u32,
     scale: ScaleRatio,
 ) -> (i32, i32, i32, i32) {
-    let ml_x = rect.x + scale.wpu_to_px(margin_left_wpu, dpi);
-    let bx = (ml_x - 24).max(rect.x + 2);
-    let by = rect.y
-        + scale.wpu_to_px(cm.y_top_wpu - rect.content_y_offset_wpu, dpi);
-    (bx, by, 20, 14)
+    let line = page.lines.iter().find(|l| l.y_top_wpu == cm.y_top_wpu);
+    let height = line.map_or(0, |l| l.line_height_wpu);
+    (rect.x + 2, crate::link_icons::row(rect, (cm.y_top_wpu, height), 12, scale, dpi), 21, 12)
+}
+
+/// Where the points of the four curves of an ellipse lie along one axis; WP's handles are 0.55 of the radius.
+fn ellipse_stops(center: i32, radius: i32) -> [i32; 5] {
+    let handle = ((i64::from(radius) * 55 + 50) / 100) as i32;
+    [-radius, -handle, 0, handle, radius].map(|d| center.saturating_add(d))
 }
 
 /// Renders a `Document` into an RGBA8 `PixelBuffer` without OS GUI dependencies.
@@ -1189,9 +1212,9 @@ impl PageRenderer {
             }
         }
         let symbol_marks = self.symbol_marks.borrow().clone();
-        let link_icons = if config.show_link_icons && config.view_mode != ViewMode::Draft {
+        let link_icons = if config.view_mode != ViewMode::Draft {
             let shown = page_rects.iter().filter(|r| r.y + r.h > -2 && r.y < split_y as i32 + 2);
-            crate::link_icons::places(doc, doc_layout, shown, scale, config.dpi)
+            crate::link_icons::places(doc, doc_layout, shown, config.show_link_icons, scale, config.dpi)
         } else {
             Vec::new()
         };
@@ -1286,7 +1309,7 @@ impl PageRenderer {
                 let marks_now = [&spell_spans[..], &grammar_spans].concat();
                 for rect in &page_rects {
                     let gap_after = if is_multipage_direct && rect.page_index + 1 < page_count {
-                        INTER_PAGE_GAP_PX
+                        crate::sheet::page_gap_px(config.dpi, scale)
                     } else if is_multipage_draft && rect.page_index + 1 < page_count {
                         config.view_mode.break_gap_px()
                     } else {
@@ -1322,6 +1345,13 @@ impl PageRenderer {
                     for &(_, y, _) in rv.link_icons.iter().chain(&link_icons) {
                         let strip = DirtyRect { x: 0, y, w, h: crate::link_icons::HEIGHT };
                         doc_dirty = doc_dirty.union(strip.intersect(DirtyRect { x: 0, y: 0, w, h: split_y as i32 }));
+                    }
+                }
+                // The first row of a page is black only while the page does not stand at the top of the window.
+                if let Some(dy) = scrolled_by.filter(|_| is_multipage_direct) {
+                    for rect in page_rects.iter().filter(|r| r.page_index > 0 && (r.y == 0 || r.y == dy)) {
+                        let row = DirtyRect { x: 0, y: rect.y, w, h: 1 };
+                        doc_dirty = doc_dirty.union(row.intersect(DirtyRect { x: 0, y: 0, w, h: split_y as i32 }));
                     }
                 }
                 then[2] = doc_dirty;
@@ -1535,7 +1565,7 @@ impl PageRenderer {
             config.doc_fg_rgb[2],
             255,
         ];
-        let redline_ink = [192, 0, 0, 255];
+        let redline_ink = [255, 0, 0, 255];
 
         // Clear only the clipped dirty region before repainting intersecting page layers.
         buf.fill_rect_clipped(
@@ -1570,11 +1600,10 @@ impl PageRenderer {
             let sheet_h = rect.h;
             let y_off_wpu = rect.content_y_offset_wpu;
 
-            let draw_gap_after =
-                is_multipage_direct && !shares_sheet && rect.page_index + 1 < page_count;
+            let has_shadow = config.view_mode == ViewMode::PageDirect && !shares_sheet;
             let draw_draft_break = is_multipage_draft && rect.page_index + 1 < page_count;
-            let gap_after_px = if draw_gap_after {
-                INTER_PAGE_GAP_PX
+            let gap_after_px = if has_shadow {
+                crate::sheet::page_gap_px(config.dpi, scale)
             } else if draw_draft_break {
                 config.view_mode.break_gap_px()
             } else {
@@ -1593,7 +1622,9 @@ impl PageRenderer {
                 sheet_h
             };
             buf.fill_rect_clipped(sheet_x, sheet_y, sheet_w, paper_h, paper, doc_clip);
-            if sheet_w > 0 && paper_h > 0 && !shares_sheet {
+            if has_shadow {
+                crate::sheet::paint_shadow(buf, page, [sheet_x, sheet_y, sheet_w, sheet_h], config.dpi, scale, ink, doc_clip);
+            } else if sheet_w > 0 && paper_h > 0 && !shares_sheet {
                 buf.fill_rect_clipped(sheet_x - 1, sheet_y, 1, paper_h, paper_border, doc_clip);
                 buf.fill_rect_clipped(
                     sheet_x + sheet_w,
@@ -1613,7 +1644,7 @@ impl PageRenderer {
                         doc_clip,
                     );
                 }
-                if !draw_gap_after && !draw_draft_break && !is_draft {
+                if !draw_draft_break && !is_draft {
                     buf.fill_rect_clipped(
                         sheet_x - 1,
                         sheet_y + sheet_h,
@@ -1625,13 +1656,7 @@ impl PageRenderer {
                 }
             }
 
-            if draw_gap_after {
-                // Exact WP 8.1 Page View 9px inter-page divider: 5px #000000, 3px #C1C1C1, 1px #000000.
-                let gy = sheet_y + sheet_h;
-                buf.fill_rect_clipped(sheet_x - 1, gy, sheet_w + 2, 5, ink, doc_clip);
-                buf.fill_rect_clipped(sheet_x - 1, gy + 5, sheet_w + 2, 3, gap_mid, doc_clip);
-                buf.fill_rect_clipped(sheet_x - 1, gy + 8, sheet_w + 2, 1, ink, doc_clip);
-            } else if draw_draft_break && !is_web {
+            if draw_draft_break && !is_web {
                 // Draft View page break indicator: single rule (soft break) vs double rule (hard break).
                 let gy = sheet_y + sheet_h;
                 if page.ended_by_hard_page {
@@ -1652,34 +1677,64 @@ impl PageRenderer {
 
             // Subtle #CCCCCC margin guidelines (left/right only in Draft View).
             let mut guide_cols = [i32::MIN; 2];
+            let mut over: Vec<[i32; 4]> = Vec::new();
             let is_label = shares_sheet && page.sheet.is_some_and(|s| s.labels);
             if is_label {
                 // Labels that touch are told apart by a line.
                 buf.fill_rect_clipped(sheet_x, sheet_y, sheet_w, 1, LABEL_SHEET, doc_clip);
                 buf.fill_rect_clipped(sheet_x, sheet_y + sheet_h - 1, sheet_w, 1, LABEL_SHEET, doc_clip);
             } else if config.show_margin_guides && !is_web {
-                let ml_x = wpu_to_screen_x(page.margin_left_wpu);
-                let mr_x = wpu_to_screen_x(page.page_width_wpu - page.margin_right_wpu);
-                guide_cols = [ml_x, mr_x];
-                buf.fill_rect_clipped(ml_x, sheet_y, 1, paper_h, margin_guide, doc_clip);
-                buf.fill_rect_clipped(mr_x, sheet_y, 1, paper_h, margin_guide, doc_clip);
+                // The right guide is the last column of the text area.
+                let places = |left: i32, right: i32| [wpu_to_screen_x(left), wpu_to_screen_x(page.page_width_wpu - right) - 1];
+                guide_cols = places(page.margin_left_wpu, page.margin_right_wpu);
+                let (mut from, mut cols) = (sheet_y, guide_cols);
+                for &(y, left, right) in &page.margin_steps {
+                    let (y, next) = (wpu_to_screen_y(y), places(left, right));
+                    for (i, (x, to)) in cols.into_iter().zip(next).enumerate() {
+                        buf.fill_rect_clipped(x, from, 1, y - from, margin_guide, doc_clip);
+                        // Where the margin changes, a line goes over to its new place. Its inner end stays free.
+                        buf.fill_rect_clipped(x.min(to) + i as i32, y, (x - to).abs(), 1, margin_guide, doc_clip);
+                    }
+                    over.push([cols[1], from, 1, y - from]);
+                    (from, cols) = (y, next);
+                }
+                for x in cols {
+                    buf.fill_rect_clipped(x, from, 1, sheet_y + paper_h - from, margin_guide, doc_clip);
+                }
+                over.push([cols[1], from, 1, sheet_y + paper_h - from]);
                 if !is_draft {
                     let mt_y = wpu_to_screen_y(page.margin_top_wpu);
-                    let mb_y = wpu_to_screen_y(page.page_height_wpu - page.margin_bottom_wpu);
+                    let mb_y = wpu_to_screen_y(page.page_height_wpu - page.margin_bottom_wpu) - 1;
                     buf.fill_rect_clipped(sheet_x, mt_y, sheet_w, 1, margin_guide, doc_clip);
                     buf.fill_rect_clipped(sheet_x, mb_y, sheet_w, 1, margin_guide, doc_clip);
-
+                    over.extend([[sheet_x, mt_y, sheet_w, 1], [sheet_x, mb_y, sheet_w, 1]]);
                 }
             }
             if !is_label && !is_draft && config.guides.header_footer {
-                if let Some(sep_y_wpu) = page.header_separator_y_wpu {
-                    let sy = wpu_to_screen_y(sep_y_wpu);
-                    buf.fill_rect_clipped(sheet_x, sy, sheet_w, 1, margin_guide, doc_clip);
+                // From margin to margin.
+                let left = wpu_to_screen_x(page.margin_left_wpu);
+                let right = wpu_to_screen_x(page.page_width_wpu - page.margin_right_wpu);
+                // The one under the header is the last row of the header's room.
+                for (sep_y_wpu, up) in [(page.header_separator_y_wpu, 1), (page.footer_separator_y_wpu, 0)] {
+                    if let Some(y) = sep_y_wpu {
+                        buf.fill_rect_clipped(left, wpu_to_screen_y(y) - up, right - left, 1, margin_guide, doc_clip);
+                    }
                 }
-                if let Some(sep_y_wpu) = page.footer_separator_y_wpu {
-                    let sy = wpu_to_screen_y(sep_y_wpu);
-                    buf.fill_rect_clipped(sheet_x, sy, sheet_w, 1, margin_guide, doc_clip);
+            }
+            if config.view_mode == ViewMode::PageDirect && page.binding_wpu != [0; 4] {
+                // What the binding takes is not shown as paper. (Seen for the left and right side.)
+                let [left, right, top, bottom] = page.binding_wpu.map(|v| scale.wpu_to_px(v, config.dpi));
+                for (x, y, w, h) in [
+                    (sheet_x, sheet_y, left, sheet_h),
+                    (sheet_x + sheet_w - right, sheet_y, right, sheet_h),
+                    (sheet_x, sheet_y, sheet_w, top),
+                    (sheet_x, sheet_y + sheet_h - bottom, sheet_w, bottom),
+                ] {
+                    buf.fill_rect_clipped(x, y, w, h, crate::sheet::LABEL_SHEET, doc_clip);
                 }
+            }
+            if is_multipage_direct && !shares_sheet && rect.page_index > 0 && sheet_y > 0 {
+                buf.fill_rect_clipped(sheet_x - 1, sheet_y, sheet_w + 2, 1, ink, doc_clip);
             }
 
             if shares_sheet && !is_label && config.show_margin_guides {
@@ -1687,13 +1742,16 @@ impl PageRenderer {
                 buf.fill_rect_clipped(sheet_x, sheet_y + sheet_h, sheet_w, 1, margin_guide, doc_clip);
             }
 
+            let mut guides = vec![page.margin_left_wpu];
+            guides.extend(page.column_frames.iter().map(|f| f[0]));
+            guides.extend(page.margin_steps.iter().map(|s| s.1));
+
             // Watermark underlay (centered, shaded; omitted in Draft View and before table/body layers).
             if !is_draft && !page.watermark_lines.is_empty() {
                 self.draw_layout_lines(
                     buf,
                     &page.watermark_lines,
-                    &[],
-                    None,
+                    Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
                     sheet_x,
                     sheet_y,
                     y_off_wpu,
@@ -1703,7 +1761,6 @@ impl PageRenderer {
                     config.raster_mode,
                     doc_clip,
                     ink,
-                    paper,
                     redline_ink,
                 );
             }
@@ -1749,10 +1806,21 @@ impl PageRenderer {
                     doc_clip,
                 );
             }
-            for (a, b) in crate::guides::lines(page, config.guides, config.table_gridlines) {
+            for &[x0, y0, x1, y1] in crate::guides::columns(page, config.guides) {
+                let (x0, y0, x1, y1) = (wpu_to_screen_x(x0), wpu_to_screen_y(y0), wpu_to_screen_x(x1) - 1, wpu_to_screen_y(y1));
+                for (x, y, w, h) in [(x0, y0, x1 - x0, 1), (x0, y1, x1 - x0 + 1, 1), (x0, y0, 1, y1 - y0), (x1, y0, 1, y1 - y0)] {
+                    buf.fill_rect_clipped(x, y, w, h, margin_guide, doc_clip);
+                }
+            }
+            for (a, b, is_far) in crate::guides::lines(page, config.guides, config.table_gridlines) {
+                // At the right and below the table they are the last pixels of its cells.
                 let (x0, y0) = (wpu_to_screen_x(a[0]), wpu_to_screen_y(a[1]));
                 let (x1, y1) = (wpu_to_screen_x(b[0]), wpu_to_screen_y(b[1]));
-                buf.fill_rect_clipped(x0, y0, x1 - x0 + 1, y1 - y0 + 1, margin_guide, doc_clip);
+                let (dx, dy) = (i32::from(is_far && x0 == x1), i32::from(is_far && y0 == y1));
+                let (x0, x1, y0, y1) = (x0 - dx, x1 - dx, y0 - dy, y1 - dy);
+                // An upright one ends above the row of the next cell.
+                let high = if x0 == x1 { y1 - y0 } else { 1 };
+                buf.fill_rect_clipped(x0, y0, (x1 - x0).max(1), high, TABLE_GUIDE, doc_clip);
             }
             if config.show_table_gridlines {
                 for rule in &page.table_rules {
@@ -1811,60 +1879,11 @@ impl PageRenderer {
                 }
             }
 
-            // Crisp WP 8.1 black selection highlight behind selected body tokens.
-            for place in sel.map(|s| s.places(page)).unwrap_or_default() {
-                let [x0, y0, x1, y1] = place.rect;
-                // The edges stand where the letters beside them are drawn.
-                let text_px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, i128::from(render_dpi), 1200) };
-                let columns = place.line.and_then(|i| page.lines.get(i)).map(|line| {
-                    let mut columns = Vec::new();
-                    run_columns(&line.glyphs, &text_px, &mut columns);
-                    (line, columns)
-                });
-                let edge = |wpu: i32| {
-                    let at = columns.as_ref().and_then(|(line, c)| column_at(&line.glyphs, c, &text_px, wpu));
-                    at.map_or_else(|| wpu_to_screen_x(wpu), |c| sheet_x + c)
-                };
-                let (left, right) = (edge(x0), edge(x1));
-                let top = wpu_to_screen_y(y0);
-                // A line of text keeps its height in pixels wherever it stands; cells touch.
-                let bottom = if place.is_cell {
-                    wpu_to_screen_y(y1)
-                } else {
-                    top + scale.wpu_to_px(y1 - y0, config.dpi)
-                };
-                let (w, h) = ((right - left).max(1), (bottom - top).max(1));
-                buf.fill_rect_clipped(left, top, w, h, ink, doc_clip);
-                if place.is_cell {
-                    let clip = [
-                        doc_clip[0].max(left),
-                        doc_clip[1].max(top),
-                        doc_clip[2].min(left + w),
-                        doc_clip[3].min(top + h),
-                    ];
-                    for rule in page.table_rules.iter().filter(|_| config.show_table_gridlines) {
-                        // The lines between cells; the outline of the cells stays as it is.
-                        let (rx, ry) = (rule.x0_wpu.min(rule.x1_wpu), rule.y0_wpu.min(rule.y1_wpu));
-                        let thick = table_rule_px(rule.thickness_wpu, scale, config.dpi);
-                        let (sx, sy) = (wpu_to_screen_x(rx), wpu_to_screen_y(ry));
-                        let (rw, rh) = if rule.y0_wpu == rule.y1_wpu {
-                            (wpu_to_screen_x(rule.x0_wpu.max(rule.x1_wpu)) - sx + thick, thick)
-                        } else {
-                            (thick, wpu_to_screen_y(rule.y0_wpu.max(rule.y1_wpu)) - sy + thick)
-                        };
-                        if clip[2] > clip[0] && clip[3] > clip[1] {
-                            buf.fill_rect_clipped(sx, sy, rw, rh, paper, clip);
-                        }
-                    }
-                }
-            }
-
             // The text of the document while a part on the page is edited.
             self.draw_layout_lines(
                 buf,
                 &page.other_lines,
-                &page.table_rules,
-                None,
+                Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
                 sheet_x,
                 sheet_y,
                 y_off_wpu,
@@ -1874,16 +1893,14 @@ impl PageRenderer {
                 config.raster_mode,
                 doc_clip,
                 ink,
-                paper,
                 redline_ink,
             );
 
-            // Draw body lines (selection-aware), footnotes/endnotes, then non-editable header/footer/page-number lines (omitted in Draft View).
+            // Draw body lines, footnotes/endnotes, then non-editable header/footer/page-number lines (omitted in Draft View).
             self.draw_layout_lines(
                 buf,
                 &page.lines,
-                &page.table_rules,
-                sel,
+                Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
                 sheet_x,
                 sheet_y,
                 y_off_wpu,
@@ -1893,23 +1910,23 @@ impl PageRenderer {
                 config.raster_mode,
                 doc_clip,
                 ink,
-                paper,
                 redline_ink,
             );
             if config.show_symbols {
-                draw_show_symbols(
-                    buf,
-                    &page.lines,
-                    &self.symbol_marks.borrow(),
-                    sheet_x,
-                    sheet_y,
-                    y_off_wpu,
-                    scale,
-                    config.dpi,
-                    ink,
-                    doc_clip,
-                    &guide_cols,
-                );
+                // Lines that are no body text have marks for their spaces.
+                let parts: [(&[LayoutLine], &[_]); 5] = [
+                    (&page.lines, &self.symbol_marks.borrow()),
+                    (&page.footnote_lines, &[]),
+                    (&page.endnote_lines, &[]),
+                    (if is_draft { &[] } else { &page.header_lines }, &[]),
+                    (if is_draft { &[] } else { &page.footer_lines }, &[]),
+                ];
+                for (lines, marks) in parts {
+                    draw_show_symbols(
+                        buf, &self.catalog, lines, marks, sheet_x, sheet_y, y_off_wpu, scale, config.dpi, ink, doc_clip,
+                        &guide_cols,
+                    );
+                }
             }
             const MARKS: [[u8; 4]; 2] = [[220, 20, 20, 255], [30, 60, 220, 255]];
             for (spans, color) in spell_spans.into_iter().flatten().zip(MARKS) {
@@ -1918,7 +1935,6 @@ impl PageRenderer {
                         buf,
                         &self.catalog,
                         &page.lines,
-                        &page.table_rules,
                         spans,
                         sheet_x,
                         sheet_y,
@@ -1934,8 +1950,7 @@ impl PageRenderer {
                 self.draw_layout_lines(
                     buf,
                     &page.line_numbers,
-                    &[],
-                    None,
+                    Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
                     sheet_x,
                     sheet_y,
                     y_off_wpu,
@@ -1945,7 +1960,6 @@ impl PageRenderer {
                     config.raster_mode,
                     doc_clip,
                     ink,
-                    paper,
                     redline_ink,
                 );
             }
@@ -1953,8 +1967,7 @@ impl PageRenderer {
                 self.draw_layout_lines(
                     buf,
                     &page.footnote_lines,
-                    &[],
-                    None,
+                    Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
                     sheet_x,
                     sheet_y,
                     y_off_wpu,
@@ -1964,7 +1977,6 @@ impl PageRenderer {
                     config.raster_mode,
                     doc_clip,
                     ink,
-                    paper,
                     redline_ink,
                 );
             }
@@ -1972,8 +1984,7 @@ impl PageRenderer {
                 self.draw_layout_lines(
                     buf,
                     &page.endnote_lines,
-                    &[],
-                    None,
+                    Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
                     sheet_x,
                     sheet_y,
                     y_off_wpu,
@@ -1983,7 +1994,6 @@ impl PageRenderer {
                     config.raster_mode,
                     doc_clip,
                     ink,
-                    paper,
                     redline_ink,
                 );
             }
@@ -1992,8 +2002,7 @@ impl PageRenderer {
                     self.draw_layout_lines(
                         buf,
                         &page.header_lines,
-                        &[],
-                        None,
+                        Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
                         sheet_x,
                         sheet_y,
                         y_off_wpu,
@@ -2003,7 +2012,6 @@ impl PageRenderer {
                         config.raster_mode,
                         doc_clip,
                         ink,
-                        paper,
                         redline_ink,
                     );
                 }
@@ -2011,8 +2019,7 @@ impl PageRenderer {
                     self.draw_layout_lines(
                         buf,
                         &page.footer_lines,
-                        &[],
-                        None,
+                        Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
                         sheet_x,
                         sheet_y,
                         y_off_wpu,
@@ -2022,7 +2029,6 @@ impl PageRenderer {
                         config.raster_mode,
                         doc_clip,
                         ink,
-                        paper,
                         redline_ink,
                     );
                 }
@@ -2030,8 +2036,7 @@ impl PageRenderer {
                     self.draw_layout_lines(
                         buf,
                         std::slice::from_ref(pn_line),
-                        &[],
-                        None,
+                        Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
                         sheet_x,
                         sheet_y,
                         y_off_wpu,
@@ -2041,7 +2046,6 @@ impl PageRenderer {
                         config.raster_mode,
                         doc_clip,
                         ink,
-                        paper,
                         redline_ink,
                     );
                 }
@@ -2069,20 +2073,39 @@ impl PageRenderer {
                 }
             }
 
-            // Non-printing Motif comment bubbles in the left margin (20x14 px #FFFFC8).
-            if !is_draft && config.show_comments && !page.comments.is_empty() {
-                let bubble_bg = [255, 255, 200, 255];
-                let bubble_border = [80, 80, 80, 255];
-                for cm in &page.comments {
-                    let (bx, by, bw, bh) =
-                        comment_bubble_rect(rect, cm, page.margin_left_wpu, config.dpi, scale);
-                    buf.fill_rect_clipped(bx, by, bw, bh, bubble_bg, doc_clip);
-                    buf.fill_rect_clipped(bx, by, bw, 1, bubble_border, doc_clip);
-                    buf.fill_rect_clipped(bx, by + bh - 1, bw, 1, bubble_border, doc_clip);
-                    buf.fill_rect_clipped(bx, by, 1, bh, bubble_border, doc_clip);
-                    buf.fill_rect_clipped(bx + bw - 1, by, 1, bh, bubble_border, doc_clip);
-                    buf.fill_rect_clipped(bx + 3, by + 4, bw - 6, 1, bubble_border, doc_clip);
-                    buf.fill_rect_clipped(bx + 3, by + 8, bw - 9, 1, bubble_border, doc_clip);
+            // What is selected is reversed: every color of the page, the lines around cells too (note 29, section 9.19).
+            let reversed = sel.map(|s| s.places(page)).unwrap_or_default().into_iter().map(|place| {
+                let [x0, y0, x1, y1] = place.rect;
+                if place.is_cell {
+                    return [wpu_to_screen_x(x0), wpu_to_screen_y(y0), wpu_to_screen_x(x1) + 1, wpu_to_screen_y(y1) + 1];
+                }
+                // The edges stand where the letters beside them are drawn.
+                let text_px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, i128::from(render_dpi), 1200) };
+                let columns = place.line.and_then(|i| page.lines.get(i)).map(|line| {
+                    let mut columns = Vec::new();
+                    line_columns(line, 0, &text_px, &|v| scale.wpu_to_px(v, config.dpi), &mut columns);
+                    (line, columns)
+                });
+                let edge = |wpu: i32| {
+                    let at = columns.as_ref().and_then(|(line, c)| column_at(&line.glyphs, c, &text_px, wpu));
+                    at.map_or_else(|| wpu_to_screen_x(wpu), |c| sheet_x + c)
+                };
+                let (left, top) = (edge(x0), wpu_to_screen_y(y0));
+                // A line of text keeps its height in pixels wherever it stands.
+                [left, top, edge(x1).max(left + 1), top + scale.wpu_to_px(y1 - y0, config.dpi).max(1)]
+            });
+            buf.reverse_rects(&reversed.collect::<Vec<_>>(), doc_clip);
+
+            // The icons of comments, which are not printed: one for each line.
+            if !is_draft && config.show_comments {
+                for (i, cm) in page.comments.iter().enumerate() {
+                    let in_line = |c: &&wp_core::LayoutComment| c.y_top_wpu == cm.y_top_wpu;
+                    if page.comments[..i].iter().any(|c| in_line(&c)) {
+                        continue;
+                    }
+                    let (x, y, ..) = comment_bubble_rect(rect, cm, page, config.dpi, scale);
+                    let more = page.comments.iter().filter(in_line).count() > 1;
+                    crate::link_icons::draw_comment(buf, (x, y), more, doc_clip);
                 }
             }
         }
@@ -2141,6 +2164,9 @@ impl PageRenderer {
             return;
         }
 
+        // What is inside keeps its distance from the corner in whole pixels, wherever the box stands.
+        let corner = [wpu_to_screen_x(gbox.x_wpu), wpu_to_screen_y(gbox.y_wpu)];
+
         // 1. Box background fill.
         if let Some(fill) = &gbox.fill_rect {
             let fx = wpu_to_screen_x(fill.x_wpu);
@@ -2168,15 +2194,27 @@ impl PageRenderer {
         }
 
         // 2. Content rectangle & clip.
-        let cx = wpu_to_screen_x(gbox.content_x_wpu);
-        let cy = wpu_to_screen_y(gbox.content_y_wpu);
-        let cw = (wpu_to_screen_x(gbox.content_x_wpu + gbox.content_w_wpu) - cx).max(1);
-        let ch = (wpu_to_screen_y(gbox.content_y_wpu + gbox.content_h_wpu) - cy).max(1);
+        let len = |v: i32| scale.wpu_to_px(v, dpi);
+        let cx = corner[0] + len(gbox.content_x_wpu - gbox.x_wpu);
+        let cy = corner[1] + len(gbox.content_y_wpu - gbox.y_wpu);
+        // A picture fills its room with both ends: the last pixel is as far from the first as the room is
+        // wide, an exact half rounded down (note 29, section 9.15).
+        let reach = |v: i32| (crate::rules::round_half_down(&len, v)).max(0);
+        let (cw, ch) = (reach(gbox.content_w_wpu) + 1, reach(gbox.content_h_wpu) + 1);
         let content_clip = [
             doc_clip[0].max(cx),
             doc_clip[1].max(cy),
-            doc_clip[2].min(cx.saturating_add(cw)),
+            // Nothing stands right of the width of the box.
+            doc_clip[2].min(cx.saturating_add(cw)).min(corner[0].saturating_add(len(gbox.width_wpu))),
             doc_clip[3].min(cy.saturating_add(ch)),
+        ];
+
+        // Text may hang over the edge of its room, as far as the edge of the box.
+        let box_clip = [
+            doc_clip[0].max(corner[0]),
+            doc_clip[1].max(corner[1]),
+            doc_clip[2].min(corner[0].saturating_add(scale.wpu_to_px(gbox.width_wpu, dpi))),
+            doc_clip[3].min(corner[1].saturating_add(scale.wpu_to_px(gbox.height_wpu, dpi))),
         ];
 
         // 3. Content payload.
@@ -2192,20 +2230,17 @@ impl PageRenderer {
                 }
                 let vw = i64::from(vg.width_wpu.max(1));
                 let vh = i64::from(vg.height_wpu.max(1));
-                let scale_round = |v: i64, num: i64, den: i64| -> i32 {
-                    let prod = v.saturating_mul(num);
-                    let q = if prod >= 0 {
-                        (prod + den / 2) / den
-                    } else {
-                        (prod - den / 2) / den
-                    };
-                    q.clamp(i64::from(i32::MIN / 4), i64::from(i32::MAX / 4)) as i32
+                // A place in the picture: in WPU first, then once rounded to pixels, an exact half down.
+                let pixels = (i128::from(dpi) * i128::from(scale.num), 1200 * i128::from(scale.den));
+                let place = |v: i32, room: i32, of: i64| -> i32 {
+                    let (n, d) = (i128::from(v) * i128::from(room) * pixels.0, i128::from(of) * pixels.1);
+                    let px = (2 * n + d - 1).div_euclid(2 * d);
+                    px.clamp(i128::from(i32::MIN / 4), i128::from(i32::MAX / 4)) as i32
                 };
-                let mx = |lx: i32| cx.saturating_add(scale_round(i64::from(lx), i64::from(cw), vw));
-                let my = |ly: i32| cy.saturating_add(scale_round(i64::from(ly), i64::from(ch), vh));
-                let mw = |lw: i32| scale_round(i64::from(lw), i64::from(cw), vw);
-                let mh = |lh: i32| scale_round(i64::from(lh), i64::from(ch), vh);
-                let ms = |sw: i32| scale_round(i64::from(sw.max(12)), i64::from(cw), vw).max(1);
+                let mx = |lx: i32| cx.saturating_add(place(lx, gbox.content_w_wpu.max(1), vw));
+                let my = |ly: i32| cy.saturating_add(place(ly, gbox.content_h_wpu.max(1), vh));
+                let mw = |lw: i32| place(lw, gbox.content_w_wpu.max(1), vw);
+                let ms = |sw: i32| mw(sw.max(12)).max(1);
                 let stroke_rect = |buf: &mut PixelBuffer,
                                    rx: i32,
                                    ry: i32,
@@ -2288,11 +2323,12 @@ impl PageRenderer {
                                 let rw = (mx(x.saturating_add(*w)) - rx).max(1);
                                 let rh = (my(y.saturating_add(*h)) - ry).max(1);
                                 if let Some(rgb) = fill_rgb {
+                                    // Both edges belong to it.
                                     buf.fill_rect_clipped(
                                         rx,
                                         ry,
-                                        rw,
-                                        rh,
+                                        rw + 1,
+                                        rh + 1,
                                         [rgb[0], rgb[1], rgb[2], 255],
                                         content_clip,
                                     );
@@ -2319,30 +2355,23 @@ impl PageRenderer {
                             stroke_rgb,
                             stroke_wpu,
                         } => {
-                            let sx = mx(*ex);
-                            let sy = my(*ey);
-                            let srx = mw(*rx).abs().max(1);
-                            let sry = mh(*ry).abs().max(1);
+                            let [x0, xk, xm, xl, x1] = ellipse_stops(*ex, *rx).map(mx);
+                            let [y0, yk, ym, yl, y1] = ellipse_stops(*ey, *ry).map(my);
+                            let mut pts = vec![[xm, y1]];
+                            for arc in [
+                                [[xm, y1], [xl, y1], [x1, yl], [x1, ym]],
+                                [[x1, ym], [x1, yk], [xl, y0], [xm, y0]],
+                                [[xm, y0], [xk, y0], [x0, yk], [x0, ym]],
+                                [[x0, ym], [x0, yl], [xk, y1], [xm, y1]],
+                            ] {
+                                crate::t1::contour::pieces(arc, |p| pts.push(p));
+                            }
                             if let Some(rgb) = fill_rgb {
-                                buf.fill_ellipse_clipped(
-                                    sx,
-                                    sy,
-                                    srx,
-                                    sry,
-                                    [rgb[0], rgb[1], rgb[2], 255],
-                                    content_clip,
-                                );
+                                buf.fill_polygon_clipped(&pts, [rgb[0], rgb[1], rgb[2], 255], content_clip);
                             }
                             if let Some(rgb) = stroke_rgb {
-                                buf.stroke_ellipse_clipped(
-                                    sx,
-                                    sy,
-                                    srx,
-                                    sry,
-                                    ms(*stroke_wpu),
-                                    [rgb[0], rgb[1], rgb[2], 255],
-                                    content_clip,
-                                );
+                                let rgba = [rgb[0], rgb[1], rgb[2], 255];
+                                buf.stroke_polyline_clipped(&pts, true, ms(*stroke_wpu), rgba, false, content_clip);
                             }
                         }
                         VectorPrimitive::Polygon {
@@ -2383,15 +2412,10 @@ impl PageRenderer {
                             stroke_wpu,
                         } => {
                             let mut pts: Vec<[i32; 2]> = vec![[mx(start[0]), my(start[1])]];
-                            let mut cur = *start;
                             for seg in segments {
-                                let p1 = [seg[0], seg[1]];
-                                let p2 = [seg[2], seg[3]];
-                                let p3 = [seg[4], seg[5]];
-                                for p in subdivide_cubic_bezier(cur, p1, p2, p3, 8) {
-                                    pts.push([mx(p[0]), my(p[1])]);
-                                }
-                                cur = p3;
+                                let from = pts[pts.len() - 1];
+                                let to = [0, 2, 4].map(|i| [mx(seg[i]), my(seg[i + 1])]);
+                                crate::t1::contour::pieces([from, to[0], to[1], to[2]], |p| pts.push(p));
                             }
                             if *closed {
                                 if let Some(rgb) = fill_rgb {
@@ -2462,6 +2486,7 @@ impl PageRenderer {
                             size_50pt,
                             rgb,
                             bold,
+                            outline_rgb,
                         } => {
                             let scaled_50pt = ((i64::from(*size_50pt)
                                 .saturating_mul(i64::from(gbox.content_h_wpu.max(1))))
@@ -2475,37 +2500,36 @@ impl PageRenderer {
                                 ..FontStyle::default()
                             };
                             let fg = [rgb[0], rgb[1], rgb[2], 255];
-                            let mut pen_x = mx(*x);
-                            let base_y = my(*y);
+                            let pen = outline_rgb.map(|c| [c[0], c[1], c[2], 255]);
+                            let (left, base_y) = (mx(*x), my(*y));
+                            // Pixels per em, in thousandths, across and up.
+                            let em = [(gbox.content_w_wpu, vw), (gbox.content_h_wpu, vh)].map(|(have, of)| {
+                                let em = i128::from(*size_50pt) * i128::from(render_dpi) * i128::from(have.max(1)) * 1000;
+                                u32::try_from((em + i128::from(of) * 1800) / (i128::from(of) * 3600)).unwrap_or(u32::MAX)
+                            });
+                            // Unlike in text, each letter moves the next one by whole pixels.
+                            let mut way = 0i32;
                             for ch_t in text.chars() {
-                                let adv_wpu = self.catalog.char_advance_wpu(&style, ch_t);
-                                let adv_px = scale.wpu_to_px(adv_wpu, dpi).max(1);
-                                if ch_t != ' ' {
-                                    let drawn = self
-                                        .catalog
-                                        .with_cached_glyph(&style, render_dpi, raster_mode, ch_t, |bmp| {
-                                            buf.blit_cached_glyph(
-                                                pen_x + bmp.bitmap_left as i32,
-                                                base_y - bmp.bitmap_top as i32,
-                                                bmp,
-                                                fg,
-                                                Some(content_clip),
-                                            );
-                                        })
-                                        .is_some();
-                                    if !drawn {
-                                        draw_missing_glyph_box(
-                                            buf,
-                                            pen_x,
-                                            base_y,
-                                            adv_px - 1,
-                                            7,
-                                            fg,
-                                            content_clip,
-                                        );
-                                    }
+                                let gx = left.saturating_add(way);
+                                let advance = i64::from(self.catalog.char_width_em(&style, ch_t)) * i64::from(em[0]);
+                                let advance = i32::try_from((advance + 499_999) / 1_000_000).unwrap_or(0);
+                                way = way.saturating_add(advance);
+                                if ch_t == ' ' {
+                                    continue;
                                 }
-                                pen_x = pen_x.saturating_add(adv_px);
+                                let mut put = |bmp: &crate::font::CachedGlyph, rgba: [u8; 4]| {
+                                    let (x, y) = (gx + i32::from(bmp.bitmap_left), base_y - i32::from(bmp.bitmap_top));
+                                    buf.blit_cached_glyph(x, y, bmp, rgba, Some(content_clip));
+                                };
+                                let drawn = raster_mode == RasterMode::Monochrome
+                                    && self.catalog.with_picture_glyph(&style, em, ch_t, |bmp| put(bmp, fg)).is_some()
+                                    || self.catalog.with_cached_glyph(&style, render_dpi, raster_mode, ch_t, |bmp| put(bmp, fg)).is_some();
+                                if let Some((pen, bmp)) = pen.zip(self.catalog.picture_contour(&style, em, ch_t)) {
+                                    put(&bmp, pen);
+                                }
+                                if !drawn {
+                                    draw_missing_glyph_box(buf, gx, base_y, advance - 1, 7, fg, content_clip);
+                                }
                             }
                         }
                         VectorPrimitive::Shaded { points, x, y, w, h, pattern, .. } => {
@@ -2526,8 +2550,8 @@ impl PageRenderer {
                         } => {
                             let rx = mx(*x);
                             let ry = my(*y);
-                            let rw = (mx(x.saturating_add(*w)) - rx).max(1);
-                            let rh = (my(y.saturating_add(*h)) - ry).max(1);
+                            let rw = (mx(x.saturating_add(*w)) - rx).max(0) + 1;
+                            let rh = (my(y.saturating_add(*h)) - ry).max(0) + 1;
                             buf.blit_rgba_scaled_clipped(
                                 rx,
                                 ry,
@@ -2558,9 +2582,8 @@ impl PageRenderer {
                 self.draw_layout_lines(
                     &mut upright,
                     lines,
-                    &[],
-                    None,
-                    -scale.wpu_to_px(gbox.content_x_wpu, dpi),
+                    Ground { left_wpu: gbox.content_x_wpu, guides: &[], in_box: true, over: (&[], [0; 4]) },
+                    0,
                     0,
                     gbox.content_y_wpu,
                     scale,
@@ -2569,7 +2592,6 @@ impl PageRenderer {
                     raster_mode,
                     [0, 0, tw, th],
                     ink,
-                    paper,
                     redline_ink,
                 );
                 for (v, row) in (0..th).zip(upright.as_bytes().chunks_exact(size(tw).max(1) as usize * 4)) {
@@ -2590,49 +2612,56 @@ impl PageRenderer {
                 self.draw_layout_lines(
                     buf,
                     lines,
-                    &[],
-                    None,
-                    sheet_x,
-                    sheet_y,
-                    content_y_offset_wpu,
+                    // Columns count from the room for the text, which shows in centered and right-aligned lines.
+                    Ground { left_wpu: gbox.content_x_wpu, guides: &[], in_box: true, over: (&[], [0; 4]) },
+                    cx,
+                    corner[1],
+                    gbox.y_wpu,
                     scale,
                     dpi,
                     render_dpi,
                     raster_mode,
-                    content_clip,
+                    box_clip,
                     ink,
-                    paper,
                     redline_ink,
                 );
             }
             (LayoutBoxContent::Equation(eq), None) => {
                 let (ox, oy) = equation_origin_wpu(gbox, eq);
+                // Every place is rounded down from the corner of the box (note 29, section 9.16).
+                // In a line of text WP has 3 more on both sides.
+                let more = if gbox.anchor == wp_core::BoxAnchor::Character { 3 } else { 0 };
+                let eq_x = |v: i32| corner[0] + crate::rules::round_down(&len, v - gbox.x_wpu + more);
+                let eq_y = |v: i32| corner[1] + crate::rules::round_down(&len, v - gbox.y_wpu + more);
                 for rule in &eq.rules {
-                    let thick = scale
-                        .wpu_to_px(rule.thickness_wpu.max(4), dpi)
-                        .max(1);
+                    let t = rule.thickness_wpu.max(4);
                     let rgba = [rule.rgb[0], rule.rgb[1], rule.rgb[2], 255];
-                    if rule.y0_wpu == rule.y1_wpu {
-                        let x0 = wpu_to_screen_x(ox + rule.x0_wpu.min(rule.x1_wpu));
-                        let x1 = wpu_to_screen_x(ox + rule.x0_wpu.max(rule.x1_wpu));
-                        let y0 = wpu_to_screen_y(oy + rule.y0_wpu);
-                        buf.fill_rect_clipped(x0, y0, (x1 - x0) + thick, thick, rgba, doc_clip);
-                    } else {
-                        let x0 = wpu_to_screen_x(ox + rule.x0_wpu.min(rule.x1_wpu));
-                        let y0 = wpu_to_screen_y(oy + rule.y0_wpu.min(rule.y1_wpu));
-                        let y1 = wpu_to_screen_y(oy + rule.y0_wpu.max(rule.y1_wpu));
-                        buf.fill_rect_clipped(x0, y0, thick, (y1 - y0) + thick, rgba, doc_clip);
+                    let (x0, x1) = (rule.x0_wpu.min(rule.x1_wpu), rule.x0_wpu.max(rule.x1_wpu) + t);
+                    let (y0, y1) = (rule.y0_wpu.min(rule.y1_wpu), rule.y0_wpu.max(rule.y1_wpu) + t);
+                    // All pixels the edges of a bar or bracket touch belong to it. The lines of a sign are as
+                    // thick as they are rounded, like those of a letter.
+                    let [mut left, mut top] = [eq_x(ox + x0), eq_y(oy + y0)];
+                    let [mut wide, mut high] = [eq_x(ox + x1) - left + 1, eq_y(oy + y1) - top + 1];
+                    if t > 7 {
+                        let n = len(t).max(1);
+                        if rule.is_level() {
+                            (top, high) = (eq_y(oy + y0 + t / 2) - (n - 1) / 2, n);
+                            wide = crate::rules::round_up(&len, x1 - x0);
+                        } else {
+                            (left, wide) = (eq_x(ox + x0 + t / 2) - (n - 1) / 2, n);
+                        }
                     }
+                    buf.fill_rect_clipped(left, top, wide, high, rgba, doc_clip);
                 }
                 for seg in &eq.segments {
                     let thick = scale
                         .wpu_to_px(seg.thickness_wpu.max(4), dpi)
                         .max(1);
                     buf.draw_line_thick_clipped(
-                        wpu_to_screen_x(ox + seg.x0_wpu),
-                        wpu_to_screen_y(oy + seg.y0_wpu),
-                        wpu_to_screen_x(ox + seg.x1_wpu),
-                        wpu_to_screen_y(oy + seg.y1_wpu),
+                        eq_x(ox + seg.x0_wpu),
+                        eq_y(oy + seg.y0_wpu),
+                        eq_x(ox + seg.x1_wpu),
+                        eq_y(oy + seg.y1_wpu),
                         thick,
                         [seg.rgb[0], seg.rgb[1], seg.rgb[2], 255],
                         false,
@@ -2640,8 +2669,8 @@ impl PageRenderer {
                     );
                 }
                 for g in &eq.glyphs {
-                    let gx = wpu_to_screen_x(ox + g.x_wpu);
-                    let gy = wpu_to_screen_y(oy + g.baseline_y_wpu);
+                    let gx = eq_x(ox + g.x_wpu);
+                    let gy = eq_y(oy + g.baseline_y_wpu);
                     let adv_px = scale.wpu_to_px(g.advance_wpu, dpi).max(1);
                     let fg = if g.color_rgb != [0, 0, 0] {
                         [g.color_rgb[0], g.color_rgb[1], g.color_rgb[2], 255]
@@ -2649,18 +2678,16 @@ impl PageRenderer {
                         ink
                     };
                     if !g.is_space {
-                        let drawn = self
-                            .catalog
-                            .with_cached_glyph(&g.style, render_dpi, raster_mode, g.ch, |bmp| {
-                                buf.blit_cached_glyph(
-                                    gx + bmp.bitmap_left as i32,
-                                    gy - bmp.bitmap_top as i32,
-                                    bmp,
-                                    fg,
-                                    Some(doc_clip),
-                                );
-                            })
-                            .is_some();
+                        // WP sets a formula at its exact size, not at whole pixels per em (note 29, section 9.16).
+                        let em = (i64::from(g.style.size_50pt) * i64::from(render_dpi) * 1000 + 1800) / 3600;
+                        let em = u32::try_from(em).unwrap_or(u32::MAX);
+                        let mut put = |bmp: &crate::font::CachedGlyph| {
+                            let (x, y) = (gx + i32::from(bmp.bitmap_left), gy - i32::from(bmp.bitmap_top));
+                            buf.blit_cached_glyph(x, y, bmp, fg, Some(doc_clip));
+                        };
+                        let drawn = raster_mode == RasterMode::Monochrome
+                            && self.catalog.with_picture_glyph(&g.style, [em; 2], g.ch, &mut put).is_some()
+                            || self.catalog.with_cached_glyph(&g.style, render_dpi, raster_mode, g.ch, put).is_some();
                         if !drawn {
                             draw_missing_glyph_box(buf, gx, gy, adv_px - 1, 8, fg, doc_clip);
                         }
@@ -2691,19 +2718,9 @@ impl PageRenderer {
 
         // 4. Box border rules.
         for rule in &gbox.border_rules {
-            let thick = scale
-                .wpu_to_px(rule.thickness_wpu.max(12), dpi)
-                .max(1);
             let rgba = [rule.rgb[0], rule.rgb[1], rule.rgb[2], 255];
-            // The lower and right edges stand by the size of the box in whole pixels.
-            let (top, left, len) = (wpu_to_screen_y(gbox.y_wpu), wpu_to_screen_x(gbox.x_wpu), |v: i32| scale.wpu_to_px(v, dpi));
-            let inside = |v: i32, size: i32| if v > size / 2 { len(size) - len(size - v) } else { len(v) };
-            let screen = Screen {
-                x: &|v| left + inside(v - gbox.x_wpu, gbox.width_wpu),
-                y: &|v| top + inside(v - gbox.y_wpu, gbox.height_wpu),
-                len: &len,
-            };
-            for [x, y, w, h] in rule_pixels(rule, &screen, thick) {
+            let len = |v: i32| scale.wpu_to_px(v, dpi);
+            for [x, y, w, h] in box_rule_pixels(rule, [gbox.x_wpu, gbox.y_wpu, gbox.width_wpu, gbox.height_wpu], corner, &len) {
                 buf.fill_rect_clipped(x, y, w, h, rgba, doc_clip);
             }
         }
@@ -2713,18 +2730,16 @@ impl PageRenderer {
             self.draw_layout_lines(
                 buf,
                 &gbox.caption_lines,
-                &[],
-                None,
-                sheet_x,
-                sheet_y,
-                content_y_offset_wpu,
+                Ground { left_wpu: gbox.x_wpu, guides: &[], in_box: true, over: (&[], [0; 4]) },
+                corner[0],
+                corner[1],
+                gbox.y_wpu,
                 scale,
                 dpi,
                 render_dpi,
                 raster_mode,
                 doc_clip,
                 ink,
-                paper,
                 redline_ink,
             );
         }
@@ -2735,8 +2750,7 @@ impl PageRenderer {
         &self,
         buf: &mut PixelBuffer,
         lines: &[LayoutLine],
-        table_rules: &[LayoutRule],
-        sel: Option<&crate::select::Selected>,
+        ground: Ground,
         sheet_x: i32,
         sheet_y: i32,
         content_y_offset_wpu: i32,
@@ -2746,7 +2760,6 @@ impl PageRenderer {
         raster_mode: RasterMode,
         doc_clip: [i32; 4],
         ink: [u8; 4],
-        paper: [u8; 4],
         redline_ink: [u8; 4],
     ) {
         let wpu_to_screen_y = |wpu: i32| -> i32 {
@@ -2757,25 +2770,26 @@ impl PageRenderer {
         let px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, i128::from(render_dpi), 1200) };
         let mut columns: Vec<i32> = Vec::new();
         let len_px = |wpu: i32| -> i32 { scale.wpu_to_px(wpu, dpi) };
-        for line in lines {
-            let rows = line_rows(&self.catalog, line, table_rules, &wpu_to_screen_y, &len_px);
-            let line_top_px = rows.top;
+        for (line, standing) in with_standing(lines, ground.in_box) {
             let line_h_px = len_px(line.line_height_wpu);
-            let line_bot_px = line_top_px + line_h_px;
-            let pad = 24.max(line_h_px);
-            if line_bot_px + pad < doc_clip[1] || line_top_px - pad > doc_clip[3] {
+            let (pad, near) = (25.max(line_h_px + 1), wpu_to_screen_y(line.y_top_wpu));
+            if near + line_h_px + pad < doc_clip[1] || near - pad > doc_clip[3] {
                 continue;
             }
+            let rows = line_rows(&self.catalog, line, standing, &wpu_to_screen_y, &len_px);
+            let line_top_px = rows.top;
+            let line_bot_px = line_top_px + line_h_px;
             // Rows below the line are not drawn: descenders and rules under the text end there.
-            // Nor is the pixel column at the left margin, where WP puts its text cursor.
+            // Nor is the pixel column of a guide line at the left margin.
             let left = match line.glyphs.first() {
-                Some(g) if g.x_wpu >= line.margin_left_wpu => {
-                    sheet_x.saturating_add(px(i64::from(line.margin_left_wpu))).saturating_add(1)
+                Some(g) if ground.guides.contains(&line.margin_left_wpu) && !standing.in_cell && g.x_wpu >= line.margin_left_wpu => {
+                    sheet_x.saturating_add(len_px(line.margin_left_wpu)).saturating_add(1)
                 }
                 _ => i32::MIN,
             };
-            let text_clip = [doc_clip[0].max(left), doc_clip[1], doc_clip[2], doc_clip[3].min(rows.cut)];
-            run_columns(&line.glyphs, &px, &mut columns);
+            // So do rows above it (accents of large letters, the root sign).
+            let text_clip = [doc_clip[0].max(left), doc_clip[1].max(line_top_px), doc_clip[2], doc_clip[3].min(rows.cut)];
+            line_columns(line, ground.left_wpu, &px, &len_px, &mut columns);
             // Raised and lowered letters stand a whole number of rows from the baseline of the line.
             let base = line.baseline_y_wpu;
             let row_of = |y: i32| {
@@ -2783,9 +2797,7 @@ impl PageRenderer {
                 wpu_to_screen_y(base) + rows.shift + if y < base { -off } else { off }
             };
             let ink_of = |g: &wp_core::layout::PositionedGlyph| {
-                if sel.is_some_and(|s| s.holds(g.token_index)) {
-                    paper
-                } else if g.redline {
+                if g.redline {
                     redline_ink
                 } else if g.color_rgb != [0, 0, 0] {
                     [g.color_rgb[0], g.color_rgb[1], g.color_rgb[2], 255]
@@ -2811,8 +2823,7 @@ impl PageRenderer {
                 let gy = row_of(g.baseline_y_wpu);
                 let adv_px = scale.wpu_to_px(g.advance_wpu, dpi).max(1);
 
-                let in_sel = sel.is_some_and(|s| s.holds(g.token_index));
-                if let Some([r, g_, b]) = g.highlight_rgb.filter(|_| !in_sel) {
+                if let Some([r, g_, b]) = g.highlight_rgb {
                     let height = (line_bot_px - line_top_px).max(1);
                     buf.fill_rect_clipped(gx, line_top_px, adv_px, height, [r, g_, b, 255], doc_clip);
                 }
@@ -2825,25 +2836,23 @@ impl PageRenderer {
                     let (x, y) = (gx + i32::from(bmp.bitmap_left), gy - i32::from(bmp.bitmap_top));
                     buf.blit_cached_glyph(x, y, &bmp, fg, Some(text_clip));
                 } else if !g.is_space {
+                    let style = drawn_style(&g.style, g.ch);
+                    // Italic letters lean over each other, and thickened ones grow into each other: WP leaves the one
+                    // before as it is.
+                    let is_open = style.italic || style.family.contains("Italic") || self.catalog.is_smeared(&style, g.ch);
                     let drawn = self
                         .catalog
-                        .with_cached_glyph(&drawn_style(&g.style, g.ch), render_dpi, raster_mode, g.ch, |bmp| {
+                        .with_cached_glyph(&style, render_dpi, raster_mode, g.ch, |bmp| {
                             // The characters of an Overstrike code are all to be seen.
                             let over = gi.checked_sub(1).map(|i| &line.glyphs[i]).is_some_and(|before| {
                                 before.token_index == g.token_index && g.x_wpu < before.x_wpu.saturating_add(before.advance_wpu / 2)
                             });
-                            if over {
-                                let (x, y) = (gx + i32::from(bmp.bitmap_left), gy - i32::from(bmp.bitmap_top));
+                            let (x, y) = (gx + i32::from(bmp.bitmap_left), gy - i32::from(bmp.bitmap_top));
+                            if is_open || over {
                                 buf.blit_cached_glyph(x, y, bmp, fg, Some(text_clip));
-                                return;
+                            } else {
+                                buf.blit_glyph_over_neighbor(x, y, bmp, fg, text_clip);
                             }
-                            buf.blit_glyph_over_neighbor(
-                                gx + bmp.bitmap_left as i32,
-                                gy - bmp.bitmap_top as i32,
-                                bmp,
-                                fg,
-                                text_clip,
-                            );
                         })
                         .is_some();
                     if !drawn {
@@ -2860,11 +2869,17 @@ impl PageRenderer {
                 // The start of the next glyph, for lines under the text.
                 let next_gx = match line.glyphs.get(gi + 1) {
                     Some(n) if n.x_wpu == g.x_wpu.saturating_add(g.advance_wpu) => sheet_x.saturating_add(columns[gi + 1]),
-                    _ => gx.saturating_add(px(i64::from(g.advance_wpu))),
+                    // Or the end of its run.
+                    _ => match column_at(&line.glyphs, &columns, &px, g.x_wpu.saturating_add(g.advance_wpu)) {
+                        Some(end) => sheet_x.saturating_add(end),
+                        None => gx.saturating_add(px(i64::from(g.advance_wpu))),
+                    },
                 };
                 let gy = row_of(g.baseline_y_wpu);
                 let fg = ink_of(g);
                 if g.underline || g.double_underline {
+                    // Raised and lowered letters have it under the line, not under themselves.
+                    let gy = row_of(base);
                     // One pixel thick in the second row below the baseline, from the start of
                     // the glyph to the start of the next one inclusive; double: also the fourth
                     // (note 29, section 6.4).
@@ -2879,6 +2894,13 @@ impl PageRenderer {
                     let st_y = gy - strikeout_rows(&g.style, render_dpi, self.catalog.is_fixed_pitch(&g.style));
                     buf.fill_rect_clipped(gx, st_y, (next_gx - gx + 1).max(1), 1, fg, text_clip);
                 }
+            }
+            for &[x, y, w, h] in ground.over.0.iter().filter(|_| !standing.in_cell && !line.glyphs.is_empty()) {
+                // Only under the text: a box may stand beside it.
+                let ends = [columns.first(), columns.last()].map(|c| sheet_x.saturating_add(c.copied().unwrap_or(0)));
+                let wide = line.glyphs.last().map_or(0, |g| px(i64::from(g.advance_wpu)).saturating_add(2));
+                let under = [text_clip[0].max(ends[0]), doc_clip[1].max(line_top_px), doc_clip[2].min(ends[1].saturating_add(wide)), text_clip[3]];
+                buf.fill_rect_clipped(x, y, w, h, ground.over.1, under);
             }
         }
     }
@@ -2940,8 +2962,6 @@ impl PageRenderer {
         ];
         let chip_ink = [0, 0, 0, 255];
         let cursor_red = [255, 0, 0, 255];
-        let select_red = [176, 0, 0, 255];
-        let reveal_sel_bg = [184, 204, 228, 255];
 
         let sel_pair = config.selection.and_then(|(anchor, active)| {
             if anchor != active {
@@ -2950,7 +2970,6 @@ impl PageRenderer {
                 None
             }
         });
-        let sel_range = sel_pair.map(|(a, b)| (a.min(b), a.max(b)));
 
         // Build linear Reveal Codes items so we can auto-scroll to keep cursor row visible.
         #[derive(Clone)]
@@ -2962,7 +2981,6 @@ impl PageRenderer {
                 left_pointed: bool,
                 right_pointed: bool,
             },
-            SelectChip,
             Cursor,
         }
 
@@ -2980,7 +2998,6 @@ impl PageRenderer {
             x: i32,
             w: i32,
             token_index: Option<usize>,
-            selected: bool,
             item: RevealItem,
         }
 
@@ -3032,37 +3049,33 @@ impl PageRenderer {
 
         let mut after_date = 0;
         let mut hidden = wp_core::refs::HiddenCodes::default();
+        let mut style_codes = crate::reveal::StyleCodes::default();
+        let mut after_chip = false;
         for idx in win_start..=tokens.len() {
             if let Some((anchor, _)) = sel_pair {
                 if idx == anchor {
-                    let iw = measure_text_px(&chip_style, "Select") + 6;
+                    let iw = measure_text_px(&chip_style, "Select") + 9;
                     if config.reveal_wrap_lines && cx + iw + pad_x >= w && !cur_row.is_empty() {
                         push_row(&mut rows, &mut cur_row, &mut cx);
                     }
-                    cur_row.push(PlacedRevealItem {
-                        x: cx,
-                        w: iw,
-                        token_index: None,
-                        selected: false,
-                        item: RevealItem::SelectChip,
-                    });
-                    cx += iw + 1;
+                    let x = cx + i32::from(!cur_row.is_empty() && !after_chip);
+                    let item = RevealItem::Chip { label: "Select".into(), left_pointed: false, right_pointed: true };
+                    cur_row.push(PlacedRevealItem { x, w: iw, token_index: None, item });
+                    cx = x + iw + 1;
+                    after_chip = true;
                 }
             }
             if idx == cursor_tok {
-                let cw = 5i32;
+                // A black frame around red. What follows, code or letter, stands right behind it.
+                let cw = 7i32;
                 if config.reveal_wrap_lines && cx + cw + 2 >= w && !cur_row.is_empty() {
                     push_row(&mut rows, &mut cur_row, &mut cx);
                 }
                 cursor_row_idx = rows.len();
-                cur_row.push(PlacedRevealItem {
-                    x: cx,
-                    w: cw,
-                    token_index: None,
-                    selected: false,
-                    item: RevealItem::Cursor,
-                });
-                cx += cw + 1;
+                let x = cx + i32::from(!cur_row.is_empty() && !after_chip);
+                cur_row.push(PlacedRevealItem { x, w: cw, token_index: None, item: RevealItem::Cursor });
+                cx = x + cw;
+                after_chip = true;
             }
             if idx >= tokens.len() {
                 break;
@@ -3076,6 +3089,10 @@ impl PageRenderer {
                 after_date = end + 1;
             }
             if hidden.hides(tok) {
+                continue;
+            }
+            let shown = style_codes.next(tok);
+            if matches!(shown, crate::reveal::Shown::Nothing) {
                 continue;
             }
             if matches!(
@@ -3097,7 +3114,6 @@ impl PageRenderer {
                             Some((
                                 StyleMarkerKind::CharBeginOff
                                     | StyleMarkerKind::CharEndOff
-                                    | StyleMarkerKind::ParaBeginOff1
                                     | StyleMarkerKind::ParaBeginOn2
                                     | StyleMarkerKind::ParaBeginOff2
                                     | StyleMarkerKind::ParaEndOff
@@ -3110,6 +3126,7 @@ impl PageRenderer {
             }
 
             let style_chip = match tok {
+                _ if matches!(shown, crate::reveal::Shown::StyleCodes) => Some(("Style".to_string(), false, false)),
                 Token::RawVariable(v) => {
                     if let Some((StyleMarkerKind::CharBeginOn | StyleMarkerKind::ParaBeginOn1, _)) =
                         v.style_marker()
@@ -3165,8 +3182,12 @@ impl PageRenderer {
                 _ => None,
             };
 
+            let named = |label: String| {
+                if idx == cursor_tok { label } else { crate::reveal::short_label(doc, tok, &label) }
+            };
             let item = if let Some((label, left_pointed, right_pointed)) = style_chip {
-                let iw = measure_text_px(&chip_style, &label) + 9;
+                let label = named(label);
+                let iw = measure_text_px(&chip_style, &label) + if left_pointed || right_pointed { 9 } else { 6 };
                 (
                     iw,
                     RevealItem::Chip {
@@ -3256,6 +3277,7 @@ impl PageRenderer {
                     }
                     other => {
                         let (label, breaks) = unpaired_reveal_label(doc, other);
+                        let label = named(label);
                         let iw = measure_text_px(&chip_style, &label) + 6;
                         (
                             iw,
@@ -3274,11 +3296,14 @@ impl PageRenderer {
             if config.reveal_wrap_lines && cx + iw + pad_x >= w && !cur_row.is_empty() {
                 push_row(&mut rows, &mut cur_row, &mut cx);
             }
-            let selected = sel_range.is_some_and(|(lo, hi)| idx >= lo && idx < hi);
-            let place = |item: RevealItem, iw: i32, cx: &mut i32, cur_row: &mut Vec<PlacedRevealItem>| {
+            // Not a code of the document to go to.
+            let token_index = (!matches!(shown, crate::reveal::Shown::StyleCodes)).then_some(idx);
+            let mut place = |item: RevealItem, iw: i32, cx: &mut i32, cur_row: &mut Vec<PlacedRevealItem>| {
                 let gap = i32::from(matches!(item, RevealItem::Chip { .. }));
-                let x = if cur_row.is_empty() { *cx } else { *cx + gap };
-                cur_row.push(PlacedRevealItem { x, w: iw, token_index: Some(idx), selected, item });
+                // Two codes share the free column between them.
+                let x = if cur_row.is_empty() || after_chip { *cx } else { *cx + gap };
+                after_chip = gap > 0;
+                cur_row.push(PlacedRevealItem { x, w: iw, token_index, item });
                 *cx = x + iw + gap;
             };
             let ends = soft_ends.binary_search_by_key(&(idx + 1), |e| e.0).ok().map(|i| soft_ends[i].1);
@@ -3298,7 +3323,7 @@ impl PageRenderer {
                 let chip = RevealItem::Chip { label: label.to_string(), left_pointed: false, right_pointed: false };
                 place(chip, iw, &mut cx, &mut cur_row);
             }
-            let breaks_after = ends.is_some() || breaks_after && !(is_soft_return(tok) && laid_out.contains(&idx));
+            let breaks_after = ends.is_some() || crate::reveal::ends_row(tok) || breaks_after && !(is_soft_return(tok) && laid_out.contains(&idx));
             if breaks_after {
                 push_row(&mut rows, &mut cur_row, &mut cx);
             }
@@ -3339,23 +3364,12 @@ impl PageRenderer {
                         token_index: tok_idx,
                     });
                 }
-                if placed.selected {
-                    buf.fill_rect_clipped(
-                        placed.x,
-                        ry,
-                        placed.w + 1,
-                        chip_h,
-                        reveal_sel_bg,
-                        pane_clip,
-                    );
-                }
-
                 match &placed.item {
                     RevealItem::Char(' ') => {}
                     RevealItem::Char(ch) => {
                         let drawn = self
                             .catalog
-                            .with_cached_glyph(&drawn_style(&text_style, *ch), dpi, RasterMode::Monochrome, *ch, |bmp| {
+                            .with_cached_glyph(&text_style, dpi, RasterMode::Monochrome, *ch, |bmp| {
                                 buf.blit_cached_glyph(
                                     placed.x + bmp.bitmap_left as i32,
                                     text_baseline - bmp.bitmap_top as i32,
@@ -3378,7 +3392,7 @@ impl PageRenderer {
                         }
                     }
                     RevealItem::SpaceDiamond => {
-                        draw_space_diamond(buf, placed.x + 5, ry + 10, ink, pane_clip);
+                        draw_space_diamond(buf, placed.x + 6, ry + 10, ink, pane_clip);
                     }
                     RevealItem::Chip {
                         label,
@@ -3428,72 +3442,9 @@ impl PageRenderer {
                             lx += adv_px;
                         }
                     }
-                    RevealItem::SelectChip => {
-                        buf.draw_reveal_chip(
-                            placed.x,
-                            ry,
-                            placed.w,
-                            chip_h,
-                            false,
-                            false,
-                            pane_clip,
-                        );
-                        // Highlighted crimson inner border matching WP 8.1 active [Select] anchor.
-                        buf.fill_rect_clipped(placed.x, ry, placed.w, 1, select_red, pane_clip);
-                        buf.fill_rect_clipped(
-                            placed.x,
-                            ry + chip_h - 1,
-                            placed.w,
-                            1,
-                            select_red,
-                            pane_clip,
-                        );
-                        buf.fill_rect_clipped(placed.x, ry, 1, chip_h, select_red, pane_clip);
-                        buf.fill_rect_clipped(
-                            placed.x + placed.w - 1,
-                            ry,
-                            1,
-                            chip_h,
-                            select_red,
-                            pane_clip,
-                        );
-                        let mut lx = placed.x + 2;
-                        for ch in "Select".chars() {
-                            let adv_px = Wpu(self.catalog.char_advance_wpu(&chip_style, ch))
-                                .to_pixels(dpi)
-                                .max(1);
-                            let drawn = self.catalog.with_cached_glyph(
-                                &chip_style,
-                                dpi,
-                                RasterMode::Monochrome,
-                                ch,
-                                |bmp| {
-                                    buf.blit_cached_glyph(
-                                        lx + bmp.bitmap_left as i32,
-                                        chip_baseline - bmp.bitmap_top as i32,
-                                        bmp,
-                                        select_red,
-                                        Some(pane_clip),
-                                    );
-                                },
-                            );
-                            if drawn.is_none() && ch != ' ' {
-                                draw_missing_glyph_box(
-                                    buf,
-                                    lx,
-                                    chip_baseline,
-                                    adv_px - 1,
-                                    7,
-                                    select_red,
-                                    pane_clip,
-                                );
-                            }
-                            lx += adv_px;
-                        }
-                    }
                     RevealItem::Cursor => {
-                        // Solid 5x13 red block cursor sampled from live WP 8.1 Reveal Codes.
-                        buf.fill_rect_clipped(placed.x, ry + 2, 5, 13, cursor_red, pane_clip);
+                        buf.fill_rect_clipped(placed.x, ry + 3, 7, 15, chip_ink, pane_clip);
+                        buf.fill_rect_clipped(placed.x + 1, ry + 4, 5, 13, cursor_red, pane_clip);
                     }
                 }
             }
@@ -3538,28 +3489,77 @@ struct LineRows {
     cut: i32,
 }
 
-/// With Y the top of the line, H its height and D its descent (all rounded to pixels on their
-/// own): the baseline row is round(Y) + round(H) - round(D), and rows from round(Y + H) on are
-/// cut. The first line of a table cell does not start at round(Y) but below the rule over the
-/// cell: the rule's row, its thickness in pixels, then the rounded distance (section 6.5).
+/// The baseline stands below round(Y), with Y the top of the line, as `baseline.rs` says, and rows from
+/// round(Y + H) on are cut, with H its height. In a cell everything counts from the row of the rule over the cell.
 fn line_rows(
     catalog: &FontCatalog,
     line: &LayoutLine,
-    table_rules: &[LayoutRule],
+    standing: Standing,
     y_px: &impl Fn(i32) -> i32,
     len_px: &impl Fn(i32) -> i32,
 ) -> LineRows {
-    rows_of(&LineBox { rows: measured_rows(catalog, line, len_px), ..LineBox::of(line) }, table_rules, y_px, len_px)
+    let (ascents, spaced) = ascents(catalog, line).unzip();
+    rows_of(&LineBox { ascents, spaced: spaced.flatten(), ..LineBox::of(line) }, standing, y_px, len_px)
 }
 
-/// Rows from the top of `line` to its baseline where they were measured: the largest text of the line
-/// decides, in single spacing.
-fn measured_rows(catalog: &FontCatalog, line: &LayoutLine, len_px: &impl Fn(i32) -> i32) -> Option<i32> {
+/// Where a line stands among its neighbours, as far as the screen treats it otherwise for that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Standing {
+    in_cell: bool,
+    /// For the first line of a cell: the top of the cell.
+    cell_top: Option<i32>,
+    /// Nothing of this line shows below its last row: another line begins there, or it is neither in a cell nor in a box.
+    covered: bool,
+}
+
+/// What the lines of a text stand on.
+#[derive(Debug, Clone, Copy)]
+struct Ground<'a> {
+    /// Where the columns are counted from: the edge of the page, or that of a box.
+    left_wpu: i32,
+    /// Places of upright guide lines. Text that begins there leaves their pixel column free.
+    guides: &'a [i32],
+    /// The text of a graphics box.
+    in_box: bool,
+    /// Guide lines the text runs over at the right and below, in pixels (x, y, width, height), and their color:
+    /// WP draws them again over the letters.
+    over: (&'a [[i32; 4]], [u8; 4]),
+}
+
+/// Each line with its standing. `lines` are in their order in the document.
+fn with_standing(lines: &[LayoutLine], in_box: bool) -> impl Iterator<Item = (&LayoutLine, Standing)> {
+    let mut cell: Option<[i32; 4]> = None;
+    lines.iter().enumerate().map(move |(i, line)| {
+        let bottom = line.y_top_wpu.saturating_add(line.line_height_wpu);
+        cell = match &line.cell {
+            Some(place) => Some(place.rect(line)),
+            None => cell.filter(|c| c[0] <= line.margin_left_wpu && line.margin_left_wpu < c[2] && bottom <= c[3]),
+        };
+        // Text outside of tables and boxes always ends with its line. In a cell, the lines of the cells after it cut it too.
+        let covered = cell.is_none() && !in_box
+            || lines[i + 1..]
+                .iter()
+                .take_while(|next| next.y_top_wpu < bottom + 12)
+                .any(|next| next.y_top_wpu > line.y_top_wpu && (next.y_top_wpu - bottom).abs() < 12);
+        (line, Standing { in_cell: cell.is_some(), cell_top: line.cell.as_ref().map(|c| c.rect(line)[1]), covered })
+    })
+}
+
+/// What decides on the row of the baseline of `line` (`baseline.rs`): the ascents of its largest text, and whether
+/// the line is higher or lower than single spacing makes it.
+fn ascents(catalog: &FontCatalog, line: &LayoutLine) -> Option<([i32; 2], Option<bool>)> {
     let style = &line.glyphs.iter().max_by_key(|g| g.style.size_50pt)?.style;
-    let rows = crate::baseline::rows_to_baseline(style, len_px(1200))?;
-    let upright = FontStyle { bold: false, italic: false, ..*style };
-    let ascent = catalog.line_metrics_wpu(&upright).ascender_wpu;
-    (line.baseline_y_wpu - line.y_top_wpu == ascent).then_some(rows)
+    let [own, letters] = catalog.ascents(style);
+    let ascent = line.baseline_y_wpu - line.y_top_wpu;
+    // Bold and italic text of a printer's font moves the ascent a little, and so do several faces in a line, which
+    // also make it a little higher. Then, and with several sizes, the line has an ascent of its own.
+    let single = catalog.line_metrics_wpu(style);
+    let more = line.line_height_wpu - single.line_height_wpu;
+    // The layout has another ascent than the window for faces of one width.
+    let is_near = [own, single.ascender_wpu].iter().any(|a| (ascent - a).abs() <= 2 + own / 50);
+    let spaced = (is_near && !(-3..=own / 20).contains(&more)).then_some(more > 0);
+    let is_simple = is_near && (more == 0 || spaced.is_some());
+    Some(([if is_simple { own } else { ascent }, letters], spaced))
 }
 
 /// What `rows_of` needs of a line, in WPU.
@@ -3568,9 +3568,10 @@ struct LineBox {
     y_top_wpu: i32,
     line_height_wpu: i32,
     baseline_y_wpu: i32,
-    x_start_wpu: i32,
-    /// Rows from the top to the baseline, if they are known.
-    rows: Option<i32>,
+    /// Ascents of the face of the layout and of the letters, if they differ from that of the line.
+    ascents: Option<[i32; 2]>,
+    /// For another spacing than single: whether it is wider.
+    spaced: Option<bool>,
 }
 
 impl LineBox {
@@ -3579,72 +3580,85 @@ impl LineBox {
             y_top_wpu: line.y_top_wpu,
             line_height_wpu: line.line_height_wpu,
             baseline_y_wpu: line.baseline_y_wpu,
-            x_start_wpu: line.x_start_wpu,
-            rows: None,
+            ascents: None,
+            spaced: None,
         }
     }
 }
 
-fn rows_of(
-    line: &LineBox,
-    table_rules: &[LayoutRule],
-    y_px: &impl Fn(i32) -> i32,
-    len_px: &impl Fn(i32) -> i32,
-) -> LineRows {
-    let plain_top = y_px(line.y_top_wpu);
-    let pad = wp_core::native_table::DEFAULT_ROW_MARGIN_TOP;
-    // Only at 100 %; at 75, 130, 150 and 200 % such a line stands like any other (note 29, section 6.5).
-    let at_full_size = len_px(3600) == 300;
-    let under_rule = table_rules.iter().filter(|_| at_full_size).find(|r| {
-        r.y0_wpu == r.y1_wpu
-            && line.y_top_wpu.checked_sub(r.y0_wpu) == Some(pad)
-            && r.x0_wpu.min(r.x1_wpu) <= line.x_start_wpu
-            && line.x_start_wpu <= r.x0_wpu.max(r.x1_wpu)
-    });
-    let top = match under_rule {
-        Some(r) => y_px(r.y0_wpu) + len_px(r.thickness_wpu.max(12)).max(1) + len_px(pad),
-        None => plain_top,
+fn rows_of(line: &LineBox, standing: Standing, y_px: &impl Fn(i32) -> i32, len_px: &impl Fn(i32) -> i32) -> LineRows {
+    let top = y_px(line.y_top_wpu);
+    // Everything in a cell counts from the row of the line above the cell, other lines from their own first row.
+    let (from, below) = match standing.cell_top {
+        Some(cell) => (y_px(cell), line.y_top_wpu.saturating_sub(cell)),
+        None => (top, 0),
     };
-    let descent = line.y_top_wpu.saturating_add(line.line_height_wpu).saturating_sub(line.baseline_y_wpu);
-    let row = if let Some(rows) = line.rows {
-        top + rows
-    } else if matches!(len_px(3600), 300 | 400 | 600) {
-        // 100, 130 and 200 %.
-        top + len_px(line.line_height_wpu) - len_px(descent)
-    } else {
-        // At other zooms the ascent without half the leading, and that half, rounded apart, come nearer
-        // to WP: 9 of 10 lines instead of 6 at 75 %, 3 of 4 instead of 6 of 10 at 150 %. The rule
-        // itself was not found (note 29, section 9.12).
-        let half = wp_core::afm::WP81_AUTO_LEADING_WPU / 2;
-        let ascent = line.baseline_y_wpu.saturating_sub(line.y_top_wpu);
-        top + len_px(ascent.saturating_sub(half)) + len_px(half - 1)
+    let ascent = line.baseline_y_wpu.saturating_sub(line.y_top_wpu);
+    let [own, letters] = line.ascents.unwrap_or([ascent; 2]);
+    let row = match line.spaced {
+        Some(is_wide) => top + crate::baseline::rows_spaced(own, is_wide, len_px),
+        None => from + crate::baseline::rows(own, below.saturating_add(letters), len_px),
     };
     LineRows {
         top,
         shift: row - y_px(line.baseline_y_wpu),
-        cut: y_px(line.y_top_wpu.saturating_add(line.line_height_wpu)) + (top - plain_top),
+        cut: y_px(line.y_top_wpu.saturating_add(line.line_height_wpu))
+            + if standing.covered { 0 } else { len_px(wp_core::native_table::DEFAULT_ROW_MARGIN_BOTTOM) },
     }
 }
 
 /// Pixel column of every glyph of a line, relative to the left edge of the page (note 29,
 /// section 6.3). In a run that starts at p0, a glyph at p stands at start + round(p - p0). A run
 /// ends where the style changes; the next one starts at start + round(length of the run). After
-/// a jump (a tab, an indent) the position is rounded from the page edge again.
-fn run_columns(glyphs: &[wp_core::layout::PositionedGlyph], px: &impl Fn(i64) -> i32, out: &mut Vec<i32>) {
+/// a jump (a tab, an indent) and at the point of a decimal tab the position is rounded from the page edge again. `from_wpu`: where the
+/// columns are counted from. `px` rounds lengths in the text, by whole pixels per inch; `edge` rounds places on the page, by whole WPU
+/// per pixel. They differ where 1200 is no multiple of the latter, as at 130 %: 133 pixels per inch, but 9 WPU per pixel.
+fn run_columns(glyphs: &[wp_core::layout::PositionedGlyph], from_wpu: i32, px: &impl Fn(i64) -> i32, edge: &impl Fn(i32) -> i32, out: &mut Vec<i32>) {
+    moved_columns(glyphs, &[], from_wpu, px, edge, out);
+}
+
+/// [`run_columns`] of a line. The spaces of justified text are as wide as WP makes them at this zoom.
+fn line_columns(line: &LayoutLine, from_wpu: i32, px: &impl Fn(i64) -> i32, edge: &impl Fn(i32) -> i32, out: &mut Vec<i32>) {
+    let dpi = px(1200).max(1);
+    let Some(spread) = line.spread.filter(|_| dpi != 100) else {
+        return run_columns(&line.glyphs, from_wpu, px, edge, out);
+    };
+    let (here, laid_out) = (spread.before((2400 + dpi) / (2 * dpi)), spread.before(12));
+    // The widened spaces are the last ones of the line.
+    let skip = line.glyphs.iter().filter(|g| g.is_space).count().saturating_sub(spread.spaces());
+    let mut seen = 0usize;
+    let moved: Vec<i32> = line
+        .glyphs
+        .iter()
+        .map(|g| {
+            let before = seen.saturating_sub(skip);
+            seen += usize::from(g.is_space);
+            here(before) - laid_out(before)
+        })
+        .collect();
+    moved_columns(&line.glyphs, &moved, from_wpu, px, edge, out);
+}
+
+fn moved_columns(glyphs: &[wp_core::layout::PositionedGlyph], moved: &[i32], from_wpu: i32, px: &impl Fn(i64) -> i32, edge: &impl Fn(i32) -> i32, out: &mut Vec<i32>) {
     out.clear();
     let mut start_px = 0i32;
     let mut start_wpu = 0i64;
     for (i, g) in glyphs.iter().enumerate() {
-        let x = i64::from(g.x_wpu);
+        let at = i64::from(g.x_wpu);
+        let x = at + i64::from(moved.get(i).copied().unwrap_or(0));
         match i.checked_sub(1).map(|j| &glyphs[j]) {
-            Some(prev) if i64::from(prev.x_wpu) + i64::from(prev.advance_wpu) == x => {
-                if !same_run(prev, g) {
+            Some(prev) if g.run != RunStart::Point && i64::from(prev.x_wpu) + i64::from(prev.advance_wpu) == at => {
+                // The letters of a code, like those of a merge command, are a run of their own.
+                let of_a_code = |j: usize| glyphs[j].token_index == glyphs[j + 1].token_index;
+                let code_ends = prev.token_index != g.token_index
+                    && (i >= 2 && of_a_code(i - 2) || i + 1 < glyphs.len() && of_a_code(i));
+                if code_ends || g.run == RunStart::Font || !same_run(prev, g) {
                     start_px = start_px.saturating_add(px(x - start_wpu));
                     start_wpu = x;
                 }
             }
             _ => {
-                start_px = px(x);
+                start_px = edge(i32::try_from(x - i64::from(from_wpu)).unwrap_or(i32::MAX));
                 start_wpu = x;
             }
         }
@@ -3663,6 +3677,7 @@ fn column_at(glyphs: &[wp_core::layout::PositionedGlyph], columns: &[i32], px: &
     // The run the glyph stands in: back to where it starts.
     let mut first = i;
     while first > 0
+        && glyphs[first].run == RunStart::GoesOn
         && same_run(&glyphs[first - 1], &glyphs[first])
         && glyphs[first - 1].x_wpu.saturating_add(glyphs[first - 1].advance_wpu) == glyphs[first].x_wpu
     {
@@ -3676,14 +3691,15 @@ fn column_at(glyphs: &[wp_core::layout::PositionedGlyph], columns: &[i32], px: &
 fn drawn_style(style: &FontStyle, ch: char) -> std::borrow::Cow<'_, FontStyle> {
     use std::borrow::Cow;
     let style = crate::font::screen_style(style).map_or(Cow::Borrowed(style), Cow::Owned);
-    if ch.is_ascii() {
+    // Those of WP's own symbol fonts keep the size (note 29, section 9.17).
+    if ch.is_ascii() || crate::symbols::symbol(ch).is_some_and(|s| s.is_full) {
         return style;
     }
     Cow::Owned(FontStyle { size_50pt: style.size_50pt * 85 / 100, ..*style })
 }
 
 /// Whether two neighbouring glyphs are drawn in one run: same font and same attributes, and neither a
-/// character of WP's sets 1 to 14 (`é`, the em dash), which stands in a run of its own.
+/// character of WP's sets 1 to 14 (`é`, the em dash) nor a box in the line, which stand in runs of their own.
 fn same_run(a: &wp_core::layout::PositionedGlyph, b: &wp_core::layout::PositionedGlyph) -> bool {
     a.ch.is_ascii() && b.ch.is_ascii()
         && a.style == b.style
@@ -3697,29 +3713,45 @@ fn same_run(a: &wp_core::layout::PositionedGlyph, b: &wp_core::layout::Positione
         && a.highlight_rgb == b.highlight_rgb
 }
 
-/// Rows from the baseline up to the strikeout, by pixels per em. Measured in WP 8.1's window; no rule
-/// was found (note 29, section 6.4). Serif faces as Roman-WP, others as Helve-WP, fixed-pitch ones
-/// as Courier-WP; a few sizes of other faces are one row off.
+/// Rows from the baseline up to the strikeout, by pixels per em, whatever the text and wherever the line stands. Read
+/// from WP 8.1's window in 85 sizes from 6 to 48 point for each of four faces (note 29, section 6.4); other faces with
+/// serifs count as Roman-WP, others as Helve-WP, those of one width as Courier-WP.
 fn strikeout_rows(style: &FontStyle, dpi: u32, fixed: bool) -> i32 {
-    const SERIF: [(i32, i32); 15] = [
-        (9, 3), (11, 4), (18, 5), (21, 6), (25, 7), (27, 8), (33, 9), (36, 10), (39, 12), (50, 14), (55, 16),
-        (61, 17), (66, 19), (72, 20), (77, 22),
+    const SERIF: [(i32, i32); 17] = [
+        (8, 3), (11, 4), (17, 5), (20, 6), (23, 7), (26, 8), (31, 9), (34, 10), (37, 11), (39, 12), (45, 13),
+        (48, 14), (51, 15), (53, 16), (59, 17), (62, 18), (65, 19),
     ];
-    const SANS: [(i32, i32); 19] = [
-        (8, 3), (11, 4), (16, 5), (19, 6), (22, 7), (24, 8), (30, 9), (33, 10), (36, 11), (39, 12), (44, 13),
-        (50, 15), (55, 16), (61, 18), (66, 19), (72, 21), (77, 22), (83, 24), (100, 29),
+    const ARRUS: [(i32, i32); 18] = [
+        (8, 3), (10, 4), (16, 5), (18, 6), (21, 7), (24, 8), (29, 9), (32, 10), (34, 11), (37, 12), (42, 13),
+        (45, 14), (48, 15), (50, 16), (56, 17), (58, 18), (61, 19), (64, 20),
     ];
-    const FIXED: [(i32, i32); 17] = [
-        (9, 3), (12, 4), (19, 5), (22, 6), (25, 7), (30, 8), (36, 9), (39, 10), (41, 11), (44, 12), (50, 13),
-        (55, 14), (61, 16), (66, 17), (72, 18), (77, 20), (83, 21),
+    const SANS: [(i32, i32); 17] = [
+        (8, 3), (11, 4), (16, 5), (19, 6), (22, 7), (24, 8), (30, 9), (32, 10), (35, 11), (38, 12), (43, 13),
+        (46, 14), (50, 15), (53, 16), (58, 17), (61, 18), (64, 19),
+    ];
+    const FIXED: [(i32, i32); 19] = [
+        (8, 2), (9, 3), (12, 4), (19, 5), (22, 6), (25, 7), (28, 8), (34, 9), (37, 10), (41, 11), (44, 12),
+        (50, 13), (54, 14), (57, 15), (60, 16), (66, 17), (72, 18), (77, 20), (83, 21),
     ];
     let em = i32::try_from((u64::from(style.size_50pt) * u64::from(dpi) + 600) / 3600).unwrap_or(i32::MAX);
     let sans = wp_core::base14_font_name(style).starts_with("Helvetica");
-    let table: &[(i32, i32)] = if fixed { &FIXED } else if sans { &SANS } else { &SERIF };
+    let arrus = style.family.starts_with("Bitstream Arrus");
+    // Beyond the sizes measured: the difference of two rounded parts of the size, which gives all but 2 to 9 of the 85.
+    let (table, [upper, more, lower]): (&[(i32, i32)], [i64; 3]) = if fixed {
+        (&FIXED, [3435, 5000, 885])
+    } else if sans {
+        (&SANS, [3590, 3000, 740])
+    } else if arrus {
+        (&ARRUS, [3760, 3000, 765])
+    } else {
+        (&SERIF, [3590, 0, 720])
+    };
     match table.iter().rev().find(|&&(from, _)| from <= em) {
         Some(&(from, rows)) if em - from < 6 => rows,
-        // Beyond the sizes measured, in proportion.
-        _ => (em / 100 * 29 + em % 100 * 29 / 100).max(2),
+        _ => {
+            let em = i64::from(em);
+            i32::try_from((upper * em + more) / 10_000 - lower * em / 10_000).unwrap_or(i32::MAX / 4).max(2)
+        }
     }
 }
 
@@ -3782,6 +3814,7 @@ fn static_config_eq(a: &RenderConfig, b: &RenderConfig) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn draw_show_symbols(
     buf: &mut PixelBuffer,
+    catalog: &FontCatalog,
     lines: &[LayoutLine],
     marks: &[(usize, crate::show_symbols::Symbol)],
     sheet_x: i32,
@@ -3794,21 +3827,29 @@ fn draw_show_symbols(
     guide_cols: &[i32],
 ) {
     use crate::show_symbols::{draw_symbol, place_marks, Symbol};
-    let ppi_num = i128::from(dpi) * i128::from(scale.num);
-    let ppi_den = 1200 * i128::from(scale.den.max(1));
-    let px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, ppi_num, ppi_den) };
+    let text_dpi = i128::from(scale.text_dpi(dpi));
+    let px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, text_dpi, 1200) };
     let mut columns: Vec<i32> = Vec::new();
     let mut columns_of = usize::MAX;
+    let y_px = |wpu: i32| -> i32 { sheet_y + scale.wpu_to_px(wpu - content_y_offset_wpu, dpi) };
+    let len_px = |wpu: i32| -> i32 { scale.wpu_to_px(wpu, dpi) };
+    // The marks move with the letters of their line.
+    let shifts: Vec<i32> = with_standing(lines, false)
+        .map(|(line, standing)| {
+            let near = y_px(line.y_top_wpu) < doc_clip[3] && y_px(line.y_top_wpu + line.line_height_wpu) > doc_clip[1] - 40;
+            if near { line_rows(catalog, line, standing, &y_px, &len_px).shift } else { 0 }
+        })
+        .collect();
     for m in place_marks(lines, marks) {
         // The lowest row of letters on the baseline is the one above the baseline row.
-        let base_row = sheet_y + scale.wpu_to_px(m.baseline_wpu - content_y_offset_wpu, dpi) - 1;
+        let base_row = y_px(m.baseline_wpu) + shifts[m.line] - 1;
         if base_row + 2 < doc_clip[1] || base_row - 10 > doc_clip[3] {
             continue;
         }
         let x = match m.glyph {
             Some(gi) => {
                 if columns_of != m.line {
-                    run_columns(&lines[m.line].glyphs, &px, &mut columns);
+                    line_columns(&lines[m.line], 0, &px, &len_px, &mut columns);
                     columns_of = m.line;
                 }
                 // A space: the square stands in the middle of the space's width.
@@ -3832,7 +3873,6 @@ fn draw_spell_squiggles(
     buf: &mut PixelBuffer,
     catalog: &FontCatalog,
     lines: &[LayoutLine],
-    table_rules: &[LayoutRule],
     spans: &[(usize, usize)],
     sheet_x: i32,
     sheet_y: i32,
@@ -3850,14 +3890,14 @@ fn draw_spell_squiggles(
     let text_dpi = i128::from(scale.text_dpi(dpi));
     let px = |wpu: i64| -> i32 { wpu_to_px_half_up(wpu, text_dpi, 1200) };
     let mut columns: Vec<i32> = Vec::new();
-    for line in lines {
-        let rows = line_rows(catalog, line, table_rules, &wpu_to_screen_y, &len_px);
+    for (line, standing) in with_standing(lines, false) {
         let line_h_px = len_px(line.line_height_wpu);
-        let pad = 24.max(line_h_px);
-        if rows.top + line_h_px + pad < doc_clip[1] || rows.top - pad > doc_clip[3] {
+        let (pad, near) = (25.max(line_h_px + 1), wpu_to_screen_y(line.y_top_wpu));
+        if near + line_h_px + pad < doc_clip[1] || near - pad > doc_clip[3] {
             continue;
         }
-        run_columns(&line.glyphs, &px, &mut columns);
+        let rows = line_rows(catalog, line, standing, &wpu_to_screen_y, &len_px);
+        line_columns(line, 0, &px, &len_px, &mut columns);
         for (gi, g) in line.glyphs.iter().enumerate() {
             if g.is_space {
                 continue;
@@ -3911,6 +3951,7 @@ fn compute_page_geometry(
 
     let mut total_content_w_px = 0i32;
     let mut total_content_h_px = 0i32;
+    let tops = crate::sheet::page_tops_px(&doc_layout.pages, config.dpi, zoom_scale);
     let mut stack_y: Vec<i32> = Vec::with_capacity(page_count);
     for (i, p) in doc_layout.pages.iter().enumerate() {
         if i > 0 {
@@ -3918,8 +3959,8 @@ fn compute_page_geometry(
                 stack_y.push(stack_y[i - 1]);
                 continue;
             }
-            total_content_h_px += INTER_PAGE_GAP_PX;
         }
+        total_content_h_px = tops[i];
         stack_y.push(total_content_h_px);
         let (sheet_w_wpu, sheet_h_wpu) = sheet_size_wpu(p);
         let pw_raw = Wpu(sheet_w_wpu).to_pixels(config.dpi).max(1);
@@ -3958,7 +3999,8 @@ fn compute_page_geometry(
                     .scale_i32(Wpu(sheet_size_wpu(p).0).to_pixels(config.dpi).max(1))
                     .max(1);
                 let (dx, dy) = page_offset_px(p, config.dpi, zoom_scale);
-                let default_x = ((config.width_px as i32) - paper_w) / 2;
+                // A page that is narrower than the window stands at its left edge, as in WP's (75 %).
+                let default_x = (((config.width_px as i32) - paper_w) / 2).min(0);
                 let sx = config.page_origin_x_px.unwrap_or(default_x) - config.scroll_x_px + dx;
                 let sy = config.page_origin_y_px.unwrap_or(0) - config.scroll_y_px
                     + stack_y[i]
@@ -4013,7 +4055,7 @@ fn compute_page_geometry(
                 .unwrap_or(0);
             let mut rects = Vec::with_capacity(page_count);
             for (i, &(y_start_wpu, pw, sh)) in draft_strips.iter().enumerate() {
-                let default_x = ((config.width_px as i32) - pw) / 2;
+                let default_x = (((config.width_px as i32) - pw) / 2).min(0);
                 let sx = config.page_origin_x_px.unwrap_or(default_x) - config.scroll_x_px;
                 let sy = config.page_origin_y_px.unwrap_or(0) - config.scroll_y_px
                     + draft_stack_y[i]
@@ -4179,6 +4221,8 @@ fn page_diff_vertical_band(
         || old_p.page_width_wpu != new_p.page_width_wpu
         || old_p.page_height_wpu != new_p.page_height_wpu
         || old_p.margin_left_wpu != new_p.margin_left_wpu
+        || old_p.binding_wpu != new_p.binding_wpu
+        || old_p.margin_steps != new_p.margin_steps
         || old_p.margin_right_wpu != new_p.margin_right_wpu
         || old_p.margin_top_wpu != new_p.margin_top_wpu
         || old_p.margin_bottom_wpu != new_p.margin_bottom_wpu
@@ -4303,7 +4347,7 @@ fn build_caret_overlay(
         .and_then(|p| p.lines.iter().find(|l| l.line_index == cur.line_index && l.y_top_wpu == cur.y_top_wpu))
         .and_then(|line| {
             let mut columns = Vec::new();
-            run_columns(&line.glyphs, &px, &mut columns);
+            line_columns(line, 0, &px, &|v| scale.wpu_to_px(v, config.dpi), &mut columns);
             column_at(&line.glyphs, &columns, &px, cur.x_wpu)
         });
     let cx = page_rect.x + in_line.unwrap_or_else(|| scale.wpu_to_px(cur.x_wpu, config.dpi));
@@ -4383,7 +4427,7 @@ fn short_reveal_attr_name(attr: Attribute) -> &'static str {
         Attribute::FinePrint => "Fine",
         Attribute::Superscript => "Suprscpt",
         Attribute::Subscript => "Subscpt",
-        Attribute::Outline => "Outline",
+        Attribute::Outline => "Outln",
         Attribute::Italic => "Italc",
         Attribute::Shadow => "Shadw",
         Attribute::Redline => "Redln",
@@ -4709,6 +4753,7 @@ mod tests {
             strikeout_offset_wpu: 0,
             color_rgb: [0, 0, 0],
             highlight_rgb: None,
+            run: RunStart::GoesOn,
         }
     }
 
@@ -4720,76 +4765,102 @@ mod tests {
         let mut cols = Vec::new();
         // One run starting at 1207 WPU (100.58 px -> 101): offsets 0, 55, 110, 165 WPU.
         let run: Vec<_> = (0..4).map(|i| glyph_at(1207 + 55 * i, 55, false)).collect();
-        run_columns(&run, &px, &mut cols);
+        run_columns(&run, 0, &px, &|v| px(i64::from(v)), &mut cols);
         // From the page edge each would be 101, 105, 110, 114; within the run 101 + round(d / 12).
         assert_eq!(cols, vec![101, 106, 110, 115]);
         // A style change ends the run: the next starts at start + round(length), not at round(x).
         let mut mixed = run.clone();
         mixed.push(glyph_at(1207 + 220, 55, true));
         mixed.push(glyph_at(1207 + 275, 55, true));
-        run_columns(&mixed, &px, &mut cols);
+        run_columns(&mixed, 0, &px, &|v| px(i64::from(v)), &mut cols);
         assert_eq!(&cols[4..], &[101 + 18, 101 + 18 + 5]);
         // Two runs of 1.5 pixels each: the rounded lengths add up to 4, not 3.
         let halves = vec![glyph_at(0, 18, false), glyph_at(18, 18, true), glyph_at(36, 18, false)];
-        run_columns(&halves, &px, &mut cols);
+        run_columns(&halves, 0, &px, &|v| px(i64::from(v)), &mut cols);
         assert_eq!(cols, vec![0, 2, 4]);
         // After a jump (a tab) the column comes from the page edge again.
         let jump = vec![glyph_at(1207, 55, false), glyph_at(2400, 55, false)];
-        run_columns(&jump, &px, &mut cols);
+        run_columns(&jump, 0, &px, &|v| px(i64::from(v)), &mut cols);
         assert_eq!(cols, vec![101, 200]);
+        // At 130 % places count by 9 WPU to a pixel, lengths by 133 pixels to an inch: a line that begins at 1500 stands
+        // in column 167 and not 166 (`margins_and_attrs` in WP's window).
+        let (px, edge) = (|wpu: i64| wpu_to_px_half_up(wpu, 133, 1200), |v: i32| (2 * v + 9).div_euclid(18));
+        let line = vec![glyph_at(1500, 1000, false), glyph_at(2500, 50, false)];
+        run_columns(&line, 0, &px, &edge, &mut cols);
+        assert_eq!(cols, vec![167, 167 + 111]);
     }
 
-    fn rows(y_top: i32, height: i32, ascent: i32, rules: &[LayoutRule]) -> LineRows {
+    fn rows(y_top: i32, height: i32, ascent: i32, cell_top: Option<i32>) -> LineRows {
         // 100 % at 100 pixels per inch: 12 WPU per pixel.
         let px = |v: i32| Wpu(v).to_pixels(100);
-        let line = LineBox { y_top_wpu: y_top, line_height_wpu: height, baseline_y_wpu: y_top + ascent, x_start_wpu: 1300, rows: None };
-        rows_of(&line, rules, &px, &px)
+        let line = LineBox { y_top_wpu: y_top, line_height_wpu: height, baseline_y_wpu: y_top + ascent, ascents: None, spaced: None };
+        let standing = Standing { in_cell: cell_top.is_some(), cell_top, covered: true };
+        rows_of(&line, standing, &px, &px)
     }
 
     /// The row of the baseline and the cut below a line, as measured on WP 8.1's window
     /// (note 29, section 6.2).
     #[test]
-    fn the_baseline_row_comes_from_the_rounded_height_and_descent_of_the_line() {
+    fn the_baseline_row_comes_from_twice_the_ascent_of_the_line() {
         let px = |v: i32| Wpu(v).to_pixels(100);
         let row = |r: LineRows, y_top: i32, ascent: i32| px(y_top + ascent) + r.shift;
         // Roman 12 pt (height 224, ascent 181): 19 rows high, 4 below the baseline.
-        let first = rows(1200, 224, 181, &[]);
+        let first = rows(1200, 224, 181, None);
         assert_eq!((first.top, row(first, 1200, 181), first.cut), (100, 115, 119));
         // The second line starts at 118.67: the same 15 rows down, but only 3 rows are left
         // under the baseline, so the fourth (where a double underline has its second line) is cut.
-        let second = rows(1424, 224, 181, &[]);
+        let second = rows(1424, 224, 181, None);
         assert_eq!((second.top, row(second, 1424, 181), second.cut), (119, 134, 137));
-        // 14 pt (264, 210): 22 - round(4.5) = 17 rows; rounding the baseline itself gives 118.
-        let larger = rows(1200, 264, 210, &[]);
+        // 14.4 pt (264, 210): round(2 * 210) - round(210) = 17 rows; rounding the baseline itself gives 118.
+        let larger = rows(1200, 264, 210, None);
         assert_eq!(row(larger, 1200, 210), 117);
         assert_eq!(px(1200 + 210), 118);
-        // A fixed-pitch 10 pt line (166, 114) at 2172: 181 + 14 - 4 = 191.
-        let fixed = rows(2172, 166, 114, &[]);
+        // A fixed-pitch 10 pt line (166, 114) at 2172, whose face has the ascent 117: 181 + 20 - 10 = 191.
+        let fixed = LineBox { y_top_wpu: 2172, line_height_wpu: 166, baseline_y_wpu: 2286, ascents: Some([117; 2]), spaced: None };
+        let fixed = rows_of(&fixed, Standing { in_cell: false, cell_top: None, covered: true }, &px, &px);
         assert_eq!(row(fixed, 2172, 114), 191);
         // Two columns further down the page: 425 + 15, where the rounded baseline is 441.
-        let column = rows(5105, 224, 181, &[]);
+        let column = rows(5105, 224, 181, None);
         assert_eq!((row(column, 5105, 181), px(5105 + 181)), (440, 441));
     }
 
-    /// The first line of a table cell stands below the rule over the cell: the rule's row, one
-    /// row for the rule, then the rounded top margin of the row (note 29, section 6.5).
+    /// The first line of a table cell counts from the row of the line above the cell, and the way from there to
+    /// the baseline is rounded as a whole. Cells of WP 8.1's window at 100 %: Roman-WP of 10, 12, 14 and 18 point,
+    /// tops of rules and rows to the baseline (note 29, section 6.5).
     #[test]
     fn the_first_line_of_a_table_cell_is_counted_from_the_rule_above_it() {
         let px = |v: i32| Wpu(v).to_pixels(100);
-        let rule = |y: i32| LayoutRule { x0_wpu: 1200, y0_wpu: y, x1_wpu: 9000, y1_wpu: y, thickness_wpu: 12, rgb: [0, 0, 0], dash: 0, part: None };
-        let rules = [rule(2197), rule(2569), rule(3389)];
-        let baseline = |y_top: i32| px(y_top + 181) + rows(y_top, 224, 181, &rules).shift;
-        // Rule rows 183, 214 and 282; the text starts 9 rows below each.
-        assert_eq!(rows(2297, 224, 181, &rules).top, 192);
-        assert_eq!(px(2297), 191);
-        assert_eq!((baseline(2297), baseline(2669), baseline(3489)), (207, 238, 306));
-        // The second line of a cell is an ordinary line.
-        assert_eq!((rows(2893, 224, 181, &rules).top, baseline(2893)), (241, 256));
-        // The cut moves with the line.
-        assert_eq!(rows(2297, 224, 181, &rules).cut, px(2297 + 224) + 1);
-        // A rule beside the line (another column) does not count.
-        let beside = [LayoutRule { x0_wpu: 5000, x1_wpu: 9000, ..rule(2197) }];
-        assert_eq!(rows(2297, 224, 181, &beside).top, 191);
+        for (rule, height, ascent, want) in [
+            (1424, 224, 181, 24), (2197, 224, 181, 24), (2227, 224, 181, 24), (3389, 224, 181, 24),
+            (3609, 190, 156, 21), (4137, 190, 156, 21), (5450, 257, 205, 26), (6774, 257, 205, 26), (8144, 324, 254, 30),
+        ] {
+            let y = rule + 100;
+            let row = px(y + ascent) + rows(y, height, ascent, Some(rule)).shift;
+            assert_eq!(row - px(rule), want, "{rule} {height}");
+        }
+    }
+
+    /// Rows read from WP's window (100 pixels per inch): sizes in 1/50 point, and above the sizes of the table.
+    #[test]
+    fn strikeouts_stand_in_the_rows_of_wp() {
+        let rows = |family: &str, size_50pt| {
+            let style = FontStyle { family: family.into(), bold: false, italic: false, size_50pt };
+            strikeout_rows(&style, 100, family.starts_with("Courier"))
+        };
+        assert_eq!([600, 625, 825, 850, 950, 1400, 2400].map(|s| rows("Roman-WP", s)), [4, 5, 7, 7, 8, 12, 19]);
+        assert_eq!([600, 675, 800, 1375].map(|s| rows("Helve-WP", s)), [5, 5, 7, 12]);
+        assert_eq!([600, 750, 1200].map(|s| rows("Bitstream Arrus", s)), [5, 7, 10]);
+        assert_eq!([600, 700, 1800].map(|s| rows("Courier-WP", s)), [4, 5, 13]);
+        assert_eq!([2592, 3600].map(|s| rows("Helve-WP", s)), [21, 29]);
+    }
+
+    /// A line that no other follows keeps what hangs below it.
+    #[test]
+    fn the_last_line_of_a_cell_is_not_cut() {
+        let px = |v: i32| Wpu(v).to_pixels(100);
+        let line = LineBox { y_top_wpu: 3117, line_height_wpu: 224, baseline_y_wpu: 3298, ascents: None, spaced: None };
+        let cut = |covered| rows_of(&line, Standing { in_cell: true, cell_top: None, covered }, &px, &px).cut;
+        assert_eq!((cut(true), cut(false) > 279), (278, true));
     }
 
     #[test]
@@ -4848,7 +4919,7 @@ mod tests {
         let mut line: Vec<_> = (0..4).map(|i| glyph_at(1207 + 55 * i, 55, false)).collect();
         line.push(glyph_at(1207 + 220, 55, true));
         line.push(glyph_at(1207 + 275, 55, true));
-        run_columns(&line, &px, &mut cols);
+        run_columns(&line, 0, &px, &|v| px(i64::from(v)), &mut cols);
         // Before a letter: that letter's column, also where rounding from the page edge differs.
         assert_eq!(column_at(&line, &cols, &px, 1207 + 55), Some(106));
         assert_eq!(px(1207 + 55), 105);
@@ -4873,6 +4944,8 @@ mod tests {
                 doc.insert_token(Token::AttrOn(Attribute::DoubleUnderline));
             }
             doc.insert_str(text);
+            // Only a line that another one follows is cut.
+            doc.insert_token(Token::HardReturn);
             let config = RenderConfig { width_px: 600, height_px: 300, page_origin_x_px: Some(0), page_origin_y_px: Some(0), ..RenderConfig::default() };
             let buffer = renderer.render(&doc, &config);
             let w = buffer.width() as usize;
@@ -4926,6 +4999,29 @@ mod tests {
         // one pixel thick even at 36 pt.
         assert_eq!(extra(&single), vec![last_text_row + 2]);
         assert_eq!(extra(&double), vec![last_text_row + 2, last_text_row + 4]);
+        // Under raised and lowered letters it stands where it would without them (WP's window, 12 and 24 point).
+        for shift in [Attribute::Superscript, Attribute::Subscript] {
+            let mut doc = Document::new();
+            doc.insert_font_size(1200);
+            doc.insert_str("H");
+            doc.insert_token(Token::AttrOn(Attribute::Underline));
+            doc.insert_str("HHHHHHHHHHHHHHHHHHHH");
+            let config = RenderConfig { width_px: 600, height_px: 300, ..RenderConfig::default() };
+            let long_row = |doc: &Document| {
+                let buffer = renderer.render(doc, &config);
+                let black = |row: &[u8]| row.chunks_exact(4).filter(|p| p[..3] == [0; 3]).count();
+                let rows: Vec<usize> = buffer.as_bytes().chunks_exact(2400).map(black).collect();
+                (100..300).max_by_key(|&y| rows[y]).unwrap()
+            };
+            let level = long_row(&doc);
+            let mut shifted = Document::new();
+            shifted.insert_font_size(1200);
+            shifted.insert_str("H");
+            shifted.insert_token(Token::AttrOn(Attribute::Underline));
+            shifted.insert_token(Token::AttrOn(shift));
+            shifted.insert_str("HHHHHHHHHHHHHHHHHHHHHHHHHHHHHH");
+            assert_eq!(long_row(&shifted), level, "{shift:?}");
+        }
         // It runs from the start of the first letter to the end of the last advance.
         let line = single.last().unwrap();
         let text = plain.last().unwrap();

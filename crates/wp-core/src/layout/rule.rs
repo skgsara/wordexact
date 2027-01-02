@@ -17,6 +17,9 @@ pub struct RulePart {
     pub total_wpu: i32,
     /// The outer edge is the right or the lower one.
     pub far: bool,
+    /// A line of a table cell, which the screen places by other rules than that of a box.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_table: bool,
     /// How much shorter the line is than the style, at its beginning and its end.
     pub insets: [i32; 2],
 }
