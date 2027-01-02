@@ -156,7 +156,11 @@ impl ViewMode {
 }
 
 fn workspace_color(config: &RenderConfig) -> [u8; 4] {
-    if config.view_mode == ViewMode::WebPage { WEB_GROUND } else { [211, 211, 211, 255] }
+    match config.view_mode {
+        ViewMode::WebPage => WEB_GROUND,
+        ViewMode::PageDirect => [193, 193, 193, 255],
+        _ => [211, 211, 211, 255],
+    }
 }
 
 /// Guide lines of tables are a little darker than those of the margins.
@@ -1282,7 +1286,7 @@ impl PageRenderer {
                 let marks_now = [&spell_spans[..], &grammar_spans].concat();
                 for rect in &page_rects {
                     let gap_after = if is_multipage_direct && rect.page_index + 1 < page_count {
-                        INTER_PAGE_GAP_PX
+                        crate::sheet::page_gap_px(config.dpi, scale)
                     } else if is_multipage_draft && rect.page_index + 1 < page_count {
                         config.view_mode.break_gap_px()
                     } else {
@@ -1572,11 +1576,10 @@ impl PageRenderer {
             let sheet_h = rect.h;
             let y_off_wpu = rect.content_y_offset_wpu;
 
-            let draw_gap_after =
-                is_multipage_direct && !shares_sheet && rect.page_index + 1 < page_count;
+            let has_shadow = config.view_mode == ViewMode::PageDirect && !shares_sheet;
             let draw_draft_break = is_multipage_draft && rect.page_index + 1 < page_count;
-            let gap_after_px = if draw_gap_after {
-                INTER_PAGE_GAP_PX
+            let gap_after_px = if has_shadow {
+                crate::sheet::page_gap_px(config.dpi, scale)
             } else if draw_draft_break {
                 config.view_mode.break_gap_px()
             } else {
@@ -1595,7 +1598,9 @@ impl PageRenderer {
                 sheet_h
             };
             buf.fill_rect_clipped(sheet_x, sheet_y, sheet_w, paper_h, paper, doc_clip);
-            if sheet_w > 0 && paper_h > 0 && !shares_sheet {
+            if has_shadow {
+                crate::sheet::paint_shadow(buf, page, [sheet_x, sheet_y, sheet_w, sheet_h], config.dpi, scale, ink, doc_clip);
+            } else if sheet_w > 0 && paper_h > 0 && !shares_sheet {
                 buf.fill_rect_clipped(sheet_x - 1, sheet_y, 1, paper_h, paper_border, doc_clip);
                 buf.fill_rect_clipped(
                     sheet_x + sheet_w,
@@ -1615,7 +1620,7 @@ impl PageRenderer {
                         doc_clip,
                     );
                 }
-                if !draw_gap_after && !draw_draft_break {
+                if !draw_draft_break {
                     buf.fill_rect_clipped(
                         sheet_x - 1,
                         sheet_y + sheet_h,
@@ -1627,13 +1632,7 @@ impl PageRenderer {
                 }
             }
 
-            if draw_gap_after {
-                // WP 8.1 has 5 black rows and 4 gray ones between two pages; the first row of the next page is
-                // black too.
-                let gy = sheet_y + sheet_h;
-                buf.fill_rect_clipped(sheet_x - 1, gy, sheet_w + 2, 5, ink, doc_clip);
-                buf.fill_rect_clipped(sheet_x - 1, gy + 5, sheet_w + 2, 4, gap_mid, doc_clip);
-            } else if draw_draft_break && !is_web {
+            if draw_draft_break && !is_web {
                 // Draft View page break indicator: single rule (soft break) vs double rule (hard break).
                 let gy = sheet_y + sheet_h;
                 if page.ended_by_hard_page {
@@ -4017,6 +4016,7 @@ fn compute_page_geometry(
 
     let mut total_content_w_px = 0i32;
     let mut total_content_h_px = 0i32;
+    let tops = crate::sheet::page_tops_px(&doc_layout.pages, config.dpi, zoom_scale);
     let mut stack_y: Vec<i32> = Vec::with_capacity(page_count);
     for (i, p) in doc_layout.pages.iter().enumerate() {
         if i > 0 {
@@ -4024,8 +4024,8 @@ fn compute_page_geometry(
                 stack_y.push(stack_y[i - 1]);
                 continue;
             }
-            total_content_h_px += INTER_PAGE_GAP_PX;
         }
+        total_content_h_px = tops[i];
         stack_y.push(total_content_h_px);
         let (sheet_w_wpu, sheet_h_wpu) = sheet_size_wpu(p);
         let pw_raw = Wpu(sheet_w_wpu).to_pixels(config.dpi).max(1);

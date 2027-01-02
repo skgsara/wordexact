@@ -120,7 +120,8 @@ mod tests {
                     // The last black column of the block: the letter begins behind it.
                     let row = rect.y + view.scale.wpu_to_px(line.y_top_wpu, config.dpi);
                     let black = |x: i32| view.buffer.get_pixel(x as u32, row as u32) == [0, 0, 0, 255];
-                    let Some(end) = (0..1999).rev().find(|&x| black(x)).map(|x| x + 1) else { panic!("no block") };
+                    // On the page: its edge and shadow are black too.
+                    let Some(end) = (rect.x..rect.x + rect.w).rev().find(|&x| black(x)).map(|x| x + 1) else { panic!("no block") };
                     assert_eq!(
                         plain.hit_test_point(end, y, 0),
                         CanvasHit::Document { token_index: g.token_index },

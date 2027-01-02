@@ -5175,23 +5175,9 @@ impl AppState {
             let target_y = if is_fit {
                 0
             } else {
-                // The same steps as the canvas: a whole number of WPU per pixel.
-                let zoom_scale = if s.zoom_percent != 100 {
-                    12.0 / (wp_render::ScaleRatio::wpu_per_pixel(s.zoom_percent) as f32)
-                } else {
-                    1.0
-                };
-                let mut ty = 0i32;
-                for (i, p) in pages.iter().enumerate() {
-                    if i == page_idx {
-                        break;
-                    }
-                    let ph = ((Wpu(p.page_height_wpu).to_pixels(self.config.dpi) as f32)
-                        * zoom_scale)
-                        .round() as i32;
-                    ty += ph + wp_render::INTER_PAGE_GAP_PX;
-                }
-                ty
+                // The same places as on the canvas.
+                let scale = wp_render::ScaleRatio::from_percent(s.zoom_percent);
+                wp_render::page_tops_px(pages, self.config.dpi, scale)[page_idx]
             };
             (tok, disp_num, target_y, is_fit)
         };

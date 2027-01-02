@@ -27,6 +27,7 @@ pub use font::{
     GRAY_LOAD_FLAGS, MONO_LOAD_FLAGS,
 };
 pub use ft_ffi::FtError;
+pub use sheet::page_tops_px;
 pub use renderer::{
     reveal_codes_split_y, CanvasHit, DirtyRect, PageRenderer, PageScreenRect, RenderConfig,
     RenderedView, RevealHitBox, RowsMoved, ScaleRatio, ViewMode, INTER_PAGE_GAP_PX,

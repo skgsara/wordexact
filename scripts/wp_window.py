@@ -120,8 +120,8 @@ def capture(wants: list[tuple[Path, int, int]], display: int, cli: Path, reveal:
                 if reveal and last is None:
                     src.append("RevealCodes (On!)")
             if last is None or last[:2] != (f, zoom):
-                # Without the wait the next pictures can still show the old zoom.
-                src += [f"DisplayZoom ({zoom})\nWait (10)" if zoom != 100 or last is not None else "", "PosDocVeryTop ()"]
+                # Without the wait, and now and then with it, the next pictures still show the old zoom.
+                src += [f"DisplayZoom ({zoom})\nWait (10)\nDisplayZoom ({zoom})\nWait (5)" if zoom != 100 or last is not None else "", "PosDocVeryTop ()"]
                 at = 1
             src += ["PosPageNext ()"] * (page - at)
             at = page
