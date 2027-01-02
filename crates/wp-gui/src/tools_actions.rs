@@ -179,13 +179,13 @@ impl AppState {
         Some((kind, names))
     }
 
-    fn mark(&mut self, title: &str, command: String, change: impl FnOnce(&mut Document, usize, usize)) -> bool {
-        let Some((lo, hi)) = self.selection_pair() else {
+    fn mark(&mut self, title: &str, command: String, change: impl Fn(&mut Document, usize, usize)) -> bool {
+        let Some(pieces) = self.selected_pieces() else {
             self.set_status_message("Select the text to mark first.");
             return false;
         };
         self.apply_m1_edit(title, |doc, sel| {
-            change(doc, lo.min(hi), lo.max(hi));
+            pieces.iter().for_each(|(lo, hi)| change(doc, *lo, *hi));
             *sel = None;
         });
         self.record_command(command);

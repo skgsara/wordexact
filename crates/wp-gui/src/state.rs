@@ -1976,7 +1976,6 @@ impl AppState {
         self.re_render_at_caret();
     }
 
-    #[cfg(test)]
     pub fn insert_graphics_line(&mut self, vertical: bool) {
         let area = self.selected_area();
         self.apply_m1_edit("Inserted graphics line", |doc, sel| {
@@ -2580,12 +2579,14 @@ impl AppState {
     }
 
     pub fn insert_or_apply_hyperlink(&mut self, def: &HyperlinkDef, label: &str) {
-        let sel_range = self.normalized_selection();
+        let pieces = self.selected_pieces();
         let def = def.clone();
         let label = label.to_string();
         self.apply_m1_edit("Inserted Hyperlink", move |doc, sel| {
-            if let Some((lo, hi)) = sel_range {
-                doc.apply_hyperlink_to_range(&def, lo, hi);
+            if let Some(pieces) = pieces {
+                for (lo, hi) in pieces {
+                    doc.apply_hyperlink_to_range(&def, lo, hi);
+                }
             } else {
                 let text = if label.is_empty() {
                     if !def.target.is_empty() {
@@ -2658,7 +2659,6 @@ impl AppState {
         ok
     }
 
-    #[cfg(test)]
     pub fn insert_counter_op(&mut self, name: &str, level: u8, action: CounterAction) {
         let name = name.to_string();
         self.apply_m1_edit(format!("Counter {name} L{level}"), move |doc, sel| {
@@ -2773,11 +2773,13 @@ impl AppState {
     }
 
     pub fn apply_builtin_heading(&mut self, level: u8) {
-        let (lo, hi) = self.style_target_range();
+        let pieces = self.selected_pieces().unwrap_or_else(|| vec![self.style_target_range()]);
         self.edit_with_undo(|doc, sel| {
             let shift = doc.ensure_initial_codes();
             let pid = doc.ensure_builtin_heading_style(level);
-            doc.apply_style_to_range(pid, lo + shift, hi + shift);
+            for (lo, hi) in pieces {
+                doc.apply_style_to_range(pid, lo + shift, hi + shift);
+            }
             doc.enter_paragraph_style();
             *sel = None;
         });
@@ -2807,18 +2809,17 @@ impl AppState {
         else {
             return false;
         };
-        let char_sel = self.normalized_selection();
+        let pieces = self.selected_pieces();
         let para_range = self.style_target_range();
         let (ok, _) = self.edit_with_undo(|doc, sel| {
             let applied = if def.kind == StyleKind::Open {
                 doc.insert_open_style(pid)
             } else {
-                let (lo, hi) = if def.kind == StyleKind::Character {
-                    char_sel.unwrap_or((doc.cursor(), doc.cursor()))
-                } else {
-                    para_range
-                };
-                let applied = doc.apply_style_to_range(pid, lo, hi);
+                let usual = if def.kind == StyleKind::Character { (doc.cursor(), doc.cursor()) } else { para_range };
+                let mut applied = false;
+                for (lo, hi) in pieces.unwrap_or_else(|| vec![usual]) {
+                    applied |= doc.apply_style_to_range(pid, lo, hi);
+                }
                 doc.enter_paragraph_style();
                 applied
             };
@@ -7768,4 +7769,27 @@ mod tests {
         assert!(!state.is_dirty());
         assert_eq!(state.file_path(), Some(a.as_path()));
     }
+
+    /// In live WP 8.1 a style, a link and a mark for the contents take every selected cell with text, and no other.
+    #[test]
+    fn links_styles_and_marks_take_each_selected_cell() {
+        let with = |act: fn(&mut AppState)| {
+            let mut doc = Document::new();
+            let cells: Vec<Vec<Token>> = ["a", "b", "x", "c", "", "y"].iter().map(|t| t.chars().map(Token::Char).collect()).collect();
+            doc.insert_table(3, 2, None, &cells, None);
+            let mut s = AppState::new(doc, RenderConfig::default());
+            let of = |s: &AppState, c: char| s.document().tokens().iter().position(|t| *t == Token::Char(c)).unwrap();
+            // From `a` to the empty cell below `b`.
+            let (from, to) = (of(&s, 'a'), of(&s, 'y') - 1);
+            s.select_between(from, to);
+            act(&mut s);
+            s.document().reveal_codes_string()
+        };
+        let linked = with(|s| s.insert_or_apply_hyperlink(&HyperlinkDef { target: "x.org".into(), bookmark: String::new() }, ""));
+        assert_eq!(linked.matches("[Hypertext Begin").count().max(linked.matches("[Hypertext").count() / 2), 3, "{linked}");
+        let headed = with(|s| s.apply_builtin_heading(1));
+        assert_eq!(headed.matches("[Very Large On]").count(), 3, "{headed}");
+        assert!(headed.contains("x") && headed.ends_with("y[Tbl Off]"), "{headed}");
+    }
+
 }

@@ -1254,6 +1254,6 @@ mod tests {
             let digest = wp_core::sha256_hex(&rgba);
             assert!(hashes.insert(digest), "duplicate icon pixel digest for {id:?}");
         }
-        assert_eq!(hashes.len(), 47);
+        assert_eq!(hashes.len(), 50);
     }
 }
