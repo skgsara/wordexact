@@ -73,8 +73,8 @@ class Window(C.Xwp):
 def combine(shots: list[Path], out: Path) -> None:
     """One picture of several with the cursor in different places.
 
-    Where they differ stood the cursor; what it covered or left there is not known. The window can scroll
-    between two of them: then only those are used that differ least.
+    The window can scroll between two of them: then only those are used that differ least, and where they differ
+    the cursor stood, so that what is there is not known.
     """
     def differ(a: Path, b: Path) -> int:
         x, y, w, h = AREA
@@ -85,6 +85,10 @@ def combine(shots: list[Path], out: Path) -> None:
     near = {p: [q for q in shots if differ(p, q) < 5000] for p in shots}
     # If every place has another view, the page is empty and the first picture is used with its cursor.
     use = list(map(str, max(near.values(), key=len)))
+    if len(use) == 3:
+        # The cursor stands in another place in each, so two of the three show what is under it.
+        subprocess.run(["convert", *use, "-evaluate-sequence", "median", str(out)], check=True)
+        return
     subprocess.run(["convert", "(", *use, "-evaluate-sequence", "max", "-write", "mpr:most", ")",
                     "(", *use, "-evaluate-sequence", "min", "mpr:most", "-compose", "difference", "-composite",
                     "-colorspace", "Gray", "-threshold", "0", "-morphology", "Dilate", "Rectangle:1x5", "-write",
