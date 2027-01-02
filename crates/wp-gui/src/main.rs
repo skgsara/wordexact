@@ -3358,11 +3358,14 @@ fn main() {
                 UiAction::ShowQuickCorrectDialog => {
                     let (entries, options) = {
                         let st = st_rc.borrow();
-                        (st.quick_correct().entries().clone(), st.preferences().proofing.quick_correct_options())
+                        (st.quick_correct().clone(), st.preferences().proofing.quick_correct_options())
                     };
                     if let Some(new) = quick_correct::show(&entries, &options) {
                         let mut st = st_rc.borrow_mut();
-                        st.set_quick_correct(&entries, &new);
+                        st.set_quick_correct(entries.entries(), &new);
+                        if let Some((word, place)) = &new.insert_link {
+                            st.insert_or_apply_hyperlink(&wp_core::HyperlinkDef { target: place.clone(), bookmark: String::new() }, word);
+                        }
                         if new.check_document {
                             let n = st.run_quick_correct_batch();
                             st.set_status_message(format!("QuickCorrect: {n} replacement(s)"));

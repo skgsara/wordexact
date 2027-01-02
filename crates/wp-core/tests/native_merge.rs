@@ -606,11 +606,11 @@ fn repeatrow_writes_its_row_once_for_each_record() {
     assert_eq!(merged.plain_text().matches("Top").count(), 3);
 }
 
-/// Merged in live WP 8.1 with three records (docs/re/24): the first REPEATROW uses all of them. A
-/// second one finds none left: its row comes once, and from there on only the first field has a
-/// value, that of the last record. Outside a table row the command changes nothing.
+/// Merged in live WP 8.1 with two and three records (docs/re/24): the first REPEATROW uses all of them. What
+/// follows has the values of the last record, but the last field of the data file is empty if it is asked for
+/// first and the last look for a record comes after it was read. Outside a table row the command changes nothing.
 #[test]
-fn a_second_repeatrow_has_only_the_first_field_left() {
+fn what_follows_a_repeated_row_has_the_last_record() {
     let field = |name: &str| merge_command_from_text(cmd::FIELD, name);
     let with_repeat = |name: &str| {
         let mut cell = field(name);
@@ -643,6 +643,11 @@ fn a_second_repeatrow_has_only_the_first_field_left() {
     // Twice in one row.
     let form = [with_repeat("Name"), with_repeat("City"), text("z"), field("City")];
     assert_eq!(merge(&form, 2), format!("{records}|z|"));
+    // The last field was not read in the repeated row.
+    let form = [with_repeat("Name"), text("-"), field("City"), field("City")];
+    assert_eq!(merge(&form, 2), "Ann|-|Bob|-|Cy|-||Bern");
+    let form = [with_repeat("Name"), text("-"), field("Name"), field("City")];
+    assert_eq!(merge(&form, 2), "Ann|-|Bob|-|Cy|-|Cy|Bern");
     // Outside a table.
     let mut form = Document::new();
     form.insert_merge_field("Name");

@@ -405,6 +405,19 @@ impl Interpreter {
                     host.document_mut().insert_copied_from(prefix.as_ref(), &text);
                 }
             }
+            "mergeenvelope" => self.envelope.on = all.flag("state", 0, ["off", "on"]).unwrap_or(true),
+            "mergeenvelopedefinitionbegin" => {
+                if self.envelope.outer.is_none() {
+                    host.set_selection_anchor(None);
+                    self.envelope.outer = Some(std::mem::take(host.document_mut()));
+                }
+            }
+            "mergeenvelopedefinitionend" => {
+                if let Some(outer) = self.envelope.outer.take() {
+                    host.set_selection_anchor(None);
+                    self.envelope.form = Some(std::mem::replace(host.document_mut(), outer));
+                }
+            }
             "sorttype" | "sortkeys" | "sortaction" | "sortselectstring" | "sortcaseorder" => self.sort_setting(name, args),
             "tabadd" | "tabdelete" => {
                 use crate::codes::{TabAlign, TabStop};

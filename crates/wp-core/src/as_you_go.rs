@@ -63,7 +63,7 @@ impl QuickCorrectEngine {
         }
         let capital = self.options.capitalize_sentence && typed.is_lowercase();
         if typed.is_alphanumeric() && (capital || self.options.sentence_spaces == SentenceSpaces::Two) {
-            let first = is_sentence_start(doc, doc.min_cursor(), at);
+            let first = is_sentence_start(doc, doc.min_cursor(), at, self.exceptions());
             if first && capital && typed.to_uppercase().count() == 1 {
                 replace(doc, at, at + 1, &typed.to_uppercase().to_string());
             }
@@ -222,8 +222,11 @@ impl QuickCorrectEngine {
         let is_word = |i: &usize| char_at(doc, Some(*i)).is_some_and(|c| !c.is_whitespace());
         let Some(start) = (min..at).rev().take_while(is_word).last() else { return };
         let word: String = (start..at).filter_map(|i| char_at(doc, Some(i))).collect();
-        let lead = word.chars().take_while(|c| matches!(c, '(' | '[' | '<' | '"' | '“')).count();
-        let text = word.trim_start_matches(['(', '[', '<', '"', '“']);
+        if let Some(name) = word.strip_prefix('@') {
+            return self.make_named_link(doc, start, name);
+        }
+        // Behind a bracket or a quotation mark live WP 8.1 makes no link.
+        let text = word.as_str();
         let text = text.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '>', '"', '”']);
         let lower = text.to_lowercase();
         let is_page = ["http://", "https://", "ftp://", "mailto:", "www."]
@@ -236,12 +239,23 @@ impl QuickCorrectEngine {
             return;
         }
         let target = if is_page { text.to_string() } else { format!("mailto:{text}") };
-        let (lo, hi) = (start + lead, start + lead + text.chars().count());
+        let (lo, hi) = (start, start + text.chars().count());
         let (behind, len) = (doc.cursor() - hi, doc.tokens().len());
         doc.snapshot_prefix_replace_if_capturing();
         doc.apply_hyperlink_to_range(&HyperlinkDef { target, bookmark: String::new() }, lo, hi);
         doc.note_prefix_mutated();
         doc.set_cursor(hi + (doc.tokens().len() - len) + behind);
+    }
+
+    /// `@name`: a word of the QuickLinks list becomes a link without its `@`.
+    fn make_named_link(&self, doc: &mut Document, start: usize, name: &str) {
+        let Some(target) = self.links().get(&name.to_lowercase()).cloned() else { return };
+        doc.snapshot_prefix_replace_if_capturing();
+        let behind = doc.tokens().len() - doc.cursor();
+        doc.delete_range(start, start + 1);
+        doc.apply_hyperlink_to_range(&HyperlinkDef { target, bookmark: String::new() }, start, start + name.chars().count());
+        doc.note_prefix_mutated();
+        doc.set_cursor(doc.tokens().len() - behind);
     }
 
     /// Correct the word that Return or Tab ends, as a space behind it does.
@@ -397,10 +411,12 @@ mod tests {
         let links = |keys| typed(keys).hyperlinks().into_iter().map(|l| (l.2.target, l.3)).collect::<Vec<_>>();
         let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
         assert_eq!(links("x www.abc.com, ftp.a.org www. a@b "), [pair("www.abc.com", "www.abc.com")]);
-        assert_eq!(links("x me@b.org (http://x.org/a)\n"), [
-            pair("mailto:me@b.org", "me@b.org"),
-            pair("http://x.org/a", "http://x.org/a")
-        ]);
+        // Live WP 8.1 makes no link behind a bracket.
+        assert_eq!(links("x me@b.org (http://x.org/a)\n"), [pair("mailto:me@b.org", "me@b.org")]);
+        assert_eq!(links("x www.a.org. y"), [pair("www.a.org", "www.a.org")], "the full stop is not part of the address");
+        // Words of the QuickLinks list, without their mark.
+        assert_eq!(links("x @Yahoo @nothing y"), [pair("http://www.yahoo.com", "Yahoo")]);
+        assert_eq!(typed("x @Yahoo @nothing y").plain_text(), "X Yahoo @nothing y");
         assert_eq!(typed("x me@b.org y").plain_text(), "X me@b.org y");
     }
 

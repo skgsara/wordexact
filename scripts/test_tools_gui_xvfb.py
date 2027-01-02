@@ -611,7 +611,76 @@ Type (More)
         assert codes.endswith("Bob101Oneend"), codes
         return "OK (typed, checked, chosen, asked for text)"
 
-CHECKS = ("macrodialog", "addresses", "writing", "merge", "mergemacros", "lists", "index", "crossref", "contents", "authorities", "outlines", "styles", "master", "macros")
+    def quicklinks(self) -> str:
+        """A dialog command in the middle of a macro; QuickLinks and the exceptions to capitals in the dialog it opens."""
+        doc = self.make("links.wpd", {"cmd": "insert_text", "text": ""})
+        source = self.tmp / "mid.wcm"
+        source.write_text('Application (A1; "WordPerfect"; Default; "US")\nType ("Q a")\nQuickCorrectDlg ()\nType ("b ")\n')
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+shift+F10")
+        wid = g.dialog("Play Macro")
+        self.fill(g, wid, 100, 39, str(source))
+        g.key("Return")
+        wid = g.dialog("QuickCorrect")
+        g.shot("quick_correct")
+        self.click_in(g, wid, 116, 16)  # QuickLinks
+        self.fill(g, wid, 60, 74, "home")
+        self.fill(g, wid, 260, 74, "http://www.a.org")
+        self.click_in(g, wid, 478, 60)  # Add Entry
+        g.shot("quick_links")
+        self.click_in(g, wid, 206, 16)  # Format-As-You-Go
+        self.click_in(g, wid, 468, 66)  # Exceptions...
+        sub = g.dialog("Exceptions")
+        self.fill(g, sub, 60, 42, "mr.")
+        self.click_in(g, sub, 300, 42)  # Add Entry
+        g.shot("quick_exceptions")
+        self.click_in(g, sub, 46, 318)  # OK
+        time.sleep(0.4)
+        g.shot("quick_format")
+        self.click_in(g, wid, 46, 440)  # OK
+        g.no_dialog()
+        time.sleep(0.4)
+        g.key("ctrl+End")
+        g.type("@Home mr. x dr. y vol. z ")
+        codes, _ = self.saved(g, doc)
+        text = self.plain(doc)
+        assert text == "Q ab Home mr. x dr. y vol. Z ", repr(text)
+        assert "[Hypertext]Home" in codes, codes
+        return "OK (the macro went on behind the dialog; @Home, mr. and vol.)"
+
+    def recording(self) -> str:
+        """Record a footnote, a table and a row, and play the macro in another document."""
+        doc = self.make("rec.wpd", {"cmd": "insert_text", "text": ""})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+F10")
+        g.dialog("Record Macro")
+        g.run("type", "parts")
+        g.key("Return")
+        g.no_dialog()
+        g.type("Q one")
+        self.menu(g, "i", "f", sub=0)  # Footnote > Create
+        time.sleep(0.5)
+        g.type("my note")
+        g.key("ctrl+F4")
+        time.sleep(0.4)
+        g.key("Return", "F12")
+        g.dialog("Create Table")
+        g.key("Return")
+        g.no_dialog()
+        g.type("a")
+        g.key("Tab")
+        g.type("b")
+        g.key("ctrl+F10")
+        time.sleep(0.6)
+        source = subprocess.check_output([str(self.cli), "inspect-macro", "--macro", str(self.tmp / "parts.wcm")], env=self.env, text=True)
+        lines = json.loads(source)["source"].splitlines()[1:]
+        want = ['Type ({Text: "Q one"})', "FootnoteCreate ()", 'Type ({Text: "my note"})', "Close ()", "HardReturn ()"]
+        assert lines[:5] == want, lines
+        assert lines[5].startswith("TableCreate (Columns: ") and lines[6:] == [
+            "TablePosition (PositionVal: AlignFull!)", 'Type ({Text: "a"})', "PosTableTopCellNext ()", 'Type ({Text: "b"})'], lines
+        return f"OK ({len(lines)} commands)"
+
+CHECKS = ("quicklinks", "recording", "macrodialog", "addresses", "writing", "merge", "mergemacros", "lists", "index", "crossref", "contents", "authorities", "outlines", "styles", "master", "macros")
 
 if __name__ == "__main__":
     sys.exit(P.main(Tools, CHECKS, __doc__, "tools_gui"))

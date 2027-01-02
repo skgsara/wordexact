@@ -736,7 +736,7 @@ impl ProofingPrefs {
     /// Keep the words in which the list of `engine` differs from the one the program brings along.
     pub fn set_quick_correct_words(&mut self, engine: &crate::QuickCorrectEngine) {
         let builtin = crate::QuickCorrectEngine::new();
-        let (now, then) = (engine.entries(), builtin.entries());
+        let (now, then) = (engine.all_lists(), builtin.all_lists());
         let gone = then.keys().filter(|w| !now.contains_key(*w)).map(|w| (w.clone(), None));
         let new = now.iter().filter(|(w, with)| then.get(*w) != Some(with)).map(|(w, with)| (w.clone(), Some(with.clone())));
         self.quick_correct_words = gone.chain(new).collect();
@@ -745,10 +745,7 @@ impl ProofingPrefs {
     /// Put the words of the user into the list of `engine`.
     pub fn apply_quick_correct_words(&self, engine: &mut crate::QuickCorrectEngine) {
         for (word, with) in &self.quick_correct_words {
-            match with {
-                Some(with) => engine.add_entry(word, with),
-                None => _ = engine.remove_entry(word),
-            }
+            engine.change_list(word, with.as_deref());
         }
     }
 

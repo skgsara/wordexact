@@ -299,6 +299,28 @@ fn cell_here(tokens: &[Token], what: &str) -> String {
     }
 }
 
+/// Behind the last record the fields of that record still have their values, but for one (live WP 8.1): the last
+/// field of the data file is empty if it is the first one asked for and nothing has read it before.
+#[derive(Default)]
+struct PastEnd {
+    /// Fields read since the last look for a record, and before it.
+    read: BTreeSet<usize>,
+    before: BTreeSet<usize>,
+    /// No field was asked for since then.
+    first: bool,
+}
+
+impl PastEnd {
+    /// Whether `field` has its value.
+    fn reads(&mut self, field: usize, last: bool) -> bool {
+        if std::mem::take(&mut self.first) && last && !self.before.contains(&field) {
+            return false;
+        }
+        self.read.insert(field);
+        true
+    }
+}
+
 struct Merge<'a> {
     host: &'a mut dyn MergeHost,
     prefix: Document,
@@ -320,8 +342,7 @@ struct Merge<'a> {
     made: usize,
     warnings: BTreeSet<String>,
     report: MergeReport,
-    /// A second REPEATROW came after all records were used.
-    only_first_field: bool,
+    past_end: std::cell::RefCell<PastEnd>,
     /// The form has a REPEATROW in a table row, which `run_merge` repeats.
     repeats_row: bool,
 }
@@ -377,7 +398,7 @@ pub fn run_merge(
         warnings: BTreeSet::new(),
         report: MergeReport { total_records, ..MergeReport::default() },
         repeats_row: false,
-        only_first_field: false,
+        past_end: Default::default(),
     };
     let mut program = Program::new(live_tokens(form.tokens().iter().skip(form.min_cursor())));
     let mut out = Output::default();
@@ -400,13 +421,19 @@ pub fn run_merge(
             merge.report.records_merged += 1;
         }
         let mut at = row.end;
-        // A second REPEATROW finds no record left: its row is written once, and from there on
-        // (from the end of the row, if it stands in the same one) only the first field has a
-        // value, that of the last record.
-        if let Some(next) = repeats.next().filter(|_| flow != Flow::Stop) {
-            flow = merge.run(&program, at..next.start.max(at), &mut out, 0);
-            at = next.start.max(at);
-            merge.only_first_field = true;
+        // Every later REPEATROW looks for a record as well, in front of its row and behind it, and finds none:
+        // its row is written once.
+        merge.no_record_left();
+        for next in repeats {
+            if next.start >= at && flow != Flow::Stop {
+                flow = merge.run(&program, at..next.start, &mut out, 0);
+                merge.no_record_left();
+                if flow != Flow::Stop {
+                    flow = merge.run(&program, next.clone(), &mut out, 0);
+                }
+                at = next.end;
+            }
+            merge.no_record_left();
         }
         if flow != Flow::Stop {
             merge.run(&program, at..program.tokens.len(), &mut out, 0);
@@ -529,6 +556,12 @@ impl Merge<'_> {
         let text = format!("{:.4}", crate::units::Wpu(at.cursor.y_top_wpu).to_inches());
         let text = text.trim_end_matches('0');
         if text.ends_with('.') { format!("{text}0") } else { text.to_string() }
+    }
+
+    /// A REPEATROW has looked for another record of the data file, and there was none.
+    fn no_record_left(&mut self) {
+        let end = self.past_end.get_mut();
+        (end.before, end.first) = (std::mem::take(&mut end.read), true);
     }
 
     /// Go on with `doc`, which a macro has changed.
@@ -668,8 +701,12 @@ impl Merge<'_> {
         let name = name.trim();
         let name = name.strip_suffix('?').unwrap_or(name).trim_end();
         let Some(source) = self.sources.last() else { return &[] };
-        if self.only_first_field && self.sources.len() == 1 && source.data.field_index(name) != Some(0) {
-            return &[];
+        if self.repeats_row && self.sources.len() == 1 {
+            if let Some(field) = source.data.field_index(name) {
+                if !self.past_end.borrow_mut().reads(field, field + 1 == source.data.field_names.len()) {
+                    return &[];
+                }
+            }
         }
         source.record().map_or(&[], |record| source.data.get_tokens(record, name))
     }

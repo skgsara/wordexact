@@ -1854,6 +1854,7 @@ pub(crate) struct Interpreter {
     pub(crate) deleted: Vec<(crate::CopiedText, Option<crate::wpd::WpdPrefix>)>,
     /// What `SortType`, `SortKeys` and the like have set.
     pub(crate) sort: Option<crate::merge::SortOptions>,
+    pub(crate) envelope: MergeEnvelope,
     /// What `PrintCopies` has set.
     copies: u16,
     search: SearchSettings,
@@ -1865,6 +1866,15 @@ pub(crate) struct Interpreter {
     jump: Option<(String, bool)>,
     /// States before changes, kept only for a macro that has an `Undo` command.
     undo: Option<crate::macro_undo::MacroUndo>,
+}
+
+/// What the `MergeEnvelope` commands have set.
+#[derive(Default)]
+pub(crate) struct MergeEnvelope {
+    pub on: bool,
+    pub form: Option<Document>,
+    /// The document that waits between `MergeEnvelopeDefinitionBegin` and `...End`.
+    pub outer: Option<Document>,
 }
 
 /// What `SearchCaseSensitive`, `MatchPositionAfter` and the like have set.
@@ -1921,6 +1931,7 @@ impl Interpreter {
             selection: Default::default(),
             edited_style: None,
             sort: None,
+            envelope: MergeEnvelope::default(),
             repeat: 1,
             deleted: Vec::new(),
             cursor_before: None,
@@ -5213,8 +5224,18 @@ impl Interpreter {
                 } else {
                     execute_mail_merge(form, &data, &opts)
                 };
-                let (merged, _rep) =
+                let (mut merged, _rep) =
                     result.map_err(|e| MacroError::RuntimeError(format!("MergeRun: {e}")))?;
+                // `MergeEnvelope (On!)`: the envelopes come behind all letters, each on a page of its own.
+                if let Some(envelope) = self.envelope.form.as_ref().filter(|_| self.envelope.on) {
+                    let (envelopes, _) = execute_mail_merge(envelope, &data, &MergeOptions { separate_pages: true, ..opts.clone() })
+                        .map_err(|e| MacroError::RuntimeError(format!("MergeRun: {e}")))?;
+                    merged.set_cursor(merged.tokens().len());
+                    merged.insert_token(Token::HardPage);
+                    let text = envelopes.copied_range(envelopes.min_cursor(), envelopes.tokens().len());
+                    merged.insert_copied_from(envelopes.wpd_prefix(), &text);
+                    merged.move_cursor_doc_start();
+                }
                 if let Some(op) = out_path {
                     if host.file_in_use(&op) {
                         return Err(file_error("MergeRun", &op, "the file is open in another window or program"));
