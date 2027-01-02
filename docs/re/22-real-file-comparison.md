@@ -46,8 +46,9 @@ Before = `main` when this work began, after = this work; both measured with the 
 | shipped, before | 99 | 0 | 48 | 86 | | 7,158 |
 | shipped, after | 99 | 0 | 99 | 86 | | 6,988 |
 
-On 2027-01-02, with both sides counted as WP has them after opening the file (section 3, "First opening"), 387,359 of
-392,932 codes of the legacy files are equal (98.6 %).
+On 2027-01-02, with both sides counted as WP has them after opening the file (section 3, "First opening"), 387,599 of
+392,932 codes of the legacy files are equal (98.6 %). All but about 290 of the others are in three files whose text differs, which count as
+unequal as a whole.
 
 This table is from phase 11. Page counts and equal soft line ends after the layout work of phase 13 are in
 [27-line-breaking.md](27-line-breaking.md), section 8.
@@ -190,6 +191,8 @@ written as `D4 40/41`, as `cvt` does (see [note 39](39-editing-selections.md), s
   1 a new start on each page, bit 2 count empty lines; the first number is 0 when it is off.
 - **Newspaper columns**: the code that ends the last column (`0C`) is a hard page. `cvt` counts the columns by these
   codes and by page ends of WP's own (`0B`, `8C`).
+- **Left edge of columns**: if the first column does not begin at the left margin, `cvt` writes the margin (`D2 00`) before the
+  columns and the old one behind their end. It does nothing like that for the right edge.
 - **Blank lines between parallel columns**: the spacing of a definition is the number of returns behind the end of the
   columns. If others begin before that end it keeps the number of the definition before it.
 

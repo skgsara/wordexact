@@ -323,6 +323,9 @@ struct Stream {
     /// How often the end codes of the style that is ending switch each attribute off.
     ends_style: [u8; 16],
     column_def: Vec<u8>,
+    /// Left edge of the first column, and the margin to go back to behind the columns.
+    first_column: u16,
+    behind_columns: u16,
     in_columns: bool,
     /// Which newspaper column the text is in, counted by the codes that end them.
     column: u8,
@@ -350,6 +353,8 @@ impl Stream {
             in_list: false,
             ends_style: [0; 16],
             column_def: Vec::new(),
+            first_column: 0,
+            behind_columns: 0,
             in_columns: false,
             column: 0,
             row: None,
@@ -903,6 +908,7 @@ impl Translator<'_> {
                     put_token(out, RawVariableFunction::terminating_hard_column());
                     put_nd(out, 0xD2, 0x02, &[st.column_def[0], 0, 0, lines, 0, 1]);
                     st.in_columns = false;
+                    left_margin(st.behind_columns, st, out);
                 }
                 Code::Byte(0x9B) if std::mem::take(&mut st.in_list) => lists::generated_end(out),
                 Code::Byte(b) => {
@@ -1037,7 +1043,10 @@ impl Translator<'_> {
                 }
             }
             // ---- Definitions ----
-            (0xD2, 0x01) => st.column_def = column_def(body),
+            (0xD2, 0x01) => {
+                st.column_def = column_def(body);
+                st.first_column = word(body, body.len() / 2 + 1).unwrap_or(0);
+            }
             // Footnote and endnote options: the old ones in 78 bytes, then the new ones, which
             // start with the line spacing and the space between notes.
             (0xD2, 0x03 | 0x04) => {
@@ -1677,6 +1686,9 @@ fn single_byte(b: u8, st: &mut Stream, out: &mut Vec<u8>) {
         0x86 => put_nd(out, 0xD1, 0x04, &[1]),
         0x87 => {
             if !st.column_def.is_empty() {
+                // In WP 6-8 columns begin at the left margin.
+                st.behind_columns = st.format.left;
+                left_margin(st.first_column, st, out);
                 put_nd(out, 0xD2, 0x02, &st.column_def);
                 st.in_columns = true;
                 st.column = 0;
@@ -1685,10 +1697,14 @@ fn single_byte(b: u8, st: &mut Stream, out: &mut Vec<u8>) {
         0x88 | 0xAF | 0xB0 => {
             // Newspaper columns (type 0) simply stop; parallel ones first end their last column.
             let kind = st.column_def.first().copied().unwrap_or(0);
-            if std::mem::take(&mut st.in_columns) && kind != 0 {
+            let were_on = std::mem::take(&mut st.in_columns);
+            if were_on && kind != 0 {
                 put_token(out, RawVariableFunction::terminating_hard_column());
             }
             put_nd(out, 0xD2, 0x02, &[kind, 0, 0, 0, 0, 1]);
+            if were_on {
+                left_margin(st.behind_columns, st, out);
+            }
         }
         0x8A => put_nd(out, 0xD1, 0x06, &[1]),
         // Note number inside a footnote or endnote.
@@ -1869,6 +1885,14 @@ fn table_letters(index: u16) -> String {
         n /= 26;
     }
     out.iter().rev().collect()
+}
+
+/// Write a left margin if it is not the one in force.
+fn left_margin(to: u16, st: &mut Stream, out: &mut Vec<u8>) {
+    if st.format.left != to {
+        st.format.left = to;
+        put_nd(out, 0xD2, 0x00, &to.to_le_bytes());
+    }
 }
 
 /// Column Definition data of `0xD2 0x02` from the current half of a WP 5.x `0xD2 0x01`.
@@ -2293,6 +2317,23 @@ mod tests {
         assert_eq!(inner(&[&margins, &bold, &options, b"a", &bold, &note(0)]), (2, 2));
         // The options of endnotes are others.
         assert_eq!(inner(&[&margins, &bold, &options, b"a", &note(1)]), (0, 0));
+    }
+
+    /// Columns that do not begin at the left margin move it there, and back behind them (6 files run through
+    /// WP's converter).
+    #[test]
+    fn columns_take_the_left_margin_with_them() {
+        let mut def = vec![0u8; 120];
+        def[60] = 2;
+        def[61..69].copy_from_slice(&words(&[1500, 3800, 4100, 6400]));
+        let left = |area: &[u8]| {
+            let doc = import(&[&var(0xD2, 0x01, &def)[..], area].concat());
+            doc.tokens().iter().filter_map(|t| if let Token::MarginLeft(w) = t { Some(w.0) } else { None }).collect::<Vec<_>>()
+        };
+        assert_eq!(left(b"\x87a\x0Cb\x88c"), [1500, 1200]);
+        let margins = var(0xD0, 0x01, &words(&[1200, 1200, 1500, 1200]));
+        assert_eq!(left(&[&margins[..], b"\x87a\x0Cb\x88c"].concat()), [1500]);
+        assert!(left(b"c\x88").is_empty());
     }
 
     #[test]

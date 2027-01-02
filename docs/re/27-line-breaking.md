@@ -393,8 +393,8 @@ The native figures are the same with Corel's fonts.
   does not raise the line in WP (10 point text, 24 point code: the line stays 190); a space after the
   code does. wordexact agrees in all 16 cases tried.
 
-**2027-01-02**, as users get it: line ends 132,700 of 133,383 old files, 20,192 of 20,319 native, 316 of 405 shipped; page
-counts 274 of 283 (WP's window or its print), 48 of 49, 99 of 99. About 190 of the 683 old line ends that differ are
+**2027-01-02**, as users get it: line ends 132,701 of 133,383 old files, 20,192 of 20,319 native, 316 of 405 shipped; page
+counts 274 of 283 (WP's window or its print), 48 of 49, 99 of 99. About 190 of the 682 old line ends that differ are
 differences of counting: WP's copy of `82d6` has its lines beside a bullet broken anew in another way than WP prints them, and
 a line that ends at a hyphen with `BC` behind it is not counted as ended in WP's copy (`d4dd`).
 The same script with the build of 2027-01-01 gives 127,873, 20,165 and 316: the line ends of shipped files rose from 304
