@@ -57,6 +57,11 @@ pub fn layout_face(data: &[u8], name: Option<&str>) -> Option<String> {
         // One group of fonts 0.39 em wide on average is called bold but has the regular widths.
         let bold = bold && !(data[0] == 0x27 && data[10] != 0);
         if OutputDevice::postscript_fonts() {
+            if data[15] == 0x20 && !matches!(kind, 0x21 | 0x24) || data[15] == 0x30 && kind & 0x0F == 0x0C {
+                // Damaged descriptors of files of WP 5.x: the lightest weights with a wide or unknown letter form.
+                // The nearest face is this one (8 descriptors in 12 files, printed).
+                return Some("Aachen".to_owned());
+            }
             // Class 5 is Courier's, also for a font that is not fixed-pitch (`Clarendon Cd Bold`).
             let face = match (fixed || data[18] & 0x0F == 5, sans) {
                 (true, _) => PRINTER_COURIER,

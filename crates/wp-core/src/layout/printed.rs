@@ -123,6 +123,9 @@ fn see_symbols(items: &[PendingItem]) {
     for (ch, style, _) in items.iter().filter_map(|it| it.glyph.as_ref()) {
         if (*ch == '‘' || crate::export::unicode_to_winansi_opt(*ch).is_none()) && !ch.is_control() && !matches!(ch, '\u{25cf}' | 'μ' | '≥') {
             own = true;
+        } else if style.family.starts_with("Aachen") {
+            // This face stands in for fonts of symbols.
+            own |= *ch != ' ';
         } else if !is_printer_face(&style.family) && *ch != ' ' {
             own = false;
         }

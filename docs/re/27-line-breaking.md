@@ -201,6 +201,9 @@ descriptors in the test files and a guess by kind for others.
   (byte 18, low half) is Courier. Of 392 descriptors, 332 had the width of WP's letters before this. Still different:
   fonts that WP fills in from its Cyrillic, Aachen or OCR-A faces for damaged measures, and some `Univers Regular` of
   one printer that came out in Times.
+- Damaged Font codes of WP 5.x files hold text in place of measures. Their descriptors have weight `20` or `30`, and WP
+  prints most of them in Aachen (8 descriptors in 12 files; two kinds come out in OCR-A and Belwe Light, which
+  wordexact does not do). Text in Aachen also switches the spaces of the printer's fonts to their own width.
 - Printer fonts of family `07 99` (`Wingdings`) are printed in Aachen. Script fonts (kind `1C`) go by their family.
 - WP writes the metrics of the chosen face and prints with it, so the choice decides the line breaks.
 - The two fixed-pitch printer faces cannot be scaled; WP's window lays them out in the sizes they have

@@ -146,8 +146,8 @@ fn descriptor(metrics: &[u8], listed: Option<&str>) -> Vec<u8> {
     let has = |bit: u8| kinds & bit != 0;
     // Kind of letters and a number that goes with it.
     let (letters, class) = match () {
-        _ if flags & 0x05 != 0 => (0x1, 0x10),
         _ if flags & 0x40 != 0 => (0xC, 0x1B),
+        _ if flags & 0x05 != 0 => (0x1, 0x10),
         _ if has(0x04) => (0x8, 0x15),
         _ if has(0x10) => (0x8, 0x11),
         _ if has(0x02) => (0x8, 0x14),
@@ -173,7 +173,13 @@ fn descriptor(metrics: &[u8], listed: Option<&str>) -> Vec<u8> {
     out.extend_from_slice(&metrics[..8]);
     out.extend_from_slice(&family);
     let pitch = if fixed { 0x20 } else { 0x10 };
-    out.extend_from_slice(&[0, 0, 0, if bold { 0x90 } else { 0x60 }, u8::from(italic), pitch | letters]);
+    // The low bits are off in every font but those of damaged codes, which hold text in place of measures.
+    let weight = match metrics[11] & 0x07 {
+        0 => if bold { 0x90 } else { 0x60 },
+        low if low & 1 != 0 => 0x30,
+        _ => 0x20,
+    };
+    out.extend_from_slice(&[0, 0, 0, weight, u8::from(italic), pitch | letters]);
     out.extend_from_slice(&[class, 0, 0x00, 0x10]);
     out
 }

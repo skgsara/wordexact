@@ -157,8 +157,10 @@ written as `D4 40/41`, as `cvt` does (see [note 39](39-editing-selections.md), s
   codes that must begin a line, in headers, notes and boxes too, also behind a character box, and drops a `B4` in
   front of a return. Any other `B4` ends the page. `compare_real_files.py` now compares the codes as they
   are after this step; before, 1,900 of the differences came from it.
+  Font codes between `DD 00` and `DD 01`, where the codes of a style are repeated, go if the style has none
+  (391 of 413 in the converted files).
 - **Font descriptor** (`D4 1A`, packet `55`) from the 18 bytes about a WP 5.1 font, read from 90 variants run through
-  `cvt`. Byte 8: `05` letters 1, `40` letters `C`, `80` letters 8. Byte 9: `04`, `10`, `02`, `20`, `08` (in this order)
+  `cvt`. Byte 8: `40` letters `C`, else `05` letters 1, `80` letters 8. Byte 9: `04`, `10`, `02`, `20`, `08` (in this order)
   letters 8 with class `15`, `11`, `14`, `16`, `10`; none of them letters 4. Byte 11: without `10` the font is
   fixed-pitch, `20` bold (with `08`, italic, only if the name says Bold). Family and pitch are known only for a font
   in the list of the file. Files of WP for Windows give the number of the font in the list also in codes of 28 bytes.

@@ -126,6 +126,29 @@ fn with_returns(tokens: Vec<Token>) -> Vec<Token> {
     out
 }
 
+/// `tokens` without the fonts between `DD 00` and `DD 01`, where a file repeats the codes of a style, that the style
+/// does not have. WP goes by the style: 391 of 413 such codes are gone when it has opened the files.
+fn without_fonts_not_in_style(prefix: &WpdPrefix, tokens: Vec<Token>) -> Vec<Token> {
+    let is_font = |t: &Token| matches!(t, Token::RawVariable(v) if v.group == 0xD4 && matches!(v.subgroup, 0x1A | 0x1B));
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut foreign = false;
+    for tok in tokens {
+        match &tok {
+            Token::RawVariable(v) if (v.group, v.subgroup) == (0xDD, 0x00) => {
+                let pid = v.prefix_ids().first().copied().unwrap_or(0);
+                foreign = prefix.packet_by_id(pid).and_then(|p| p.parse_style_data()).is_some()
+                    && !codes_of(prefix, pid, 0).iter().any(is_font);
+            }
+            Token::RawVariable(v) if (v.group, v.subgroup) == (0xDD, 0x01) => foreign = false,
+            _ => {}
+        }
+        if !(foreign && is_font(&tok)) {
+            out.push(tok);
+        }
+    }
+    out
+}
+
 /// `tokens` without attributes that are switched on and off, or off and on, with nothing between. WP drops
 /// both codes; left in, they keep a return at the end of a page from going dormant.
 fn without_empty_attributes(tokens: Vec<Token>) -> Vec<Token> {
@@ -166,10 +189,10 @@ pub(crate) fn complete_system_styles(prefix: &mut WpdPrefix, tokens: Vec<Token>)
     let parts: Vec<u16> = prefix.packets.iter().filter(|p| p.packet_type == PACKET_SUBDOCUMENT).map(|p| p.id).collect();
     for pid in parts {
         let Some(codes) = prefix.subdocument_tokens(pid) else { continue };
-        let opened = with_returns(completed(prefix, &codes).unwrap_or_else(|| codes.clone()));
+        let opened = with_returns(without_fonts_not_in_style(prefix, completed(prefix, &codes).unwrap_or_else(|| codes.clone())));
         if opened != codes {
             prefix.update_subdocument_packet(pid, &opened);
         }
     }
-    with_returns(without_empty_attributes(without_old_page_ends(completed(prefix, &tokens).unwrap_or(tokens))))
+    with_returns(without_empty_attributes(without_old_page_ends(without_fonts_not_in_style(prefix, completed(prefix, &tokens).unwrap_or(tokens)))))
 }
