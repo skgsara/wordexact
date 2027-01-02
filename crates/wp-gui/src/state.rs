@@ -367,6 +367,12 @@ pub struct AppState {
     /// The shape that is being drawn with the mouse.
     pub(crate) drawing: Option<crate::graphics_actions::Drawing>,
     macro_recorder: MacroRecorder,
+    /// The file of the picture that is being inserted, for the recorder.
+    pub(crate) recorded_picture: Option<String>,
+    /// What the recorder writes when the part that is open is left.
+    recorded_leave: Vec<&'static str>,
+    /// The part is left only for a moment, see `suspend_part`.
+    part_waits: bool,
     pub(crate) quick_format: Option<crate::format_actions::QuickFormat>,
     last_find: String,
     last_replace: String,
@@ -442,6 +448,9 @@ impl AppState {
             selected_box: None,
             drawing: None,
             macro_recorder: MacroRecorder::new(),
+            recorded_picture: None,
+            recorded_leave: Vec::new(),
+            part_waits: false,
             quick_format: None,
             last_find: String::new(),
             last_replace: String::new(),
@@ -525,9 +534,18 @@ impl AppState {
             return (f(&mut s.document, &mut s.selection_anchor), true);
         }
         let sel_before = s.selection_anchor;
+        // The recorder finds out from the document what was done to boxes, tables and notes.
+        let recording = self.macro_recorder.is_recording() && !self.macro_recorder.is_paused();
+        let before = recording.then(|| s.document.clone());
         s.document.begin_undo_capture();
         let ret = f(&mut s.document, &mut s.selection_anchor);
         let sel_after = s.selection_anchor;
+        if let Some(before) = before {
+            let picture = self.recorded_picture.take();
+            for command in wp_core::macro_record::commands_between(&before, &s.document, picture.as_deref()) {
+                self.macro_recorder.record(RecordedAction::Command(command));
+            }
+        }
         if let Some(entry) = s.document.finish_undo_capture(sel_before, sel_after) {
             s.undo_log.push(entry);
             (ret, true)
@@ -726,6 +744,7 @@ impl AppState {
             Some(Token::RawVariable(v)) => v.subgroup,
             _ => 0,
         };
+        self.record_opening(at, caption);
         let live = self.begin_on_page(kind, pid, at);
         let letter = if subgroup % 2 == 0 { "A" } else { "B" };
         let what = match kind {
@@ -896,6 +915,7 @@ impl AppState {
         }
         if self.sessions[index].part.is_some() && self.sessions.len() > 1 {
             // An editing window: its text is in the document now, which comes to the front.
+            self.record_leaving();
             let parent = self.part_parent_index(index);
             self.sessions.remove(index);
             self.active_session = match parent {
@@ -1915,7 +1935,11 @@ impl AppState {
         let (inserted, changed) = self.edit_with_undo(|doc, sel| {
             select::take_out(&area, doc, sel);
             let cells = vec![Vec::new(); c * r];
-            doc.insert_table(c, r, None, &cells, None)
+            let inserted = doc.insert_table(c, r, None, &cells, None);
+            if inserted {
+                doc.enter_new_table();
+            }
+            inserted
         });
         if !inserted {
             self.active_mut().dirty |= changed;
@@ -1972,6 +1996,7 @@ impl AppState {
         let before_len = self.document().tokens().len();
         let moved = self.active_mut().document.table_move_next_cell(true);
         if moved {
+            self.record_command("PosTableTopCellNext ()".into());
             self.active_mut().selection_anchor = None;
             if self.document().tokens().len() != before_len {
                 self.active_mut().dirty = true;
@@ -1985,6 +2010,7 @@ impl AppState {
 
     pub fn table_prev_cell(&mut self) {
         if self.active_mut().document.table_move_prev_cell() {
+            self.record_command("PosTableTopCellPrevious ()".into());
             self.active_mut().selection_anchor = None;
             self.active_mut().preferred_x_wpu = None;
             self.note_activity();
@@ -2223,6 +2249,33 @@ impl AppState {
     pub(crate) fn initial_font(&self) -> (String, u32) {
         let layout = &self.rendered().layout;
         (layout.initial_font_family.clone(), layout.initial_size_50pt)
+    }
+
+    /// A part of the document is opened, by making it or by going into one that is there.
+    fn record_opening(&mut self, at: usize, caption: bool) {
+        if !self.macro_recorder.is_recording() || self.macro_recorder.is_paused() || self.part_waits {
+            return;
+        }
+        let made = self.macro_recorder.last_command().is_some_and(|c| c.contains("Create (") && (c.ends_with("Create ()") || c.contains("Action: Create!")));
+        if made {
+            self.recorded_leave = vec!["Close ()"];
+            return;
+        }
+        let commands = wp_core::macro_record::open_command(self.document(), at, caption);
+        if commands.is_empty() {
+            return;
+        }
+        self.recorded_leave = if commands.len() > 1 { vec!["Close ()", "BoxEnd (State: Save!)"] } else { vec!["Close ()"] };
+        commands.into_iter().for_each(|c| self.record_command(c));
+    }
+
+    fn record_leaving(&mut self) {
+        if self.part_waits {
+            return;
+        }
+        for command in std::mem::take(&mut self.recorded_leave) {
+            self.record_command(command.to_string());
+        }
     }
 
     /// Add a whole macro command to the macro being recorded.

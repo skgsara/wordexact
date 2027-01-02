@@ -2608,6 +2608,7 @@ fn main() {
                 }
                 UiAction::ShowInsertImageBoxDialog => {
                     if let Some(res) = dialogs::show_insert_image_box_dialog() {
+                        st_rc.borrow_mut().recorded_picture = Some(res.path);
                         if let Err(err) = st_rc.borrow_mut().insert_image_box(
                             &res.bytes,
                             res.def,

@@ -2716,6 +2716,8 @@ impl Interpreter {
                     .unwrap_or(0);
                 MacroValue::Int(idx)
             }
+            // Our own functions, such as SpellCheckWord, give yes or no, which stays a word.
+            "strnum" if matches!(get(0), Some(MacroValue::Bool(_))) => MacroValue::Str(if get(0).is_some_and(MacroValue::as_bool) { "True" } else { "False" }.into()),
             "strnum" => {
                 let s = get(0).map(MacroValue::as_string).unwrap_or_default();
                 match (s.trim().parse::<i64>(), s.trim().parse::<f64>()) {
@@ -3184,8 +3186,13 @@ impl Interpreter {
             crate::macro_parts::leave(&mut self.parts, host, true, &mut self.box_text);
             crate::macro_graphics::take_text(&mut self.graphics, self.box_text.take());
         }
-        let done = crate::macro_parts::run(&mut self.parts, &lower, &args, host, &mut self.box_text);
+        // `Close ()` in a note, a header or the text of a box leaves it, as `SubstructureExit ()` does.
+        let named = if matches!(&lower[..], "close" | "closenosave") && !self.parts.is_empty() { "substructureexit" } else { &lower[..] };
+        let done = crate::macro_parts::run(&mut self.parts, named, &args, host, &mut self.box_text);
         crate::macro_graphics::take_text(&mut self.graphics, self.box_text.take());
+        if done == Some(true) && named == "substructureexit" && crate::macro_graphics::box_is_whole(&self.graphics) && !crate::macro_parts::in_box(&self.parts) {
+            crate::macro_graphics::run(&mut self.graphics, "boxend", &[], host.document_mut());
+        }
         match done {
             Some(true) => return Ok(()),
             Some(false) => return self.not_found(name),
@@ -3254,6 +3261,11 @@ impl Interpreter {
             let mut args = args.clone();
             crate::macro_params::in_words(&lower, &mut args);
             if crate::macro_graphics::run(&mut self.graphics, &lower, &args, host.document_mut()) {
+                if matches!(&lower[..], "textboxcreate" | "equationcreate") {
+                    if let Some((caption, text)) = crate::macro_graphics::text_to_edit(&mut self.graphics, "boxcontentedit", host.document_mut()) {
+                        crate::macro_parts::enter_box(&mut self.parts, host, caption, text);
+                    }
+                }
                 return Ok(());
             }
         }
@@ -3904,14 +3916,8 @@ impl Interpreter {
                 let cells = vec![Vec::new(); cols * rows];
                 let doc = host.document_mut();
                 let created = doc.insert_table(cols, rows, None, &cells, None);
-                let end = doc.cursor();
-                let min = if created { doc.min_cursor() } else { end };
-                for i in (min..end).rev() {
-                    if matches!(doc.tokens().get(i), Some(Token::RawVariable(rv)) if rv.is_table_def_off()) {
-                        let a1 = (i + 2).min(end);
-                        doc.set_cursor(a1);
-                        break;
-                    }
+                if created {
+                    doc.enter_new_table();
                 }
             }
             "columnsdefine" => {
@@ -5420,7 +5426,7 @@ impl Interpreter {
                     return self.not_found(name);
                 }
             }
-            _ if lower.ends_with("dlg") && host.open_dialog(&lower) => {}
+            _ if (lower.ends_with("dlg") || crate::macro_wider::OPENS_EDITOR.contains(&&lower[..])) && host.open_dialog(&lower) => {}
             _ => {
                 match crate::macro_more::run(&lower, &args, host) {
                     crate::macro_more::Done::Yes => return Ok(()),
@@ -5697,6 +5703,14 @@ impl MacroRecorder {
             self.actions.push(RecordedAction::Type(text));
         } else {
             self.actions.push(action);
+        }
+    }
+
+    /// The last whole command that was recorded, if nothing else came after it.
+    pub fn last_command(&self) -> Option<&str> {
+        match self.actions.last() {
+            Some(RecordedAction::Command(c)) => Some(c),
+            _ => None,
         }
     }
 

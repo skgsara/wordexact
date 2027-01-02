@@ -69,6 +69,12 @@ const OF_THE_WINDOW: &[&str] = &[
     "printerinitialize", "hypertextcontrolbar", "sortundo", "macroeditcontrolbar", "toaeditfullformcbar", "tableformulacbar",
 ];
 
+/// Commands that open an editor of the program, as the dialog commands open a dialog.
+pub(crate) const OPENS_EDITOR: &[&str] = &[
+    "graphiccreatechart", "wpdraw", "graphiccreatebox", "wpspeller", "wpthesaurus", "wpgrammatik", "filemanager", "helpcontents", "helpmacromanual",
+    "mail", "findfiles",
+];
+
 fn word(text: &str) -> CallArg {
     CallArg { name: None, expr: Expr::Literal(MacroValue::Str(text.to_string())) }
 }

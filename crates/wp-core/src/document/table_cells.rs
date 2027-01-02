@@ -12,6 +12,15 @@ pub(crate) enum NumbersOf {
 }
 
 impl Document {
+    /// The cursor goes from behind a table that was just made into its first cell, as in WP 8.1.
+    pub fn enter_new_table(&mut self) {
+        let end = self.cursor;
+        let off = (self.min_cursor()..end).rev().find(|&i| matches!(&self.tokens[i], Token::RawVariable(rv) if rv.is_table_def_off()));
+        if let Some(i) = off {
+            self.set_cursor((i + 2).min(end));
+        }
+    }
+
     /// Change WP's three-byte number type of the cursor's cell, its column or all columns.
     pub(crate) fn change_number_type(&mut self, of: NumbersOf, change: impl Fn(&mut NumberType)) -> bool {
         let done = self.edit_table_at_cursor(|t, ctx, _| {

@@ -5934,7 +5934,8 @@ impl Document {
             t.insert_row(at, ctx.row);
             true
         }) && {
-            self.restore_table_cursor(ctx.table_index, at, 0);
+            // The cursor stays in its column (live WP 8.1).
+            self.restore_table_cursor(ctx.table_index, at, ctx.col);
             true
         }
     }

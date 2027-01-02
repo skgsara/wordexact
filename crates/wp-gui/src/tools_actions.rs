@@ -78,7 +78,15 @@ pub fn dialog_for_command(name: &str) -> Option<crate::canvas::UiAction> {
     use crate::graphics_actions::GraphicsAction as G;
     use crate::merge_actions::MergeAction as M;
     use wp_core::NoteKind;
-    Some(match name.strip_suffix("dlg")? {
+    Some(match name.strip_suffix("dlg").unwrap_or(name) {
+        "graphiccreatechart" => A::ShowChartDialog,
+        "wpdraw" => A::ShowVectorDrawDialog,
+        "graphiccreatebox" => A::Graphics(G::CustomBox),
+        "wpspeller" => A::ShowSpellCheckerDialog,
+        "wpthesaurus" => A::ShowThesaurusDialog,
+        "wpgrammatik" => A::Tools(ToolsAction::Grammatik),
+        "helpcontents" => A::ShowHelpContents,
+        "helpmacromanual" => A::ShowMacroHelp,
         // Files.
         "fileopen" | "fileopendoc" => A::OpenDoc,
         "filesaveas" => A::SaveDocAs,
@@ -186,6 +194,26 @@ pub fn dialog_for_command(name: &str) -> Option<crate::canvas::UiAction> {
         "charmapping" => A::Tools(ToolsAction::CharacterMap),
         "addressbook" => A::Tools(ToolsAction::AddressBook),
         "sort" => A::ShowSortDialog,
+        "columnborder" => A::Format(Fm::Border { page: false }),
+        "boxborder" => A::Graphics(G::Box(crate::graphics_actions::BoxCommand::BorderFill)),
+        "graphicsboxcaption" => A::Graphics(G::Box(crate::graphics_actions::BoxCommand::Caption)),
+        "graphicsboxcontent" => A::Graphics(G::Box(crate::graphics_actions::BoxCommand::Content)),
+        "graphicsboxsize" => A::Graphics(G::Box(crate::graphics_actions::BoxCommand::Size)),
+        "boxpos" => A::Graphics(G::Box(crate::graphics_actions::BoxCommand::Position)),
+        "boxwrap" => A::Graphics(G::Box(crate::graphics_actions::BoxCommand::Wrap)),
+        "figureretrieve" => A::ShowInsertImageBoxDialog,
+        "pagenumbersettings" => A::ShowNumberValuesDialog,
+        "outlinenumber" | "paragraphnumberdef" => A::Tools(ToolsAction::DefineOutline),
+        "mergefiles" => A::Tools(ToolsAction::Merge(M::Perform)),
+        "tablenumbertype" => A::ShowTableFormatDialog,
+        "headerfooterdistance" => A::ShowHeaderFooterDialog,
+        "keyboardselect" | "prefbackup" | "prefdocsummary" | "prefenvsettings" | "preffont" | "preflocation" | "prefrevealcodes" | "prefprintsettings" => {
+            A::ShowPreferencesDialog
+        }
+        "import" => A::File(F::SheetImport),
+        "importcreate" => A::File(F::SheetLink),
+        "importedit" => A::File(F::SheetEdit),
+        "importoptions" => A::File(F::SheetOptions),
         "merge" => A::Tools(ToolsAction::Merge(M::Start)),
         "mergecodes" => A::Tools(ToolsAction::Merge(M::Codes)),
         "generate" => A::Tools(ToolsAction::Generate),

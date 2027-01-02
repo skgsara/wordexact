@@ -33,6 +33,13 @@ fn rgb_at(args: Args, i: usize) -> Option<[u8; 3]> {
 }
 
 /// `None` for a line style that is not known here.
+/// WP's word for a line, the other way round.
+pub(crate) fn line_word(edge: &BorderEdgeStyle) -> &'static str {
+    let words = ["SingleLine!", "DoubleLine!", "DashedLine!", "DottedLine!", "ThickLine!", "ExtraThickLine!", "ThinThickLine!", "ThickThinLine!", "NoLine!"];
+    let same = |w: &&&str| line_style(&w.trim_end_matches('!').to_ascii_lowercase()).is_some_and(|l| l.style == edge.style && (l.style != BorderLineStyle::Thick || l.thickness_wpu == edge.thickness_wpu));
+    words.iter().find(same).copied().unwrap_or("SingleLine!")
+}
+
 fn line_style(name: &str) -> Option<BorderEdgeStyle> {
     let style = match name {
         "noline" => return Some(BorderEdgeStyle::none()),
@@ -185,7 +192,13 @@ pub(crate) fn run(
             });
         }
         "tablecellignorecalculation" => cell(doc, &mut |s| s.ignore_calc = is_on(args)),
-        "tablecelllock" => cell(doc, &mut |s| s.locked = is_on(args)),
+        "tablecelllock" => {
+            cell(doc, &mut |s| s.locked = is_on(args));
+            if is_on(args) {
+                // No cursor stays in a locked cell.
+                doc.table_move_next_cell(false);
+            }
+        }
         "tableformula" => {
             let formula = args.first().map(|(_, v)| v.as_string()).unwrap_or_default();
             let format = doc.table_cell_style(None, None).map(|s| s.num_format).unwrap_or_default();

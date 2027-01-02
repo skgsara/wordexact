@@ -3639,6 +3639,8 @@ pub fn show_document_compare_dialog() -> Option<CompareDialogResult> {
 
 #[derive(Debug, Clone)]
 pub struct ImageBoxDialogResult {
+    /// The file the picture came from.
+    pub path: String,
     pub bytes: Vec<u8>,
     pub def: wp_core::GraphicsBoxDef,
     pub caption: Option<String>,
@@ -3854,7 +3856,7 @@ pub fn show_insert_image_box_dialog() -> Option<ImageBoxDialogResult> {
                 caption_label: caption.clone().unwrap_or_default(),
                 ..wp_core::GraphicsBoxDef::default()
             };
-            *res.borrow_mut() = Some(ImageBoxDialogResult { bytes, def, caption });
+            *res.borrow_mut() = Some(ImageBoxDialogResult { path: p.trim().to_string(), bytes, def, caption });
             w.hide();
         });
     }
