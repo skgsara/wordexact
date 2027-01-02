@@ -35,7 +35,7 @@ pub(super) fn wake_at(tokens: &TokenBuffer, at: usize) -> &Token {
 }
 
 /// First token to show on a page or in a column that starts at `start`. An empty line that comes
-/// first, right after a hard return, is not shown. Of all codes only WP's own marks (`E2`) may stand
+/// first, right after a hard return, is not shown. Of all codes only WP's own marks (`E2`, `F1`) may stand
 /// between the two returns; with an attribute or a justification there the line is shown.
 pub(super) fn text_start(tokens: &TokenBuffer, start: usize) -> usize {
     let before = token_before(tokens, start).and_then(|at| tokens.get(at)).map(wake);
@@ -43,13 +43,23 @@ pub(super) fn text_start(tokens: &TokenBuffer, start: usize) -> usize {
         return start;
     }
     match (start..tokens.len()).find(|&at| !is_mark(&tokens[at])) {
-        Some(at) if matches!(wake(&tokens[at]), Token::HardReturn) => at + 1,
+        Some(at) if is_hard_return(wake(&tokens[at])) || ends_page_with_return(&tokens[at]) => at + 1,
         _ => start,
     }
 }
 
 fn is_mark(tok: &Token) -> bool {
-    matches!(tok, Token::RawVariable(rv) if rv.group == 0xE2)
+    match tok {
+        Token::RawVariable(rv) => rv.group == 0xE2,
+        // Marks around text that can be undone.
+        Token::RawFixed { code, .. } => *code == 0xF1,
+        Token::RawSingleByte(b) => matches!(b, 0x9B | 0x9C),
+        _ => false,
+    }
+}
+
+fn ends_page_with_return(tok: &Token) -> bool {
+    matches!(tok, Token::RawVariable(rv) if rv.is_hard_eol_soft_page())
 }
 
 /// The token before `start` that [`text_start`] looks at.

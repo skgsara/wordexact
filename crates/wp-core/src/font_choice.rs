@@ -79,7 +79,9 @@ pub fn layout_face(data: &[u8], name: Option<&str>) -> Option<String> {
     let name = name?;
     let lower = name.to_ascii_lowercase();
     let known = known_face(&lower, data[0]);
-    if data[..20].iter().all(|&b| b == 0) && known.is_none() {
+    // Without measures WP goes by the name alone, and knows fewer then.
+    let by_name = known.is_some() && !["cg times", "garamond"].iter().any(|n| lower.starts_with(n)) && lower != "courier regular";
+    if data[..20].iter().all(|&b| b == 0) && !by_name {
         return Some("Bank Gothic Medium".to_owned());
     }
     Some(known.map_or_else(|| name.to_owned(), str::to_owned))
@@ -228,6 +230,9 @@ mod tests {
         }
         let empty = [0u8; 24];
         assert_eq!(layout_face(&empty, Some("Roman Regular")).as_deref(), Some("Bank Gothic Medium"));
+        assert_eq!(layout_face(&empty, Some("CG Times Regular")).as_deref(), Some("Bank Gothic Medium"));
+        assert_eq!(layout_face(&empty, Some("Courier Regular")).as_deref(), Some("Bank Gothic Medium"));
+        assert_eq!(layout_face(&empty, Some("Times New Roman Regular")).as_deref(), Some("Roman-WP"));
         assert_eq!(layout_face(&empty, Some("Arrus BT Roman")).as_deref(), Some("Bitstream Arrus"));
     }
     /// Descriptors of the test files and the face whose letters were on WP's screen.
