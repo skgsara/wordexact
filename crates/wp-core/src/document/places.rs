@@ -75,16 +75,13 @@ impl Document {
 
     /// The text between the two ends of a bookmark that holds a selection.
     pub fn bookmark_range(&self, name: &str) -> Option<(usize, usize)> {
-        // The code at the end has no name: ends belong to the last selection that is still open.
-        let mut open: Vec<(usize, bool)> = Vec::new();
-        for (at, _, d) in self.bookmarks().into_iter().filter(|b| b.2.is_selected) {
-            if !d.is_selected_end {
-                open.push((at, d.name.eq_ignore_ascii_case(name)));
-            } else if let Some((start, true)) = open.pop() {
-                return Some((start + 1, at));
-            }
-        }
-        None
+        // Both ends name the same packet.
+        let all = self.bookmarks();
+        let of = |b: &&(usize, u16, crate::wpd::BookmarkPacketData)| b.2.is_selected && b.2.name.eq_ignore_ascii_case(name);
+        all.iter().filter(of).filter(|b| !b.2.is_selected_end).find_map(|start| {
+            let end = all.iter().find(|b| b.0 > start.0 && b.1 == start.1 && b.2.is_selected_end)?;
+            Some((start.0 + 1, end.0))
+        })
     }
 
     /// Give a bookmark another name. Links to it follow.

@@ -735,6 +735,16 @@ def table_looks(s):
     s.text("end")
 
 
+def bookmarks(s):
+    """A bookmark at a place, one around text, and a QuickMark (docs/re/42)."""
+    s.text("one two three four")
+    s.send(cmd="insert_bookmark", name="place")
+    s.enter()
+    s.send(cmd="insert_selected_bookmark", name="around", start=4, end=8)
+    s.send(cmd="set_quickmark")
+    s.text("end")
+
+
 def outline_families(s):
     """An outline with a hidden family and hidden body text."""
     G.outline(s)
@@ -768,7 +778,7 @@ FAMILIES = {f.__name__: f for f in (
     G.outline, G.styles, G.table, hyperlink, toc_index_toa, crossref, subdoc, imagebox, textbox, vectorbox,
     graphline, equation, chart, tableformula, floatcell, mergeform, mergedata, date, labels, labels_insert,
     subdivide, envelope, comment, watermark, notes, highlight_colour, headers_pages, captions, delay, gaps,
-    format_menu, note_options, shapes, styled_boxes, graphics_styles, drawing, drawing_curves, chart_looks, table_looks, outline_families, blocks, quick_typing, web_page, definitions, own_outlines, wp_outlines, note_styles, language, greek_map, cyrillic_map, macro_parts,
+    format_menu, note_options, shapes, styled_boxes, graphics_styles, drawing, drawing_curves, chart_looks, table_looks, bookmarks, outline_families, blocks, quick_typing, web_page, definitions, own_outlines, wp_outlines, note_styles, language, greek_map, cyrillic_map, macro_parts,
     sheetlink, sheetmerge, template_forms, template_invoice, template_report,
     template_resume, *map(imported, ("doc", "docx", "rtf", "html")))}
 

@@ -3632,11 +3632,10 @@ impl JsonSession {
                 Ok(serde_json::json!({ "ok": true, "pid": pid, "name": name }))
             }
             Command::InsertSelectedBookmark { name, start, end } => {
-                let (p_start, p_end) = self.doc.insert_selected_bookmark(&name, start, end);
+                let pid = self.doc.insert_selected_bookmark(&name, start, end);
                 Ok(serde_json::json!({
                     "ok": true,
-                    "start_pid": p_start,
-                    "end_pid": p_end,
+                    "pid": pid,
                     "name": name,
                 }))
             }

@@ -3634,8 +3634,8 @@ impl Document {
         let Token::RawVariable(v) = &*typed else {
             return None;
         };
-        if let Some(pid) = v.bookmark_pid() {
-            if let Some(bm) = self.wpd_prefix.as_ref().and_then(|p| p.bookmark_by_pid(pid)) {
+        if v.bookmark_pid().is_some() {
+            if let Some(bm) = self.wpd_prefix.as_ref().and_then(|p| p.bookmark_of(v)) {
                 return Some(if bm.is_quickmark {
                     "[QuickMark]".to_string()
                 } else if bm.is_selected && bm.is_selected_end {
@@ -5016,34 +5016,28 @@ impl Document {
         pid
     }
 
-    /// Wrap `[start, end)` in paired Selected Bookmark start/end tokens (`0x88`/`0xC8`).
-    pub fn insert_selected_bookmark(&mut self, name: &str, start: usize, end: usize) -> (u16, u16) {
+    /// Put a bookmark around `[start, end)`, as WP does with text selected.
+    pub fn insert_selected_bookmark(&mut self, name: &str, start: usize, end: usize) -> u16 {
         let shift = self.ensure_initial_codes();
         let min = self.min_cursor();
         let len = self.tokens.len();
         let lo = start.min(end).saturating_add(shift).clamp(min, len);
         let hi = start.max(end).saturating_add(shift).clamp(min, len);
         let prefix = self.ensure_wpd_prefix_mut();
-        let start_pid = prefix.add_bookmark_packet(&crate::wpd::BookmarkPacketData {
+        let pid = prefix.add_bookmark_packet(&crate::wpd::BookmarkPacketData {
             name: name.to_string(),
             is_quickmark: false,
             is_selected: true,
             is_selected_end: false,
         });
-        let end_pid = prefix.add_bookmark_packet(&crate::wpd::BookmarkPacketData {
-            name: name.to_string(),
-            is_quickmark: false,
-            is_selected: true,
-            is_selected_end: true,
-        });
-        self.insert_token_raw(hi, Token::RawVariable(RawVariableFunction::bookmark_ref(end_pid)));
-        self.insert_token_raw(lo, Token::RawVariable(RawVariableFunction::bookmark_ref(start_pid)));
+        self.insert_token_raw(hi, Token::RawVariable(RawVariableFunction::bookmark_around(pid, true)));
+        self.insert_token_raw(lo, Token::RawVariable(RawVariableFunction::bookmark_around(pid, false)));
         if self.cursor >= hi {
             self.cursor += 2;
         } else if self.cursor >= lo {
             self.cursor += 1;
         }
-        (start_pid, end_pid)
+        pid
     }
 
     /// Set or move the unique QuickMark (`0x09` flag `0x48`) to the current cursor position.
@@ -5081,7 +5075,7 @@ impl Document {
         for (idx, tok) in self.tokens.iter().enumerate() {
             if let Token::RawVariable(rv) = tok {
                 if let Some(pid) = rv.bookmark_pid() {
-                    if let Some(data) = prefix.bookmark_by_pid(pid) {
+                    if let Some(data) = prefix.bookmark_of(rv) {
                         out.push((idx, pid, data));
                     }
                 }

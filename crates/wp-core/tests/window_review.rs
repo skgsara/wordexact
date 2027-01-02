@@ -257,3 +257,34 @@ fn a_moved_first_family_leaves_the_start_of_the_numbers_in_front() {
     assert!(doc.move_outline_family(true));
     assert_eq!(doc.plain_text(), "1.\tOne\n2.\tTwo\n3.\tThree\n");
 }
+
+/// Bytes of live WP 8.1: one packet, and a code at each end that names it. wordexact wrote two packets with a bit that
+/// real files have on deleted marks, and WP took both codes out when it opened the file.
+#[test]
+fn a_bookmark_around_text_is_wps() {
+    let mut doc = Document::new();
+    doc.insert_str("one two three");
+    let at = doc.cursor();
+    doc.insert_selected_bookmark("sel", at - 9, at - 6);
+    let code = |t: &Token| if let Token::RawVariable(v) = t { (v.group, v.subgroup) == (0xD4, 0x25) } else { false };
+    let codes: Vec<Vec<u8>> = doc.tokens().iter().filter(|t| code(t)).map(|t| if let Token::RawVariable(v) = t { v.body.clone() } else { vec![] }).collect();
+    let pid = doc.bookmarks()[0].1;
+    let [a, b] = pid.to_le_bytes();
+    assert_eq!(codes, [vec![0x87, 1, a, b, 0, 0], vec![0x86, 1, a, b, 0, 0, 0, 0, 0, 0]]);
+    let data = |d: &Document| d.wpd_prefix().unwrap().packets.iter().find(|p| p.packet_type == 9).unwrap().data.clone();
+    assert_eq!(data(&doc)[2], 0x18);
+
+    // What WP made of `long name of it`, where byte 3 is 0, and a QuickMark with the bit `80`.
+    let mut doc = Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap();
+    let mut wps = vec![0, 0, 0x18, 0];
+    wps.extend("long name of it\0".encode_utf16().flat_map(u16::to_le_bytes));
+    let prefix = doc.ensure_wpd_prefix_mut();
+    prefix.packets.iter_mut().find(|p| p.packet_type == 9).unwrap().data = wps;
+    assert_eq!(doc.bookmark_range("long name of it").map(|(a, b)| doc.plain_text_range(a, b)).as_deref(), Some("two"));
+    let prefix = doc.ensure_wpd_prefix_mut();
+    let quick = prefix.append_packet(0, 9, 1, vec![0, 0, 0xC8, 0x81, 0, 0]);
+    doc.insert_token(Token::RawVariable(RawVariableFunction::bookmark_ref(quick)));
+    assert!(doc.find_quickmark().is_some());
+    assert!(doc.delete_bookmark("long name of it"));
+    assert_eq!(doc.bookmarks().len(), 1);
+}

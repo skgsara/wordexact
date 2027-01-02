@@ -689,8 +689,8 @@ impl<'a> Walk<'a> {
             self.skip = Some(Skip::ParagraphNumber);
         } else if let Some(chars) = f.overstrike_chars() {
             chars.into_iter().for_each(|c| self.text(c));
-        } else if let Some(pid) = f.bookmark_pid() {
-            if let Some(b) = self.doc.wpd_prefix().and_then(|p| p.bookmark_by_pid(pid)).filter(|b| !b.is_quickmark) {
+        } else if f.bookmark_pid().is_some() {
+            if let Some(b) = self.doc.wpd_prefix().and_then(|p| p.bookmark_of(f)).filter(|b| !b.is_quickmark) {
                 let name: Rc<str> = b.name.as_str().into();
                 match (b.is_selected_end, b.is_selected) {
                     // WP does not repeat the name at the end.

@@ -2496,6 +2496,27 @@ impl RawVariableFunction {
         RawVariableFunction::new(0xD4, 0x25, vec![0x80, 0x01, p0, p1, 0x00, 0x00])
     }
 
+    /// The code at the start or the end of a bookmark around text. Both name the same packet. Live WP 8.1 writes
+    /// four more bytes at the end, which differ from document to document; it takes zeros.
+    pub fn bookmark_around(pid: u16, end: bool) -> Self {
+        let [p0, p1] = pid.to_le_bytes();
+        let mut body = vec![if end { 0x86 } else { 0x87 }, 0x01, p0, p1, 0x00, 0x00];
+        if end {
+            body.extend([0; 4]);
+        }
+        RawVariableFunction::new(0xD4, 0x25, body)
+    }
+
+    /// For a bookmark around text, whether this is the code at its end.
+    pub fn bookmark_end(&self) -> Option<bool> {
+        self.bookmark_pid()?;
+        match self.body.first()? & 7 {
+            7 => Some(false),
+            6 => Some(true),
+            _ => None,
+        }
+    }
+
     /// Build Outline Define (`0xD3 0x0E`), referencing a `0x31` Outline Style packet.
     ///
     /// WP repeats the flag byte of the packet; its paragraph styles too.

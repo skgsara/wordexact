@@ -103,7 +103,7 @@ A form can play macros and print. wordexact asks before it does either. Files th
 ## Links and bookmarks
 <!-- index: Hyperlink; hyperlink; web address; Bookmark; bookmark; QuickMark; Create Hypertext Link -->
 
-- **Hyperlink...** makes the selected text a link to a web address, a document or a bookmark. Ctrl and a click follows it.
+- **Hyperlink...** makes the selected text a link to a web address, a document, a bookmark or a macro. A click follows it; with *Activate hyperlinks* off, Ctrl and a click does. A macro is played only after a question.
 - **Bookmark...** gives a place or a piece of text a name to go to.
 - **Set QuickMark** marks this place (Shift+Ctrl+Q), and **Find QuickMark** comes back to it (Ctrl+Q).
 

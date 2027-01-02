@@ -3141,9 +3141,9 @@ impl PageRenderer {
                         let label = v.merge_reveal_label().unwrap_or_default();
                         let off = matches!(v.merge_code(), Some(MergeCode::Off(_)));
                         Some((label, off, !off))
-                    } else if let Some(pid) = v.bookmark_pid() {
+                    } else if v.bookmark_pid().is_some() {
                         doc.wpd_prefix()
-                            .and_then(|p| p.bookmark_by_pid(pid))
+                            .and_then(|p| p.bookmark_of(v))
                             .and_then(|bm| {
                                 if bm.is_selected {
                                     Some((

@@ -8728,8 +8728,8 @@ fn layout_single_page(
                     idx += 1;
                     continue;
                 }
-                if let Some(pid) = rv.bookmark_pid() {
-                    if let Some(bm) = doc.wpd_prefix().and_then(|p| p.bookmark_by_pid(pid)) {
+                if rv.bookmark_pid().is_some() {
+                    if let Some(bm) = doc.wpd_prefix().and_then(|p| p.bookmark_of(rv)) {
                         if !bm.is_quickmark && !bm.is_selected_end && !bm.name.is_empty() {
                             bookmark_log.push((idx, bm.name.to_ascii_lowercase(), y_top_wpu));
                         }

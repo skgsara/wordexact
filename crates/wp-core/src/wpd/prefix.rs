@@ -1810,51 +1810,22 @@ impl PrefixPacket {
         out
     }
 
-    /// Decode a WP 6/7/8 Bookmark (`0x09`) packet (live-verified `p_bmk.wpd` & corpus).
-    ///
-    /// Byte 2 flags: `0x48` = QuickMark, `0x08` = Point Bookmark, `0x88` = Paired Start, `0xC8` = Paired End.
+    /// Decode a WP 6/7/8 Bookmark (`0x09`) packet. In byte 2 bit `40` is a QuickMark and bit `10` a bookmark around
+    /// text (counted in 4,500 bookmarks of real files; `docs/re/42-menu-gate.md`). Byte 3 differs from file to file.
+    /// Which end of the text a code stands at is said by the code: [`WpdPrefix::bookmark_of`].
     pub fn parse_bookmark_data(&self) -> Option<BookmarkPacketData> {
         if self.packet_type != PACKET_BOOKMARK_DATA || self.data.len() < 4 {
             return None;
         }
         let flag = self.data[2];
-        let is_quickmark = (flag & 0x40) != 0 && (flag & 0x80) == 0;
-        let is_selected = (flag & 0x80) != 0;
-        let is_selected_end = (flag & 0xC0) == 0xC0;
-        if is_quickmark {
-            return Some(BookmarkPacketData {
-                name: String::new(),
-                is_quickmark: true,
-                is_selected: false,
-                is_selected_end: false,
-            });
+        if flag & 0x40 != 0 {
+            return Some(BookmarkPacketData { is_quickmark: true, ..Default::default() });
         }
-        if is_selected_end {
-            return Some(BookmarkPacketData {
-                name: String::new(),
-                is_quickmark: false,
-                is_selected: true,
-                is_selected_end: true,
-            });
-        }
-        let units = self.data[3] as usize;
-        let byte_len = units.checked_mul(2)?;
-        let avail = &self.data[4..];
-        let slice = if byte_len <= avail.len() {
-            &avail[..byte_len]
-        } else {
-            avail
-        };
-        let name = crate::refs::take_name(&mut &*slice);
-        if name.is_empty() && flag != 0x08 && !is_selected {
+        let name = crate::refs::take_name(&mut &self.data[4..]);
+        if name.is_empty() && flag & 0x18 == 0 {
             return None;
         }
-        Some(BookmarkPacketData {
-            name,
-            is_quickmark: false,
-            is_selected,
-            is_selected_end: false,
-        })
+        Some(BookmarkPacketData { name, is_quickmark: false, is_selected: flag & 0x10 != 0, is_selected_end: false })
     }
 
     /// Encode a Bookmark (`0x09`) packet matching live WP 8.1 `p_bmk.wpd`.
@@ -1862,13 +1833,10 @@ impl PrefixPacket {
         if data.is_quickmark {
             return vec![0x00, 0x00, 0x48, 0x00, 0x00, 0x00];
         }
-        if data.is_selected_end {
-            return vec![0x00, 0x00, 0xC8, 0x00, 0x00, 0x00];
-        }
         let mut out = Vec::new();
         out.push(0x00);
         out.push(0x00);
-        out.push(if data.is_selected { 0x88 } else { 0x08 });
+        out.push(if data.is_selected { 0x18 } else { 0x08 });
         let mut name = crate::refs::name_bytes(&data.name);
         name.truncate(2 * (usize::from(u8::MAX) - 1));
         if !name.ends_with(&[0, 0]) || name.len() % 2 == 1 {
@@ -2060,6 +2028,13 @@ impl WpdPrefix {
     pub fn bookmark_by_pid(&self, pid: u16) -> Option<BookmarkPacketData> {
         self.packet_by_id(pid)
             .and_then(PrefixPacket::parse_bookmark_data)
+    }
+
+    /// What a Bookmark code (`0xD4 0x25`) says: its packet, and the end of the text it stands at.
+    pub fn bookmark_of(&self, code: &crate::codes::RawVariableFunction) -> Option<BookmarkPacketData> {
+        let data = self.bookmark_by_pid(code.bookmark_pid()?)?;
+        let end = code.bookmark_end();
+        Some(BookmarkPacketData { is_selected: end.is_some(), is_selected_end: end == Some(true), ..data })
     }
 
     /// Append a Comment Reference (`0x1B`) packet wrapping a `0x08` subdocument PID.
