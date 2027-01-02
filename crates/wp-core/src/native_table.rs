@@ -1182,8 +1182,9 @@ pub struct CellFrame<'a> {
 }
 
 impl TableLook {
-    /// Draw the lines of a cell. All lines lie inside the box of their cell.
-    pub fn draw_lines(&self, frame: &CellFrame, out: &mut BTreeSet<LayoutRule>) {
+    /// Draw the lines of a cell. All lines lie inside the box of their cell. Returns how far inside its sides
+    /// (`TOP` and so on) the fill begins.
+    pub fn draw_lines(&self, frame: &CellFrame, out: &mut BTreeSet<LayoutRule>) -> [i32; 4] {
         let [x0, y0, x1, y1] = frame.rect;
         let is_outer = |side: usize| frame.neighbors[side].iter().any(|p| p.2.is_none());
         let border = |side: usize| {
@@ -1236,6 +1237,13 @@ impl TableLook {
                 i = j;
             }
         }
+        // Of a double line at the edge of the table the inner stroke already stands on the fill.
+        for side in (0..4).filter(|&side| is_outer(side)) {
+            let line = frame.neighbors[side].first().and_then(|p| self.resolve(frame.look, side, p.2));
+            let inner = line.and_then(|l| (0..l.strokes.len()).map(|k| l.offset(k)).max());
+            inset[side] += inner.unwrap_or(0);
+        }
+        inset
     }
 }
 

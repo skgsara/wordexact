@@ -57,6 +57,11 @@ names the associated file. Without `0x56` WP does not show its merge bar. The fi
 wordexact inserts makes a document a form or a data file (index flags `08`, use count 1). A merged document
 has neither packet.
 
+**Line ends at merge codes** (WP's print of the shipped forms, 2027-01-02). A line can end in front of the text of a
+code and behind it. Behind it only if the next word fits on a line of its own; the word goes on to the next space,
+with the texts of further codes in it. A longer one (`Name;Name)VARIABLE(Name)`) fills the line and is divided
+between two letters.
+
 **Not merge codes.** `0xDB 0x00` is Counter Increase. `0xDB 0x01`-`0x09` raise the numbers WP keeps
 itself: box, page, secondary page, chapter, volume, paragraph, footnote, endnote and line number
 (`Box Num Inc`, `Pg Num Inc` and so on in Reveal Codes); `0xDC 0x01`-`0x09` lower them. Earlier

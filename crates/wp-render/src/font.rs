@@ -554,6 +554,7 @@ impl FontCatalog {
         let wp_name = match ch {
             '\'' => Some("quoteright"),
             '`' => Some("quoteleft"),
+            '∙' => Some("bullet"),
             _ => None,
         };
         let name = wp_name
@@ -1344,11 +1345,16 @@ impl FontMetricsProvider for FontCatalog {
     }
 
     fn char_width_em(&self, style: &FontStyle, ch: char) -> i32 {
+        let ch = match ch {
+            '∙' if is_postscript_font(style) => '·',
+            '∙' => '•',
+            _ => ch,
+        };
         if let Some(width) = self.table_face(style).and_then(|face| face.width(ch)) {
             return width;
         }
         let lacks = || wp_core::export::unicode_to_winansi_opt(ch).is_none() && wp_core::export::unicode_to_adobe_symbol(ch).is_none();
-        if is_postscript_font(style) && !ch.is_ascii() && lacks() {
+        if is_postscript_font(style) && (ch == '‘' || !ch.is_ascii() && lacks()) {
             // In no font of the printer, its Symbol included: WP prints such a character from its own symbol fonts.
             let family = match wp_core::base14_font_name(style).as_bytes()[0] {
                 b'H' => "Helve-WP",
@@ -1363,6 +1369,18 @@ impl FontMetricsProvider for FontCatalog {
         if is_line_printer(style) {
             return LINE_PRINTER_WIDTH_EM;
         }
+        if ch == 'ʼ' && !self.is_fixed_pitch(style) {
+            return 340; // character 1,9 in WP's print, from its own symbols
+        }
+        // The ASCII quotes are the curly ones of Adobe's StandardEncoding; the typographic apostrophe is
+        // printed as the straight one.
+        let ch = match ch {
+            _ if !is_postscript_font(style) => ch,
+            '\'' => '’',
+            '’' => '\'',
+            '`' => '‘',
+            _ => ch,
+        };
         if ch == '—' && !is_printer_family(style) && !self.is_fixed_pitch(style) {
             return WP_EM_DASH_EM;
         }

@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::codes::{BoxAnchor, BoxWrapType, GraphicsBoxKind, RawVariableFunction};
+use super::advance::edges_wpu;
 use crate::native_graphics::{BoxSpec, LineSpec, LineStyle, CONTENT_EQUATION, STYLE_EQUATION};
 
 /// Automatic space around a box with a border, and between the border and text.
@@ -17,9 +18,8 @@ const CAPTION_GAP_WPU: i32 = 21;
 const MAX_NESTED_BOXES: usize = 8;
 /// `inline_origin` of a graphics line, which the text line only moves vertically.
 const FIXED_X: i32 = i32::MIN;
-/// Unprintable edge of the page (left, right, top, bottom) of WP's PostScript printers. A box
-/// that is fixed to the page is kept inside it.
-const PAGE_EDGE: [i32; 4] = [348, 300, 300, 264];
+/// The same at the top and the bottom for a line that is as thick as the page is high (print of `e6dc`).
+const LINE_EDGE: i32 = 360;
 
 /// A graphics code met in the text.
 pub(super) enum Graphics {
@@ -167,7 +167,7 @@ impl Placed {
                 };
                 // An offset takes a box into the margins of the text, but not to other boxes.
                 let most = if end == sides.1 { i32::MAX } else { (end - width).max(start) };
-                let least = if start == sides.0 { PAGE_EDGE[0].min(start) } else { start };
+                let least = if start == sides.0 { edges_wpu()[0].min(start) } else { start };
                 let x = (aligned + offset).min(most).max(least);
                 let dx = x + reach[0] - b.x_wpu;
                 self.layout.shift(dx, 0);
@@ -347,7 +347,7 @@ impl RegionBoxes {
         if self.is_empty() {
             return (left, right);
         }
-        let height = default_metrics_for(state, metrics).line_height_wpu;
+        let height = spaced(default_metrics_for(state, metrics).line_height_wpu, state.line_spacing_fp16);
         self.margins(y_top, height, state.page_width_wpu, left, right, lines, min_room_wpu(state, metrics))
     }
 
@@ -389,6 +389,9 @@ fn subdocument(doc: &Document, pid: u16) -> Vec<Token> {
     doc.subdocument_tokens(pid).unwrap_or_default()
 }
 
+/// What rounding can take from the width of a line.
+const ROUNDED_OFF_WPU: i32 = 2;
+
 /// Lay out the text of a box or a caption in the document's initial font.
 fn box_text(at: &Place, tokens: Vec<Token>, width: i32) -> RegionLayoutOutput {
     let mut state = LayoutState::from_document(at.doc, at.options);
@@ -428,7 +431,13 @@ pub(super) fn style_rules(out: &mut Vec<LayoutRule>, style: &LineStyle, vertical
     for l in &style.lines {
         let (x, y) = if vertical { (x + at, y) } else { (x, y + at) };
         let part = (style.lines.len() > 1).then_some(RulePart { offset_wpu: at, total_wpu, far: false, insets: [0; 2] });
-        let rule = LayoutRule::new(vertical, x, y, length, i32::from(l.width).max(1), l.rgb);
+        let width = i32::from(l.width).max(1);
+        // A line thicker than it is long (the rules beside pleading paper of WP 5.x) is one the other way.
+        let rule = if length < width && l.dash == 0 {
+            LayoutRule::new(!vertical, x, y, width, length, l.rgb)
+        } else {
+            LayoutRule::new(vertical, x, y, length, width, l.rgb)
+        };
         out.push(LayoutRule { dash: l.dash, part, ..rule });
         at += i32::from(l.width).max(1) + i32::from(l.gap);
     }
@@ -468,23 +477,37 @@ fn place_line(s: &LineSpec, at: &Place) -> Placed {
         (_, 2, true) => left + (across - thickness) / 2,
         (_, _, true) => left - gap - thickness,
     };
-    if !s.vertical && x < state.page_width_wpu - PAGE_EDGE[1] {
-        length = length.min(state.page_width_wpu - PAGE_EDGE[1] - x);
+    let edge = edges_wpu();
+    if !s.vertical && x < state.page_width_wpu - edge[1] {
+        length = length.min(state.page_width_wpu - edge[1] - x);
     }
     let in_text = s.v_flags & 3 == 2;
+    // A rule as high as the page ends where the printer does.
+    let printable = state.page_height_wpu - 2 * LINE_EDGE;
+    let cut = !s.vertical && thickness > printable && printable > LINE_EDGE;
+    let thickness = if cut { printable } else { thickness };
+    if let [line] = style.lines.as_mut_slice() {
+        line.width = line.width.min(u16::try_from(thickness).unwrap_or(u16::MAX));
+    }
     let offset = i32::from(s.v_offset);
     let size = if s.vertical { length } else { thickness };
     let y = match (s.v_flags & 3, s.v_flags >> 2 & 3) {
-        (0, 0) => offset,
+        (0, 0) => {
+            let moved = state.header_margins.map_or(0, |(set_at, now)| now - set_at);
+            moved + if cut { offset.clamp(LINE_EDGE, state.page_height_wpu - LINE_EDGE - thickness) } else { offset }
+        }
         (2, _) => -thickness,
         (_, 0) => top,
         (_, 1) => bottom - size,
         (_, 2) => top + (bottom - top - size) / 2,
         _ => {
             if s.vertical {
-                length = bottom - top;
+                let y = top.max(LINE_EDGE);
+                length = bottom.min(state.page_height_wpu - LINE_EDGE) - y;
+                y
+            } else {
+                top
             }
-            top
         }
     };
     let mut rules = Vec::new();
@@ -628,6 +651,11 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
     if s.style == STYLE_EQUATION && border.inside == [0; 4] {
         pad[0] += AUTO_INSIDE_WPU;
         pad[1] += AUTO_INSIDE_WPU;
+        // Above and below too, but not if the box has spacing of its own, as those of WP 5.x files do (live probe).
+        if !border.exact_spacing {
+            pad[2] += AUTO_INSIDE_WPU;
+            pad[3] += AUTO_INSIDE_WPU;
+        }
     }
     let (pad_w, pad_h) = (pad[0] + pad[1], pad[2] + pad[3]);
 
@@ -637,7 +665,17 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
     }
     let page_h = (at.page.1 - at.page.0).max(120);
     let mut h = if full_h { page_h } else { i32::from(s.height.1).max(1) };
-    let printable = (state.page_width_wpu - PAGE_EDGE[0] - PAGE_EDGE[1], state.page_height_wpu - PAGE_EDGE[2] - PAGE_EDGE[3]);
+    // WP cuts a page box to the area of the text if it counts from there or stands in a header (live probe, 7
+    // documents, and a header of `698f`).
+    if anchor == BoxAnchor::Page && (s.v_flags & 3 == 1 || state.header_margins.is_some()) {
+        h = h.min(page_h);
+    }
+    if anchor == BoxAnchor::Page && s.h_flags & 3 == 1 {
+        w = w.min(room.max(1));
+    }
+    // A box that is fixed to the page is kept inside the edges that the printer reaches.
+    let edge = edges_wpu();
+    let printable = (state.page_width_wpu - edge[0] - edge[1], state.page_height_wpu - edge[2] - edge[3]);
     let edge_applies = anchor == BoxAnchor::Page && printable.0.min(printable.1) > 2400;
     if edge_applies {
         (w, h) = (w.min(printable.0), h.min(printable.1));
@@ -674,13 +712,18 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
             (true, _, true) => page_h - pad_h,
         };
         let mut out = box_text(at, tokens, along);
-        let used_w = out.lines.iter().map(line_right).max().unwrap_or(0).max(120);
+        let used_w = match out.lines.iter().filter(|l| !l.glyphs.is_empty()).map(line_right).max() {
+            Some(right) => right.max(120),
+            // A box without text does not become narrower (WP's print of a header with such a box).
+            None => along,
+        };
         let (tw, th) = if sideways { (out.end_y_wpu, used_w) } else { (used_w, out.end_y_wpu) };
         w = if auto_w { tw + pad_w } else { w };
         h = if auto_h { th + pad_h } else { h };
         let along = if sideways { h - pad_h } else { w - pad_w };
         if (auto_w && !sideways) || (auto_h && sideways) {
-            out = box_text(at, subdocument(at.doc, s.text_pid), along);
+            // Widths in print are rounded, so a line that just fits needs a little more.
+            out = box_text(at, subdocument(at.doc, s.text_pid), along + ROUNDED_OFF_WPU);
         }
         let deep = if sideways { w - pad_w } else { h - pad_h };
         if !(if sideways { auto_w } else { auto_h }) {
@@ -798,7 +841,9 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
             BoxAnchor::Character => 0,
             BoxAnchor::Paragraph => at.paragraph_top + dy,
             BoxAnchor::Page => match (s.v_flags & 3, s.v_flags >> 2 & 3) {
-                (0, 0) => dy,
+                // In a header no higher than the top margin of the page where the header was set; on
+                // pages with another margin it moves with that (live probe).
+                (0, 0) => at.state.header_margins.map_or(dy, |(set_at, now)| dy.max(set_at) + now - set_at),
                 (_, 1) => at.page.1 - total_h + dy,
                 (_, 2) => at.page.0 + (page_h - total_h) / 2 + dy,
                 _ => at.page.0 + dy,
@@ -807,8 +852,8 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
 
     let (x, y) = if edge_applies && total_w <= printable.0 && total_h <= printable.1 {
         (
-            x.clamp(PAGE_EDGE[0] + reach[0], PAGE_EDGE[0] + printable.0 - total_w + reach[0]),
-            y.clamp(PAGE_EDGE[2] + reach[2], PAGE_EDGE[2] + printable.1 - total_h + reach[2]),
+            x.clamp(edge[0] + reach[0], edge[0] + printable.0 - total_w + reach[0]),
+            y.clamp(edge[2] + reach[2], edge[2] + printable.1 - total_h + reach[2]),
         )
     } else {
         (x, y)
@@ -907,8 +952,8 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
             // The lower edge, or the middle, is on the baseline (live WP 8.1, note 38).
             (_, 1) => h,
             _ => h / 2,
-        } + reach[2] + outside[2]
-            - dy;
+            // WP does nothing with the vertical offset of such a box (live probe, 24 documents).
+        } + reach[2] + outside[2];
         let down = total_h + outside[2] + outside[3] - up;
         origin = (0, up - outside[2]);
         let mut lm = font;

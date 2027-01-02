@@ -93,8 +93,25 @@ its own faces as bitmaps at 300 dpi ("soft fonts") and uses the fonts of the pri
   `E / unit` spaces get one unit, the first also the remainder. Else every space gets `E / n` in whole
   units; a remainder below 8 WPU goes to the first space, a larger one in units to the first letters.
   Spaces grow by about 415 at most, then the letters are spread.
-- **Dot leaders**: a dot and `n` spaces a step, on a grid from the left margin; the first dot stands at least a
-  space after the text, the last needs twice its width less 3 WPU.
+- **Dot leaders**: a dot and `n` spaces a step, on a grid from the left margin without the binding offset. Dot and
+  space have the size of the text at the tab. The first dot stands at least a space after text
+  and after a tab without dots; at the start of a line it needs none. The dots of two leaders in a row are one row without a gap
+  (24 documents printed, 2027-01-02). Every dot needs room for itself and a space (widths in WPU) in front of the place where the
+  text begins in the layout; only a leader that ends at the right margin with no text behind it needs no space
+  there (2,100 leaders in soft fonts and 1,600 in printer fonts, 2027-01-02). In a printer font the dots are one
+  text whose exact widths add up.
+- **ASCII quotes**: `'` and `` ` `` are the curly ones of Adobe's StandardEncoding, as wide as these (333 in Times,
+  not the 180 of `quotesingle`). The typographic apostrophe, character 4,28 (`’`), is printed with the
+  straight `quotesingle`, 180 wide in Times (30 files of the corpus, no exception). wordexact prints them so; in a
+  PDF the text keeps the characters of the document. 4,29 (`‘`) is not taken from Times but from WP's typographic
+  symbols, and so are the apostrophes of set 1 (1,9 to 1,13; 1,9 is 340 wide). Found by printing all characters
+  of sets 1, 4, 5, 6 and 8, each between two letters in Times. Not done: WP also takes `ł`, `ı`, `ﬁ`, `ﬂ`, the minus 6,0
+  and the spacing accents 1,15 to 1,22 from Times.
+- **Shadow**: the letter in its colour, a twentieth of the size lower and further right, and over it a white
+  one with an outline in the colour.
+- **Letters of no printer font** (Cyrillic and others) come from WP's symbol fonts and advance by whole dots, also
+  between text in a printer font.
+- **A space at the end of a justified line** needs no room: the line is not pushed together for it.
 - **Underline**: the middle of the bar is 24 below the baseline, 12 thick; the second line of a double one at 48.
   **Strikeout**: a quarter of the size above the baseline, 10 thick. The same at every size. WP's filled bars
   end one dot before their right and lower side.

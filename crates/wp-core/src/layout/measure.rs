@@ -13,6 +13,17 @@ pub(super) fn advance_sub(em: i32, size_50pt: u32) -> i64 {
     div_round_i64(sub.max(0), SUB_WPU_PER_WPU) * SUB_WPU_PER_WPU
 }
 
+/// [`advance_sub`] for a letter of `style`. The widths of the faces are kept in 1/1000 em. In Univers as WP's window has
+/// it, 537 (`a`, `c`, `e`, `k`, `L`) is a little less, 536.7 to 536.9: 81, 89, 215 and 429 WPU at 9, 10, 24 and 48 points. At
+/// 10 points that is the difference between 89 and 90, and a letter of text in five.
+pub(super) fn letter_sub(style: &FontStyle, em: i32, size_50pt: u32) -> i64 {
+    let below = em == 537 && style.family.starts_with(crate::font_choice::PRINTER_UNIVERS);
+    if below && i64::from(em) * i64::from(size_50pt) % SUB_WPU_PER_WPU == SUB_WPU_PER_WPU / 2 {
+        return advance_sub(em - 1, size_50pt);
+    }
+    advance_sub(em, size_50pt)
+}
+
 /// Advance of a space: a third of the font size in a proportional font, whatever the font says.
 pub(super) fn space_sub(metrics: &dyn FontMetricsProvider, style: &FontStyle) -> i64 {
     if metrics.is_fixed_pitch(style) {
@@ -85,7 +96,8 @@ pub(super) fn average_advance_wpu(metrics: &dyn FontMetricsProvider, style: &Fon
 }
 
 /// What Letter and Word Spacing add to a character, in WPU. Both are percentages: of the font's
-/// average letter, and of the space of [`space_sub`]. WP 8.1 rounds down.
+/// average letter, and of the space of [`space_sub`]. WP 8.1 rounds down. In its window a font of the
+/// printer moves in whole dots of 1/300 inch: what is added is then rounded to the nearest 4 WPU.
 pub(super) fn spacing_extra(
     (letter, word): (u16, u16),
     metrics: &dyn FontMetricsProvider,
@@ -98,7 +110,11 @@ pub(super) fn spacing_extra(
         (letter, advance_sub(average_width_em(metrics, style), style.size_50pt))
     };
     let normal = (normal / SUB_WPU_PER_WPU) as i32;
-    (normal * (i32::from(percent) - 100)).div_euclid(100)
+    let extra = (normal * (i32::from(percent) - 100)).div_euclid(100);
+    if (style.family.starts_with("Printer ") || *style.family == *crate::font_choice::LINE_PRINTER) && !OutputDevice::postscript_fonts() {
+        return (extra.abs() + 2) / 4 * 4 * extra.signum();
+    }
+    extra
 }
 
 /// Space above the baseline and below it for a face with cap height `cap_em` and descender depth
@@ -271,7 +287,7 @@ impl FontMetricsProvider for CachedMetrics<'_> {
 }
 
 /// Line metrics of a style. Bold and italic do not change the height of a line.
-fn line_metrics(metrics: &dyn FontMetricsProvider, style: &FontStyle) -> FontLineMetrics {
+pub(super) fn line_metrics(metrics: &dyn FontMetricsProvider, style: &FontStyle) -> FontLineMetrics {
     let mut lm = metrics.line_metrics_wpu(style);
     if OutputDevice::postscript_fonts() && style.family.starts_with("Printer ") {
         // These have a baseline of their own in each style: 12 point Times Italic stands 2 WPU higher in
@@ -315,20 +331,53 @@ pub(super) fn spaced(height_wpu: i32, fp16: u32) -> i32 {
     ((i64::from(height_wpu) * i64::from(fp16)) >> 16).max(1) as i32
 }
 
-/// Whether a space ends its line. Two spaces that go beyond the margin stay on the line, others
-/// begin the next one.
-pub(super) fn spaces_end_line(item: &PendingItem, line: &mut PendingLine, avail_sub: i64) -> bool {
+/// Whether a space in front of the tokens `rest` ends its line, which is `too_wide` with it. Two spaces that go
+/// beyond the margin stay on the line, others begin the next one. One is enough if a code that changes something
+/// stands between it and the return (18 kinds of code, live probe): the return then has a line of its own.
+pub(super) fn spaces_end_line<'a>(
+    item: &PendingItem,
+    line: &mut PendingLine,
+    avail_sub: i64,
+    too_wide: bool,
+    rest: impl Iterator<Item = &'a Token>,
+    (state, doc): (&LayoutState, &Document),
+) -> bool {
     let is_space = |it: &PendingItem| it.kind == PendingKind::Space && it.suppress_at_wrap;
-    is_space(item)
-        && line.last().is_some_and(is_space)
-        && line.end_sub(None, avail_sub) > avail_sub
+    if !is_space(item) {
+        return false;
+    }
+    if line.last().is_some_and(is_space) {
+        return line.end_sub(None, avail_sub) > avail_sub;
+    }
+    too_wide && !line.is_empty() && changes_something_before_return(rest, state, doc)
+}
+
+fn changes_something_before_return<'a>(rest: impl Iterator<Item = &'a Token>, state: &LayoutState, doc: &Document) -> bool {
+    let mut changes = false;
+    let mut now = state.clone();
+    for tok in rest {
+        match tok {
+            Token::HardReturn => return changes,
+            Token::RawVariable(rv) if rv.is_hard_eol() => return changes,
+            Token::RawVariable(rv) if matches!(rv.group, 0xE0 | 0xD0) || tok.to_plain_text().is_some() => return false,
+            // The end of a style; codes that are not part of the format: a start of Block Protect, Conditional End of Page.
+            Token::RawVariable(rv) if matches!((rv.group, rv.subgroup), (0xDD, 0x08) | (0xD4, 0x1F | 0x26)) => changes = true,
+            Token::AttrOn(_) | Token::AttrOff(_) | Token::RawVariable(_) | Token::MarginLeft(_) | Token::MarginRight(_) => {
+                changes = changes || now.apply_inline_formatting_token(tok, doc) && now != *state;
+            }
+            Token::RawSingleByte(0x8C) => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Whether a line would be too long with one more item, so that the item starts a new line.
 ///
 /// `end` is the end of the line with the item, `cur_end` without it. A justified line may be a
 /// little too long, because its spaces are squeezed: by the right hyphenation zone. Its last word
-/// may stand there, but no other word can follow a space that ends beyond the margin.
+/// may stand there, but no other word can follow a space that ends beyond the margin. Of the width an
+/// indent takes from the line, `indent_wpu`, the zone has no part (60 documents).
 pub(super) fn overflows(
     end: i64,
     cur_end: i64,
@@ -337,6 +386,7 @@ pub(super) fn overflows(
     last_break: Option<usize>,
     line: &[PendingItem],
     hzone_right_256: u8,
+    indent_wpu: i32,
 ) -> bool {
     if end <= avail_sub {
         return false;
@@ -345,7 +395,8 @@ pub(super) fn overflows(
         return true;
     }
     let width = avail_sub / SUB_WPU_PER_WPU;
-    if end > width * (256 + i64::from(hzone_right_256)) / 256 * SUB_WPU_PER_WPU {
+    let text = (width - i64::from(indent_wpu)).max(0);
+    if end > (width * 256 + text * i64::from(hzone_right_256)) / 256 * SUB_WPU_PER_WPU {
         return true;
     }
     last_break
@@ -361,8 +412,18 @@ pub(super) fn overflows(
 /// The text before it stays on the line, also if it ends right at the margin.
 pub(super) fn tab_starts_line(item: &PendingItem, line: &mut PendingLine, avail_sub: i64) -> bool {
     use crate::codes::TabAlign;
-    if !matches!(item.kind, PendingKind::Tab | PendingKind::Gap) || line.is_empty() || line.end_sub(None, avail_sub) > avail_sub {
+    let at_margins = |m: &TabMeta| matches!(m.target, TabTarget::MarginRight | TabTarget::MarginCenter { .. });
+    if item.tab_meta.as_deref().is_some_and(at_margins) && !line.is_empty() {
+        // Text set at the margins begins a line if the one before it is full.
+        return line.end_sub(None, avail_sub) >= avail_sub;
+    }
+    if !matches!(item.kind, PendingKind::Tab | PendingKind::Gap) || line.is_empty() {
         return false;
+    }
+    if line.end_sub(None, avail_sub) > avail_sub {
+        // Only squeezed text or spaces reach beyond the margin. They stay on their line. A gap without width
+        // is a place for a hyphen.
+        return item.kind == PendingKind::Tab || item.tab_meta.is_some();
     }
     match item.tab_meta.as_deref() {
         // Text can end at the margin, but not begin there.

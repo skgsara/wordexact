@@ -129,8 +129,13 @@ fn merge_codes_show_as_in_wp() {
     let reveal = form.reveal_codes_string();
     assert!(reveal.contains("[MRG: FIELD]Name[MRG: FIELD][MRG: DATE]"), "{reveal}");
     let mut long = Document::new();
+    long.insert_str(&"a ".repeat(40));
+    long.insert_merge_field(&"W".repeat(18));
+    assert!(lines(&long).iter().any(|l| l.trim_end().ends_with("FIELD(")), "a line can end before the parameters: {:?}", lines(&long));
+    // A parameter that is longer than a line begins behind the code (WP's print of the shipped forms).
+    let mut long = Document::new();
     long.insert_merge_field(&"W".repeat(60));
-    assert_eq!(lines(&long)[0], "FIELD(", "a line can end before the parameters");
+    assert!(lines(&long)[0].starts_with("FIELD(WWW"), "{:?}", lines(&long));
     form.set_merge_display(MergeDisplay::Hide);
     let hidden = reload(&form);
     assert_eq!(hidden.merge_display(), MergeDisplay::Hide);

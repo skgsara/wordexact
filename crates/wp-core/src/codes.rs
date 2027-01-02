@@ -424,8 +424,10 @@ impl RawVariableFunction {
         }
         let pos = PageNumberPosition::from_wpd_code(non_del[7])?;
         let font_pid = self.prefix_ids().first().copied().filter(|&p| p != 0);
-        let raw_sz = u16::from_le_bytes([non_del[10], non_del[11]]) as u32;
-        let size_50pt = (raw_sz > 0).then_some(raw_sz);
+        // The size stands twice. WP 8.1 prints with the first one, and with the document's font and size if
+        // the code names no font (docs/re/27-line-breaking.md).
+        let size = u32::from(u16::from_le_bytes([non_del[5], non_del[6]]));
+        let size_50pt = (size > 0 && font_pid.is_some()).then_some(size);
         Some((pos, font_pid, size_50pt))
     }
 

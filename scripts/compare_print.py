@@ -59,7 +59,7 @@ import wp_print_reference as wpr  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CACHE = REPO_ROOT / "reference" / "canvas_work" / "print"
 SETS = ("fixtures", "native", "shipped")
-PARSER_VERSION = 10
+PARSER_VERSION = 15
 
 # ------------------------------------------------------------ reading PostScript
 
@@ -96,7 +96,7 @@ def bbox(points) -> tuple:
 def face_of(name: str) -> tuple[bool, bool, bool]:
     low = name.lower()
     return ("bold" in low or "black" in low or "heavy" in low, "italic" in low or "oblique" in low,
-            bool(re.search(r"symbol|wp(typographic|iconic|math|multinational|greek|phonetic|box|hebrew|cyrillic|"
+            bool(re.search(r"symbol|wp(roman|typographic|iconic|math|multinational|greek|phonetic|box|hebrew|cyrillic|"
                            r"japanese|arabic)|dingbat", low)))
 
 
@@ -127,6 +127,7 @@ def character(glyph: str) -> str | None:
     if not CHARACTERS:
         CHARACTERS.update({name: ch for ch, name in NAMES.items()})
         CHARACTERS.update(ASCII)
+        CHARACTERS["quotesingle"] = "\u2019"  # how WP prints the typographic apostrophe
         for b in range(0xA0, 0x180):
             words = unicodedata.name(chr(b), "").split()
             if len(words) == 6 and words[0] == "LATIN":
@@ -142,6 +143,9 @@ ASCII = dict(zip("space exclam quotedbl numbersign dollar percent ampersand quot
                  "question at bracketleft backslash bracketright asciicircum underscore quoteleft braceleft bar braceright "
                  "asciitilde".split(), " !\"#$%&'()*+,-./0123456789:;<=>?@[\\]^_`{|}~"))
 CHARACTERS: dict[str, str] = {}
+# Quotes that WP takes from its symbol fonts.
+OWN_QUOTE_SIGNS = {("WPRomanMultinationalRegular", 9): "\u2019", ("WPTypographicSymbolsRegular", 29): "\u2018"}
+OWN_QUOTES = {b"\x81": "\u2019"}  # a code of wordexact's print for WP's glyph
 
 
 def encoding(data: bytes) -> dict[int, str]:
@@ -210,6 +214,16 @@ class WpPage:
         if self.level < 3:
             self.drawn.append((x0, y0, x1, y1))
 
+    def turn(self, ctm: tuple) -> None:
+        """Another matrix. The current point stays where it is on the paper."""
+        m, n, (x, y) = self.ctm, ctm, self.cur
+        px, py = x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]
+        det = n[0] * n[3] - n[1] * n[2]
+        if det:
+            px, py = px - n[4], py - n[5]
+            self.cur = ((px * n[3] - py * n[2]) / det, (py * n[0] - px * n[1]) / det)
+        self.ctm = ctm
+
     def show(self, raw: bytes, per: float = 0.0, wide: float = 0.0, code: int = -1) -> None:
         if self.core:
             by_name = adobe(self.font)[1]
@@ -219,12 +233,14 @@ class WpPage:
         bold, italic, symbol = face_of(self.font)
         x, y = self.cur
         for c in wpr.ps_string(raw):
-            if c == 32:
+            if c == 32 and (self.core or not symbol):  # in WP's symbol fonts 32 is a letter
                 self.word = True
             else:
                 px, py = self.at(x, y)
                 ch = bytes([c]).decode("cp1252", "replace")
-                unknown = symbol
+                unknown = symbol or c < 32  # a code of WP's own
+                if (own := OWN_QUOTE_SIGNS.get((self.font.rstrip("0123456789"), c))) is not None:
+                    ch, unknown = own, False
                 if self.core:
                     ch = character(self.encoding.get(c, "")) or "?"
                     unknown = symbol or ch == "?" and c != 63
@@ -362,18 +378,18 @@ class WpPage:
                 while st and not isinstance(st[-1], tuple):
                     st.pop()
                 if st:
-                    self.ctm = st.pop()
+                    self.turn(st.pop())
                     self.level = max(0, self.level - 1)
             elif op == "tr":
                 x, y = self.pop(2)
-                self.ctm = mul((1, 0, 0, 1, x, y), self.ctm)
+                self.turn(mul((1, 0, 0, 1, x, y), self.ctm))
             elif op == "sc":
                 x, y = self.pop(2)
-                self.ctm = mul((x, 0, 0, y, 0, 0), self.ctm)
+                self.turn(mul((x, 0, 0, y, 0, 0), self.ctm))
             elif op == "re":
                 a = self.pop(1)[0] % 360
                 co, si = {0: (1, 0), 90: (0, 1), 180: (-1, 0), 270: (0, -1)}.get(a, (1, 0))
-                self.ctm = mul((co, si, -si, co, 0, 0), self.ctm)
+                self.turn(mul((co, si, -si, co, 0, 0), self.ctm))
             elif op in ("gs", "sv"):
                 self.saved.append((self.ctm, self.cur, self.font, self.core, self.size, self.width,
                                    [list(p) for p in self.path], self.curved))
@@ -467,17 +483,32 @@ def read_ours(path: Path) -> list[dict]:
         seg: list[tuple] = []
         width, depth = 0.0, 0
         drawn = False  # inside the strokes of a letter
+        turned: list = []  # the matrices of text that is turned, for every open gsave
+
+        def at(x: float, y: float) -> tuple[float, float]:
+            for m in reversed([m for m in turned if m]):
+                x, y = m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]
+            return x * k, h - y * k
+
         for ln in chunk.split(b"\n"):
             t = OUR_TEXT.match(ln)
             if t:
                 raw = wpr.ps_string(b"(" + t[1] + b")")
-                p.glyphs.append((float(t[2]) * k, h - float(t[3]) * k, raw.decode("cp1252", "replace"), pt * k, *face))
+                p.glyphs.append((*at(float(t[2]), float(t[3])), OWN_QUOTES.get(raw) or raw.decode("cp1252", "replace"), pt * k, *face))
                 continue
             f = ln.split()
             if not f:
                 continue
+            if f[0] == b"gsave" and f[-1] == b"concat":
+                turned.append([float(v.strip(b"[]")) for v in f[1:7]])
+                depth += 1
+                continue
+            if f == [b"gsave"]:
+                turned.append(None)
+            elif f == [b"grestore"] and turned:
+                turned.pop()
             if ln.startswith(b"% U+") and len(f) == 4:  # a letter drawn as strokes
-                p.glyphs.append((float(f[2]) * k, h - float(f[3]) * k, chr(int(f[1][2:], 16)), pt * k, *face[:2], True))
+                p.glyphs.append((*at(float(f[2]), float(f[3])), chr(int(f[1][2:], 16)), pt * k, *face[:2], True))
                 drawn = True
                 continue
             if drawn:
@@ -509,6 +540,21 @@ def read_ours(path: Path) -> list[dict]:
             elif op in (b"colorimage", b"image"):
                 p.shapes.append((0, 0, 0, 0))
             prev = f
+        # A letter with a shadow is set three times, its shadow a twentieth of the size away. WP's own
+        # operator for it counts as one letter.
+        kept: list[tuple] = []
+        for g in p.glyphs:
+            if g[2] in (" ", "\xa0"):  # a hard space; WP's are not read either
+                continue
+            if kept and g[2] == kept[-1][2]:
+                dx, dy, off = g[0] - kept[-1][0], g[1] - kept[-1][1], g[3] / 20
+                if abs(dx + off) < 1 and abs(dy + off) < 1:
+                    kept[-1] = g
+                    continue
+                if abs(dx) < 0.1 and abs(dy) < 0.1:
+                    continue
+            kept.append(g)
+        p.glyphs = kept
         pages.append(p.as_dict())
     return pages
 
@@ -666,7 +712,7 @@ def collect(sets: list[str]) -> list[dict]:
 
 
 def cached(f: dict) -> Path:
-    return CACHE / (f["sha"][:16] + ".reflow.ps")
+    return CACHE / (f["sha"][:16] + ".reflow2.ps")
 
 
 def print_missing(files: list[dict], name: str, shard: tuple[int, int], batch: int = 10) -> None:

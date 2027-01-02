@@ -46,6 +46,10 @@ Before = `main` when this work began, after = this work; both measured with the 
 | shipped, before | 99 | 0 | 48 | 86 | | 7,158 |
 | shipped, after | 99 | 0 | 99 | 86 | | 6,988 |
 
+On 2027-01-02, with both sides counted as WP has them after opening the file (section 3, "First opening"), 387,599 of
+392,932 codes of the legacy files are equal (98.6 %). All but about 290 of the others are in three files whose text differs, which count as
+unequal as a whole.
+
 This table is from phase 11. Page counts and equal soft line ends after the layout work of phase 13 are in
 [27-line-breaking.md](27-line-breaking.md), section 8.
 
@@ -60,7 +64,7 @@ The four legacy files whose text differs:
 |---|---|
 | `93c781cf8f4f_WP1.wpd` | Macintosh WP 1. `cvt` returns garbage; wordexact reads the words. |
 | `3efd09e0b4ea_370562.wp`, `b216cd7f5fc3_778435.wp` | `cvt` loses one character that is in the source ("wentto", "Prevously"). |
-| `1ff026964873_318891.wp` | Damaged source: a header code whose length does not fit. WP finds a header text in it, wordexact skips it. |
+| `1ff026964873_318891.wp` | Damaged source: a header code whose length does not fit. WP finds a header text in it, wordexact skips it. Further on a box code is cut off, and WP leaves out 5,900 bytes behind it. |
 
 Looked at again on 2027-01-01; none of the four was changed. For the two files with a lost
 character: the source has plain ASCII there (`and I went to the door`, `Previously stable`), no
@@ -102,7 +106,9 @@ wrong; WP ignores it.
 | `90 92 93 94` | `BC`, `B4`, `86`, `86 BC` | |
 | `99`, `9A` | `87`, `90` | |
 | `A0 A9 AA AB AC AD` | `81`, `84`, `84 BC`, `84 BA`, `82`, `83 BC` | hard space, hyphens |
-| `D0 01`, `D0 05` | `D2 00/01`, `D1 00/01` | margins: old pair, new pair; only the changed side is written |
+| `81`, `82` | `D3 05`: 1, 0 | justification on, off (WP 5.0) |
+| `9E`, `9F` | `D3 06`: 0, 1 | hyphenation off, on |
+| `D0 01`, `D0 05` | `D2 00/01`, `D1 00/01` | margins: old pair, new pair; of the side margins only the changed one is written, top and bottom both |
 | `D0 02` | `D3 01` | spacing 8.8 to 16.16, truncated to hundredths first |
 | `D0 04` | `D3 04` | old tabs, then new tabs at 100, types at 180, base margin at 202 |
 | `D0 06`, `D0 07` | `D3 05`, `D1 02` | justification, suppress |
@@ -142,8 +148,68 @@ The prefix: `cvt` writes 0 as the header's index pointer (bytes 14-15); the inde
 Table cells have no inner block (`00 00` followed by the gates `80..`); spans in this form were not read before.
 
 Not translated or different: graphics (`DF`, 2.x lines and boxes), blank lines between parallel column blocks (WP puts them into the column definition as
-row spacing), `D3 0E`/`D8 06` paragraph number definitions, hyphenation zones of WP 4.2. Page numbers in text are
+row spacing), hyphenation zones of WP 4.2. Page numbers in text are
 written as `D4 40/41`, as `cvt` does (see [note 39](39-editing-selections.md), section 14).
+
+### Found on 2027-01-02
+
+- **Document Initial Codes** (packet 3) go into the initial style, with the font codes and the single bytes `81`,
+  `82`, `8A`, `9E`, `9F` in them. The initial font packet keeps the first font of the list. Without Document Initial
+  Codes the full justification of WP 5.x is a code of the text.
+- **First opening.** `cvt` leaves the system styles without their codes and WP puts them in when it opens the
+  file. It also drops attributes around nothing (597 of 597 places between codes), writes a return in front of
+  codes that must begin a line, in headers, notes and boxes too, also behind a character box, and drops a `B4` in
+  front of a return. Any other `B4` ends the page. `compare_real_files.py` now compares the codes as they
+  are after this step; before, 1,900 of the differences came from it.
+  Font codes between `DD 00` and `DD 01`, where the codes of a style are repeated, go if the style has none
+  (391 of 413 in the converted files), and take the value of the style if it has (165 places in 7 files). Behind
+  `DD 02` WP puts the codes of the style's end, the end of Block Protect (`D4 27`) among them.
+- **Font descriptor** (`D4 1A`, packet `55`) from the 18 bytes about a WP 5.1 font, read from 90 variants run through
+  `cvt`. Byte 8: `40` letters `C`, else `05` letters 1, `80` letters 8. Byte 9: `04`, `10`, `02`, `20`, `08` (in this order)
+  letters 8 with class `15`, `11`, `14`, `16`, `10`; none of them letters 4. Byte 11: without `10` the font is
+  fixed-pitch, `20` bold (with `08`, italic, only if the name says Bold). Family and pitch are known only for a font
+  in the list of the file. Files of WP for Windows give the number of the font in the list also in codes of 28 bytes.
+- **Footnote and endnote options** (`D2 03`, `D2 04`, new half; 40 documents run through `cvt`): word 2 space between
+  notes (`D1 07`/`08`), word 4 amount to keep together (`D1 09`/`0A`), byte 6 flags, byte 7 how many characters the
+  numbering has and from byte 8 these. Flags: low two bits 0 numbers, 1 characters, 2 letters (`D9 07`/`08`: `00 00`,
+  `00 05` with the characters and room for twice as many plus two, `00 01`); `04` new numbers on each page (`D1 0B`);
+  `08` the message (continued...) (`D1 0C`); `10` notes at the foot of the page (`D1 0D`: 0 with it, 1 without); bits
+  5 and 6 the line above (`D1 0E`): none `C8 00 C8 00 00 60 09 00 00`, two inches `C0 00 C0 00 00 60 09 00 00`, from margin
+  to margin the same with byte 4 = 1, continued 2. Endnotes have only the space, the amount and the numbering. `cvt`
+  writes what changed since the last options code, in this order, where the code stands, not at the next note. A
+  new number (`D3 02`, `D3 03`) is written at its place as well. Options in the definitions of styles are taken over
+  after the initial codes, without a code for the change.
+- **Format at the start of a note**: margins, font, spacing and attributes are those in force at the last options code of
+  this kind of note (footnotes and endnotes apart), or the initial ones if there is none; not those at the note. An
+  attribute that was on there is switched off as often as it is on at the note. Only the tabs and hyphenation are those of the note
+  (24 documents run through `cvt`). A header takes the format of its own place.
+- **Paragraph Number Definition** (`D2 02`): 24 bytes for eight levels (character before, number, character behind) and
+  eight words of first numbers, in an old and a new half. `cvt` writes `D3 0E` with an outline style (packet `31`, one
+  for each look, named `1`, `2`, ...) and `D8 06`. A level that begins with 0 is a WP character, its number and its set.
+  In `82d6` the first `D8 06` has no `D3 0E` in front of it; not followed up.
+- **Line numbering** (`D3 05`): `80` on, `40` leave empty lines out, `20` new numbers on each page. In `D3 12` bit 0 is on, bit
+  1 a new start on each page, bit 2 count empty lines; the first number is 0 when it is off.
+- **Newspaper columns**: the code that ends the last column (`0C`) is a hard page. `cvt` counts the columns by these
+  codes and by page ends of WP's own (`0B`, `8C`).
+- **Left edge of columns**: if the first column does not begin at the left margin, `cvt` writes the margin (`D2 00`) before the
+  columns and the old one behind their end. It does nothing like that for the right edge.
+- **Blank lines between parallel columns**: the spacing of a definition is the number of returns behind the end of the
+  columns. If others begin before that end it keeps the number of the definition before it.
+
+- **Tables of contents, lists, indexes** (`D7 02`, 25 files): first byte 0 to 4 a table of contents with so many
+  levels plus one, `20` on a list (its number is the name), `30` on a section of a table of authorities, `10` the index; then a byte for each level, the place of the
+  page number. In WP 6-8 `D3 16` with a packet `0B` and system styles `98`..`9F` of the entries. The text made
+  from it, up to the byte `9B`, stands between `D3 08` and `D3 09`, and begins a line of its own. A section of authorities
+  has the kind 3, one style (`A0`, a return in it if bit 4 of the byte is set) and `03`, `03` or `04` with dot leaders (bit
+  1), `02` or `03` underlined (bit 0), and its number.
+- **Line styles** (`D2 11`, new half from byte 27): width and shade of a single, double, dashed, dotted, thick and
+  extra thick line. They hold for tables and boxes. Thick and extra thick lines have the style numbers -4 and -5.
+- **Tables**: word 16 of the definition is the number of header rows; WP 6-8 marks each in the height of its row (`04`).
+- **Boxes**: their text and their caption begin with the system styles `22` and `23`, as headers do with theirs.
+- **Conditional End of Page** (`D9 01`) goes behind the line it stands in front of, whatever ends that line (`0A`, `0C`,
+  `0D`, `8C`): WP 5.x counts from the next line, WP 6-8 from its own (15 documents run through `cvt`).
+- **Leading after a hard return** (`D9 05`) becomes paragraph spacing: one plus the leading over the line height,
+  the set one (`D0 00`) if there is one.
 
 ### WP 4.2
 

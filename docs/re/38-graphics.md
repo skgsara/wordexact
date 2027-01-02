@@ -148,6 +148,9 @@ More words than the palettes put in are known: ALEPH, BACKSLASH, BECOMES, EQUIV,
 INTER, LBRACK, LE, LITER, LL, LPAREN, MASSERT, MINUSPLUS, NE, PLUSMINUS, RBRACK, ROOT (as SQRT), RPAREN, SLASH,
 UNION, VEE, WEDGE. Found by setting 262 words in live WP.
 
+A line of a stack or matrix, or a part of a fraction, that holds only spaces has the height of a line above its baseline and
+no depth: at 12 points 165 and not 208 (40 formulas printed at 10, 12, 14 and 24 points, 2027-01-02; in `1b12`).
+
 The grammar and the distances are in `crates/wp-core/src/equation/`, measured on 1041 formulas WP set
 (`tests/data/equations.txt`; at 12 pt the pieces agree within 3 across and 2 up). A formula with a mistake is
 not shown, as in WP. Known differences are listed in `tests/equations.rs`: `HORZ` and `VERT` with large

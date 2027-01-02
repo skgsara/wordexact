@@ -133,6 +133,17 @@ impl Translator<'_> {
         let mut s = BoxSpec::system(STYLES[usize::from(sub)]);
         (s.fill, s.caption_flags) = (options.fill, options.caption_flags);
         s.border = Some(options.border.clone());
+        for edge in s.border.iter_mut().flat_map(|border| border.edges.iter_mut().flatten()) {
+            // The widths of the document at the box: a single, a thick or an extra thick line.
+            if let [line] = edge.lines.as_mut_slice() {
+                match line.width {
+                    16 => line.width = self.line_widths[0],
+                    75 => line.width = self.line_widths[4],
+                    150 => line.width = self.line_widths[5],
+                    _ => {}
+                }
+            }
+        }
         let percent = |at: usize| i32::from(field(at).clamp(1, 1000)) * 65_536 / 100;
         if field(40) > 0 && field(42) > 0 {
             s.scale = (percent(40), percent(42));
@@ -192,7 +203,7 @@ impl Translator<'_> {
             }
             f if f & 0x10 != 0 => {
                 s.content = CONTENT_TEXT;
-                s.text_pid = self.subdocument(text, at, None).unwrap_or(0);
+                s.text_pid = self.subdocument(text, at, super::Part::Box { caption: false }).unwrap_or(0);
                 s.text_turns = b[46] & 3;
                 if s.text_turns != 0 {
                     s.content_align = 8;
@@ -208,7 +219,7 @@ impl Translator<'_> {
             _ => {}
         }
         if !caption.is_empty() {
-            s.caption_pid = self.subdocument(caption, at, None).unwrap_or(0);
+            s.caption_pid = self.subdocument(caption, at, super::Part::Box { caption: true }).unwrap_or(0);
         }
         let content = if !picture.is_empty() {
             Some(NewContent::Image(&picture))

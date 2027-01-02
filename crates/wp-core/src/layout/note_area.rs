@@ -8,8 +8,8 @@ use super::{
 use crate::codes::{FootnoteOptions, Token};
 use crate::document::Document;
 
-/// How thick WP's single line above the footnotes is drawn.
-const NOTE_LINE_THICKNESS_WPU: i32 = 12;
+/// How thick WP's single line above the footnotes is: as its other single lines, in the print of 30 files.
+const NOTE_LINE_THICKNESS_WPU: i32 = 16;
 
 /// The line above the notes, for an area that starts at `top`.
 pub(super) fn separator_rules(

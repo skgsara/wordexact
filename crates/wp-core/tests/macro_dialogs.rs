@@ -215,7 +215,7 @@ fn the_outlines_of_wp_go_through_their_levels() {
     assert_eq!(text("OutlineStyle"), "I.1|A.2|1.3|a.4|(1)5|(a)6|i)7|a)8|2.z");
     assert!(text("LegalOutlnStyle").starts_with("11|1.12|1.1.13|1.1.1.14|"));
     assert!(text("Legal_2OutlnStyle").ends_with("1.01.01.01.01.01.01.018|1.01.02z"));
-    assert_eq!(text("BulletsOutlnStyle"), "•1|◦2|-3|▪4|*5|+6|•7|x8|-z");
+    assert_eq!(text("BulletsOutlnStyle"), "•1|◦2|-3|▪4|*5|+6|∙7|x8|-z");
     assert_eq!(text("HeadingsOutlnStyle"), "1|2|3|4|5|1.6|a.7|1)8|z");
     assert_eq!(text("NumbersOutlnStyle"), "1.1|a.2|i.3|(1)4|(a)5|(i)6|1)7|a)8|(2)z");
 }

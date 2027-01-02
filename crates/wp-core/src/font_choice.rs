@@ -15,6 +15,21 @@ pub const PRINTER_COURIER: &str = "Printer Courier";
 /// The narrow fixed-pitch face of line printers.
 pub const LINE_PRINTER: &str = "Line Printer";
 
+/// Narrow fixed-pitch fonts of a printer that are no line printer's (`Letter Gothic`): what follows is the average
+/// width of the descriptor.
+const PRINTER_GOTHIC: &str = "Printer Gothic ";
+
+/// The face and size for text in a narrow fixed-pitch font of the printer. WP's window takes the one of its three
+/// whose letters are nearest in width: 72, 100 or 120 WPU. Measured at 36 sizes for six average widths.
+pub fn narrow_face(family: &str, size_50pt: u32) -> Option<(&'static str, u32)> {
+    let average: u32 = family.strip_prefix(PRINTER_GOTHIC)?.parse().ok()?;
+    Some(match average.saturating_mul(size_50pt) {
+        ..=26_200 => (LINE_PRINTER, LINE_PRINTER_SIZE_50PT),
+        ..=32_700 => (PRINTER_COURIER, 500),
+        _ => (PRINTER_COURIER, 600),
+    })
+}
+
 /// Size a printer's fixed-pitch face is laid out with when `size_50pt` is asked for. Such faces are
 /// not scalable in WP 8.1: its Courier comes in 10 point (12 letters to the inch) and 12 point (10
 /// to the inch), and its line printer face in 8.5 point only. Measured in WP's window with two font
@@ -45,27 +60,45 @@ pub fn layout_face(data: &[u8], name: Option<&str>) -> Option<String> {
     }
     let kind = data[17];
     let fixed = kind & 0x20 != 0;
-    let sans = matches!(kind & 0x0F, 1 | 4 | 7);
+    // A script font (0x0C) goes by its family. WP prints `Coronet`, of the family of Arial, in Helvetica.
+    let sans = matches!(kind & 0x0F, 1 | 4 | 7) || kind & 0x0F == 0x0C && data[10..12] == [0x16, 0x41];
     let bold = data[15] >= 0x90;
     let italic = data[16] & 1 != 0;
+    if data[10..12] == [0x07, 0x99] && data[20..22] == [0x00, 0x10] {
+        // Pictures (`Wingdings`). WP has no such font and takes the nearest of its own by the measures.
+        return Some("Aachen".to_owned());
+    }
     if data[20..22] == [0x00, 0x10] {
         // One group of fonts 0.39 em wide on average is called bold but has the regular widths.
         let bold = bold && !(data[0] == 0x27 && data[10] != 0);
         if OutputDevice::postscript_fonts() {
-            // Seen in WP's print: one font of class 5 (`Clarendon Cd Bold`) comes out in Courier Bold.
-            let face = match (fixed || kind & 0x0F == 5, sans) {
+            if data[15] == 0x20 && !matches!(kind, 0x21 | 0x24) || data[15] == 0x30 && kind & 0x0F == 0x0C {
+                // Damaged descriptors of files of WP 5.x: the lightest weights with a wide or unknown letter form.
+                // The nearest face is this one (8 descriptors in 12 files, printed).
+                return Some("Aachen".to_owned());
+            }
+            // Class 5 is Courier's, also for a font that is not fixed-pitch (`Clarendon Cd Bold`).
+            let face = match (fixed || data[18] & 0x0F == 5, sans) {
                 (true, _) => PRINTER_COURIER,
                 (false, true) => PRINTER_UNIVERS,
                 (false, false) => PRINTER_TIMES,
             };
-            // Bold of the descriptor alone is not printed (`Univers` and others with weight 0x90 and 0xA0), but
-            // for one without a name (`c4ad052906d7`). Italic is.
+            // WP takes the nearest of its faces by the measures: upright bold needs the average width of a bold
+            // face too (30 descriptors printed, docs/re/27), unless the font has no name. Courier and slanted
+            // faces need only the weight.
+            let wide = match face {
+                PRINTER_UNIVERS => data[0] >= 0x30,
+                PRINTER_TIMES => data[0] >= 0x2D,
+                _ => data[0] >= 0x28,
+            };
             let nameless = name.is_none_or(|name| name.trim().is_empty());
-            return Some(styled(face, bold && nameless, italic));
+            let bold = data[15] >= 0x90 && (italic || wide || nameless);
+            return Some(styled(face, bold, italic));
         }
         return Some(match (fixed, sans) {
             // Average width of 16.67 letters to the inch; Courier has 0x3C.
-            (true, true) if data[0] < 0x3C => LINE_PRINTER.to_owned(),
+            (true, true) if data[0] < 0x3C && data[10..12] == [0x03, 0x61] => LINE_PRINTER.to_owned(),
+            (true, true) if data[0] < 0x3C => format!("{PRINTER_GOTHIC}{}", data[0]),
             (true, _) => PRINTER_COURIER.to_owned(),
             (false, true) => styled(PRINTER_UNIVERS, false, italic),
             (false, false) => styled(PRINTER_TIMES, bold, italic),
@@ -74,7 +107,9 @@ pub fn layout_face(data: &[u8], name: Option<&str>) -> Option<String> {
     let name = name?;
     let lower = name.to_ascii_lowercase();
     let known = known_face(&lower, data[0]);
-    if data[..20].iter().all(|&b| b == 0) && known.is_none() {
+    // Without measures WP goes by the name alone, and knows fewer then.
+    let by_name = known.is_some() && !["cg times", "garamond"].iter().any(|n| lower.starts_with(n)) && lower != "courier regular";
+    if data[..20].iter().all(|&b| b == 0) && !by_name {
         return Some("Bank Gothic Medium".to_owned());
     }
     Some(known.map_or_else(|| name.to_owned(), str::to_owned))
@@ -218,13 +253,36 @@ mod tests {
             (0x27, 0x5A, false, 0x1B, WINDOWS, "Garamond Regular", "Elegant Garamond"),
             (0x27, 0x5A, false, 0x1B, WINDOWS, "ITC Galliard", "ITC Galliard"),
         ] {
-            let d = data(width, weight, italic, kind, source);
+            let mut d = data(width, weight, italic, kind, source);
+            if name.starts_with("Line Printer") {
+                d[10..12].copy_from_slice(&[0x03, 0x61]); // as in the files with this font
+            }
             assert_eq!(layout_face(&d, Some(name)).as_deref(), Some(face), "{name}");
         }
         let empty = [0u8; 24];
         assert_eq!(layout_face(&empty, Some("Roman Regular")).as_deref(), Some("Bank Gothic Medium"));
+        assert_eq!(layout_face(&empty, Some("CG Times Regular")).as_deref(), Some("Bank Gothic Medium"));
+        assert_eq!(layout_face(&empty, Some("Courier Regular")).as_deref(), Some("Bank Gothic Medium"));
+        assert_eq!(layout_face(&empty, Some("Times New Roman Regular")).as_deref(), Some("Roman-WP"));
         assert_eq!(layout_face(&empty, Some("Arrus BT Roman")).as_deref(), Some("Bitstream Arrus"));
     }
+
+    /// WP's window has three narrow fixed-pitch faces of a printer and takes the nearest (live, 36 sizes).
+    #[test]
+    fn narrow_fonts_take_the_nearest_pitch() {
+        let mut data = [0u8; 24];
+        (data[0], data[17], data[21]) = (0x30, 0x24, 0x10);
+        (data[10], data[11]) = (0x16, 0x41);
+        let family = layout_face(&data, Some("Letter Gothic")).unwrap();
+        let face = |size| narrow_face(&family, size).unwrap();
+        assert_eq!([300, 540].map(face), [(LINE_PRINTER, 425); 2]);
+        assert_eq!([560, 680].map(face), [(PRINTER_COURIER, 500); 2]);
+        assert_eq!([700, 1200].map(face), [(PRINTER_COURIER, 600); 2]);
+        (data[10], data[11]) = (0x03, 0x61);
+        assert_eq!(layout_face(&data, Some("Line Printer")).as_deref(), Some(LINE_PRINTER));
+        assert_eq!(narrow_face(LINE_PRINTER, 600), None);
+    }
+
     /// Descriptors of the test files and the face whose letters were on WP's screen.
     #[test]
     fn letters_come_from_the_face_wp_shows() {

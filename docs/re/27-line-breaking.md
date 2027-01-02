@@ -12,11 +12,15 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
 ## 1. Widths
 
 - Advance of a character: `round(WX * s / 3000)`, with `WX` in 1/1000 em. No kerning.
+  In the window's Univers the letters kept as 537 (`a`, `c`, `e`, `k`, `L`) are 536.7 to 536.9 wide, so they are 89 and not 90 at 10
+  points (440 lines of four old files, all equal with it, and lines of one letter at 9, 24 and 48 points, 2027-01-02).
 - Space of a proportional font: `round(s / 9)`, whatever the font says. A fixed-pitch font has its own space.
 - Letter and word spacing `D4 23` (letter % u16, word % u16): each letter grows by
   `floor(B * (letter - 100) / 100)`, where `B` is the average letter width of the font (the weighted
   average of a to z and space that TrueType calls `xAvgCharWidth`); a space grows by
-  `floor(space * (word - 100) / 100)`.
+  `floor(space * (word - 100) / 100)`. In WP's window a font of the printer moves in whole dots: there both
+  are rounded to the nearest multiple of 4, halves away from zero (live probe with Courier, CG Times and
+  Times New Roman, 20 percentages each, 2027-01-02). Its print uses the plain value.
 - In a language other than the four kinds of English and "unset", WP 8.1 has no hyphenation module.
 
 ## 2. Where a line ends
@@ -25,7 +29,12 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
 - Full and All justification: a word fits if it ends at or before `floor(W * (256 + z) / 256)`, where
   `z` is the right hyphenation zone (`D3 03`, default 10). No further word follows a space that itself
   ends beyond `W`.
-- Of several spaces at the margin two stay on the line and the others start the next one.
+- Of several spaces at the margin two stay on the line and the others start the next one. One space beyond the
+  margin is enough to end the line if a code that changes something stands between it and the hard return: the return then
+  has a line of its own. So do attributes that begin or end, ends of styles, paragraph, line, letter and word spacing,
+  line height, colour, justification, margins, hyphenation, Widow/Orphan, a start of Block Protect and Conditional End of
+  Page (18 kinds live, with the space 47 WPU beyond the margin; a note here said before that colour and spacing do not). A code
+  that sets what is set already does not. Not with full justification while the space is inside the zone.
 - A word can be divided after a hyphen character (`84`) and at an em dash. Digits stay with the word they touch.
 - A line beside a graphics box is filled if the room is at least two average letters of the font wide
   (166 WPU in 12 point Times). If not, text and empty lines go below the box. Every such room of a row
@@ -48,6 +57,14 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
   that go with the margin the place `margin - origin`, which is the margin itself if the set was stored
   with origin 0. Nothing lies left of the place 348 from the left edge of the paper, the leftmost one
   WP's printer reaches; a stop further left, or no stop at all, means that place.
+- Full justification in a paragraph with an indent: the zone has no part of the width that the indent takes
+  from the line (60 live documents).
+- Tab stops measured from the edge of the paper move with the left binding offset, as those that go with the
+  margin do (WP's print of `d803`).
+- In a paragraph with an indent, a tab or indent that finds no stop on its line is passed over.
+- Codes behind a Back Tab do not start the line again at the margin: it begins where the Back Tab went to.
+- Flush Right and Center on Margins go by the margins of the page, also behind a double indent, and end the
+  indent of the paragraph. On a line that the text before fills they begin the next one.
 - A double indent (`E0 38`) moves the right margin in by the distance from the stop before its own stop
   to its own stop. A double indent that would leave no room between the two indents is passed over
   (20 WPU of room are enough, 0 is not).
@@ -112,12 +129,35 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
 ## 4. End of a page
 
 - A hard return that does not fit any more becomes dormant (`87`) and takes no room on the next page.
-  Only `E2` codes may stand between it and the return before it.
+  Only `E2` codes and the marks for Undo (`F1`, `9B`, `9C`) may stand between it and the return before it. Behind
+  Delay codes that take effect on the page it is shown.
 - Widow/Orphan (`D1 06`) leaves no single line of a paragraph at the foot or the head of a page.
 - Block Protect (`D4 26`, `D4 27`) includes the whole line in which it ends. In a table it keeps the
   rows together, unless they are taller than a page.
 - Force Page `D3 13` (u8): 0 even, 1 odd, 2 new page. The text goes on at the next page with such a
   number, after an empty page if need be. A new page is not begun when the code is in the first line.
+- A page box whose page has no room for the text before its code goes to the next page with everything after
+  the code. The page ends at the code, also inside a line, which is then not justified. Text that reaches only
+  into the space around the box stays. Not done for pages with columns, which do not give way to page boxes here.
+- A table cell over several columns has the left and the right margin of its first column (print of 14 shipped and
+  native files). A centered or right-aligned table wider than the page's room begins at the left margin.
+- A hard page behind text in newspaper columns ends the page if the last line of text, or an empty line behind it, has
+  room in one of the columns, however far down the longest column reaches. With all columns full a new page comes
+  first (live probe; `dcf8`).
+- Footnotes may begin in the line spacing of the last line of text: with double spacing its second half does not
+  count when WP sees how much of the notes fits (9 files with double spacing, 1,600 lines).
+- Whether a line fits on the page goes by the larger of its height and the height of a line in the font in force where
+  it begins, in front of its own codes (live probe, 8 documents: a line in 9 point after text in 12 point goes to
+  the next page though there is room for 9 point).
+- The codes that WP writes into the text where Delay Codes came due (`D1 16` .. `D1 17`) repeat what `D1 15` holds. They
+  say nothing for the layout, which counts itself; read as codes of their line they changed the margins and headers
+  of the page before (found by laying out 283 files of WP 5.x as WP saved them: 20 files, 10,000 lines). If Widow/Orphan
+  is among the codes that come due on the next page, this page already leaves no single last line for it.
+  Headers, footers and Delay Codes set between columns count as others do.
+- Center Page counts the footnotes of the page as used.
+- A paper size code behind a line, a table or a box begins a new page, also if the size is the same, also inside a line.
+  Margins, headers and footnotes in front of it belong to the page before. With only codes behind it no page follows (20 documents
+  printed by live WP, 2027-01-02).
 - Paper size `D1 11`: without a printer WP lays landscape paper out as portrait; its print is landscape.
   wordexact does as the print does.
 
@@ -172,6 +212,23 @@ descriptors in the test files and a guess by kind for others.
 
 - A descriptor with bytes 20 and 21 = `00 10` is a printer font. WP has only four kinds of these: Times,
   Univers, Courier and a narrow fixed-pitch one (average width below `3C`).
+- Other narrow fixed-pitch fonts (family not `03 61`, for instance `Letter Gothic`) get in the window the face whose letters are
+  nearest in width: with the average width of the descriptor times the size (1/50 point) up to 26,200 the line printer's (72 WPU),
+  up to 32,700 Courier at 10 point (100), above that Courier at 12 point (120). Six average widths at 36 sizes, 2027-01-02.
+  Not followed: with `3A` and `3C` the first limit is lower (24,000).
+- A descriptor whose measures are all 0 is found by its name alone. WP then knows Times New Roman and Arrus;
+  `CG Times Regular`, `Courier Regular`, `Garamond Antiqua` and others come out in Bank Gothic Medium (page numbers of
+  four files).
+- Bold in print (30 descriptors of printer fonts with weight `90` or more, each put into a document and printed,
+  2027-01-02): Courier and slanted faces are bold. Upright Helvetica is bold from an average width of `32`
+  (regular up to `2F`), upright Times from `2E` (regular up to `2C`). Without a name both are bold. Class 5
+  (byte 18, low half) is Courier. Of 392 descriptors, 332 had the width of WP's letters before this. Still different:
+  fonts that WP fills in from its Cyrillic, Aachen or OCR-A faces for damaged measures, and some `Univers Regular` of
+  one printer that came out in Times.
+- Damaged Font codes of WP 5.x files hold text in place of measures. Their descriptors have weight `20` or `30`, and WP
+  prints most of them in Aachen (8 descriptors in 12 files; two kinds come out in OCR-A and Belwe Light, which
+  wordexact does not do). Text in Aachen also switches the spaces of the printer's fonts to their own width.
+- Printer fonts of family `07 99` (`Wingdings`) are printed in Aachen. Script fonts (kind `1C`) go by their family.
 - WP writes the metrics of the chosen face and prints with it, so the choice decides the line breaks.
 - The two fixed-pitch printer faces cannot be scaled; WP's window lays them out in the sizes they have
   (`font_choice::printer_size`):
@@ -336,7 +393,32 @@ The native figures are the same with Corel's fonts.
   does not raise the line in WP (10 point text, 24 point code: the line stays 190); a space after the
   code does. wordexact agrees in all 16 cases tried.
 
+**2027-01-02**, as users get it: line ends 132,701 of 133,383 old files, 20,192 of 20,319 native, 316 of 405 shipped; page
+counts 274 of 283 (WP's window or its print), 48 of 49, 99 of 99. About 190 of the 682 old line ends that differ are
+differences of counting: WP's copy of `82d6` has its lines beside a bullet broken anew in another way than WP prints them, and
+a line that ends at a hyphen with `BC` behind it is not counted as ended in WP's copy (`d4dd`).
+The same script with the build of 2027-01-01 gives 127,873, 20,165 and 316: the line ends of shipped files rose from 304
+because the reference was made anew (the old one lost a space at some line ends), not by the program.
+
+The old files were also printed by live WP (285; the prints are kept outside the repository, and seven of them stop early)
+and compared line by line: 273 of the 278 whole ones have WP's number of pages (not `0846` 60 for 62, `2be9` 30 for 28,
+`b290` 32 for 33, `e83f` 18 for 19 and a WP 1 file of the Macintosh), 212,006 of 226,349 lines stand at WP's height, 7,097 of
+7,910 rules.
+
+`compare_print.py --as-users`: lines at WP's height 84.3% native, 93.3% shipped, 86.0% fixtures; page counts 46 of 48, 96
+of 97, 13 of 14. Measured with the same script and references the build of 2027-01-01 has 78.6%, 89.6% and 86.0%; the 80.4%
+given for shipped files before came from the old references.
+
+Old files with another count in the window (here, WP's): `4d9d` 22, 21; `9c13` 52, 53; `1ff0` 58, 57; `2be9` 30, 28; `409d` 29, 28;
+`67e3` 123, 122; `76ed` 36, 35; `c9c4` 36, 35 (34 in print, here as well); `f139` 107, 108. In print all but `2be9` are right
+(`f139` is not known: its print stops early). `1ff0` has a damaged box code, behind
+which WP goes on reading 5,900 bytes further on; how it finds that place is not known. In `2495` (native, Cyrillic) WP
+prints one letter a line off the page from page 11 on; not imitated. Its page count here is right in the window (73) and 72 for
+74 in print. `d39c` has 215 pages in the window (WP 214), 213 in print as WP.
+
 ### Page counts of the old files (2027-01-01)
+
+This list is older than the figures above and no longer holds for most files.
 
 44 of the 283 old files have another page count here than in the cache of the comparison. They were
 looked at again in live WP 8.1 in two ways: the line walk (a new page begins where `?Line` falls), and
@@ -367,13 +449,12 @@ code ends: those of a table that goes on, and pages that hold only endnotes.
   Measured apart with ten lines and then a page box at the top of the page: a box 1000 high stays,
   and the lines before its code go below it (or beside it); a box 9000 high, which leaves no room for
   those lines, goes to the next page with everything after its code, and the ten lines stay where
-  they were. wordexact keeps such a box on the page of its code, over the text. The rule was tried
-  and taken out again: in `24be` (boxes at the foot of a page of columns) it made a page too many,
-  because the columns do not yet give way to page boxes as WP's do.
+  they were. wordexact does this since 2027-01-02, except on pages with columns (`24be`), which do not
+  give way to page boxes as WP's do.
 - Leading after a hard return (`D9 05` of WP 5.1): WP's converter writes the paragraph spacing
   `1 + extra / line` as wordexact does. The comparison of codes finds four such values unequal in three
   files (`76ed` 2.0 in WP and 1.858 here, `10f3` 1.602 and 1.5, `6470` 2.020 and 2.205 against 2.0):
-  the line height that is divided by is another one there. Not followed up.
+  the line height that is divided by is another one there. It is the one that is set, where one is (2027-01-02).
 - `409d`: the left margin is equal now; its unequal line ends come from the widths of its font.
 
 ## 9. Measuring with the cursor walk

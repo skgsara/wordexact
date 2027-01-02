@@ -291,7 +291,9 @@ impl<'a> Setter<'a> {
         }
         if items.iter().all(|n| matches!(n, EqNode::Space(_) | EqNode::Raise(_))) {
             let (ascent, descent) = look.text_height();
-            (out.ascent, out.descent) = (out.ascent.max(ascent + up), out.descent.max(descent - up));
+            // Spaces alone have no depth: an empty line of a stack is 165 high and not 208 (live probe, 40 formulas).
+            let descent = if items.iter().any(|n| matches!(n, EqNode::Raise(_))) { descent - up } else { 0 };
+            (out.ascent, out.descent) = (out.ascent.max(ascent + up), out.descent.max(descent));
         }
         out
     }

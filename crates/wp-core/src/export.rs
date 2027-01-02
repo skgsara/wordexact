@@ -331,7 +331,7 @@ pub fn unicode_to_winansi_opt(ch: char) -> Option<u8> {
         '’' => 0x92,
         '“' => 0x93,
         '”' => 0x94,
-        '•' => 0x95,
+        '•' | '∙' => 0x95,
         '–' => 0x96,
         '—' => 0x97,
         '˜' => 0x98,
@@ -788,6 +788,20 @@ fn format_byte_literal(byte: u8) -> String {
     s
 }
 
+/// A code, free in WinAnsiEncoding, for the glyph with which WP prints the typographic apostrophe in
+/// the fonts of a PostScript printer (`docs/re/09`).
+const PRINTED_QUOTES: [(u8, &str, char); 1] = [(0x81, "quotesingle", '’')];
+
+/// The string of a letter of the text.
+fn format_text_glyph(ch: char, style: &FontStyle) -> String {
+    if ch == '∙' && style.family.starts_with("Printer ") {
+        // The small bullet, character 4,3, is the printer's `periodcentered`.
+        return format_glyph_string('·');
+    }
+    let own = PRINTED_QUOTES.iter().find(|quote| quote.2 == ch && style.family.starts_with("Printer "));
+    own.map_or_else(|| format_glyph_string(ch), |quote| format_byte_literal(quote.0))
+}
+
 /// Format a literal PostScript/PDF string for a single character.
 fn format_glyph_string(ch: char) -> String {
     format_byte_literal(char_to_winansi(ch))
@@ -1086,6 +1100,36 @@ enum ResolvedFont {
     },
 }
 
+/// The ASCII quotes as WP prints them, and what they mean when text is copied from a PDF.
+const CURLY_QUOTES: [(u8, &str); 2] = [(39, "quoteright"), (96, "quoteleft")];
+const QUOTES_TO_UNICODE: &str = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /WEQuotesToUnicode def\n\
+/CMapType 2 def\n1 begincodespacerange\n<20> <FF>\nendcodespacerange\n3 beginbfchar\n<27> <0027>\n<60> <0060>\n<81> <2019>\n\
+endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
+
+/// Codes whose glyph is not that of WinAnsiEncoding, in every font.
+fn base14_differences() -> impl Iterator<Item = (u8, &'static str)> {
+    CURLY_QUOTES.into_iter().chain(PRINTED_QUOTES.map(|(code, glyph, _)| (code, glyph)))
+}
+
+/// Codes whose glyph in an embedded font is not that of WinAnsiEncoding: curly quotes and superscripts.
+fn pdf_overrides(afm: &AfmMetrics) -> Vec<(u8, &'static str)> {
+    let mut all: Vec<_> = base14_differences().filter(|(_, glyph)| afm.widths_by_name.contains_key(*glyph)).collect();
+    all.extend(superior_digit_overrides(afm));
+    all
+}
+
+/// Codes whose glyph in an embedded font is not that of the PostScript prologue.
+fn ps_overrides(afm: &AfmMetrics) -> Vec<(u8, &'static str)> {
+    let mut all: Vec<_> = [(39, "quoteright", "quotesingle"), (96, "quoteleft", "grave"), (0x81, "quotesingle", "quoteright")]
+        .into_iter()
+        .filter(|(_, curly, _)| !afm.widths_by_name.contains_key(*curly))
+        .map(|(code, _, straight)| (code, straight))
+        .collect();
+    all.extend(superior_digit_overrides(afm));
+    all
+}
+
 /// WinAnsi codes of superscript digits that an embedded font (such as TeX Gyre) names
 /// `two.superior` instead of the standard `twosuperior`; empty for conventionally named fonts.
 fn superior_digit_overrides(afm: &AfmMetrics) -> Vec<(u8, &'static str)> {
@@ -1100,6 +1144,11 @@ fn superior_digit_overrides(afm: &AfmMetrics) -> Vec<(u8, &'static str)> {
     })
     .map(|(code, _, own)| (code, own))
     .collect()
+}
+
+/// How far the shadow of a letter stands from it.
+fn shadow_offset_centipt(g: &PositionedGlyph) -> i64 {
+    i64::from(g.style.size_50pt) / 10
 }
 
 /// Text matrix that slants letters as WP 8.1 does for a font without italics: 15 to 64.
@@ -1358,15 +1407,17 @@ fn export_postscript_pages(
     ps.push_str("%%BeginProlog\n");
     ps.push_str("/WE_Dict 16 dict def\n");
     ps.push_str("WE_Dict begin\n");
-    // Re-encode any Base-14 or embedded Type 1 font to exact PDF WinAnsiEncoding parity.
+    // Re-encode any Base-14 or embedded Type 1 font to the PDF's encoding: WinAnsiEncoding with the two
+    // ASCII quotes of Adobe's StandardEncoding, which are curly. WP prints these.
     ps.push_str("/WE_MakeWinAnsi {\n");
     ps.push_str("  exch findfont dup length dict begin\n");
     ps.push_str("    { 1 index /FID ne { def } { pop pop } ifelse } forall\n");
     ps.push_str("    ISOLatin1Encoding dup length array copy\n");
-    ps.push_str("    dup 39 /quotesingle put\n");
+    ps.push_str("    dup 39 /quoteright put\n");
     ps.push_str("    dup 45 /hyphen put\n");
-    ps.push_str("    dup 96 /grave put\n");
+    ps.push_str("    dup 96 /quoteleft put\n");
     ps.push_str("    dup 128 /Euro put\n");
+    ps.push_str("    dup 129 /quotesingle put\n");
     ps.push_str("    dup 130 /quotesinglbase put\n");
     ps.push_str("    dup 131 /florin put\n");
     ps.push_str("    dup 132 /quotedblbase put\n");
@@ -1429,7 +1480,7 @@ fn export_postscript_pages(
             let _ = writeln!(ps, "/{name} /WE_{name} WE_MakeWinAnsi");
         }
         if let ResolvedFont::Embedded { afm, .. } = rf {
-            let overrides = superior_digit_overrides(afm);
+            let overrides = ps_overrides(afm);
             if !overrides.is_empty() {
                 let _ = writeln!(ps, "/WE_{name} findfont dup length dict begin");
                 ps.push_str("  { 1 index /FID ne { def } { pop pop } ifelse } forall\n");
@@ -2643,7 +2694,7 @@ fn render_ps_lines<'a>(
             } else {
                 let font_name = registry.font_name_for(&g.style);
                 let slanted = if registry.is_slanted(&g.style) { "_Slanted" } else { "" };
-                (format!("/WE_{font_name}{slanted}"), format_glyph_string(shown))
+                (format!("/WE_{font_name}{slanted}"), format_text_glyph(shown, &g.style))
             };
 
             if cur_font
@@ -2654,16 +2705,16 @@ fn render_ps_lines<'a>(
                 *cur_font = Some((ps_font_id, size_c));
             }
             if g.shadow {
-                emit_ps_rgb(ps, cur_rgb, (128, 128, 128));
-                let _ = writeln!(
-                    ps,
-                    "{lit} {} {} T",
-                    fmt_centipt(x_c + 60),
-                    fmt_centipt(y_c - 60)
-                );
+                // As WP prints it: the letter a twentieth of the size lower and further right, and over it an
+                // outlined white one.
+                let off = shadow_offset_centipt(g);
+                emit_ps_rgb(ps, cur_rgb, fg_rgb);
+                let _ = writeln!(ps, "{lit} {} {} T", fmt_centipt(x_c + off), fmt_centipt(y_c - off));
+                emit_ps_rgb(ps, cur_rgb, (255, 255, 255));
+                let _ = writeln!(ps, "{lit} {} {} T", fmt_centipt(x_c), fmt_centipt(y_c));
             }
             emit_ps_rgb(ps, cur_rgb, fg_rgb);
-            if g.outline {
+            if g.outline || g.shadow {
                 let _ = writeln!(ps, "{lit} {} {} TO", fmt_centipt(x_c), fmt_centipt(y_c));
             } else {
                 let _ = writeln!(ps, "{lit} {} {} T", fmt_centipt(x_c), fmt_centipt(y_c));
@@ -3607,7 +3658,7 @@ fn render_pdf_lines<'a>(
             let (font_name, lit) = if let Some(sym_byte) = should_route_to_symbol(g.ch) {
                 ("Symbol", format_byte_literal(sym_byte))
             } else {
-                (registry.font_name_for(&g.style), format_glyph_string(shown))
+                (registry.font_name_for(&g.style), format_text_glyph(shown, &g.style))
             };
             let matrix = registry.pdf_text_matrix(&g.style, g.ch);
 
@@ -3624,16 +3675,14 @@ fn render_pdf_lines<'a>(
                     content.push_str("0 Tr\n");
                     *cur_tr = 0;
                 }
-                emit_pdf_rgb(content, cur_rgb, (128, 128, 128));
-                let _ = writeln!(
-                    content,
-                    "{matrix} {} {} Tm {lit} Tj",
-                    fmt_centipt(x_c + 60),
-                    fmt_centipt(y_c - 60)
-                );
+                let off = shadow_offset_centipt(g);
+                emit_pdf_rgb(content, cur_rgb, fg_rgb);
+                let _ = writeln!(content, "{matrix} {} {} Tm {lit} Tj", fmt_centipt(x_c + off), fmt_centipt(y_c - off));
+                emit_pdf_rgb(content, cur_rgb, (255, 255, 255));
+                let _ = writeln!(content, "{matrix} {} {} Tm {lit} Tj", fmt_centipt(x_c), fmt_centipt(y_c));
             }
             // The letter under drawn strokes is not painted.
-            let want_tr = if matches!(missing, Some(Missing::Strokes(_))) { 3 } else { u8::from(g.outline) };
+            let want_tr = if matches!(missing, Some(Missing::Strokes(_))) { 3 } else { u8::from(g.outline || g.shadow) };
             if *cur_tr != want_tr {
                 if want_tr == 1 {
                     content.push_str("0.30 w\n");
@@ -3710,7 +3759,8 @@ fn build_pdf_page_labels(pages: &[&PageLayout]) -> String {
 fn build_tounicode_cmap() -> Vec<u8> {
     let mut entries = Vec::with_capacity(224);
     for b in 0x20u8..=0xFFu8 {
-        if let Some(ch) = winansi_to_unicode(b) {
+        let own = PRINTED_QUOTES.iter().find(|quote| quote.0 == b).map(|quote| quote.2);
+        if let Some(ch) = own.or_else(|| winansi_to_unicode(b)) {
             entries.push((b, ch as u32));
         }
     }
@@ -3786,8 +3836,8 @@ fn export_pdf_pages(
     for (name, rf) in &registry.fonts {
         match rf {
             ResolvedFont::Base14(_) => {
-                font_ids.insert(name.clone(), (next_id, None));
-                next_id += 1;
+                font_ids.insert(name.clone(), (next_id, Some((next_id + 1, 0, 0))));
+                next_id += 2;
             }
             ResolvedFont::Base14Symbol => {
                 font_ids.insert(name.clone(), (next_id, Some((next_id + 1, 0, 0))));
@@ -3956,11 +4006,15 @@ fn export_pdf_pages(
     for (name, rf) in &registry.fonts {
         let (obj_id, extra) = font_ids[name];
         match (rf, extra) {
-            (ResolvedFont::Base14(b14), None) => {
+            (ResolvedFont::Base14(b14), Some((quotes_id, _, _))) => {
+                let quotes: Vec<String> = base14_differences().map(|(code, glyph)| format!("{code} /{glyph}")).collect();
+                let quotes = quotes.join(" ");
                 let font_dict = format!(
-                    "<< /Type /Font /Subtype /Type1 /BaseFont /{b14} /Encoding /WinAnsiEncoding >>"
+                    "<< /Type /Font /Subtype /Type1 /BaseFont /{b14} /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [{quotes}] >> /ToUnicode {quotes_id} 0 R >>"
                 );
                 push_obj(&mut pdf, &mut offsets, obj_id, font_dict.as_bytes());
+                let cmap_obj = format!("<< /Length {} >>\nstream\n{QUOTES_TO_UNICODE}endstream", QUOTES_TO_UNICODE.len());
+                push_obj(&mut pdf, &mut offsets, quotes_id, cmap_obj.as_bytes());
             }
             (ResolvedFont::Base14Symbol, Some((sym_tu_id, _, _))) => {
                 let font_dict = format!(
@@ -3983,15 +4037,16 @@ fn export_pdf_pages(
                 },
                 Some((desc_id, fontfile_id, tounicode_id)),
             ) => {
+                let overrides = pdf_overrides(afm);
                 let widths: Vec<String> = (32u8..=255u8)
                     .map(|b| {
-                        let w = winansi_to_unicode(b)
-                            .map(|ch| afm.char_width_em(ch))
+                        let own = overrides.iter().find(|o| o.0 == b).and_then(|o| afm.widths_by_name.get(o.1).copied());
+                        let w = own
+                            .or_else(|| winansi_to_unicode(b).map(|ch| afm.char_width_em(ch)))
                             .unwrap_or(afm.default_width);
                         w.to_string()
                     })
                     .collect();
-                let overrides = superior_digit_overrides(afm);
                 let encoding = if overrides.is_empty() {
                     "/WinAnsiEncoding".to_string()
                 } else {
@@ -4324,9 +4379,9 @@ mod tests {
         let ps_text = String::from_utf8(ps1).expect("PS is ASCII");
         assert!(ps_text.starts_with("%!PS-Adobe-3.0\n"));
         assert!(ps_text.contains("%%BeginProlog\n"));
-        assert!(ps_text.contains("dup 39 /quotesingle put\n"));
+        assert!(ps_text.contains("dup 39 /quoteright put\n"));
         assert!(ps_text.contains("dup 45 /hyphen put\n"));
-        assert!(ps_text.contains("dup 96 /grave put\n"));
+        assert!(ps_text.contains("dup 96 /quoteleft put\n"));
         assert!(ps_text.contains("dup 156 /oe put\n"));
         assert!(ps_text.contains("%%Page: 1 1\n"));
         assert!(ps_text.contains("%%PageOrientation: Portrait\n"));

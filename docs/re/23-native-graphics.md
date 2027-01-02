@@ -62,6 +62,10 @@ Horizontal flags: bits 0-1 from the page edge, margins or columns; bits 2-3 left
 full. Vertical flags are alike; for a character box, bits 2-3 select top, bottom, center or
 baseline.
 
+The vertical offset of a character box does nothing (live probe, 2027-01-02: equations and text boxes, each alignment
+with offsets 0, 119 and -200; boxes of WP 5.x files have such offsets, `c9c4`).
+A box of the style Equation (-4) without spacing of its own has 100 inside on all four sides; those from WP 5.x, whose
+spacing is given, have the 100 only at the left and the right.
 WP 8.1 prints a character box without space around it, also where its border data gives outside space.
 A character box that begins a line stands beside the other boxes there, as text does.
 
@@ -239,8 +243,13 @@ Measured in live WP 8.1 with boxes 3600 high after 35, 41 and 45 lines of text:
 - A paragraph box that would reach below the text moves up until its foot is at the bottom margin,
   also above its own paragraph. The text there then runs beside it. The box goes to the next page
   only if the line with its code does.
+  Not understood yet: with a few lines left WP moves the line of the code and its box to the next page also where the
+  line still has room beside the box that moved up. With 48 lines to a page and a box 2000 high this was so for
+  `abc`, code after 47 lines; for a full line, `abc`, code after 45; for a full line, code after 46; for two full lines, code after 44
+  and 45. It was not so for a code that begins its paragraph, and not for a full line, code after 45. wordexact keeps the box.
 - Empty lines before a hard page or the end of the text stay on the page of the box, over it, when
-  there is no room below it. When text follows, the lines go below the box or to the next page.
+  there is no room below it, but not over a box as high as the text (see below). When text follows, the
+  lines go below the box or to the next page.
 - When a box begins its line and still fits on the page, but the line finds no room below it, the box
   stays and the text or return after it starts the next page (21 documents with two boxes, the second
   4500 to 5300 high after one of 5000). If the box does not fit either, both go to the next page.
@@ -252,8 +261,30 @@ saved by WP): the box stands on the page of its code, and the lines before the c
 those after it (box at the top: the first lines run beside it; box of full width or with text on
 neither side: all ten lines go below it; box 1500 below the top margin: the lines from the one that
 reaches it on run beside it). A box 9000 high, which leaves no room for the ten lines, goes to the
-next page with everything after its code. wordexact agrees except in the last case, where it keeps
-the box on the first page over the text ([note 27](27-line-breaking.md), page counts of the old files).
+next page with everything after its code. wordexact does the same since 2027-01-02, but on pages with
+columns ([note 27](27-line-breaking.md), section 4).
+
+## Size of text boxes
+
+Nine boxes printed by live WP (2027-01-02): an empty line behind the last return of the text counts in an automatic
+height. An automatic width is no more than the text needs, but a box without text keeps its width.
+
+## Graphics at a set place in a header
+
+Five documents printed by live WP (2027-01-02). A box or line at a set height on the paper stands there on the page
+on which the header is set, but a box not above the top margin of that page. On later pages with another top margin
+it moves with the margin, also beyond the edge of the paper. A line as thick as the page is high (WP 5.x files draw
+the rules beside numbered lines so: 12 long and 13,200 thick) is cut to 360 from the top and the bottom edge. wordexact
+drew such a line as wide as it is thick, a black page; that is repaired. A vertical line in a header that is as high
+as the page ends where the room of the text does, above the footers (prints of four files, 3,300 lines), and a box
+in a header is cut there too (`698f`, 290 pages).
+
+## Page boxes larger than the text
+
+Seven documents printed by live WP (2027-01-02). A box that counts from the margins of the page is no wider and no
+higher than the area of the text: one of 9840 by 13,400 becomes 7800 by 10,800. Moved down it stays 360 above the
+edge of the paper. An empty line behind a box that leaves no room makes a page of its own, also in front of a hard
+page; a hard page right behind the code does not. (Before, wordexact kept such lines over the box.)
 
 ## Captions
 

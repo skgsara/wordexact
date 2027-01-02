@@ -54,6 +54,9 @@ CORPUS = REF / "corpus" / "filtered"
 CACHE = REF / "real_files"
 DOCKER_IMAGE = "debian:bookworm-slim"
 SETS = ("legacy", "native", "shipped")
+# WP's layout of a WP 6-8 file without its stored line ends. `reflow.wpd` of earlier versions lost a space
+# wherever a line had ended behind two of them.
+REFLOW = "reflow2.wpd"
 
 # WP counts from the top of the document: PosPageNext either reaches a new page
 # or, on the last one, runs to the end of the document and then stays there.
@@ -114,7 +117,7 @@ class Xwp:
 
     def __init__(self, display: int, batch: Path):
         self.display, self.batch = display, batch
-        self.name = f"wordexact_real_{os.getpid()}"
+        self.name = f"{os.environ.get('WORDEXACT_CONTAINER', 'wordexact_real')}_{os.getpid()}"
         self.mounts: list[str] = []  # further arguments for `docker run`
         self.xvfb: subprocess.Popen | None = None
 
@@ -259,9 +262,12 @@ def without_soft_ends(data: bytes) -> bytes:
     while i < n:
         b, sub = data[i], data[i + 1] if i + 1 < n else 0
         size = 1 if b < 0xD0 else FIXED_LEN.get(b, 1) if b >= 0xF0 else max(u16(data, i + 2), 5)
-        if b in (0xCD, 0xCE, 0xCF) or (b == 0xD0 and sub in SOFT_ENDS):
-            # The end took the place of a space, except after a hyphen or a space.
-            out += b"" if out[-1] in (0x80, 0x84) else b"\x80"
+        if b in (0xCD, 0xCE, 0xCF) or (b == 0xD0 and sub in (1, 2, 3)):
+            # The end took the place of a space, also behind another space or a hyphen (checked in WP's
+            # print: `end. <CF>second` has two spaces).
+            out += b"\x80"
+        elif b == 0xD0 and sub in SOFT_ENDS:  # an end without a space
+            pass
         elif b in (0xCA, 0xCB, 0x87) or (b == 0xD0 and sub in (4, 5, 6, 0x17, 0x18, 0x19)):
             out += b"\xcc"
         elif b != 0xBC:
@@ -276,7 +282,7 @@ def run_reflow(files: list[dict], wp_cli: Path, display: int, batch_size: int, s
     """Have WP lay out WP 6-8 files from scratch."""
     def pending(f: dict) -> bool:
         c = f["cache"]
-        if f["set"] == "legacy" or not (c / "xwp.wpd").is_file() or (c / "reflow.wpd").is_file():
+        if f["set"] == "legacy" or not (c / "xwp.wpd").is_file() or (c / REFLOW).is_file():
             return False
         return retry or not (c / "reflow.failed").is_file()
 
@@ -337,7 +343,7 @@ def store(f: dict, batch: Path, i: int, status: str, saved: Path | None, pages, 
     c = f["cache"]
     if f.get("reflow"):
         if saved:
-            shutil.copyfile(saved, c / "reflow.wpd")
+            shutil.copyfile(saved, c / REFLOW)
         else:
             (c / "reflow.failed").write_text(status)
         return
@@ -495,8 +501,20 @@ class Wpd:
     def names(self, codes=None, depth=0) -> list[str]:
         """The formatting codes in order, without what cannot matter: prefix IDs and old values."""
         out: list[str] = []
-        in_note = False
+        in_note = in_system_style = False
+        # Between DD 00 and DD 01 WP puts in the fonts of the style, or none, when it opens the file.
+        at_style_end = foreign_fonts = False
         for b, sub, _f, pids, nd in self.main if codes is None else codes:
+            if b == 0xDD and sub in (0x00, 0x01):
+                foreign_fonts = sub == 0x00
+            elif foreign_fonts and b == 0xD4 and sub in (0x1A, 0x1B):
+                continue
+            if at_style_end and (b, sub) == (0xD4, 0x27):
+                continue  # from the end of the style, which WP puts there when it opens the file
+            at_style_end = (b, sub) in ((0xDD, 0x02), (0xDD, 0x03))
+            if in_system_style and (b, sub) != (0xDD, 0x0B):
+                continue  # WP's converter leaves it to WP to put these codes in when it opens the file
+            in_system_style = False
             if in_note:  # the styled number of a note reference, which WP supplies itself
                 in_note = not (b == 0xD7 and sub in (0x01, 0x03))
             elif (b, sub) == (0xDD, 0x0B):
@@ -506,6 +524,7 @@ class Wpd:
                 mark = b"\xdd\x0b\x0a\0\3\0\0\x0a\0\xdd"
                 if kind == 0x30 and mark in data and depth < 4:
                     out += self.names(list(self.codes(data[data.index(mark) + len(mark):])), depth + 1)
+                in_system_style = nd[2:3] != b"\xff"  # those of the user have their codes
             elif b < 0x82 or b in (0xCF, 0xF0):
                 out.append(chr(b) if 0x21 <= b < 0x80 else "x" if b in range(1, 0x21) or b == 0xF0 else " ")
             elif sub is None:
@@ -529,6 +548,8 @@ class Wpd:
                 return ":" + nd[3:7].hex()
             if (b, sub) == (0xD1, 0x03):
                 return ":" + nd[7:8].hex()
+            if (b, sub) == (0xD3, 0x12):  # bytes 3 and 4 are the prefix ID of the font
+                return ":" + nd[5:120].hex()
             return ":" + nd[:120].hex()
         if (b, sub) == (0xD4, 0x1B):
             return ":" + nd[:2].hex()
@@ -574,6 +595,19 @@ def gaps(names: list[str]) -> tuple[str, list[list[str]]]:
         elif n != " ":
             out[-1].append(n)
     return "".join(letters), out
+
+
+def as_opened(names: list[str]) -> list[str]:
+    """What is left of the codes when WP opens the file its converter wrote: attributes switched on and
+    off, or off and on, with nothing between go, and returns WP puts in front of some codes come.
+    wordexact's import does both, WP's converter does neither."""
+    out: list[str] = []
+    for n in names:
+        if out and {n[:3], out[-1][:3]} == {"F2:", "F3:"} and n[3:] == out[-1][3:]:
+            out.pop()
+        elif n != "B9":
+            out.append(n)
+    return out
 
 
 def code_differences(ours: list[str], wps: list[str]) -> tuple[int, int, collections.Counter]:
@@ -646,7 +680,7 @@ def compare_one(f: dict, cli: Path, tmp: Path) -> dict:
         # Boxes and lines of the main text that the layout leaves out.
         row["graphics_missing"] = lay["graphics_codes_not_shown"]
     # WP laid out imported files itself when it opened them.
-    laid_out = cache / ("xwp.wpd" if f["set"] == "legacy" else "reflow.wpd")
+    laid_out = cache / ("xwp.wpd" if f["set"] == "legacy" else REFLOW)
     if laid_out.exists():
         wp_breaks, our_breaks = Wpd(laid_out.read_bytes()).soft_breaks(), our_soft_breaks(lay)
         row["breaks"] = sum(wp_breaks.values())
@@ -658,7 +692,7 @@ def compare_one(f: dict, cli: Path, tmp: Path) -> dict:
     if f["set"] == "legacy":
         row["graphics_missing"] = sum(b == 0xDF for b, *_ in wp.main) - count[0xDF]
         a, b = squeeze(ours.text()), squeeze(wp.text())
-        total, same, diff = code_differences(ours.names(), wp.names())
+        total, same, diff = code_differences(as_opened(ours.names()), as_opened(wp.names()))
         row["codes"], row["codes_equal"], row["code_diff"] = total, same, dict(diff.most_common(40))
     else:
         a, b = squeeze(shown_text(ours, info)), squeeze(wp.text(notes=False))

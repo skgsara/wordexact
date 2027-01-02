@@ -86,15 +86,23 @@ fn lost_in_rounding(item: &PendingItem) -> i64 {
     if !OutputDevice::postscript_fonts() || !is_printer_face(&style.family) {
         return 0;
     }
-    let em = match item.kind {
-        PendingKind::Space => own_space_em(style),
-        _ => match EXACT.with_borrow(|m| m.get(&(*style, *ch)).copied()) {
-            Some(em) => i64::from(em),
-            None => return 0,
-        },
-    };
+    if item.kind == PendingKind::Space {
+        return rounded_off(own_space_em(style), style);
+    }
+    lost_by_letter(style, *ch)
+}
+
+fn rounded_off(em: i64, style: &FontStyle) -> i64 {
     let sub = em * i64::from(style.size_50pt);
     sub - div_round_i64(sub, SUB_WPU_PER_WPU) * SUB_WPU_PER_WPU
+}
+
+/// The same for the letter `ch` of a style, in 1/3000 WPU; 0 for one that was not set yet.
+pub(super) fn lost_by_letter(style: &FontStyle, ch: char) -> i64 {
+    if !OutputDevice::postscript_fonts() || !is_printer_face(&style.family) || is_from_symbol_font(ch) {
+        return 0;
+    }
+    EXACT.with_borrow(|m| m.get(&(*style, ch)).copied()).map_or(0, |em| rounded_off(i64::from(em), style))
 }
 
 /// Width of the space that a font of the PostScript printer has itself, in 1/1000 em.
@@ -113,8 +121,11 @@ fn see_symbols(items: &[PendingItem]) {
     }
     let mut own = OWN_SPACES.get();
     for (ch, style, _) in items.iter().filter_map(|it| it.glyph.as_ref()) {
-        if crate::export::unicode_to_winansi_opt(*ch).is_none() && !matches!(ch, '\u{25cf}' | 'μ' | '≥') {
+        if (*ch == '‘' || crate::export::unicode_to_winansi_opt(*ch).is_none()) && !ch.is_control() && !matches!(ch, '\u{25cf}' | 'μ' | '≥') {
             own = true;
+        } else if style.family.starts_with("Aachen") {
+            // This face stands in for fonts of symbols.
+            own |= *ch != ' ';
         } else if !is_printer_face(&style.family) && *ch != ' ' {
             own = false;
         }
@@ -187,9 +198,17 @@ fn dots(wpu: i64) -> i64 {
 
 fn unit(item: &PendingItem) -> i64 {
     match &item.glyph {
-        Some((_, style, _)) if is_printer_face(&style.family) => 1,
+        Some((ch, style, _)) if is_printer_face(&style.family) && !is_from_symbol_font(*ch) => 1,
         _ => DOT,
     }
+}
+
+/// Whether a character is in no font of the printer. WP prints it from its own symbol fonts, as bitmaps.
+fn is_from_symbol_font(ch: char) -> bool {
+    // The opening single quote too, though these fonts have one (all 1,057 characters of five sets printed).
+    ch == '‘' || !ch.is_ascii()
+        && crate::export::unicode_to_winansi_opt(ch).is_none()
+        && crate::export::unicode_to_adobe_symbol(ch).is_none()
 }
 
 /// Lower edge of an underline below the baseline and its thickness, and lower edge of a strikeout above
@@ -203,6 +222,8 @@ pub(super) fn bars(size_50pt: u32) -> (i32, i32, i32) {
 pub(super) struct PrintedLine {
     pub(super) offset: i64,
     pub(super) steps: Vec<i64>,
+    /// How much further left than in the layout the text behind a tab begins, in WPU, by item.
+    pub(super) back: Vec<i64>,
 }
 
 /// Places the items of a line that is `room` WPU wide. `natural` are their widths in the window
@@ -216,11 +237,12 @@ pub(super) fn place(
 ) -> PrintedLine {
     let mut steps: Vec<i64> = items.iter().map(advance).collect();
     let margin_align = items.iter().any(|it| {
-        matches!(it.tab_meta.as_ref().map(|m| m.target), Some(TabTarget::MarginCenter | TabTarget::MarginRight))
+        matches!(it.tab_meta.as_ref().map(|m| m.target), Some(TabTarget::MarginCenter { .. } | TabTarget::MarginRight))
     });
     // A tab ends at its place on the line, however wide the text before it came out. Aligned
     // text stands around that place with the width it has in print.
     let (mut at, mut printed, mut last) = (0i64, 0i64, 0usize);
+    let mut backs = vec![0; items.len()];
     for i in 0..items.len() {
         if !items[i].is_room() {
             at += natural[i];
@@ -245,12 +267,16 @@ pub(super) fn place(
         };
         at += natural[i];
         steps[i] = at - back - printed;
+        backs[i] = back;
         printed = at - back;
         last = i + 1;
     }
     let spare = room - printed;
+    // A space at the end of the line needs no room.
+    let space_behind: i64 = items.iter().zip(&steps).rev().take_while(|(it, _)| it.kind == PendingKind::Space).map(|(_, w)| w).sum();
     let mut offset = 0;
-    if spare < 0 && !margin_align && just != Justification::Left {
+    if spare < 0 && spare + space_behind >= 0 && !margin_align {
+    } else if spare < 0 && !margin_align && just != Justification::Left {
         // Text that came out wider than the line is pushed together from its start. With left
         // justification it runs over the margin.
         take_away(items, &mut steps, last, -spare);
@@ -276,7 +302,7 @@ pub(super) fn place(
             ahead += lost;
         }
     }
-    PrintedLine { offset: offset * SUB_WPU_PER_WPU, steps }
+    PrintedLine { offset: offset * SUB_WPU_PER_WPU, steps, back: backs }
 }
 
 fn take_away(items: &[PendingItem], steps: &mut [i64], from: usize, over: i64) {
