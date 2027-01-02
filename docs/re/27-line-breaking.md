@@ -381,8 +381,9 @@ The native figures are the same with Corel's fonts.
 
 **2027-01-02**, as users get it: line ends 131,960 of 133,383 old files, 20,192 of 20,319 native, 316 of 405 shipped; page
 counts 272 of 283 (WP's window or its print), 47 of 49, 99 of 99. The old files were also printed by live WP (285; the
-prints are kept outside the repository, and four of them stop early) and compared line by line: 271 have WP's number
-of pages, 210,804 of 226,349 lines stand at WP's height (91,287 before the work of this stream), 7,038 of 7,910 rules.
+prints are kept outside the repository, and seven of them stop early) and compared line by line: of the 278 whole
+ones 271 have WP's number of pages (not `0846` 60 for 62, `c9c4` 36 for 34, `1b12` 50 for 49, `2be9` 30 for 28, `b290` 32 for 33,
+`e83f` 18 for 19 and a WP 1 file of the Macintosh), 210,804 of 226,349 lines stand at WP's height (91,287 before the work of this stream), 7,038 of 7,910 rules.
 `compare_print.py --as-users`: lines at WP's height 84.7% native, 93.3% shipped, 86.0% fixtures; page counts 47 of 48, 96
 of 97, 13 of 14.
 
