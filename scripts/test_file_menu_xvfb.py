@@ -347,6 +347,37 @@ class FileMenu(Phase14):
         assert "Unsaved" in out, out  # QuickCorrect makes the capital
         return "OK (the text saved on the way is a version)"
 
+    def letters(self) -> str:
+        """Letters WordPerfect's format has no place for: a question before they become question marks."""
+        text = self.tmp / "letters.txt"
+        text.write_text("Plain \u4e2d\u6587 and \U0001f600.\n", encoding="utf-8")
+        g = self.start("--no-reveal-codes", text)
+        g.key("F3")
+        g.dialog("Save As", 5.0)
+        g.put("Filename/Current Selection:", str(self.tmp / "letters.wpd"))
+        g.pick("File Format:", "WordPerfect 6.x/7/8")
+        g.press("OK")
+        g.dialog("Save", 5.0)
+        g.shot("lost_letters")
+        g.press("Cancel")
+        self.quiet(g)
+        assert not (self.tmp / "letters.wpd").exists(), "saved without an answer"
+        g.key("F3")
+        g.dialog("Save As", 5.0)
+        g.put("Filename/Current Selection:", str(self.tmp / "letters.wpd"))
+        g.pick("File Format:", "WordPerfect 6.x/7/8")
+        g.press("OK")
+        g.dialog("Save", 5.0)
+        g.press("Save As...")
+        g.dialog("Save As", 5.0)
+        g.put("Filename/Current Selection:", str(self.tmp / "letters.rtf"))
+        g.pick("File Format:", "Rich Text Format (RTF)")
+        g.press("OK")
+        self.quiet(g)
+        assert "\u4e2d\u6587" in self.text(self.tmp / "letters.rtf")
+        assert not (self.tmp / "letters.wpd").exists()
+        return "OK (Cancel saves nothing, another format keeps the letters)"
+
     def font_options(self) -> str:
         """Underline Options and Initial Font in the Font dialog, and File Info of ExpressDocs."""
         doc = self.text_doc("under.wpd", "One two three\n")
@@ -621,7 +652,7 @@ class FileMenu(Phase14):
         self.quiet(g)
 
 
-CHECKS = ("formats", "manager", "express", "versions", "versions_dirty", "font_options", "sheets", "web", "mail", "remote_files", "printing", "dialogs_seen")
+CHECKS = ("formats", "letters", "manager", "express", "versions", "versions_dirty", "font_options", "sheets", "web", "mail", "remote_files", "printing", "dialogs_seen")
 
 
 def main() -> int:

@@ -1418,6 +1418,20 @@ impl ChromeHandles {
     }
 }
 
+/// Ask before letters become question marks. `None`: do not save. `Some(true)`: another name or format is wanted.
+fn ask_about_letters(state: &Rc<RefCell<AppState>>, format: Option<wp_core::DocumentFormat>) -> Option<bool> {
+    let (lost, name) = {
+        let st = state.borrow();
+        (st.letters_to_lose(format), st.document_display_name(st.active_document_index()))
+    };
+    let Some((count, first)) = lost else { return Some(false) };
+    let answer = dialogs::show_lost_letters_dialog(&name, count, &first)?;
+    if answer == dialogs::LostLetters::Save {
+        state.borrow_mut().agree_to_lose_letters(count);
+    }
+    Some(answer == dialogs::LostLetters::SaveAs)
+}
+
 fn try_save_current(state: &Rc<RefCell<AppState>>, force_save_as: bool) -> bool {
     let active = state.borrow().active_document_index();
     if state.borrow().is_macro_window(active) {
@@ -1429,7 +1443,14 @@ fn try_save_current(state: &Rc<RefCell<AppState>>, force_save_as: bool) -> bool 
         state.borrow().save_need()
     };
     let res = match need {
-        SaveNeed::Nothing => state.borrow_mut().save_in_place(None),
+        SaveNeed::Nothing => match ask_about_letters(state, None) {
+            Some(false) => state.borrow_mut().save_in_place(None),
+            Some(true) => match save_as(state) {
+                Some(r) => r,
+                None => return false,
+            },
+            None => return false,
+        },
         SaveNeed::FileName => match save_as(state) {
             Some(r) => r,
             None => return false,
@@ -1450,7 +1471,14 @@ fn try_save_current(state: &Rc<RefCell<AppState>>, force_save_as: bool) -> bool 
                     } else {
                         wp_core::DocumentFormat::Wpd68
                     };
-                    state.borrow_mut().save_in_place(Some(format))
+                    match ask_about_letters(state, Some(format)) {
+                        Some(false) => state.borrow_mut().save_in_place(Some(format)),
+                        Some(true) => match save_as(state) {
+                            Some(r) => r,
+                            None => return false,
+                        },
+                        None => return false,
+                    }
                 }
                 Some(dialogs::SaveFormatChoice::Original) => {
                     state.borrow_mut().save_in_place(None)
@@ -1513,6 +1541,10 @@ fn save_as(state: &Rc<RefCell<AppState>>) -> Option<Result<usize, String>> {
     let target = file_actions::ask_save_as(state, suggested.as_deref())?;
     let (chosen, with_password, target) = (target.format, target.password, target.path);
     let ext_format = chosen.or_else(|| wp_core::DocumentFormat::to_write_as(&target));
+    let format = if with_password { Some(wp_core::DocumentFormat::WpdEncrypted) } else { ext_format };
+    if ask_about_letters(state, format)? {
+        return save_as(state);
+    }
     if with_password {
         let pw = dialogs::show_password_dialog("Password Protection", "Password for this file:")?;
         let res = state.borrow_mut().save_document_file(

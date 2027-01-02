@@ -27,6 +27,22 @@ impl TablePlace {
 }
 
 impl Document {
+    /// The letters of the text that WordPerfect's own formats cannot hold: how many, and the first few different ones.
+    pub fn letters_without_a_place(&self) -> (usize, String) {
+        let (mut count, mut first) = (0, String::new());
+        for t in self.tokens().iter() {
+            if let Token::Char(c) = t {
+                if !crate::wpd::has_a_place(*c) {
+                    count += 1;
+                    if first.chars().count() < 12 && !first.contains(*c) {
+                        first.push(*c);
+                    }
+                }
+            }
+        }
+        (count, first)
+    }
+
     /// The tables of the text in order. One without a name has the name WP gives it, `TABLE A` and so on.
     pub fn table_places(&self) -> Vec<TablePlace> {
         let name = |at: usize, n: usize| {

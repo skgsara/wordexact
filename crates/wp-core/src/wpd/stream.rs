@@ -554,6 +554,11 @@ fn encode_token(token: &Token, out: &mut Vec<u8>) {
     }
 }
 
+/// Whether WordPerfect's files have a place for a letter. Others, such as Chinese ones, become question marks.
+pub fn has_a_place(ch: char) -> bool {
+    ch.is_ascii() || WP_INTL_SHORTHANDS.contains(&ch) || unicode_to_wp_extended_char(ch).is_some()
+}
+
 fn encode_char(ch: char, out: &mut Vec<u8>) {
     if ch == ' ' {
         // Space MUST be encoded as 0x80 (Soft Space), never 0x20 ('ß').

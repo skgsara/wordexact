@@ -241,6 +241,27 @@ pub fn confirm_drop_password_dialog(doc_name: &str, format: wp_core::DocumentFor
     button_dialog("Password Protection", &msg, ["&Cancel", "&Save"]) == Some(1)
 }
 
+/// What to do with letters that become question marks in WordPerfect's formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LostLetters {
+    Save,
+    SaveAs,
+}
+
+/// Ask before letters are lost for which WordPerfect's formats have no place. `None`: do not save.
+pub fn show_lost_letters_dialog(doc_name: &str, count: usize, first: &str) -> Option<LostLetters> {
+    let what = if count == 1 { "1 letter".to_string() } else { format!("{count} letters") };
+    let msg = format!(
+        "{doc_name} has {what} that WordPerfect's format has no place for:\n{first}\n\
+         They become question marks in the file. Word, RTF, HTML and plain text files can hold them."
+    );
+    match button_dialog("Save", &msg, ["&Cancel", "&Save", "Save &As..."])? {
+        1 => Some(LostLetters::Save),
+        2 => Some(LostLetters::SaveAs),
+        _ => None,
+    }
+}
+
 /// Ask whether condensing may replace subdocument files that were changed by something else.
 pub fn show_changed_subdocuments_dialog(paths: &[String]) -> bool {
     let msg = format!(

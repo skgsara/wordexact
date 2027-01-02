@@ -128,6 +128,8 @@ pub struct DocumentSession {
     disk_format: wp_core::DocumentFormat,
     /// Lock on the file at `file_path`.
     file_lock: FileLock,
+    /// So many letters without a place in the format may become question marks: that was asked.
+    lost_letters: usize,
     /// Password of an encrypted file, so that saving it again keeps it encrypted.
     password: Option<String>,
     /// Name (and original location) of a document reopened from a Timed Backup.
@@ -170,6 +172,7 @@ impl DocumentSession {
             backup_slot: None,
             backed_up_rev: None,
             dirty: false,
+            lost_letters: 0,
             selection_anchor: None,
             select_kind: Default::default(),
             preferred_x_wpu: None,
@@ -817,6 +820,11 @@ impl AppState {
                 continue;
             };
             let edited = self.sessions[i].document.clone();
+            let (lost, first) = edited.letters_without_a_place();
+            if lost > 0 {
+                let what = "WordPerfect's format has no place for these letters of a note, header or box, which became question marks";
+                self.save_warning = Some(format!("{what}:\n{first}"));
+            }
             self.active_session = parent;
             let mut kept = true;
             self.apply_m1_edit("Changed text", |doc, sel| {
@@ -4119,6 +4127,18 @@ impl AppState {
         };
         let (format, password) = (format.unwrap_or(s.disk_format), s.password.clone());
         self.save_document_file(&path, Some(format), password.as_deref())
+    }
+
+    /// Letters that a file in `format` would lose, if nobody has agreed to that yet: how many, and some of them.
+    pub fn letters_to_lose(&self, format: Option<wp_core::DocumentFormat>) -> Option<(usize, String)> {
+        use wp_core::DocumentFormat as F;
+        let wordperfect = matches!(format.unwrap_or(F::Wpd68), F::Wpd68 | F::WpdOle2 | F::WpdEncrypted | F::Wp51 | F::Wp50 | F::Wp42);
+        Some(self.document().letters_without_a_place()).filter(|(n, _)| wordperfect && *n > self.active().lost_letters)
+    }
+
+    /// The letters of now may be lost; only more of them are asked about again.
+    pub fn agree_to_lose_letters(&mut self, count: usize) {
+        self.active_mut().lost_letters = count;
     }
 
     /// Whether "Save" can write the format the active document's file has now.
