@@ -137,6 +137,9 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
   into the space around the box stays. Not done for pages with columns, which do not give way to page boxes here.
 - Footnotes may begin in the line spacing of the last line of text: with double spacing its second half does not
   count when WP sees how much of the notes fits (9 files with double spacing, 1,600 lines).
+- Whether a line fits on the page goes by the larger of its height and the height of a line in the font in force where
+  it begins, in front of its own codes (live probe, 8 documents: a line in 9 point after text in 12 point goes to
+  the next page though there is room for 9 point).
 - Center Page counts the footnotes of the page as used.
 - Paper size `D1 11`: without a printer WP lays landscape paper out as portrait; its print is landscape.
   wordexact does as the print does.

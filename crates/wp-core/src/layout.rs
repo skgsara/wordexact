@@ -8610,6 +8610,9 @@ fn layout_single_page(
             }
         }
 
+        // Height of a line in the font in force where the line begins, in front of its codes. WP takes the larger
+        // of this and the height of the line when it sees whether the line fits on the page (live probe).
+        let start_height = std::cell::Cell::new((usize::MAX, 0));
         // Whether a line of height `lh` (before line spacing) leaves the page.
         let overflows_page = |lines_empty: bool,
                               y_top: i32,
@@ -8622,7 +8625,7 @@ fn layout_single_page(
                 return false;
             }
             // The leading adjustment of the last line may reach into the margin.
-            let lh = lh - state.leading_wpu.max(0);
+            let lh = lh.max(start_height.get().1) - state.leading_wpu.max(0);
             let (earlier, new) = footnotes.split_at(earlier_footnotes.min(footnotes.len()));
             let gap = NoteSpace::of(&state.footnote_options, doc);
             !footnotes_allow_line(
@@ -8650,6 +8653,9 @@ fn layout_single_page(
 
         while idx < tokens.len() {
             max_inspected_tok = max_inspected_tok.max(idx);
+            if start_height.get().0 != line_start_tok {
+                start_height.set((line_start_tok, default_metrics_for(&line_start_state, metrics).line_height_wpu));
+            }
             let tok = page_end::wake_at(tokens, idx);
             // A run of kept lines is plain characters up to a hard return.
             if new_run.is_some() && !matches!(&tokens[idx], Token::Char(_) | Token::HardReturn) {
