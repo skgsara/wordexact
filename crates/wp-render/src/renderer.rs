@@ -741,8 +741,20 @@ impl RenderedView {
     /// Every graphics box of the text on the screen: its token and its place in canvas pixels, the
     /// topmost box last.
     pub fn boxes_px(&self) -> Vec<(usize, DirtyRect)> {
+        self.box_rects_px().map(|(at, r, _)| (at, r)).collect()
+    }
+
+    /// What the handles of a selected box stand around: the box with its caption, one pixel more at the left and
+    /// above, two at the right and below. Measured in WP's window (note 29, section 9.19).
+    pub fn box_outline_px(&self, at: usize) -> Option<DirtyRect> {
+        let (_, r, [above, below]) = self.box_rects_px().filter(|b| b.0 == at).last()?;
+        Some(DirtyRect { x: r.x - 1, y: r.y - above - 1, w: r.w + 3, h: above + below + 3 })
+    }
+
+    /// The box of each code with what it takes above and below its upper edge, the caption with it.
+    fn box_rects_px(&self) -> impl Iterator<Item = (usize, DirtyRect, [i32; 2])> + '_ {
         let px = |wpu: i32| self.scale.wpu_to_px(wpu, self.dpi);
-        let on_page = |r: &PageScreenRect| {
+        let on_page = move |r: &PageScreenRect| {
             let page = self.document_layout.pages.get(r.page_index);
             let (x, y, top) = (r.x, r.y, r.content_y_offset_wpu);
             page.into_iter().flat_map(|p| &p.graphics_boxes).filter(|b| b.token_index > 0).map(move |b| {
@@ -752,10 +764,13 @@ impl RenderedView {
                     w: px(b.width_wpu),
                     h: px(b.height_wpu),
                 };
-                (b.token_index, rect)
+                let caption = || b.caption_lines.iter();
+                let above = caption().map(|l| b.y_wpu - l.y_top_wpu).max().unwrap_or(0).max(0);
+                let below = caption().map(|l| l.y_top_wpu + l.line_height_wpu - b.y_wpu).max().unwrap_or(0);
+                (b.token_index, rect, [px(above), px(below.max(b.height_wpu))])
             })
         };
-        self.page_rects.iter().flat_map(on_page).collect()
+        self.page_rects.iter().flat_map(on_page)
     }
 
     /// Return the `LayoutComment` whose left-margin Motif bubble contains `(px_x, px_y)`, if any.

@@ -279,7 +279,7 @@ output (`cvt`) and its print:
 
 Seen in WP: a warning, *Web View*, that formatting can be lost, with *Do not show me this message next time I choose Web
 View*, Yes and No. Then a gray (`C0C0C0`) ground, text as wide as the window with margins of 0.1 inch, no page ends, and
-about 200 WPU above every paragraph. Another view brings the document back.
+220 WPU above every paragraph. Another view brings the document back.
 
 The saved file of a Web page differs from the one before in three places:
 
@@ -292,8 +292,10 @@ The saved file of a Web page differs from the one before in three places:
 Page view took the codes out again.
 
 wordexact writes the same codes (`crates/wp-core/src/web_page.rs`) and shows a file with this byte as a Web page. The
-rows of WP's own file stand at the same heights to one pixel for each paragraph, measured from a capture, and the lines are
-as wide to 8 pixels of 806.
+space between two paragraphs is 220 WPU whatever the size of the letters: nine paragraphs of each of 8, 10, 12, 18, 24 and
+36 point stand as far from each other as in WP's window, to one pixel over the whole run (2027-01-02). The nine lines of
+`phase2_gate.wpd` stand in WP's rows. Not explained: in the six documents that begin with a font size code all lines stand
+4 to 10 pixels lower in WP, by the same amount from the first line to the last.
 
 Differences:
 

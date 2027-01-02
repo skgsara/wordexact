@@ -14,8 +14,9 @@ const PACKET_BORDER: u8 = 0x44;
 const IS_WEB_PAGE: usize = 6;
 /// Left and right margin in the window.
 pub(crate) const SIDE_MARGIN_WPU: i32 = 120;
-/// Space above every paragraph.
-pub(crate) const PARAGRAPH_SPACE_WPU: i32 = 200;
+/// Space above every paragraph: the 200 of the border and 20 more, whatever the size of the letters. Measured in
+/// WP's window with nine paragraphs of each of 8, 10, 12, 18, 24 and 36 point.
+pub(crate) const PARAGRAPH_SPACE_WPU: i32 = 220;
 
 /// The packet as WP writes it into a new document.
 pub(crate) fn web_settings() -> Vec<u8> {

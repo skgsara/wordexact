@@ -599,13 +599,13 @@ impl DocumentCanvas {
                         );
                         y0 += sh;
                     }
-                    if let Some((_, r)) = selected {
+                    if let Some((at, r)) = selected {
                         // Not over the Reveal Codes pane.
                         let view = st.rendered();
                         let h = if view.show_reveal_codes { view.split_y_px as i32 } else { inner_h };
                         let (ox, oy) = (wx + CANVAS_BEZEL_PX, wy + CANVAS_BEZEL_PX);
                         draw::push_clip(ox, oy, inner_w, h.min(inner_h));
-                        draw_handles(r, ox, oy);
+                        draw_handles(view.box_outline_px(at).unwrap_or(r), ox, oy);
                         if let Some((grip, [x0, y0, x, y])) = box_drag.get() {
                             draw_outline(grip.drag(r, x - x0, y - y0), ox, oy);
                         }
