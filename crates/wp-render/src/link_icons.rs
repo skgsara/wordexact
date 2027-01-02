@@ -24,6 +24,15 @@ pub(crate) fn row(rect: &PageScreenRect, line: (i32, i32), height: i32, scale: S
     top + (scale.wpu_to_px(line.1, dpi) - height).max(0) / 2
 }
 
+/// Whether the text of a packet has a Tab Set code.
+fn sets_tabs(data: &[u8]) -> bool {
+    let size = |at: usize| data.get(at..at + 2).map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])));
+    data.windows(2).enumerate().filter(|(_, w)| *w == [0xD3, 0x04]).any(|(i, _)| {
+        // The code ends with its size and group again.
+        size(i + 2).is_some_and(|n| n > 8 && data.get(i + n - 1) == Some(&0xD3) && size(i + n - 3) == Some(n))
+    })
+}
+
 /// The icons of the pages `shown`. `links`: those of linked spreadsheets too.
 pub(crate) fn places<'a>(
     doc: &Document,
@@ -38,7 +47,16 @@ pub(crate) fn places<'a>(
         let page = &layout.pages[rect.page_index];
         let lines = || page.lines.iter();
         let first_of = |lines: &[wp_core::LayoutLine]| lines.iter().map(|l| l.start_token).min();
+        // The notes at the foot that set tabs, most often with the style for notes.
+        for l in page.footnote_lines.iter().chain(&page.endnote_lines) {
+            let packet = || doc.wpd_prefix()?.packet_by_id(l.first_of_part()?);
+            if packet().is_some_and(|p| sets_tabs(&p.data)) {
+                out.push((rect.x + 3, row(rect, (l.y_top_wpu, l.line_height_wpu), 13, scale, dpi), Kind::Tabs));
+            }
+        }
         let Some(a) = first_of(&page.lines) else { continue };
+        // So do the codes before the first line of the document.
+        let a = if rect.page_index == 0 { 0 } else { a };
         // Codes behind the last line of a page belong to it.
         let b = layout.pages.get(rect.page_index + 1).and_then(|p| first_of(&p.lines)).unwrap_or(doc.tokens().len());
         for i in a..b.min(doc.tokens().len()) {
@@ -91,9 +109,10 @@ pub(crate) fn draw(buf: &mut PixelBuffer, icons: &[LinkIcon], clip: [i32; 4]) {
                 }
             }
             Kind::Tabs => {
-                bar(0, 6, 14, 1, ink);
+                let arrow = [140, 140, 140, 255];
+                bar(0, 6, 14, 1, arrow);
                 for step in 1..4 {
-                    bar(13 - step, 6 - step, 1, 2 * step + 1, ink);
+                    bar(13 - step, 6 - step, 1, 2 * step + 1, arrow);
                 }
                 bar(15, 1, 2, 11, blue);
                 bar(18, 3, 3, 1, blue);
