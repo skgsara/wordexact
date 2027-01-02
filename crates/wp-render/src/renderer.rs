@@ -1651,6 +1651,7 @@ impl PageRenderer {
 
             // Subtle #CCCCCC margin guidelines (left/right only in Draft View).
             let mut guide_cols = [i32::MIN; 2];
+            let mut over: Vec<[i32; 4]> = Vec::new();
             let is_label = shares_sheet && page.sheet.is_some_and(|s| s.labels);
             if is_label {
                 // Labels that touch are told apart by a line.
@@ -1663,12 +1664,13 @@ impl PageRenderer {
                 guide_cols = [ml_x, mr_x];
                 buf.fill_rect_clipped(ml_x, sheet_y, 1, paper_h, margin_guide, doc_clip);
                 buf.fill_rect_clipped(mr_x, sheet_y, 1, paper_h, margin_guide, doc_clip);
+                over.push([mr_x, sheet_y, 1, paper_h]);
                 if !is_draft {
                     let mt_y = wpu_to_screen_y(page.margin_top_wpu);
                     let mb_y = wpu_to_screen_y(page.page_height_wpu - page.margin_bottom_wpu) - 1;
                     buf.fill_rect_clipped(sheet_x, mt_y, sheet_w, 1, margin_guide, doc_clip);
                     buf.fill_rect_clipped(sheet_x, mb_y, sheet_w, 1, margin_guide, doc_clip);
-
+                    over.extend([[sheet_x, mt_y, sheet_w, 1], [sheet_x, mb_y, sheet_w, 1]]);
                 }
             }
             if !is_label && !is_draft && config.guides.header_footer {
@@ -1699,7 +1701,7 @@ impl PageRenderer {
                 self.draw_layout_lines(
                     buf,
                     &page.watermark_lines,
-                    Ground { left_wpu: 0, guides: &guides, in_box: false },
+                    Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
                     None,
                     sheet_x,
                     sheet_y,
@@ -1876,7 +1878,7 @@ impl PageRenderer {
             self.draw_layout_lines(
                 buf,
                 &page.other_lines,
-                Ground { left_wpu: 0, guides: &guides, in_box: false },
+                Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
                 None,
                 sheet_x,
                 sheet_y,
@@ -1895,7 +1897,7 @@ impl PageRenderer {
             self.draw_layout_lines(
                 buf,
                 &page.lines,
-                Ground { left_wpu: 0, guides: &guides, in_box: false },
+                Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
                 sel,
                 sheet_x,
                 sheet_y,
@@ -1946,7 +1948,7 @@ impl PageRenderer {
                 self.draw_layout_lines(
                     buf,
                     &page.line_numbers,
-                    Ground { left_wpu: 0, guides: &guides, in_box: false },
+                    Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
                     None,
                     sheet_x,
                     sheet_y,
@@ -1965,7 +1967,7 @@ impl PageRenderer {
                 self.draw_layout_lines(
                     buf,
                     &page.footnote_lines,
-                    Ground { left_wpu: 0, guides: &guides, in_box: false },
+                    Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
                     None,
                     sheet_x,
                     sheet_y,
@@ -1984,7 +1986,7 @@ impl PageRenderer {
                 self.draw_layout_lines(
                     buf,
                     &page.endnote_lines,
-                    Ground { left_wpu: 0, guides: &guides, in_box: false },
+                    Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
                     None,
                     sheet_x,
                     sheet_y,
@@ -2004,7 +2006,7 @@ impl PageRenderer {
                     self.draw_layout_lines(
                         buf,
                         &page.header_lines,
-                        Ground { left_wpu: 0, guides: &guides, in_box: false },
+                        Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
                         None,
                         sheet_x,
                         sheet_y,
@@ -2023,7 +2025,7 @@ impl PageRenderer {
                     self.draw_layout_lines(
                         buf,
                         &page.footer_lines,
-                        Ground { left_wpu: 0, guides: &guides, in_box: false },
+                        Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
                         None,
                         sheet_x,
                         sheet_y,
@@ -2042,7 +2044,7 @@ impl PageRenderer {
                     self.draw_layout_lines(
                         buf,
                         std::slice::from_ref(pn_line),
-                        Ground { left_wpu: 0, guides: &guides, in_box: false },
+                        Ground { left_wpu: 0, guides: &guides, in_box: false, over: (&over, margin_guide) },
                         None,
                         sheet_x,
                         sheet_y,
@@ -2567,7 +2569,7 @@ impl PageRenderer {
                 self.draw_layout_lines(
                     &mut upright,
                     lines,
-                    Ground { left_wpu: gbox.content_x_wpu, guides: &[], in_box: true },
+                    Ground { left_wpu: gbox.content_x_wpu, guides: &[], in_box: true, over: (&[], [0; 4]) },
                     None,
                     0,
                     0,
@@ -2599,7 +2601,7 @@ impl PageRenderer {
                 self.draw_layout_lines(
                     buf,
                     lines,
-                    Ground { left_wpu: gbox.x_wpu, guides: &[], in_box: true },
+                    Ground { left_wpu: gbox.x_wpu, guides: &[], in_box: true, over: (&[], [0; 4]) },
                     None,
                     corner[0],
                     corner[1],
@@ -2717,7 +2719,7 @@ impl PageRenderer {
             self.draw_layout_lines(
                 buf,
                 &gbox.caption_lines,
-                Ground { left_wpu: gbox.x_wpu, guides: &[], in_box: true },
+                Ground { left_wpu: gbox.x_wpu, guides: &[], in_box: true, over: (&[], [0; 4]) },
                 None,
                 corner[0],
                 corner[1],
@@ -2874,6 +2876,13 @@ impl PageRenderer {
                     let st_y = gy - strikeout_rows(&g.style, render_dpi, self.catalog.is_fixed_pitch(&g.style));
                     buf.fill_rect_clipped(gx, st_y, (next_gx - gx + 1).max(1), 1, fg, text_clip);
                 }
+            }
+            for &[x, y, w, h] in ground.over.0.iter().filter(|_| !standing.in_cell && !line.glyphs.is_empty()) {
+                // Only under the text: a box may stand beside it.
+                let ends = [columns.first(), columns.last()].map(|c| sheet_x.saturating_add(c.copied().unwrap_or(0)));
+                let wide = line.glyphs.last().map_or(0, |g| px(i64::from(g.advance_wpu)) + 2);
+                let under = [text_clip[0].max(ends[0]), doc_clip[1].max(line_top_px), doc_clip[2].min(ends[1] + wide), text_clip[3]];
+                buf.fill_rect_clipped(x, y, w, h, ground.over.1, under);
             }
         }
     }
@@ -3566,6 +3575,9 @@ struct Ground<'a> {
     guides: &'a [i32],
     /// The text of a graphics box.
     in_box: bool,
+    /// Guide lines the text runs over at the right and below, in pixels (x, y, width, height), and their color:
+    /// WP draws them again over the letters.
+    over: (&'a [[i32; 4]], [u8; 4]),
 }
 
 /// Each line with its standing. `lines` are in their order in the document.

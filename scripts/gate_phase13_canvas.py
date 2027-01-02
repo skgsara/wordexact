@@ -11,6 +11,8 @@ compared, without tolerance:
   ink    dark pixels of WP's picture that are dark here too, and dark pixels only here
   other  pixels of any other color than in WP's picture
 
+The places where WP's cursor stood while the pictures were taken are not compared, a few columns one pixel
+wide and as high as a line, nor the gaps and dots it left in the guide lines at the margins.
 The last pixel row of the area is the frame of WP's window and its second scroll bar lies over the rows
 below a page that is wider than the window: they are not compared. Nor is a page on whose place WP's picture
 shows nothing at all, as `phase9_m2_longdoc` page 3, where WP's window does not follow its cursor.
@@ -26,7 +28,7 @@ gate means "no worse than recorded", not "the same as WP".
   python3 scripts/gate_phase13_canvas.py --zoom 75 150 --only phase2 --diff /tmp/d
 
 WP's pictures are taken once (wp_window.py, about 2 s a page) and kept in the gitignored
-`reference/canvas_work/window/`. Needs Docker, Xvfb and ImageMagick for the first run only.
+`reference/canvas_work/seen/`. Needs Docker, Xvfb and ImageMagick for the first run only.
 """
 from __future__ import annotations
 
@@ -64,6 +66,29 @@ def ink_rows(png: Path, area: tuple[int, int, int, int]) -> list[int]:
     bits = raw.translate(table)[::-1]  # the last pixel becomes the highest bit
     n = len(bits)
     return [int(bits[n - (r + 1) * w:n - r * w], 2) for r in range(h)]
+
+
+def unseen(png: Path) -> list[int]:
+    """The places where WP's cursor stood, as `ink_rows` gives the dark pixels: those marked by `wp_window`,
+    and what the cursor left in an upright guide line, a gap as high as a line or a single black dot."""
+    x, y, w, h = W.AREA
+    rgb = subprocess.run(["convert", str(png), "-crop", f"{w}x{h}+{x}+{y}", "+repage", "-depth", "8", "rgb:-"],
+                         capture_output=True, check=True).stdout
+    red, green, blue = rgb[0::3], rgb[1::3], rgb[2::3]
+    hidden = [0] * h
+    for at in re.finditer(rb"\x00+", green):  # the mark has no green
+        for i in range(*at.span()):
+            if red[i] == blue[i] == 255:
+                hidden[i // w] |= 1 << i % w
+    for c in range(1, w - 1):
+        column = green[c::w]
+        if column.count(204) < 300:
+            continue
+        for gap in re.finditer(rb"(?<=\xcc)(?:\xff{1,30}|\x00)(?=\xcc)", column):
+            for r in range(*gap.span()):
+                if column[r] or green[r * w + c - 1] == green[r * w + c + 1] == 255:
+                    hidden[r] |= 1 << c
+    return hidden
 
 
 def count(rows: list[int]) -> int:
@@ -126,6 +151,8 @@ def measure(wpd: Path, zoom: int, pages: int, pics: dict, cli: Path, env: dict, 
     rows = h - 25 if is_wide else h - 1
     for page in range(1, pages + 1):
         wp = ink_rows(pics[wpd, zoom, page], W.AREA)[:rows]
+        cursor = unseen(pics[wpd, zoom, page])[:rows]
+        wp = [r & ~c for r, c in zip(wp, cursor)]
         is_shown = count(wp) > 0
         drawn = render(cli, wpd, zoom, page, env, tmp, (wide, h))
         us = ink_rows(drawn, (0, 0, wide, h))[:rows]
@@ -138,9 +165,12 @@ def measure(wpd: Path, zoom: int, pages: int, pics: dict, cli: Path, env: dict, 
             right, below = paper["page_width_wpu"] // q - 1, paper["page_height_wpu"] // q - 1
             wp, us = ([r & ((1 << right) - 1) if y < below or page > 1 else 0 for y, r in enumerate(x)] for x in (wp, us))
         shift = 0 if page == 1 else page_shift(wp, us)
+        us = [r & ~cursor[i + shift] if 0 <= i + shift < rows else r for i, r in enumerate(us)]
         both = common(wp, us, shift)
         if zoom >= 100 and is_shown:
-            got["other"] += other_colors(pics[wpd, zoom, page], drawn, scroll, shift, (w, rows))
+            # No color of ours is that of the cursor's places.
+            hidden = count([c for i, c in enumerate(cursor) if 0 <= i - shift < rows])
+            got["other"] += other_colors(pics[wpd, zoom, page], drawn, scroll, shift, (w, rows)) - hidden
         got["ink"] += both
         got["wp_ink"] += count(wp)
         seen = [r for i, r in enumerate(us) if 0 <= i + shift < len(wp)]
