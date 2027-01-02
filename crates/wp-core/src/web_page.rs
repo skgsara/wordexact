@@ -136,10 +136,10 @@ mod tests {
         let (wide, narrow) = (lines(40_000), lines(8000));
         assert_eq!(wide.len(), 3);
         assert!(narrow.len() > 3);
-        // 200 above every paragraph, and lines of 12 pt.
-        assert_eq!(wide[0], (120, 200));
+        // 220 above every paragraph, as measured in WP's window, and lines of 12 pt.
+        assert_eq!(wide[0], (120, 220));
         let line = narrow[2].1 - narrow[1].1;
-        assert_eq!(wide[1].1 - wide[0].1, line + 200);
+        assert_eq!(wide[1].1 - wide[0].1, line + 220);
 
         doc.set_web_page(false);
         assert!(!doc.is_web_page());
