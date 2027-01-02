@@ -1071,6 +1071,54 @@ class Phase14(Suite):
         assert any("Typesetting" in e.replace("&", "") for e in menus), "the usual menus do not come back"
         return "OK"
 
+    def review(self) -> str:
+        """Letters without a place in a footnote are told at once, a macro behind a link is asked about, and the
+        columns dialog draws and shows its border."""
+        text = self.tmp / "kanji.txt"
+        text.write_text("\u4e2d\u6587", encoding="utf-8")
+        g = self.start("--no-reveal-codes", text)
+        g.key("ctrl+a", "ctrl+c", "ctrl+End")
+        g.choose("Insert/Footnote/Create")
+        g.key("ctrl+v")
+        g.shot("note_letters")
+        g.key("ctrl+F4")
+        box = [w for w in g.wait_windows(lambda w: len(w) == 2, 5.0) if w != g.main]
+        g.shot("note_letters_lost")
+        g.run("windowfocus", "--sync", box[0])
+        g.key("Return")
+        g.no_dialog()
+        g.proc.kill()
+
+        doc = self.make("macro_link.wpd", {"cmd": "insert_hyperlink", "target": "macro:nothing", "label": "Click here now"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        x, y, _, _ = self.geometry(g)
+        g.run("mousemove", x + 150, y + 196)
+        g.run("click", 1)
+        g.dialog("Hyperlink", 5.0)
+        g.shot("macro_link")
+        g.press("No")
+        g.no_dialog()
+        g.proc.kill()
+
+        doc = self.make("column_border.wpd", {"cmd": "insert_text", "text": "Above"})
+        g = self.start("--no-reveal-codes", "--hide-cursor", doc)
+        g.key("ctrl+End", "Return")
+        g.choose("Format/Columns...")
+        g.dialog("Define Columns", 5.0)
+        g.press("Border/Fill...")
+        g.dialog("Column Border", 5.0)
+        g.pick("Border Style:", "Double")
+        g.press("OK")
+        g.no_dialog()
+        g.type("one")
+        g.shot("column_border")
+        x, y, w, h = self.geometry(g)
+        dark = self.pixels(g, f"400x30+{x + 300}+{y + 215}", "black")
+        assert dark >= 800, f"{dark} black pixels where two lines of 400 stand"
+        codes, _ = self.saved(g, doc)
+        assert "[Col Border][Col Def]" in codes, codes
+        return "OK (lost letters told at once, macro asked about, border around columns)"
+
     def exit_all(self) -> str:
         """File > Exit ends the windows that were opened from this one too, as in WP."""
         doc = self.make("one.wpd", {"cmd": "insert_text", "text": "Text one"})
@@ -1100,7 +1148,7 @@ class Phase14(Suite):
 CHECKS = ("blank", "keys", "dialogs", "views", "menus", "commands", "windows", "format", "bars", "symbols",
           "parts", "borders", "fit", "othercodes", "undelete",
           "wpdialogs", "faults", "linenumbers", "dropcap", "pageborder", "typesetting", "notes", "document_settings",
-          "view_toggles", "quickformat", "outline", "tables", "pages", "webmenus", "exit_all")
+          "view_toggles", "quickformat", "outline", "tables", "pages", "webmenus", "exit_all", "review")
 
 
 def main(suite_class=Phase14, checks=CHECKS, about: str | None = __doc__, folder: str = "phase14_gui") -> int:

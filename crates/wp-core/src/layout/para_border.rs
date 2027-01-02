@@ -304,9 +304,9 @@ impl ParagraphBorder {
         }
     }
 
-    /// The line between two columns. WP leaves it out inside a border.
+    /// The line between two columns. WP leaves it out of its style Column All around columns, which has a line on every side.
     pub(super) fn between_columns(&self) -> Option<&LineStyle> {
-        let around = self.border.as_ref().is_some_and(|b| b.edges.iter().any(Option::is_some));
+        let around = self.border.as_ref().is_some_and(|b| b.edges.iter().all(Option::is_some));
         self.between.as_ref().filter(|_| !around)
     }
 }

@@ -147,6 +147,10 @@ fn write_to(dir: &Path, text: &str, codes: &CopiedText, prefix: Option<&WpdPrefi
     doc.insert_copied_from(prefix, codes);
     // First the codes: a window that reads in between finds the old text and leaves them alone.
     _ = fs::remove_file(dir.join(TEXT));
+    // The file has no place for some letters. The text alone, which other windows get from the system, has them.
+    if doc.letters_without_a_place().0 > 0 {
+        return;
+    }
     if fs::write(dir.join(CODES), doc.to_wpd_bytes()).is_ok() {
         _ = fs::write(dir.join(TEXT), text);
     }
@@ -188,6 +192,9 @@ mod tests {
         assert!(read_from(&dir, "other").is_none(), "what another program copied since");
         let (codes, _) = read_from(&dir, "ab").unwrap();
         assert!(codes.tokens().contains(&Token::AttrOn(Attribute::Bold)));
+        doc.insert_str("\u{6F22}");
+        write_to(&dir, "ab\u{6F22}", &doc.copied_range(doc.min_cursor(), doc.tokens().len()), doc.wpd_prefix());
+        assert!(read_from(&dir, "ab\u{6F22}").is_none(), "the letter would come as a question mark");
         fs::remove_dir_all(dir).unwrap();
     }
 }

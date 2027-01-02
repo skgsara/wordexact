@@ -535,6 +535,7 @@ pub fn show_toolbars_dialog(bars: &[(&str, bool)]) -> Option<Vec<bool>> {
     title.set_label_font(Font::HelveticaBold);
     title.set_label_size(12);
     let mut list = fltk::browser::CheckBrowser::new(6, 26, 248, 176, None);
+    crate::reference_forms::use_keys(&mut list);
     list.set_text_size(12);
     for (name, on) in bars {
         list.add(name, *on);

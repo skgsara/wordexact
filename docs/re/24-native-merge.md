@@ -232,10 +232,16 @@ with block protect. `0xD2 0x03` is no column type but **Col Border**: with a bor
 that of boxes (see [23](23-native-graphics.md)) with a fifth edge, bit `10`: the line between columns.
 wordexact draws that line with its thickness, colors and parallel lines, but not dashed. Borders with
 outer edges ("Column All" and all box styles) show in WP half the column spacing outside the outer
-columns, and its window then shows no line between them. wordexact does not draw outer edges.
+columns, and its window then shows no line between them.
+
+The code stands in front of the one that defines the columns. Measured in live WP 8.1 with seven documents
+(borders Single, Double, Thick, Column All and Column Between, a fill, 2 and 3 columns, spaces of 300 to 1200 WPU): the top line begins
+where the columns would begin, 33 WPU stand between it and the text, and 33 WPU are left under the last line of text,
+beside the bottom line. A fill alone takes no room and ends at the margins. wordexact draws it so, within a pixel.
 
 ## What remains
 
 - After a loop whose start is past its end, WP leaves another value in the variable than wordexact.
-- Outer edges and dashes of column borders.
+- Dashes of column borders, and a border whose code stands within the columns: only its line between them is drawn.
+- A border around columns that go on on the next page was not compared; wordexact closes it on every page.
 - Draft and Two-Page view show each label as a page.

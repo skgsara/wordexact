@@ -835,11 +835,7 @@ impl AppState {
                 continue;
             };
             let edited = self.sessions[i].document.clone();
-            let (lost, first) = edited.letters_without_a_place();
-            if lost > 0 {
-                let what = "WordPerfect's format has no place for these letters of a note, header or box, which became question marks";
-                self.part_warning = Some(format!("{what}:\n{first}"));
-            }
+            self.tell_lost_letters(i);
             self.active_session = parent;
             let mut kept = true;
             self.apply_m1_edit("Changed text", |doc, sel| {
@@ -4185,6 +4181,16 @@ impl AppState {
     }
 
     /// Problem that did not stop the last save (the original could not be backed up).
+    /// The text of the note, header or box in session `index` goes into its document, in the form of the file:
+    /// say which letters that form has no place for.
+    fn tell_lost_letters(&mut self, index: usize) {
+        let (lost, first) = self.sessions[index].document.letters_without_a_place();
+        if lost > 0 {
+            let what = "WordPerfect's format has no place for these letters of a note, header or box, which became question marks";
+            self.part_warning = Some(format!("{what}:\n{first}"));
+        }
+    }
+
     pub fn take_part_warning(&mut self) -> Option<String> {
         self.part_warning.take()
     }

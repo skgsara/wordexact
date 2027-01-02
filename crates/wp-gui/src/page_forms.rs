@@ -555,6 +555,7 @@ pub fn columns(now: &Columns, active: bool, room: i32) -> Option<ColumnsAnswer> 
                 let (mut f, mut c) = (f.clone(), c.clone());
                 let n = top.get() + i;
                 let v = if n % 2 == 0 { s.widths.get(n / 2) } else { s.spaces.get(n / 2) };
+                f.set_label(&if n % 2 == 0 { format!("Column {}:", n / 2 + 1) } else { "Space:".into() });
                 let Some(v) = v.filter(|_| n < all) else {
                     f.deactivate();
                     f.set_value("");
@@ -564,7 +565,6 @@ pub fn columns(now: &Columns, active: bool, room: i32) -> Option<ColumnsAnswer> 
                 };
                 f.activate();
                 c.clone().activate();
-                f.set_label(&if n % 2 == 0 { format!("Column {}:", n / 2 + 1) } else { "Space:".into() });
                 f.set_value(&dialogs::wpu_to_inches(v.0));
                 c.set_value(v.1);
             }

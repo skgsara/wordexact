@@ -103,6 +103,9 @@ impl AppState {
         if link.live.is_none() {
             return;
         }
+        if link.stored_rev != rev {
+            self.tell_lost_letters(index);
+        }
         let to = &mut self.sessions[parent];
         if link.stored_rev != rev {
             if let Some(entry) = to.document.finish_undo_capture(None, None) {

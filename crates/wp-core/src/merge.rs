@@ -587,6 +587,8 @@ impl Default for EnvelopeSpec {
 pub fn detect_mailing_address(doc: &Document) -> Option<String> {
     let text = doc.plain_text();
     let lines: Vec<&str> = text.lines().collect();
+    // Without a ZIP code some lines are taken for an address only if none is a sentence.
+    let sentences = |block: &[String]| block.iter().any(|l| l.ends_with(['.', '!', '?', ':']) || l.chars().count() > 50);
     let mut best: Vec<String> = Vec::new();
     let mut cur: Vec<String> = Vec::new();
     for line in lines {
@@ -596,7 +598,7 @@ pub fn detect_mailing_address(doc: &Document) -> Option<String> {
                 if cur.iter().any(|l| extract_zip_digits(l).is_some()) {
                     return Some(cur.join("\n"));
                 }
-                if best.is_empty() {
+                if best.is_empty() && !sentences(&cur) {
                     best = cur.clone();
                 }
             }
@@ -608,7 +610,7 @@ pub fn detect_mailing_address(doc: &Document) -> Option<String> {
         }
     }
     if cur.len() >= 2 && cur.len() <= 6 {
-        if cur.iter().any(|l| extract_zip_digits(l).is_some()) || best.is_empty() {
+        if cur.iter().any(|l| extract_zip_digits(l).is_some()) || (best.is_empty() && !sentences(&cur)) {
             best = cur;
         }
     }

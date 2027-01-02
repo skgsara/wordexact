@@ -272,6 +272,7 @@ fn configure_summary(now: &[String]) -> Option<Vec<String>> {
     let chosen = Rc::new(RefCell::new(now.to_vec()));
     let selected = form.list(8, 22, 130, 200, now, 0);
     let mut available = CheckBrowser::new(150, 22, 160, 200, None);
+    crate::reference_forms::use_keys(&mut available);
     available.set_text_size(PX);
     let mut names = SUMMARY_FIELDS;
     names.sort_unstable();
