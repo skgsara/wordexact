@@ -1067,6 +1067,10 @@ impl LineLook {
         }
     }
 
+    pub(crate) fn is_one_stroke(&self) -> bool {
+        self.strokes.len() == 1
+    }
+
     fn total(&self) -> i32 {
         self.strokes.first().map_or(0, |s| self.offset(0) + s.thickness)
     }

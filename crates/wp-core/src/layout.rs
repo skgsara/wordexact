@@ -6603,9 +6603,17 @@ impl TableGrid {
                 c == 0 || c == columns || tbl.rows[r].cells.iter().any(|cell| cell.col_idx == c)
             })
         };
+        // A cell with a line of its own there, one stroke thick, has none that goes on.
+        let is_thin = |k: Option<usize>, c: usize, side: usize| {
+            k.and_then(|k| self.rows.get(k).zip(self.origins.get(k))).is_some_and(|(&r, origins)| {
+                let at = tbl.rows[r].cells.iter().position(|x| (x.col_idx..x.col_idx + x.col_span).contains(&c));
+                let look = at.and_then(|i| self.looks.get(origins.get(i)?));
+                look.is_some_and(|l| matches!(&l.sides[side], Side::Line(l) if l.is_one_stroke()))
+            })
+        };
         // The cell in column `c` of row `k` begins there, or the table ends above it.
         let level = |k: usize, c: Option<usize>| {
-            c.filter(|&c| c < columns).is_some_and(|c| {
+            c.filter(|&c| c < columns && !is_thin(Some(k), c, TOP) && !is_thin(k.checked_sub(1), c, BOTTOM)).is_some_and(|c| {
                 self.rows.get(k).is_none_or(|&r| {
                     k == 0 || tbl.rows[r].cells.iter().any(|x| (x.col_idx..x.col_idx + x.col_span).contains(&c) && !x.covered_from_above)
                 })

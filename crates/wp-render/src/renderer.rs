@@ -1767,7 +1767,9 @@ impl PageRenderer {
             for (a, b) in crate::guides::lines(page, config.guides, config.table_gridlines) {
                 let (x0, y0) = (wpu_to_screen_x(a[0]), wpu_to_screen_y(a[1]));
                 let (x1, y1) = (wpu_to_screen_x(b[0]), wpu_to_screen_y(b[1]));
-                buf.fill_rect_clipped(x0, y0, x1 - x0 + 1, y1 - y0 + 1, margin_guide, doc_clip);
+                // An upright one ends above the row of the next cell.
+                let high = if x0 == x1 { y1 - y0 } else { 1 };
+                buf.fill_rect_clipped(x0, y0, x1 - x0 + 1, high, margin_guide, doc_clip);
             }
             if config.show_table_gridlines {
                 for rule in &page.table_rules {
