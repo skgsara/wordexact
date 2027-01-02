@@ -166,6 +166,11 @@ def measure(wpd: Path, zoom: int, pages: int, pics: dict, cli: Path, env: dict, 
             right, below = paper["page_width_wpu"] // q - 1, paper["page_height_wpu"] // q - 1
             wp, us = ([r & ((1 << right) - 1) if y < below or page > 1 else 0 for y, r in enumerate(x)] for x in (wp, us))
         shift = 0 if page == 1 else page_shift(wp, us)
+        if zoom < 100 and page > 1 and page <= len(layout["pages"]):
+            # WP shows the end of the page before and the beginning of the next one.
+            high = layout["pages"][page - 1]["page_height_wpu"] // q - 1
+            wp = [r if shift <= i < shift + high else 0 for i, r in enumerate(wp)]
+            us = [r if i < high else 0 for i, r in enumerate(us)]
         us = [r & ~cursor[i + shift] if 0 <= i + shift < rows else r for i, r in enumerate(us)]
         both = common(wp, us, shift)
         if zoom >= 100 and is_shown:
