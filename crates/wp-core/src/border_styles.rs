@@ -387,7 +387,7 @@ const BEFORE_CHANGES: usize = 14;
 
 /// Read the colours a border code has itself. `None` for other codes.
 pub(crate) fn own_colors(rv: &RawVariableFunction) -> Option<OwnColors> {
-    if !matches!((rv.group, rv.subgroup), (0xD3, 0x0F) | (0xD1, 0x10)) {
+    if !matches!((rv.group, rv.subgroup), (0xD3, 0x0F) | (0xD1, 0x10) | (0xD2, 0x03)) {
         return None;
     }
     let data = rv.non_deletable_and_deletable()?.0.get(BEFORE_CHANGES + 2..)?;

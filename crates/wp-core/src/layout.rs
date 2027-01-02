@@ -1669,8 +1669,8 @@ struct LayoutState {
     sheet: Option<SheetGrid>,
     /// Place of the current page on its sheet.
     sheet_index: u16,
-    /// A Col Border code draws lines between the columns.
-    column_border: Option<LineStyle>,
+    /// A Col Border code draws lines around and between the columns.
+    column_border: Option<Arc<para_border::ParagraphBorder>>,
     line_numbers: line_numbers::LineNumbers,
     /// A drop cap whose letters have not come yet.
     drop_cap: Option<Arc<crate::drop_cap::DropCap>>,
@@ -7691,21 +7691,49 @@ fn balanced_row(
     Some(out)
 }
 
-/// The line between columns that the last Col Border code (`0xD2 0x03`) in `range` asks for.
+/// The border that the last Col Border code (`0xD2 0x03`) in `range` asks for.
 fn column_border(
     doc: &Document,
     tokens: &TokenBuffer,
     range: std::ops::Range<usize>,
-) -> Option<Option<LineStyle>> {
+) -> Option<Option<Arc<para_border::ParagraphBorder>>> {
     let border = |t: &Token| match t {
-        Token::RawVariable(rv) if rv.group == 0xD2 && rv.subgroup == 0x03 => rv.prefix_ids().first().copied(),
+        Token::RawVariable(rv) => para_border::ParagraphBorder::around_columns(rv, doc),
         _ => None,
     };
-    let pid = tokens.iter_range(range).filter_map(border).last()?;
-    Some(match doc.wpd_prefix().filter(|p| p.packet_by_id(pid).is_some()) {
-        Some(prefix) => crate::native_graphics::line_between_columns(prefix, pid),
-        None => Some(LineStyle::system(0)),
-    })
+    tokens.iter_range(range).filter_map(border).last()
+}
+
+/// Draw the border around columns and between them. A code within the columns (`changed`) counts from here on; only
+/// the lines between the columns can still come from it, as no room was left for more.
+fn draw_column_border(
+    border: &mut Option<Arc<para_border::ParagraphBorder>>,
+    changed: Option<Option<Arc<para_border::ParagraphBorder>>>,
+    columns: &[(i32, i32)],
+    top: i32,
+    out: &mut ColumnsPageOutput,
+) {
+    let around = changed.is_none();
+    if let Some(new) = changed {
+        *border = new;
+    }
+    let Some(border) = border else { return };
+    if around {
+        border.draw_columns(columns, (top, out.end_y_wpu), &mut out.lines, &mut out.fills, &mut out.rules);
+    }
+    if let Some(style) = border.between_columns() {
+        // The empty line behind the end of the last column does not count.
+        let text = out.lines.iter().filter(|l| !l.glyphs.is_empty()).map(|l| l.y_top_wpu + l.line_height_wpu).max();
+        out.rules.extend(column_border_rules(style, columns, top, text.unwrap_or(out.end_y_wpu)));
+    }
+}
+
+/// The border whose code stands among the codes in front of the one at `define` that begins columns, where WP
+/// writes it.
+fn column_border_in_front(doc: &Document, tokens: &TokenBuffer, define: usize) -> Option<Option<Arc<para_border::ParagraphBorder>>> {
+    let code = |i: &usize| matches!(tokens.get(*i), Some(Token::RawVariable(rv)) if (0xD1..=0xD4).contains(&rv.group));
+    let from = (0..define).rev().take_while(code).last()?;
+    column_border(doc, tokens, from..define)
 }
 
 /// Place of the next Block Protect code from `from` on, and whether it is a start.
@@ -8484,14 +8512,16 @@ fn layout_single_page(
                     options,
                     scratch,
                 );
-                let out = layout_columns_on_page(
+                let (above, below) = state.column_border.as_ref().map_or((0, 0), |b| (b.above_columns(), b.below_columns()));
+                let y_columns = y_top_wpu + above;
+                let mut out = layout_columns_on_page(
                     doc,
                     tokens,
                     columns_tok,
                     &active_col,
-                    y_top_wpu,
+                    y_columns,
                     PageFit {
-                        max_y_wpu: chrome.body_bottom_wpu,
+                        max_y_wpu: chrome.body_bottom_wpu - below,
                         page_is_empty: lines.is_empty() && page_footnotes.is_empty(),
                         body_height_wpu,
                         footnotes_h_wpu: footnote_block_height_wpu(&page_footnotes, note_gap(&state)),
@@ -8502,6 +8532,8 @@ fn layout_single_page(
                     if cursor_pos.is_none() { cursor_tok } else { None },
                     &notes,
                 );
+                let columns = active_col.resolve_columns(state.margin_left_wpu, state.margin_right_wpu, state.page_width_wpu);
+                draw_column_border(&mut state.column_border, column_border(doc, tokens, columns_tok..out.next_tok), &columns, y_columns, &mut out);
                 let placed_to = out.lines.iter().map(|l| l.end_token).fold(out.next_tok, usize::max);
                 if let Some(on) = last_block_protect(tokens, columns_tok..placed_to) {
                     state.in_block_protect = on;
@@ -8535,24 +8567,13 @@ fn layout_single_page(
                 column_notes.lines.extend(out.notes.lines);
                 column_notes.rules.extend(out.notes.rules);
                 column_notes.rest.extend(out.notes.rest);
-                let frame = |(x, w): (i32, i32)| [x, y_top_wpu, x + w, out.end_y_wpu];
+                let frame = |(x, w): (i32, i32)| [x, y_top_wpu, x + w, out.end_y_wpu + below];
                 column_frames.extend(active_col.resolve_columns(
                     state.margin_left_wpu,
                     state.margin_right_wpu,
                     state.page_width_wpu,
                 ).into_iter().map(frame));
-                if let Some(style) = column_border(doc, tokens, columns_tok..out.next_tok) {
-                    state.column_border = style;
-                }
-                if let Some(style) = &state.column_border {
-                    let columns = active_col.resolve_columns(
-                        state.margin_left_wpu,
-                        state.margin_right_wpu,
-                        state.page_width_wpu,
-                    );
-                    table_rules.extend(column_border_rules(style, &columns, y_top_wpu, out.end_y_wpu));
-                }
-                y_top_wpu = out.end_y_wpu;
+                y_top_wpu = out.end_y_wpu + below;
                 if out.overflowed {
                     page_ended_by_overflow = true;
                     // Skip a token only when this empty page could not place anything at all.
@@ -9285,6 +9306,9 @@ fn layout_single_page(
                     state.active_columns = Some(col_def.clone());
                     let columns_tok = idx + 1;
                     state.leave_frame(&mut y_top_wpu, &mut frames, &lines);
+                    if let Some(border) = column_border_in_front(doc, tokens, idx) {
+                        state.column_border = border;
+                    }
                     let notes = BlockNotes::collect(
                         doc,
                         tokens,
@@ -9297,14 +9321,16 @@ fn layout_single_page(
                         options,
                         scratch,
                     );
-                    let out = layout_columns_on_page(
+                    let (above, below) = state.column_border.as_ref().map_or((0, 0), |b| (b.above_columns(), b.below_columns()));
+                    let y_columns = y_top_wpu + above;
+                    let mut out = layout_columns_on_page(
                         doc,
                         tokens,
                         columns_tok,
                         &col_def,
-                        y_top_wpu,
+                        y_columns,
                         PageFit {
-                            max_y_wpu: chrome.body_bottom_wpu,
+                            max_y_wpu: chrome.body_bottom_wpu - below,
                             page_is_empty: lines.is_empty() && page_footnotes.is_empty(),
                             body_height_wpu,
                             footnotes_h_wpu: footnote_block_height_wpu(&page_footnotes, note_gap(&state)),
@@ -9315,6 +9341,8 @@ fn layout_single_page(
                         if cursor_pos.is_none() { cursor_tok } else { None },
                         &notes,
                     );
+                    let columns = col_def.resolve_columns(state.margin_left_wpu, state.margin_right_wpu, state.page_width_wpu);
+                    draw_column_border(&mut state.column_border, column_border(doc, tokens, columns_tok..out.next_tok), &columns, y_columns, &mut out);
                     let placed_to = out.lines.iter().map(|l| l.end_token).fold(out.next_tok, usize::max);
                     if let Some(on) = last_block_protect(tokens, columns_tok..placed_to) {
                         state.in_block_protect = on;
@@ -9346,24 +9374,13 @@ fn layout_single_page(
                     column_notes.lines.extend(out.notes.lines);
                     column_notes.rules.extend(out.notes.rules);
                     column_notes.rest.extend(out.notes.rest);
-                    let frame = |(x, w): (i32, i32)| [x, y_top_wpu, x + w, out.end_y_wpu];
+                    let frame = |(x, w): (i32, i32)| [x, y_top_wpu, x + w, out.end_y_wpu + below];
                     column_frames.extend(col_def.resolve_columns(
                         state.margin_left_wpu,
                         state.margin_right_wpu,
                         state.page_width_wpu,
                     ).into_iter().map(frame));
-                    if let Some(style) = column_border(doc, tokens, columns_tok..out.next_tok) {
-                        state.column_border = style;
-                    }
-                    if let Some(style) = &state.column_border {
-                        let columns = col_def.resolve_columns(
-                            state.margin_left_wpu,
-                            state.margin_right_wpu,
-                            state.page_width_wpu,
-                        );
-                        table_rules.extend(column_border_rules(style, &columns, y_top_wpu, out.end_y_wpu));
-                    }
-                    y_top_wpu = out.end_y_wpu;
+                    y_top_wpu = out.end_y_wpu + below;
                     if out.overflowed {
                         page_ended_by_overflow = true;
                         next_page_start_tok = out.next_tok.max(idx + 1).min(tokens.len());

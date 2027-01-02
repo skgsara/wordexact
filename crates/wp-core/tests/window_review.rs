@@ -204,3 +204,56 @@ fn whole_words_and_limits_count_when_codes_are_replaced() {
     assert_eq!(doc.replace_with_codes("cat[HRt]", "x ", whole, Some(min..end), 99), 2);
     assert_eq!(doc.plain_text(), "x concat\nx cats\ncat\n");
 }
+
+/// Measured in live WP 8.1: the lines stand half of the space between the columns outside of the margins, the text
+/// one line and 33 WPU below, and 33 WPU are left under it.
+#[test]
+fn a_border_stands_around_columns() {
+    use border_styles::{BorderFill, BORDER_STYLES, FILL_STYLES};
+    let page = |border: Option<&str>, fill: Option<&str>| {
+        let mut d = Document::new();
+        d.insert_str("above\n");
+        d.insert_columns_define(ColumnType::Newspaper, 2, 600, None, 65_536);
+        d.insert_str("one\ntwo");
+        let choice = BorderFill {
+            border: border.and_then(|n| BORDER_STYLES.iter().find(|b| b.name == n)),
+            fill: fill.and_then(|n| FILL_STYLES.iter().find(|b| b.name == n)),
+            ..Default::default()
+        };
+        d.set_column_border(&choice, true);
+        assert_eq!(d.column_border_at_cursor(), choice, "the dialog shows what is there");
+        d.insert_columns_off();
+        d.insert_str("below");
+        let d = Document::from_wpd_bytes(&d.to_wpd_bytes()).unwrap();
+        layout::layout_document_pages(&d, &layout::FallbackMetrics::default(), &Default::default()).pages[0].as_ref().clone()
+    };
+    let y = |p: &layout::PageLayout, c: char| p.lines.iter().find(|l| l.glyphs.first().is_some_and(|g| g.ch == c)).unwrap().y_top_wpu;
+    let plain = page(None, None);
+    assert!(plain.table_rules.is_empty());
+    let single = page(Some("Single"), None);
+    let x: Vec<i32> = single.table_rules.iter().flat_map(|r| [r.x0_wpu, r.x1_wpu]).collect();
+    let (left, right) = (*x.iter().min().unwrap(), *x.iter().max().unwrap());
+    assert!((880..=900).contains(&left) && (9290..=9320).contains(&right), "{left} {right}");
+    assert_eq!(single.table_rules.len(), 4);
+    let moved = y(&single, 'o') - y(&plain, 'o');
+    assert!((45..=49).contains(&moved), "{moved}");
+    let below = y(&single, 'b') - y(&plain, 'b');
+    assert_eq!(below, 2 * moved);
+    let fill = page(None, Some("10% Fill"));
+    assert_eq!((y(&fill, 'o'), y(&fill, 'b')), (y(&plain, 'o'), y(&plain, 'b')));
+}
+
+#[test]
+fn a_moved_first_family_leaves_the_start_of_the_numbers_in_front() {
+    let mut doc = Document::new();
+    for t in ["One", "Two", "Three"] {
+        doc.insert_outline_item(1, false, "");
+        doc.insert_str(t);
+        doc.insert_token(Token::HardReturn);
+    }
+    doc.move_cursor_doc_start();
+    assert!(doc.move_outline_family(false));
+    assert_eq!(doc.plain_text(), "1.\tTwo\n2.\tOne\n3.\tThree\n");
+    assert!(doc.move_outline_family(true));
+    assert_eq!(doc.plain_text(), "1.\tOne\n2.\tTwo\n3.\tThree\n");
+}

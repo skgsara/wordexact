@@ -225,7 +225,15 @@ fn ask_copy(title: &str, name: &str, library: bool) -> Option<(String, bool)> {
 }
 
 fn keep_library(state: &State, doc: &Document) {
-    if let Err(e) = crate::file_lock::write_unopened(&library_path(state), &doc.to_wpd_bytes()) {
+    let path = library_path(state);
+    // A library that cannot be read was shown as an empty one: writing it would lose what is in it.
+    let lost = path.exists() && !std::fs::read(&path).is_ok_and(|b| Document::from_wpd_bytes(&b).is_ok());
+    let result = if lost {
+        Err(format!("{}: this library cannot be read, so it was not changed.", path.display()))
+    } else {
+        crate::file_lock::write_unopened(&path, &doc.to_wpd_bytes())
+    };
+    if let Err(e) = result {
         show_error_dialog(&e);
     }
 }

@@ -400,6 +400,8 @@ pub struct AppState {
     backup: Option<BackupStore>,
     last_timed_backup: Instant,
     save_warning: Option<String>,
+    /// Letters that a note, header or box lost when its window was left.
+    part_warning: Option<String>,
     /// Typing only marks the view stale; the window draws it once per frame.
     pub defer: bool,
     pending: bool,
@@ -484,6 +486,7 @@ impl AppState {
             backup: None,
             last_timed_backup: Instant::now(),
             save_warning: None,
+            part_warning: None,
             defer: false,
             pending: false,
             tools: tools::ToolsState::default(),
@@ -835,7 +838,7 @@ impl AppState {
             let (lost, first) = edited.letters_without_a_place();
             if lost > 0 {
                 let what = "WordPerfect's format has no place for these letters of a note, header or box, which became question marks";
-                self.save_warning = Some(format!("{what}:\n{first}"));
+                self.part_warning = Some(format!("{what}:\n{first}"));
             }
             self.active_session = parent;
             let mut kept = true;
@@ -4182,6 +4185,10 @@ impl AppState {
     }
 
     /// Problem that did not stop the last save (the original could not be backed up).
+    pub fn take_part_warning(&mut self) -> Option<String> {
+        self.part_warning.take()
+    }
+
     pub fn take_save_warning(&mut self) -> Option<String> {
         self.save_warning.take()
     }
@@ -7802,6 +7809,25 @@ mod tests {
         state.play_macro_source("FileSave ()\n").unwrap();
         assert!(!state.is_dirty());
         assert_eq!(state.file_path(), Some(a.as_path()));
+    }
+
+    /// Words are added to the user's list without touching its other lines, and a list that cannot be read stays.
+    #[test]
+    fn a_word_list_keeps_what_is_in_it() {
+        let add = ["Ab\u{2019}c".to_string(), "new".to_string()];
+        assert_eq!(changed_words("# mine\nab'c\nOld\n", &add, &["old".to_string()]), "# mine\nab'c\nnew\n");
+        let dir = std::env::temp_dir().join(format!("wordexact_words_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut s = AppState::new(Document::new(), RenderConfig::default());
+        s.prefs_path = Some(dir.join("prefs.ini"));
+        let list = dir.join("words.dic");
+        fs::write(&list, b"caf\xE9\n").unwrap();
+        s.spell_add_word("zzyzx");
+        assert_eq!(fs::read(&list).unwrap(), b"caf\xE9\n");
+        fs::remove_file(&list).unwrap();
+        s.spell_add_word("zzyzy");
+        assert_eq!(fs::read(&list).unwrap(), b"zzyzy\n");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// In live WP 8.1 a style, a link and a mark for the contents take every selected cell with text, and no other.

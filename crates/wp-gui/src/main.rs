@@ -2481,6 +2481,12 @@ fn main() {
                 UiAction::FollowHyperlink(hl) => {
                     if let Some(name) = document_actions::macro_of_link(&hl.target) {
                         let path = st_rc.borrow().macro_path(name);
+                        // A document from somewhere else may hold the link: a click alone runs nothing.
+                        let shared = cfg!(windows) && path.to_string_lossy().replace('/', "\\").starts_with("\\\\");
+                        let question = format!("This link plays the macro\n{}\nPlay it?", path.display());
+                        if shared || dialogs::button_dialog("Hyperlink", &question, ["&Yes", "&No"]) != Some(0) {
+                            return;
+                        }
                         let res = st_rc.borrow_mut().play_macro_file(&path);
                         report_macro_problems(&st_rc, res.err());
                         need_full_redraw = true;
@@ -3148,6 +3154,11 @@ fn main() {
                 UiAction::ShowEnvelopeDialog => need_full_redraw |= envelope_forms::envelope(&st_rc),
                 UiAction::ShowLabelsDialog => need_full_redraw |= envelope_forms::labels(&st_rc),
                 UiAction::SyncChrome => {}
+            }
+
+            // What a closed note, header or box lost is said at once, not at the next save.
+            if let Some(warning) = st_rc.try_borrow_mut().ok().and_then(|mut st| st.take_part_warning()) {
+                dialogs::show_error_dialog(&warning);
             }
 
             // Dialogs, menus and toolbars give the keyboard back to the document.

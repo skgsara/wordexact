@@ -2824,6 +2824,15 @@ impl PageRenderer {
                     let drawn = self
                         .catalog
                         .with_cached_glyph(&drawn_style(&g.style, g.ch), render_dpi, raster_mode, g.ch, |bmp| {
+                            // The characters of an Overstrike code are all to be seen.
+                            let over = gi.checked_sub(1).map(|i| &line.glyphs[i]).is_some_and(|before| {
+                                before.token_index == g.token_index && g.x_wpu < before.x_wpu.saturating_add(before.advance_wpu / 2)
+                            });
+                            if over {
+                                let (x, y) = (gx + i32::from(bmp.bitmap_left), gy - i32::from(bmp.bitmap_top));
+                                buf.blit_cached_glyph(x, y, bmp, fg, Some(text_clip));
+                                return;
+                            }
                             buf.blit_glyph_over_neighbor(
                                 gx + bmp.bitmap_left as i32,
                                 gy - bmp.bitmap_top as i32,

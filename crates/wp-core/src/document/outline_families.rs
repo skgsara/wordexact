@@ -202,8 +202,8 @@ impl Document {
         }
         let taken = |r: &Range<usize>| -> Vec<Token> { r.clone().map(|i| self.tokens()[i].clone()).collect() };
         let (mut front, mut back) = (taken(&second), taken(&first));
-        // The code that starts the outline stays in front of it.
-        let heads = back.iter().take_while(|t| matches!(t, Token::RawVariable(v) if v.outline_define().is_some())).count();
+        // The codes that start the outline, its definition and its first numbers, stay in front of it.
+        let heads = back.iter().take_while(|t| matches!(t, Token::RawVariable(v) if v.outline_define().is_some() || v.para_number_set().is_some())).count();
         let head: Vec<Token> = back.drain(..heads).collect();
         // The last paragraph of the document has no end: it gets that of the other one.
         if !front.last().is_some_and(Token::is_paragraph_end) && hidden_end(&front).is_none() {

@@ -194,7 +194,7 @@ fn ask(title: &str, question: &str, value: &str) -> Option<String> {
 }
 
 /// Ask before a file is written over; `false` leaves it.
-fn may_replace(path: &Path) -> bool {
+pub(crate) fn may_replace(path: &Path) -> bool {
     let msg = format!("{} already exists.\nReplace it?", path.display());
     button_dialog("Confirm Replace", &msg, ["&No", "&Yes"]) == Some(1)
 }

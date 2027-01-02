@@ -382,6 +382,9 @@ pub fn sort(state: &State) -> bool {
     match (sorted, &request.output) {
         (Err(e), _) => show_error_dialog(&e),
         (Ok(doc), Some(path)) => {
+            if path.exists() && !crate::file_dialog::may_replace(path) {
+                return false;
+            }
             if let Err(e) = crate::file_lock::write_unopened(path, &doc.to_wpd_bytes()) {
                 show_error_dialog(&format!("{}: {e}", path.display()));
             }
