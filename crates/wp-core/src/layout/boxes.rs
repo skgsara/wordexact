@@ -487,23 +487,30 @@ fn place_line(s: &LineSpec, at: &Place) -> Placed {
     // A rule as high as the page ends where the printer does.
     let printable = state.page_height_wpu - 2 * LINE_EDGE;
     let cut = !s.vertical && thickness > printable && printable > LINE_EDGE;
-    let (thickness, edge_y) = if cut { (printable, LINE_EDGE) } else { (thickness, i32::MIN) };
+    let thickness = if cut { printable } else { thickness };
     if let [line] = style.lines.as_mut_slice() {
         line.width = line.width.min(u16::try_from(thickness).unwrap_or(u16::MAX));
     }
     let offset = i32::from(s.v_offset);
     let size = if s.vertical { length } else { thickness };
     let y = match (s.v_flags & 3, s.v_flags >> 2 & 3) {
-        (0, 0) => offset.max(edge_y) + state.header_margins.map_or(0, |(set_at, now)| now - set_at),
+        (0, 0) => {
+            let moved = state.header_margins.map_or(0, |(set_at, now)| now - set_at);
+            moved + if cut { offset.clamp(LINE_EDGE, state.page_height_wpu - LINE_EDGE - thickness) } else { offset }
+        }
         (2, _) => -thickness,
         (_, 0) => top,
         (_, 1) => bottom - size,
         (_, 2) => top + (bottom - top - size) / 2,
         _ => {
+            // What the upper edge of the paper takes from such a line, WP takes from its lower end as well.
+            let y = top.max(LINE_EDGE);
             if s.vertical {
-                length = bottom - top;
+                length = bottom - top - 2 * (y - top);
+                y
+            } else {
+                top
             }
-            top
         }
     };
     let mut rules = Vec::new();

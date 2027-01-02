@@ -266,7 +266,10 @@ Five documents printed by live WP (2027-01-02). A box or line at a set height on
 on which the header is set, but a box not above the top margin of that page. On later pages with another top margin
 it moves with the margin, also beyond the edge of the paper. A line as thick as the page is high (WP 5.x files draw
 the rules beside numbered lines so: 12 long and 13,200 thick) is cut to 360 from the top and the bottom edge. wordexact
-drew such a line as wide as it is thick, a black page; that is repaired.
+drew such a line as wide as it is thick, a black page; that is repaired. A vertical line in a header that is as high
+as the page ends where the footers begin, and what the upper edge of the paper (360) takes from it, it also loses
+at its lower end (prints of four files, 3,300 lines). A box in a header that is higher than this room is cut too; by
+how much was not found out (`698f`: 64 less than the room), and wordexact does not cut it.
 
 ## Captions
 

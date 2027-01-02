@@ -5027,53 +5027,6 @@ fn compute_page_chrome(
     let mut header_separator_y_wpu = None;
     let mut footer_separator_y_wpu = None;
 
-    // Active headers (Header A, Header B). Both begin at the top margin: WP prints them over each other.
-    let mut header_lines = Vec::new();
-    let (mut rules, mut fills) = (Vec::new(), Vec::new());
-    let mut hdr_y = state.margin_top_wpu;
-    for kind in [HeaderFooterKind::HeaderA, HeaderFooterKind::HeaderB] {
-        if (suppress_mask & kind.suppress_bit()) != 0 {
-            continue;
-        }
-        if let Some((occ, pid)) = state.headers_footers[hf_slot(kind)] {
-            if occ.matches_page(disp_num) {
-                if let Some(sub_toks) = doc.subdocument_tokens(pid) {
-                    let set_at = state.header_tops.get(hf_slot(kind)).copied().flatten().unwrap_or(state.margin_top_wpu);
-                    let in_header = LayoutState { header_margins: Some((set_at, state.margin_top_wpu)), ..state.clone() };
-                    let mut header = layout_subdocument(
-                        doc,
-                        &sub_toks,
-                        &in_header,
-                        initial_font_family,
-                        initial_size_50pt,
-                        disp_num,
-                        total_pages,
-                        state.margin_top_wpu,
-                        metrics,
-                        options,
-                        uses_total_pages,
-                        None,
-                    );
-                    if let Some(first) = header.lines.first().filter(|_| doc.baseline_placement()) {
-                        let up = state.margin_top_wpu - first.baseline_y_wpu;
-                        shift_lines_y(&mut header.lines, up);
-                        shift_rects_rules(&mut header.fills, &mut header.rules, 0, up);
-                    }
-                    hdr_y = hdr_y.max(header.end_y_wpu);
-                    on_page::belong_to(&mut header.lines, pid);
-                    header_lines.append(&mut header.lines);
-                    rules.append(&mut header.rules);
-                    fills.append(&mut header.fills);
-                }
-            }
-        }
-    }
-    if !header_lines.is_empty() {
-        let sep_y = hdr_y + state.header_distance_wpu;
-        header_separator_y_wpu = Some(sep_y);
-        body_top_wpu = body_top_wpu.max(sep_y);
-    }
-
     // Active footers (Footer A, Footer B), measured from y=0 and shifted flush above bottom margin, each by itself.
     let mut footer_lines = Vec::new();
     let (mut footer_rules, mut footer_fills) = (Vec::new(), Vec::new());
@@ -5111,6 +5064,55 @@ fn compute_page_chrome(
                 }
             }
         }
+    }
+
+    // Active headers (Header A, Header B). Both begin at the top margin: WP prints them over each other.
+    let mut header_lines = Vec::new();
+    let (mut rules, mut fills) = (Vec::new(), Vec::new());
+    // Graphics as high as the page end in front of the footers.
+    let foot_of_header = if footer_lines.is_empty() { state.margin_bottom_wpu } else { state.margin_bottom_wpu + ftr_h + state.footer_distance_wpu };
+    let mut hdr_y = state.margin_top_wpu;
+    for kind in [HeaderFooterKind::HeaderA, HeaderFooterKind::HeaderB] {
+        if (suppress_mask & kind.suppress_bit()) != 0 {
+            continue;
+        }
+        if let Some((occ, pid)) = state.headers_footers[hf_slot(kind)] {
+            if occ.matches_page(disp_num) {
+                if let Some(sub_toks) = doc.subdocument_tokens(pid) {
+                    let set_at = state.header_tops.get(hf_slot(kind)).copied().flatten().unwrap_or(state.margin_top_wpu);
+                    let in_header = LayoutState { margin_bottom_wpu: foot_of_header, header_margins: Some((set_at, state.margin_top_wpu)), ..state.clone() };
+                    let mut header = layout_subdocument(
+                        doc,
+                        &sub_toks,
+                        &in_header,
+                        initial_font_family,
+                        initial_size_50pt,
+                        disp_num,
+                        total_pages,
+                        state.margin_top_wpu,
+                        metrics,
+                        options,
+                        uses_total_pages,
+                        None,
+                    );
+                    if let Some(first) = header.lines.first().filter(|_| doc.baseline_placement()) {
+                        let up = state.margin_top_wpu - first.baseline_y_wpu;
+                        shift_lines_y(&mut header.lines, up);
+                        shift_rects_rules(&mut header.fills, &mut header.rules, 0, up);
+                    }
+                    hdr_y = hdr_y.max(header.end_y_wpu);
+                    on_page::belong_to(&mut header.lines, pid);
+                    header_lines.append(&mut header.lines);
+                    rules.append(&mut header.rules);
+                    fills.append(&mut header.fills);
+                }
+            }
+        }
+    }
+    if !header_lines.is_empty() {
+        let sep_y = hdr_y + state.header_distance_wpu;
+        header_separator_y_wpu = Some(sep_y);
+        body_top_wpu = body_top_wpu.max(sep_y);
     }
 
     // Effective page number position (0x02 overrides to BottomCenter; 0x01 hides and reclaims space).
