@@ -1682,6 +1682,10 @@ struct LayoutState {
     hzone_right_256: u8,
     /// Binding offset for odd pages: the edge (0 left, 1 right, 2 top, 3 bottom) and its width.
     binding: (u8, i32),
+    /// Faces in which the window draws the fonts of a printer so far: name in the layout, size, face. And the
+    /// packet of the font in use.
+    screen_faces: Arc<Vec<(FontName, u32)>>,
+    font_pid: u16,
     /// Counts the codes for a face, to tell letters with one between them.
     font_codes: u8,
     /// What the binding offset adds to the margins now, in the same order.
@@ -1893,6 +1897,8 @@ impl LayoutState {
             binding: (0, 0),
             bound: [0; 4],
             font_codes: 0,
+            screen_faces: Arc::default(),
+            font_pid: 0,
             letter_word_spacing: (100, 100),
             fixed_line_wpu: 0,
             leading_wpu: 0,
@@ -2041,6 +2047,27 @@ impl LayoutState {
             -div_round_i64(raise, SUB_WPU_PER_WPU) as i32
         } else {
             div_round_i64(raise * 543, SUB_WPU_PER_WPU * 1000) as i32
+        }
+    }
+
+    /// The font `name` of packet `pid`. WP chooses the letters for the window once for each font of the printer and size: another
+    /// description of the same font gets the letters of the first one, and another size of a description keeps them
+    /// (live: 20 lines in three documents).
+    fn drawn_as_before(&mut self, name: FontName, size_50pt: Option<u32>, pid: u16) -> FontName {
+        let is_same = std::mem::replace(&mut self.font_pid, pid) == pid && self.base_family.as_str() == name.as_str();
+        if name.screen().is_none() && (self.screen_faces.is_empty() || !name.starts_with("Printer ")) {
+            return name;
+        }
+        let size = size_50pt.unwrap_or(self.base_size_50pt);
+        let known = self.screen_faces.iter().find(|(n, s)| *s == size && n.as_str() == name.as_str()).map(|(n, _)| *n);
+        let name = if is_same { self.base_family } else { known.unwrap_or(name) };
+        self.keep_screen_face(name, size);
+        name
+    }
+
+    fn keep_screen_face(&mut self, name: FontName, size_50pt: u32) {
+        if name.screen().is_some() && !self.screen_faces.iter().any(|(n, s)| *s == size_50pt && n.as_str() == name.as_str()) {
+            Arc::make_mut(&mut self.screen_faces).push((name, size_50pt));
         }
     }
 
@@ -2430,7 +2457,7 @@ impl LayoutState {
                         .and_then(|p| p.packet_by_id(pid))
                         .and_then(|pkt| pkt.layout_face())
                     {
-                        self.base_family = name;
+                        self.base_family = self.drawn_as_before(name, raw.font_size_50pt(), pid);
                         handled = true;
                     }
                 }
@@ -2460,6 +2487,8 @@ impl LayoutState {
                         }
                         _ => self.base_size_50pt = sz.max(50),
                     }
+                    // Another size of the same font keeps its letters.
+                    self.keep_screen_face(self.base_family, self.base_size_50pt);
                     handled = true;
                 }
                 if let Some(leading) = raw.leading_adjustment() {
@@ -3583,7 +3612,9 @@ fn build_tab_meta(
     metrics: &dyn FontMetricsProvider,
 ) -> TabMeta {
     let (dot_ch, dot_style, _) = state.effective_style_and_offset(state.dot_leader_char);
-    let dot_em = metrics.char_width_em(&dot_style, dot_ch) as i64;
+    // In the window a dot is as wide as the letters there have it.
+    let drawn = dot_style.family.screen().filter(|_| !printed::active()).and_then(|_| metrics.drawn_width_em(&dot_style, dot_ch));
+    let dot_em = i64::from(drawn.unwrap_or_else(|| metrics.char_width_em(&dot_style, dot_ch)));
     let dot_adv_wpu = div_round_i64(dot_em * dot_style.size_50pt as i64, SUB_WPU_PER_WPU) as i32;
     let dot_step_wpu =
         (dot_adv_wpu + sp_wpu as i32 * state.dot_leader_spaces as i32).max(dot_adv_wpu.max(24));
@@ -4151,6 +4182,8 @@ fn layout_subdocument(
         binding: page_state.binding,
         bound: page_state.bound,
         font_codes: 0,
+        screen_faces: page_state.screen_faces.clone(),
+        font_pid: page_state.font_pid,
         letter_word_spacing: (100, 100),
         fixed_line_wpu: 0,
         leading_wpu: 0,
@@ -4887,6 +4920,8 @@ fn build_page_number_line(
         binding: (0, 0),
         bound: [0; 4],
         font_codes: 0,
+        screen_faces: Arc::default(),
+        font_pid: 0,
         letter_word_spacing: (100, 100),
         fixed_line_wpu: 0,
         leading_wpu: 0,
