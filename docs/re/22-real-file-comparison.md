@@ -180,7 +180,7 @@ written as `D4 40/41`, as `cvt` does (see [note 39](39-editing-selections.md), s
   after the initial codes, without a code for the change.
 - **Format at the start of a note**: margins, font, spacing and attributes are those in force at the last options code of
   this kind of note (footnotes and endnotes apart), or the initial ones if there is none; not those at the note. An
-  attribute that was on there is switched off as often as it is on at the note. Only the tabs are those of the note
+  attribute that was on there is switched off as often as it is on at the note. Only the tabs and hyphenation are those of the note
   (24 documents run through `cvt`). A header takes the format of its own place.
 - **Paragraph Number Definition** (`D2 02`): 24 bytes for eight levels (character before, number, character behind) and
   eight words of first numbers, in an old and a new half. `cvt` writes `D3 0E` with an outline style (packet `31`, one

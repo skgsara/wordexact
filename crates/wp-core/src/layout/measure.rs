@@ -13,6 +13,17 @@ pub(super) fn advance_sub(em: i32, size_50pt: u32) -> i64 {
     div_round_i64(sub.max(0), SUB_WPU_PER_WPU) * SUB_WPU_PER_WPU
 }
 
+/// [`advance_sub`] for a letter of `style`. The widths of the faces are kept in 1/1000 em. In Univers as WP's window has
+/// it, 537 (`a`, `c`, `e`, `k`, `L`) is a little less, 536.7 to 536.9: 81, 89, 215 and 429 WPU at 9, 10, 24 and 48 points. At
+/// 10 points that is the difference between 89 and 90, and a letter of text in five.
+pub(super) fn letter_sub(style: &FontStyle, em: i32, size_50pt: u32) -> i64 {
+    let below = em == 537 && style.family.starts_with(crate::font_choice::PRINTER_UNIVERS);
+    if below && i64::from(em) * i64::from(size_50pt) % SUB_WPU_PER_WPU == SUB_WPU_PER_WPU / 2 {
+        return advance_sub(em - 1, size_50pt);
+    }
+    advance_sub(em, size_50pt)
+}
+
 /// Advance of a space: a third of the font size in a proportional font, whatever the font says.
 pub(super) fn space_sub(metrics: &dyn FontMetricsProvider, style: &FontStyle) -> i64 {
     if metrics.is_fixed_pitch(style) {

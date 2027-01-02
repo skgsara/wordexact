@@ -12,6 +12,8 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
 ## 1. Widths
 
 - Advance of a character: `round(WX * s / 3000)`, with `WX` in 1/1000 em. No kerning.
+  In the window's Univers the letters kept as 537 (`a`, `c`, `e`, `k`, `L`) are 536.7 to 536.9 wide, so they are 89 and not 90 at 10
+  points (440 lines of four old files, all equal with it, and lines of one letter at 9, 24 and 48 points, 2027-01-02).
 - Space of a proportional font: `round(s / 9)`, whatever the font says. A fixed-pitch font has its own space.
 - Letter and word spacing `D4 23` (letter % u16, word % u16): each letter grows by
   `floor(B * (letter - 100) / 100)`, where `B` is the average letter width of the font (the weighted
@@ -151,6 +153,9 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
   is among the codes that come due on the next page, this page already leaves no single last line for it.
   Headers, footers and Delay Codes set between columns count as others do.
 - Center Page counts the footnotes of the page as used.
+- A paper size code behind a line, a table or a box begins a new page, also if the size is the same, also inside a line.
+  Margins, headers and footnotes in front of it belong to the page before. With only codes behind it no page follows (20 documents
+  printed by live WP, 2027-01-02).
 - Paper size `D1 11`: without a printer WP lays landscape paper out as portrait; its print is landscape.
   wordexact does as the print does.
 
@@ -205,6 +210,10 @@ descriptors in the test files and a guess by kind for others.
 
 - A descriptor with bytes 20 and 21 = `00 10` is a printer font. WP has only four kinds of these: Times,
   Univers, Courier and a narrow fixed-pitch one (average width below `3C`).
+- Other narrow fixed-pitch fonts (family not `03 61`, for instance `Letter Gothic`) get in the window the face whose letters are
+  nearest in width: with the average width of the descriptor times the size (1/50 point) up to 26,200 the line printer's (72 WPU),
+  up to 32,700 Courier at 10 point (100), above that Courier at 12 point (120). Six average widths at 36 sizes, 2027-01-02.
+  Not followed: with `3A` and `3C` the first limit is lower (24,000).
 - A descriptor whose measures are all 0 is found by its name alone. WP then knows Times New Roman and Arrus;
   `CG Times Regular`, `Courier Regular`, `Garamond Antiqua` and others come out in Bank Gothic Medium (page numbers of
   four files).

@@ -168,8 +168,59 @@ fn two_leaders_in_a_row_have_no_gap() {
         let dots = layout.pages[0].lines[0].glyphs.iter().filter(|g| g.ch == '.').map(|g| g.x_wpu);
         dots.filter(|x| (2900..3400).contains(x)).collect::<Vec<_>>()
     };
-    // Places for dots are 124 apart. The first tab ends at 3040, a dot is 50 wide and a space 50.
+    // Places for dots are 124 apart. The first tab ends at 3040, a dot is 50 wide and a space 67.
     assert_eq!(dots("\t", true), [2936, 3060, 3184, 3308]);
-    assert_eq!(dots("\tx", true), [2936, 3308]);
+    assert_eq!(dots("\tx", true), [3308]);
     assert_eq!(dots("\t", false), [3184, 3308]);
+}
+
+/// `e` in WP's Univers is 89 wide at 10 points though 537/1000 of the size is half a unit more.
+#[test]
+fn letters_of_univers_at_ten_points_are_rounded_down() {
+    struct Wide;
+    impl FontMetricsProvider for Wide {
+        fn char_width_em(&self, _: &FontStyle, _: char) -> i32 {
+            537
+        }
+        fn char_advance_wpu(&self, style: &FontStyle, ch: char) -> i32 {
+            FallbackMetrics.char_advance_wpu(style, ch)
+        }
+        fn kern_em(&self, _: &FontStyle, _: char, _: char) -> i32 {
+            0
+        }
+        fn kern_wpu(&self, _: &FontStyle, _: char, _: char) -> i32 {
+            0
+        }
+        fn line_metrics_wpu(&self, style: &FontStyle) -> FontLineMetrics {
+            FallbackMetrics.line_metrics_wpu(style)
+        }
+    }
+    let advance = |family: &str, size: f64| {
+        let mut doc = Document::new();
+        doc.insert_font_face(family, Some((size * 50.0) as u32));
+        doc.insert_str("eee");
+        let glyphs = layout_document_pages(&doc, &Wide, &LayoutOptions::default()).pages[0].lines[0].glyphs.clone();
+        glyphs[2].x_wpu - glyphs[1].x_wpu
+    };
+    assert_eq!([9.0, 10.0, 24.0].map(|size| advance("Printer Univers", size)), [81, 89, 215]);
+    assert_eq!(advance("Arrus", 10.0), 90);
+}
+
+/// A paper size behind text begins a new page, also one of the same size; margins in front of it count for the
+/// page they stand on. Without anything behind it no page follows (live WP 8.1).
+#[test]
+fn a_paper_size_behind_text_begins_a_page() {
+    let pages = |before: &[Token], after: &str| {
+        let mut doc = Document::new();
+        doc.insert_str("one\ntwo");
+        doc.insert_tokens(before);
+        doc.insert_token(Token::RawVariable(RawVariableFunction::paper_size(10_200, 16_800)));
+        doc.insert_str(after);
+        let out = lay(&doc);
+        out.pages.iter().map(|p| (p.page_height_wpu, p.margin_top_wpu, lines(p))).collect::<Vec<_>>()
+    };
+    let text = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(pages(&[], "three"), [(13_200, 1200, text(&["one", "two"])), (16_800, 1200, text(&["three"]))]);
+    assert_eq!(pages(&[Token::MarginTop(Wpu(2400))], "three").iter().map(|p| p.1).collect::<Vec<_>>(), [2400, 2400]);
+    assert_eq!(pages(&[], "").len(), 1);
 }

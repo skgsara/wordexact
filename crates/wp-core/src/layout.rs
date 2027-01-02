@@ -62,7 +62,7 @@ pub use paged::{CaretFormat, PagedLayout};
 pub use printed::OutputDevice;
 use style_end::OpenStyle;
 use measure::{
-    advance_sub, overflows, space_sub, spacing_extra, spaced, spaces_end_line, tab_starts_line, DEFAULT_HZONE_RIGHT_256,
+    advance_sub, letter_sub, overflows, space_sub, spacing_extra, spaced, spaces_end_line, tab_starts_line, DEFAULT_HZONE_RIGHT_256,
 };
 
 /// Sub-unit divisor for exact integer width accumulation (`3000 sub_wpu == 1 WPU`).
@@ -1923,14 +1923,22 @@ impl LayoutState {
         self.attr_counts[attr.to_wpd_code() as usize] > 0
     }
 
+    /// The face and size of text in the font in force when `size_50pt` is asked for.
+    fn face_at(&self, size_50pt: u32) -> (FontName, u32) {
+        match crate::font_choice::narrow_face(&self.base_family, size_50pt) {
+            Some((face, size)) => (FontName::new(face), size),
+            None => (self.base_family, crate::font_choice::printer_size(&self.base_family, size_50pt)),
+        }
+    }
+
     /// The third value is -1 for superscript, 1 for subscript and 0 for other text.
     fn effective_style_and_offset(&self, ch: char) -> (char, FontStyle, i32) {
         if self.attr_counts == [0; 18] {
-            let size_50pt = crate::font_choice::printer_size(&self.base_family, self.base_size_50pt.max(50));
+            let (family, size_50pt) = self.face_at(self.base_size_50pt.max(50));
             return (
                 ch,
                 FontStyle {
-                    family: self.base_family,
+                    family,
                     bold: false,
                     italic: false,
                     size_50pt,
@@ -1973,9 +1981,9 @@ impl LayoutState {
         }
 
         let size_50pt = ((self.base_size_50pt as u64 * pct as u64 + 50) / 100).max(50) as u32;
-        let size_50pt = crate::font_choice::printer_size(&self.base_family, size_50pt);
+        let (family, size_50pt) = self.face_at(size_50pt);
         let style = FontStyle {
-            family: self.base_family.clone(),
+            family,
             bold: self.has(Attribute::Bold),
             italic: self.has(Attribute::Italic),
             size_50pt,
@@ -3507,7 +3515,7 @@ fn make_char_pending_item(
     let sub_w = if is_space {
         space_sub(metrics, &metric_style)
     } else {
-        advance_sub(em, style.size_50pt)
+        letter_sub(&metric_style, em, style.size_50pt)
     };
     printed::note_width(metrics, &style, draw_ch, em);
     // Small capitals do not make a line lower: it is as high as one with full letters.
@@ -9082,6 +9090,43 @@ fn layout_single_page(
                 }
             }
 
+            // A paper size behind anything on the page begins a new page, also one of the same size. Page codes
+            // in front of it still count for this page (17 documents printed by live WP).
+            if page_end::is_paper_size(tok)
+                && !accepted_hoists.contains(&idx)
+                && (!lines.is_empty() || !current.is_empty() || !table_rules.is_empty() || !graphics_boxes.is_empty())
+            {
+                let (follows, read) = page_end::anything_follows(tokens, idx + 1);
+                max_inspected_tok = max_inspected_tok.max(read);
+                if follows {
+                    if !current.is_empty() {
+                        finalize_line_core(
+                            &mut lines,
+                            &mut y_top_wpu,
+                            page_width_wpu,
+                            std::mem::take(&mut current),
+                            line_start_tok,
+                            idx,
+                            line_margin_left,
+                            line_margin_right,
+                            line_just,
+                            line_spacing_fp16,
+                            LineBreakKind::SoftPage,
+                            default_metrics_for(&state, metrics),
+                            if cursor_pos.is_none() { cursor_tok } else { None },
+                            &mut cursor_pos,
+                            Some((&mut hyperlinks, &hyperlink_defs)),
+                        );
+                        state.start_paragraph();
+                    }
+                    page_ended_by_hpg = true;
+                    next_page_start_tok = idx;
+                    next_page_state = state.clone();
+                    next_page_f1 = f1_skip_depth;
+                    break;
+                }
+            }
+
             if is_page_level_token(tok) {
                 if let Token::RawVariable(raw) = tok {
                     let (page, parts) = &mut state.text_numbers;
@@ -9097,7 +9142,7 @@ fn layout_single_page(
                 if retries < MAX_HOIST_RETRIES_PER_PAGE {
                     // Batch contiguous hoistable tokens (e.g., MarginTop + MarginBottom).
                     let mut h = idx;
-                    while h < tokens.len() && is_page_level_token(&tokens[h]) {
+                    while h < tokens.len() && is_page_level_token(&tokens[h]) && (h == idx || !page_end::is_paper_size(&tokens[h])) {
                         max_inspected_tok = max_inspected_tok.max(h);
                         if !reverted_hoists.contains(&h) {
                             accepted_hoists.insert(h);

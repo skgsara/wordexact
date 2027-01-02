@@ -305,6 +305,7 @@ struct Format {
     spacing: u16,
     tabs: Vec<u8>,
     /// How often each attribute is on.
+    hyphenation: bool,
     attrs: [u8; 16],
 }
 
@@ -385,6 +386,7 @@ pub(crate) fn translate(file: &[u8], doc_start: usize) -> (WpdPrefix, Vec<u8>) {
             right: 1200,
             spacing: 0x0100,
             tabs: half_inch_tabs(),
+            hyphenation: false,
             attrs: [0; 16],
         },
         note_format: [None, None],
@@ -795,7 +797,7 @@ impl Translator<'_> {
                 st.number = self.number_in_note(kind);
                 let spacing = self.notes[kind as usize].spacing;
                 // WP's converter repeats the formatting of the place of the options code, or the initial one. Of
-                // the place of the note it takes the tabs, and how often the attributes are on that were on
+                // the place of the note it takes the tabs and hyphenation, and how often the attributes are on that were on
                 // there (24 documents).
                 let mut now = self.note_format[kind as usize].as_ref().unwrap_or(&self.initial).clone();
                 for (there, &here) in now.attrs.iter_mut().zip(&at.attrs) {
@@ -805,15 +807,19 @@ impl Translator<'_> {
                     // The number and the formatting stand in a system style, without the tabs.
                     let mut format = Vec::new();
                     now.tabs = self.initial.tabs.clone();
+                    now.hyphenation = self.initial.hyphenation;
                     self.repeat_format(&now, Some(spacing), &mut format);
                     self.open_note_style(kind, &format, &mut inner);
-                    now.tabs = at.tabs.clone();
+                    (now.tabs, now.hyphenation) = (at.tabs.clone(), at.hyphenation);
+                    if now.hyphenation != self.initial.hyphenation {
+                        put_nd(&mut inner, 0xD3, 0x06, &[u8::from(now.hyphenation)]);
+                    }
                     if now.tabs != self.initial.tabs {
                         put_nd(&mut inner, 0xD3, 0x04, &now.tabs);
                     }
                     text = behind;
                 } else {
-                    now.tabs = at.tabs.clone();
+                    (now.tabs, now.hyphenation) = (at.tabs.clone(), at.hyphenation);
                     self.open_initial_style(&mut inner);
                     self.repeat_format(&now, Some(spacing), &mut inner);
                 }
@@ -845,6 +851,9 @@ impl Translator<'_> {
         }
         if at.right != from.right {
             put_nd(out, 0xD2, 0x01, &at.right.to_le_bytes());
+        }
+        if at.hyphenation != from.hyphenation {
+            put_nd(out, 0xD3, 0x06, &[u8::from(at.hyphenation)]);
         }
         if at.tabs != from.tabs {
             put_nd(out, 0xD3, 0x04, &at.tabs);
@@ -1691,7 +1700,10 @@ fn single_byte(b: u8, st: &mut Stream, out: &mut Vec<u8>) {
         0x94 => out.extend_from_slice(&[0x86, 0xBC]),
         0x9A => out.push(0x90),
         // Hyphenation off and on.
-        0x9E | 0x9F => put_nd(out, 0xD3, 0x06, &[b & 1]),
+        0x9E | 0x9F => {
+            st.format.hyphenation = b == 0x9F;
+            put_nd(out, 0xD3, 0x06, &[b & 1]);
+        }
         0xA0 => out.push(0x81),
         0xA9 => out.push(0x84),
         0xAA => out.extend_from_slice(&[0x84, 0xBC]),

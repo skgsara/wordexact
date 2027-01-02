@@ -132,6 +132,25 @@ pub(super) fn must_leave(wanted: ForcedPage, number: u32, first_line: bool) -> b
     }
 }
 
+pub(super) fn is_paper_size(tok: &Token) -> bool {
+    matches!(tok, Token::RawVariable(rv) if rv.paper_size_wpu().is_some())
+}
+
+/// Whether text, a return, a tab, a box or a table comes at or behind `from`, and the last token looked at.
+/// Without any of these WP prints no further page.
+pub(super) fn anything_follows(tokens: &TokenBuffer, from: usize) -> (bool, usize) {
+    let shows = |t: &Token| match wake(t) {
+        Token::RawVariable(rv) => {
+            matches!(rv.group, 0xD0 | 0xDB | 0xDF | 0xE0) || rv.is_table_def_on() || rv.note_on().is_some()
+        }
+        t => t.is_paragraph_end() || t.to_plain_text().is_some() || t.is_tab() || matches!(t, Token::HardPage),
+    };
+    match (from..tokens.len()).find(|&i| shows(&tokens[i])) {
+        Some(at) => (true, at),
+        None => (false, tokens.len()),
+    }
+}
+
 /// Whether a hard page right behind the text of newspaper columns, whose `lines` and `frames` are placed, still
 /// stands in one of them: on the last line of text, in the next column or with room for an empty line. It
 /// then ends this page, however far down the longest column reaches (live probe, 2027-01-02).
