@@ -20,7 +20,13 @@ text equal, page count equal, soft line ends equal (same text around them), raw
 (undecoded) codes, graphics boxes and lines that are not laid out or imported, import errors and, for legacy files, how the formatting codes
 differ from those in WP's converted file. JSON plus a short table.
 
+`oracle` ends with the step `printed`, which can also be run alone: WP prints every
+file whose `meta.json` has no `printed_pages` yet (scripts/wp_print_reference.py,
+headless) and the `%%Pages` count of its PostScript is stored there; 0 means WP
+printed nothing. Only that one field is added to an existing `meta.json`.
+
   python3 scripts/compare_real_files.py oracle  [--sets legacy native shipped]
+  python3 scripts/compare_real_files.py printed [--sets native shipped]
   python3 scripts/compare_real_files.py compare [--out report.json]
 """
 
@@ -28,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import datetime
 import difflib
 import hashlib
 import json
@@ -47,6 +54,9 @@ CORPUS = REF / "corpus" / "filtered"
 CACHE = REF / "real_files"
 DOCKER_IMAGE = "debian:bookworm-slim"
 SETS = ("legacy", "native", "shipped")
+# WP's layout of a WP 6-8 file without its stored line ends. `reflow.wpd` of earlier versions lost a space
+# wherever a line had ended behind two of them.
+REFLOW = "reflow2.wpd"
 
 # WP counts from the top of the document: PosPageNext either reaches a new page
 # or, on the last one, runs to the end of the document and then stays there.
@@ -107,7 +117,8 @@ class Xwp:
 
     def __init__(self, display: int, batch: Path):
         self.display, self.batch = display, batch
-        self.name = f"wordexact_real_{os.getpid()}"
+        self.name = f"{os.environ.get('WORDEXACT_CONTAINER', 'wordexact_real')}_{os.getpid()}"
+        self.mounts: list[str] = []  # further arguments for `docker run`
         self.xvfb: subprocess.Popen | None = None
 
     def __enter__(self) -> "Xwp":
@@ -135,7 +146,7 @@ class Xwp:
                "--security-opt", "seccomp=unconfined",  # setarch -R: libc5 needs no ASLR
                "--user", f"{os.getuid()}:{os.getgid()}", "-w", "/work",
                "--tmpfs", "/work:rw,mode=1777", "--tmpfs", "/home/wp:rw,mode=1777",
-               "-v", "/tmp/.X11-unix:/tmp/.X11-unix", "-v", f"{self.batch}:/batch",
+               *self.mounts, "-v", "/tmp/.X11-unix:/tmp/.X11-unix", "-v", f"{self.batch}:/batch",
                "-v", f"{s}/lib/ld-linux.so.1.9.11:/lib/ld-linux.so.1:ro",
                "-v", f"{s}/usr/lib/wp8:/usr/lib/wp8:ro",
                "-v", f"{s}/usr/lib/libc5-compat:/usr/lib/libc5-compat:ro",
@@ -201,6 +212,48 @@ def run_oracle(files: list[dict], wp_cli: Path, display: int, batch_size: int, s
     shutil.rmtree(batch, ignore_errors=True)
 
 
+def run_printed(files: list[dict], batch_size: int) -> None:
+    """Fill `printed_pages` in the cached meta.json files that lack it, from WP's own PostScript."""
+    import tempfile
+    import wp_print_reference as wpr
+
+    def source(f: dict) -> Path | None:
+        # WP 6-8 files are printed as they are, older ones as WP itself converted them.
+        p = f["cache"] / "xwp.wpd" if f["set"] == "legacy" else f["path"]
+        return p if p.is_file() else None
+
+    todo = []
+    for f in {f["sha"]: f for f in files}.values():
+        m = f["cache"] / "meta.json"
+        if m.is_file() and "printed_pages" not in json.loads(m.read_text()) and source(f):
+            todo.append(f)
+    print(f"printed: {len(files) - len(todo)} done or without a file, {len(todo)} to print", flush=True)
+    if not todo:
+        return
+    if not wpr.ready():
+        sys.exit("printed: no printer yet; run  python3 scripts/wp_print_reference.py setup")
+    for start in range(0, len(todo), batch_size):
+        group = todo[start:start + batch_size]
+        with tempfile.TemporaryDirectory(prefix="wp_printed_") as tmp:
+            got = wpr.print_files([source(f) for f in group], Path(tmp), timeout=240,
+                                  name=f"wordexact_real_print_{os.getpid()}")
+            for f in group:
+                ps = got[source(f)]
+                pages = 0
+                if ps is not None:
+                    found = re.findall(rb"^%%Pages: (\d+)", ps.read_bytes(), flags=re.M)
+                    pages = int(found[-1]) if found else 0
+                m = f["cache"] / "meta.json"
+                meta = json.loads(m.read_text())
+                meta["printed_pages"] = pages
+                tmp_meta = f["cache"] / "meta.tmp"
+                tmp_meta.write_text(json.dumps(meta, indent=1))
+                tmp_meta.replace(m)
+                if not pages:
+                    print(f"printed: {f['name']}: WP printed nothing", flush=True)
+        print(f"printed: {min(start + batch_size, len(todo))}/{len(todo)}", flush=True)
+
+
 def without_soft_ends(data: bytes) -> bytes:
     """The file without its stored soft line and page ends, so that WP lays out all of it."""
     start = u32(data, 4)
@@ -209,9 +262,12 @@ def without_soft_ends(data: bytes) -> bytes:
     while i < n:
         b, sub = data[i], data[i + 1] if i + 1 < n else 0
         size = 1 if b < 0xD0 else FIXED_LEN.get(b, 1) if b >= 0xF0 else max(u16(data, i + 2), 5)
-        if b in (0xCD, 0xCE, 0xCF) or (b == 0xD0 and sub in SOFT_ENDS):
-            # The end took the place of a space, except after a hyphen or a space.
-            out += b"" if out[-1] in (0x80, 0x84) else b"\x80"
+        if b in (0xCD, 0xCE, 0xCF) or (b == 0xD0 and sub in (1, 2, 3)):
+            # The end took the place of a space, also behind another space or a hyphen (checked in WP's
+            # print: `end. <CF>second` has two spaces).
+            out += b"\x80"
+        elif b == 0xD0 and sub in SOFT_ENDS:  # an end without a space
+            pass
         elif b in (0xCA, 0xCB, 0x87) or (b == 0xD0 and sub in (4, 5, 6, 0x17, 0x18, 0x19)):
             out += b"\xcc"
         elif b != 0xBC:
@@ -226,7 +282,7 @@ def run_reflow(files: list[dict], wp_cli: Path, display: int, batch_size: int, s
     """Have WP lay out WP 6-8 files from scratch."""
     def pending(f: dict) -> bool:
         c = f["cache"]
-        if f["set"] == "legacy" or not (c / "xwp.wpd").is_file() or (c / "reflow.wpd").is_file():
+        if f["set"] == "legacy" or not (c / "xwp.wpd").is_file() or (c / REFLOW).is_file():
             return False
         return retry or not (c / "reflow.failed").is_file()
 
@@ -287,7 +343,7 @@ def store(f: dict, batch: Path, i: int, status: str, saved: Path | None, pages, 
     c = f["cache"]
     if f.get("reflow"):
         if saved:
-            shutil.copyfile(saved, c / "reflow.wpd")
+            shutil.copyfile(saved, c / REFLOW)
         else:
             (c / "reflow.failed").write_text(status)
         return
@@ -445,8 +501,20 @@ class Wpd:
     def names(self, codes=None, depth=0) -> list[str]:
         """The formatting codes in order, without what cannot matter: prefix IDs and old values."""
         out: list[str] = []
-        in_note = False
+        in_note = in_system_style = False
+        # Between DD 00 and DD 01 WP puts in the fonts of the style, or none, when it opens the file.
+        at_style_end = foreign_fonts = False
         for b, sub, _f, pids, nd in self.main if codes is None else codes:
+            if b == 0xDD and sub in (0x00, 0x01):
+                foreign_fonts = sub == 0x00
+            elif foreign_fonts and b == 0xD4 and sub in (0x1A, 0x1B):
+                continue
+            if at_style_end and (b, sub) == (0xD4, 0x27):
+                continue  # from the end of the style, which WP puts there when it opens the file
+            at_style_end = (b, sub) in ((0xDD, 0x02), (0xDD, 0x03))
+            if in_system_style and (b, sub) != (0xDD, 0x0B):
+                continue  # WP's converter leaves it to WP to put these codes in when it opens the file
+            in_system_style = False
             if in_note:  # the styled number of a note reference, which WP supplies itself
                 in_note = not (b == 0xD7 and sub in (0x01, 0x03))
             elif (b, sub) == (0xDD, 0x0B):
@@ -456,6 +524,7 @@ class Wpd:
                 mark = b"\xdd\x0b\x0a\0\3\0\0\x0a\0\xdd"
                 if kind == 0x30 and mark in data and depth < 4:
                     out += self.names(list(self.codes(data[data.index(mark) + len(mark):])), depth + 1)
+                in_system_style = nd[2:3] != b"\xff"  # those of the user have their codes
             elif b < 0x82 or b in (0xCF, 0xF0):
                 out.append(chr(b) if 0x21 <= b < 0x80 else "x" if b in range(1, 0x21) or b == 0xF0 else " ")
             elif sub is None:
@@ -479,6 +548,8 @@ class Wpd:
                 return ":" + nd[3:7].hex()
             if (b, sub) == (0xD1, 0x03):
                 return ":" + nd[7:8].hex()
+            if (b, sub) == (0xD3, 0x12):  # bytes 3 and 4 are the prefix ID of the font
+                return ":" + nd[5:120].hex()
             return ":" + nd[:120].hex()
         if (b, sub) == (0xD4, 0x1B):
             return ":" + nd[:2].hex()
@@ -526,6 +597,19 @@ def gaps(names: list[str]) -> tuple[str, list[list[str]]]:
     return "".join(letters), out
 
 
+def as_opened(names: list[str]) -> list[str]:
+    """What is left of the codes when WP opens the file its converter wrote: attributes switched on and
+    off, or off and on, with nothing between go, and returns WP puts in front of some codes come.
+    wordexact's import does both, WP's converter does neither."""
+    out: list[str] = []
+    for n in names:
+        if out and {n[:3], out[-1][:3]} == {"F2:", "F3:"} and n[3:] == out[-1][3:]:
+            out.pop()
+        elif n != "B9":
+            out.append(n)
+    return out
+
+
 def code_differences(ours: list[str], wps: list[str]) -> tuple[int, int, collections.Counter]:
     """(WP's codes, codes equal at the same letter, what is missing `-` or extra `+`)."""
     ta, ga = gaps(ours)
@@ -564,8 +648,15 @@ def compare_one(f: dict, cli: Path, tmp: Path) -> dict:
     if f["set"] == "legacy":
         path = tmp / (f["sha"][:16] + ".wpd")
         wp_file = cache / "cvt.wpd"
+        # A Date code of a WP 5.x file becomes the date of the conversion. WP's side was made on
+        # the day `cvt.wpd` was written; ours takes the same day, so the result does not depend
+        # on the day of the comparison.
+        day = []
+        if wp_file.exists():
+            made = datetime.datetime.fromtimestamp(wp_file.stat().st_mtime, datetime.timezone.utc)
+            day = ["--fixed-date", made.strftime("%Y-%m-%d")]
         try:
-            run_json(cli, "convert", "--in", str(f["path"]), "--out", str(path), "--to", "wpd")
+            run_json(cli, "convert", "--in", str(f["path"]), "--out", str(path), "--to", "wpd", *day)
         except (RuntimeError, subprocess.TimeoutExpired, ValueError) as e:
             row["import_error"] = str(e)
             return row
@@ -589,7 +680,7 @@ def compare_one(f: dict, cli: Path, tmp: Path) -> dict:
         # Boxes and lines of the main text that the layout leaves out.
         row["graphics_missing"] = lay["graphics_codes_not_shown"]
     # WP laid out imported files itself when it opened them.
-    laid_out = cache / ("xwp.wpd" if f["set"] == "legacy" else "reflow.wpd")
+    laid_out = cache / ("xwp.wpd" if f["set"] == "legacy" else REFLOW)
     if laid_out.exists():
         wp_breaks, our_breaks = Wpd(laid_out.read_bytes()).soft_breaks(), our_soft_breaks(lay)
         row["breaks"] = sum(wp_breaks.values())
@@ -601,7 +692,7 @@ def compare_one(f: dict, cli: Path, tmp: Path) -> dict:
     if f["set"] == "legacy":
         row["graphics_missing"] = sum(b == 0xDF for b, *_ in wp.main) - count[0xDF]
         a, b = squeeze(ours.text()), squeeze(wp.text())
-        total, same, diff = code_differences(ours.names(), wp.names())
+        total, same, diff = code_differences(as_opened(ours.names()), as_opened(wp.names()))
         row["codes"], row["codes_equal"], row["code_diff"] = total, same, dict(diff.most_common(40))
     else:
         a, b = squeeze(shown_text(ours, info)), squeeze(wp.text(notes=False))
@@ -626,7 +717,8 @@ def shown_text(ours: Wpd, info: dict) -> str:
 
 
 def compare(files: list[dict], args) -> int:
-    tmp = CACHE / "ours"
+    # Beside the report, so that comparisons of several builds at once do not share it.
+    tmp = args.out.resolve().parent / f"{args.out.stem}_ours"
     tmp.mkdir(parents=True, exist_ok=True)
     cli = args.wp_cli.resolve()
     with ThreadPoolExecutor(args.jobs) as pool:
@@ -673,7 +765,7 @@ def compare(files: list[dict], args) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("step", choices=("oracle", "compare"))
+    ap.add_argument("step", choices=("oracle", "printed", "compare"))
     ap.add_argument("--sets", nargs="+", choices=SETS, default=list(SETS))
     ap.add_argument("--only", help="regular expression on file names")
     ap.add_argument("--wp-cli", type=Path, default=REPO_ROOT / "target/release/wp-cli")
@@ -682,14 +774,27 @@ def main() -> int:
     ap.add_argument("--stall", type=int, default=60, help="seconds without progress before xwp is restarted")
     ap.add_argument("--retry", action="store_true", help="oracle: try files again that stalled or crashed")
     ap.add_argument("--jobs", type=int, default=2)
+    ap.add_argument("--shard", metavar="I/N", help="oracle, printed: do only part I (1..N) of the files, so that N runs "
+                    "with displays of their own can share the work")
     ap.add_argument("--out", type=Path, default=CACHE / "report.json")
     args = ap.parse_args()
     files = [f for f in collect(args.sets) if not args.only or re.search(args.only, f["name"])]
     if not files:
         sys.exit("no files: run scripts/fetch_wpd_corpus.py --from-release and scripts/setup_reference.sh")
+    if args.shard:
+        if args.step == "compare":
+            ap.error("--shard is for oracle and printed")
+        part, parts = (int(x) for x in args.shard.split("/"))
+        if not 1 <= part <= parts:
+            ap.error("--shard I/N needs 1 <= I <= N")
+        # By content, so that two copies of a file are never in two parts.
+        order = {sha: i for i, sha in enumerate(sorted({f["sha"] for f in files}))}
+        files = [f for f in files if order[f["sha"]] % parts == part - 1]
     if args.step == "oracle":
         run_oracle(files, args.wp_cli.resolve(), args.display, args.batch, args.stall, args.retry)
         run_reflow(files, args.wp_cli.resolve(), args.display, args.batch, args.stall, args.retry)
+    if args.step in ("oracle", "printed"):
+        run_printed(files, args.batch)
         return 0
     return compare(files, args)
 

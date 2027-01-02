@@ -8,6 +8,9 @@ use std::iter::FusedIterator;
 use std::marker::PhantomData;
 use std::ops::{Index, Range};
 
+/// A hole of up to this many elements is never given back.
+const IDLE_ROOM: usize = 4096;
+
 /// Gap buffer in one allocation: `buf[..gap]` is the text before the gap, `buf[gap + hole..]` the
 /// text after it, both in reading order. The hole holds default values.
 #[derive(Clone)]
@@ -186,9 +189,31 @@ impl<T: Default> GapBuffer<T> {
         }
     }
     pub fn insert_iter(&mut self, pos: usize, items: impl IntoIterator<Item = T>) {
-        for (i, t) in items.into_iter().enumerate() {
+        let items = items.into_iter();
+        // Room for all that is known to come, made once.
+        let known = items.size_hint().0;
+        if known > 1 && pos <= self.len() {
+            self.open(pos, known);
+        }
+        for (i, t) in items.enumerate() {
             self.insert(pos + i, t);
         }
+    }
+    /// Give memory back when the hole has become large against the text: after most of a long
+    /// text was deleted. Typing and deleting a little never gets here.
+    fn release_idle_room(&mut self) {
+        let len = self.len();
+        if self.hole <= IDLE_ROOM.max(len / 2) {
+            return;
+        }
+        let keep = (len / 16).max(64);
+        let (from, to) = (self.gap + self.hole, self.gap + keep);
+        for i in 0..len - self.gap {
+            self.buf.swap(to + i, from + i);
+        }
+        self.buf.truncate(len + keep);
+        self.buf.shrink_to_fit();
+        self.hole = keep;
     }
     pub fn remove(&mut self, pos: usize) -> T {
         let len = self.len();
@@ -204,6 +229,7 @@ impl<T: Default> GapBuffer<T> {
         self.move_gap_to(pos);
         let t = std::mem::take(&mut self.buf[self.gap + self.hole]);
         self.hole += 1;
+        self.release_idle_room();
         t
     }
     /// Remove and return all elements in `[start, end)` in forward logical order.
@@ -221,7 +247,27 @@ impl<T: Default> GapBuffer<T> {
             .map(std::mem::take)
             .collect();
         self.hole += n;
+        self.release_idle_room();
         out
+    }
+    /// Remove all elements in `[start, end)` without giving them back.
+    pub fn discard_range(&mut self, start: usize, end: usize) {
+        let len = self.len();
+        let lo = start.min(end).min(len);
+        let n = start.max(end).min(len) - lo;
+        if n == 0 {
+            return;
+        }
+        self.move_gap_to(lo);
+        let at = lo + self.hole;
+        self.buf[at..at + n].iter_mut().for_each(|t| *t = T::default());
+        self.hole += n;
+        self.release_idle_room();
+    }
+    /// `splice_range` for a caller that does not want the removed elements.
+    pub fn replace_range(&mut self, start: usize, end: usize, replacement: impl IntoIterator<Item = T>) {
+        self.discard_range(start, end);
+        self.insert_iter(start.min(end).min(self.len()), replacement);
     }
     /// Replace `[start, end)` with `replacement`, returning the removed elements in forward order.
     pub fn splice_range(
@@ -405,6 +451,38 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for GapBuffer<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A document that was emptied kept the room of all its text.
+    #[test]
+    fn room_is_given_back_after_most_of_a_long_text_is_deleted() {
+        let all: Vec<u32> = (0..100_000).collect();
+        let mut gb = GapBuffer::from_vec(all.clone());
+        assert_eq!(gb.drain_range(10, 99_990).len(), 99_980);
+        assert!(gb.buf.capacity() < 1000, "room for {}", gb.buf.capacity());
+        assert_eq!(gb.to_vec(), [&all[..10], &all[99_990..]].concat());
+        gb.insert_iter(10, all[10..99_990].iter().copied());
+        assert_eq!(gb.to_vec(), all);
+        // One at a time, from the middle and from the ends; a little room stays.
+        // One at a time, as Backspace and Delete do; a little room stays.
+        for i in 0..99_000u32 {
+            assert_eq!(gb.remove(500), 500 + i);
+        }
+        let left = [&all[..500], &all[99_500..]].concat();
+        assert_eq!(gb.to_vec(), left);
+        assert!(gb.buf.capacity() < 3 * IDLE_ROOM, "room for {}", gb.buf.capacity());
+        gb.discard_range(0, 400);
+        gb.insert(50, 7);
+        assert_eq!(gb.to_vec(), [&left[400..450], &[7][..], &left[450..]].concat());
+        let mut spliced = gb.clone();
+        gb.replace_range(10, 60, [1, 2, 3]);
+        spliced.splice_range(10, 60, [1, 2, 3]);
+        assert_eq!(gb.to_vec(), spliced.to_vec());
+        // Deleting a little from a long text gives nothing back.
+        let mut gb = GapBuffer::from_vec(all.clone());
+        gb.drain_range(100, 100 + IDLE_ROOM);
+        gb.drain_range(5000, 30_000);
+        assert_eq!(gb.buf.capacity(), all.len());
+    }
 
     #[test]
     fn gap_buffer_edits_iters_and_equality_are_exact() {

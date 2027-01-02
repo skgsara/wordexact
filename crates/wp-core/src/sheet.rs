@@ -267,7 +267,47 @@ pub fn compose_sheets<'a>(pages: &[&'a PageLayout]) -> Vec<Cow<'a, PageLayout>> 
             add_page(sheet.to_mut(), page, &slot);
         }
     }
+    // Marks in the margin stand for the color of redlined text.
+    for page in out.iter_mut().filter(|p| p.redline_in_margin) {
+        let page = page.to_mut();
+        let own = [&mut page.header_lines, &mut page.lines, &mut page.footnote_lines, &mut page.endnote_lines];
+        for line in own.into_iter().chain([&mut page.footer_lines]).flatten() {
+            line.glyphs.iter_mut().for_each(|g| g.redline = false);
+        }
+    }
     out
+}
+
+/// The sides of a booklet made of `pages`, each of which has to be one of two on its sheet. `None` if they are
+/// not. The order is that of live WP 8.1: of eight places the first sheet has 8 and 1 in front, 2 and 7 behind.
+pub fn booklet_sheets<'a>(pages: &[&'a PageLayout], two_sided: bool) -> Option<Vec<Cow<'a, PageLayout>>> {
+    let first = pages.first()?.sheet?;
+    let halves = |s: &SheetSlot| s.index <= 1 && (s.sheet_width_wpu, s.sheet_height_wpu) == (first.sheet_width_wpu, first.sheet_height_wpu);
+    if !pages.iter().all(|p| p.sheet.as_ref().is_some_and(halves)) {
+        return None;
+    }
+    // The places of the two halves: from a page that has each, or from the size of the sheet.
+    let place = |n: u16| {
+        let own = pages.iter().filter_map(|p| p.sheet).find(|s| s.index == n);
+        own.unwrap_or_else(|| {
+            let wide = pages[0].page_width_wpu < first.sheet_width_wpu;
+            let (x, y) = if wide { (first.sheet_width_wpu / 2, 0) } else { (0, first.sheet_height_wpu / 2) };
+            SheetSlot { x_wpu: i32::from(n) * x, y_wpu: i32::from(n) * y, index: n, ..first }
+        })
+    };
+    let halves = [place(0), place(1)];
+    let all = pages.len().div_ceil(4) * 4;
+    let fronts = (0..all / 4).map(|i| [all - 1 - 2 * i, 2 * i]);
+    let backs = (0..all / 4).map(|i| [2 * i + 1, all - 2 - 2 * i]);
+    let order: Vec<[usize; 2]> = if two_sided { fronts.zip(backs).flat_map(|(a, b)| [a, b]).collect() } else { fronts.chain(backs).collect() };
+    let side = |two: [usize; 2]| {
+        let mut sheet = empty_sheet(pages[0], &first);
+        for (slot, page) in halves.iter().zip(two).filter_map(|(s, i)| Some((s, pages.get(i)?))) {
+            add_page(&mut sheet, page, slot);
+        }
+        Cow::Owned(sheet)
+    };
+    Some(order.into_iter().map(side).collect())
 }
 
 fn empty_sheet(page: &PageLayout, slot: &SheetSlot) -> PageLayout {
@@ -288,9 +328,16 @@ fn empty_sheet(page: &PageLayout, slot: &SheetSlot) -> PageLayout {
         body_bottom_wpu: slot.sheet_height_wpu,
         header_separator_y_wpu: None,
         footer_separator_y_wpu: None,
+        other_lines: Vec::new(),
+        column_frames: Vec::new(),
+        margin_steps: Vec::new(),
         header_lines: Vec::new(),
         footer_lines: Vec::new(),
         page_number_line: None,
+        line_numbers: Vec::new(),
+        printer_commands: Vec::new(),
+        redline_in_margin: page.redline_in_margin,
+        binding_wpu: page.binding_wpu,
         lines: Vec::new(),
         watermark_lines: Default::default(),
         footnote_lines: Vec::new(),
@@ -330,6 +377,8 @@ fn add_page(sheet: &mut PageLayout, page: &PageLayout, slot: &SheetSlot) {
         link
     }));
     sheet.lines.extend(lines(&page.lines));
+    sheet.printer_commands.extend(page.printer_commands.iter().cloned());
+    sheet.line_numbers.extend(lines(&page.line_numbers));
     sheet.header_lines.extend(lines(&page.header_lines));
     sheet.footer_lines.extend(lines(&page.footer_lines));
     sheet.footer_lines.extend(lines(page.page_number_line.as_slice()));

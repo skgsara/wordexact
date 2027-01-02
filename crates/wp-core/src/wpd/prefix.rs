@@ -6,6 +6,7 @@ pub const FORMAT_PARTS: [char; 3] = ['\u{F921}', '\u{F922}', '\u{F923}'];
 /// Stand for the number of pages. Early versions of this program wrote the second one.
 pub const FORMAT_TOTAL_PAGES: [char; 2] = ['\u{F926}', '\u{F924}'];
 
+use crate::layout::FontName;
 use super::header::{
     parse_header, write_header, WpdHeader, WPD_DEFAULT_INDEX_AREA_PTR, WPD_FILE_SIZE_OFFSET,
     WPD_HEADER_LEN,
@@ -125,15 +126,23 @@ pub fn bullet_style_name(level: u8) -> String {
     format!("Bullet {}", level.clamp(1, 8))
 }
 
+/// WP's own outline definitions, system IDs `0xAD` to `0xB3`.
+const WP_OUTLINES: [&str; 7] = ["Paragraph", "Outline", "Legal", "Bullets", "Headings", "Legal 2", "Numbers"];
+
+/// WP's own paragraph styles of the items of an outline, system IDs `0xB4` to `0xBB`.
+/// Those of the definitions Legal and Legal 2 are `0xBC` to `0xC3`, and the last three levels of
+/// Headings `0xC9` to `0xCB`.
+const LEVEL_STYLES: [(u32, [&str; 8]); 3] = [
+    (0xB4, ["Level 1", "Level 2", "Level 3", "Level 4", "Level 5", "Level 6", "Level 7", "Level 8"]),
+    (0xBC, ["Legal 1", "Legal 2", "Legal 3", "Legal 4", "Legal 5", "Legal 6", "Legal 7", "Legal 8"]),
+    (0xC4, ["Heading 1", "Heading 2", "Heading 3", "Heading 4", "Heading 5", "Heading 6", "Heading 7", "Heading 8"]),
+];
+
 /// Map WP 6/7/8 built-in style system IDs (`0x30` bytes 32..36 when `name_end_off == 0x24`).
 pub fn system_style_name(sys_id: u32) -> Option<&'static str> {
     match sys_id {
         0x00A1 => Some("InitialStyle"),
-        0x00C4 => Some("Heading 1"),
-        0x00C5 => Some("Heading 2"),
-        0x00C6 => Some("Heading 3"),
-        0x00C7 => Some("Heading 4"),
-        0x00C8 => Some("Heading 5"),
+        0x00B4..=0x00CB => LEVEL_STYLES.iter().find_map(|(id, names)| names.get(sys_id.checked_sub(*id)? as usize)).copied(),
         _ => crate::refs::system_style_name(sys_id),
     }
 }
@@ -147,7 +156,7 @@ pub fn system_style_id_for_name(name: &str) -> Option<u32> {
         "Heading 3" => Some(0x00C6),
         "Heading 4" => Some(0x00C7),
         "Heading 5" => Some(0x00C8),
-        _ => None,
+        _ => LEVEL_STYLES.iter().find_map(|(id, names)| Some(id + names.iter().position(|n| *n == name)? as u32)),
     }
 }
 
@@ -461,12 +470,36 @@ impl PrefixPacket {
         data
     }
 
+    /// The description of a style, which is empty for WP's own.
+    pub fn style_description(&self) -> String {
+        let end = |i: usize| self.data.get(i..i + 2).map_or(0, |b| usize::from(u16::from_le_bytes([b[0], b[1]])));
+        if self.packet_type != PACKET_STYLE_DATA || self.data.get(32..36) == self.data.get(36..40) {
+            return String::new();
+        }
+        let bytes = self.data.get(end(30)..end(6)).unwrap_or_default();
+        decode_utf16le_nul_terminated(bytes)
+    }
+
+    fn set_style_description(&mut self, text: &str) {
+        let end = |i: usize| self.data.get(i..i + 2).map_or(0, |b| usize::from(u16::from_le_bytes([b[0], b[1]])));
+        let (from, to) = (end(30), end(6));
+        if self.packet_type != PACKET_STYLE_DATA || self.data.get(32..36) == self.data.get(36..40) || from > to || to > self.data.len() {
+            return;
+        }
+        let mut bytes: Vec<u8> = text.encode_utf16().take(120).flat_map(u16::to_le_bytes).collect();
+        bytes.extend([0, 0]);
+        let codes = (from + bytes.len()) as u32;
+        self.data.splice(from..to, bytes);
+        self.data[6..10].copy_from_slice(&codes.to_le_bytes());
+    }
+
     /// Decode a type-`0x30` Style Data packet. Returns `None` for empty/deleted slots (`02 00 ff ff`).
     pub fn parse_style_data(&self) -> Option<StyleDefinition> {
-        if self.packet_type != PACKET_STYLE_DATA || self.data.len() < 40 {
+        if self.packet_type != PACKET_STYLE_DATA || self.data.len() < 36 {
             return None;
         }
-        if self.data[0..6] != [0x01, 0x00, 0x00, 0x00, 0x04, 0x00] {
+        // Bytes 2 and 3 name the style the Enter key goes on with.
+        if self.data[0..2] != [1, 0] || self.data[4..6] != [4, 0] {
             return None;
         }
         let off_codes = usize::try_from(u32::from_le_bytes(self.data[6..10].try_into().ok()?)).ok()?;
@@ -487,8 +520,10 @@ impl PrefixPacket {
         let kind = StyleKind::from_u8(self.data[26])?;
         let hash = u16::from_le_bytes([self.data[28], self.data[29]]);
         let name_end = u16::from_le_bytes([self.data[30], self.data[31]]) as usize;
-        let (name, system_id) = if name_end == 0x24 && self.data.len() >= 36 {
-            let sys_id = u32::from_le_bytes(self.data[32..36].try_into().ok()?);
+        // WP's own styles have a number there. A name of one letter ends at the same place, and no letter has such
+        // a number: WP writes those from 0x80 on with their character set.
+        let sys_id = u32::from_le_bytes(self.data[32..36].try_into().ok()?);
+        let (name, system_id) = if name_end == 0x24 && (0x80..0x100).contains(&sys_id) {
             let nm = system_style_name(sys_id)
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Style_0x{sys_id:X}"));
@@ -503,7 +538,14 @@ impl PrefixPacket {
                 }
                 units.push(u);
             }
-            (String::from_utf16(&units).ok()?, None)
+            let mut name = String::with_capacity(units.len());
+            for c in char::decode_utf16(units) {
+                let c = c.ok()?;
+                let wp = u16::try_from(u32::from(c)).ok().map(u16::to_le_bytes).filter(|b| (1..=15).contains(&b[1]));
+                let shown = wp.and_then(|[n, set]| crate::wp_charsets::wp_extended_char_to_unicode(set, n));
+                name.push(shown.unwrap_or(c));
+            }
+            (name, None)
         } else {
             return None;
         };
@@ -557,8 +599,13 @@ impl PrefixPacket {
             (0x24u16, 40usize, nb)
         } else {
             let mut nb = Vec::new();
-            for u in name.encode_utf16() {
-                nb.extend_from_slice(&u.to_le_bytes());
+            for c in name.chars() {
+                // Other characters than those of ASCII stand there as set and number.
+                let wp = crate::wp_charsets::unicode_to_wp_extended_char(c).filter(|_| !c.is_ascii());
+                match wp {
+                    Some((set, n)) => nb.extend_from_slice(&[n, set]),
+                    None => c.encode_utf16(&mut [0; 2]).iter().for_each(|u| nb.extend_from_slice(&u.to_le_bytes())),
+                }
             }
             nb.extend_from_slice(&0u16.to_le_bytes());
             let name_end = 32 + nb.len();
@@ -607,11 +654,13 @@ impl PrefixPacket {
     }
 
     /// Full name of the installed face that WP 8.1 lays text out with for a Desired Font (`0x55`).
-    pub fn layout_face(&self) -> Option<String> {
+    pub fn layout_face(&self) -> Option<FontName> {
         if self.packet_type != PACKET_DESIRED_FONT {
             return None;
         }
-        crate::font_choice::layout_face(&self.data, self.desired_font_name().as_deref())
+        let name = self.desired_font_name();
+        let face = crate::font_choice::layout_face(&self.data, name.as_deref())?;
+        Some(FontName::drawn_in(&face, crate::font_choice::screen_face(&self.data, name.as_deref(), &face)))
     }
 }
 
@@ -899,7 +948,7 @@ impl WpdPrefix {
     }
 
     /// The face that WP 8.1 lays out the initial font with, and its size.
-    pub fn initial_layout_face(&self) -> Option<(String, u32)> {
+    pub fn initial_layout_face(&self) -> Option<(FontName, u32)> {
         let (font_pkt, size_50pt) = self.initial_font_packet()?;
         Some((font_pkt.layout_face()?, size_50pt))
     }
@@ -1000,11 +1049,9 @@ impl WpdPrefix {
             full.append_packet(0x08, PACKET_DOCUMENT_SETTINGS, 1, DOCUMENT_SETTINGS.to_vec());
         }
         full.append_packet(0x08, PACKET_PAGE_COUNT, 1, pages.to_le_bytes().to_vec());
-        let mut view = vec![0; 23];
-        view[0] = 0x02;
-        view[13..18].copy_from_slice(&[0xFF, 0x55, 0x1A, 0x8B, 0xFF]);
-        view[20..].fill(0xC0);
-        full.append_packet(0x09, 0x6D, 1, view);
+        if !full.packets.iter().any(|p| p.packet_type == 0x6D) {
+            full.append_packet(0x09, 0x6D, 1, crate::web_page::web_settings());
+        }
         full.serialize_packets(doc_area)
     }
 
@@ -1436,6 +1483,20 @@ impl WpdPrefix {
         id
     }
 
+    /// Take a packet away. Its place stays, because codes name packets by their place.
+    pub(crate) fn clear_packet(&mut self, pid: u16) {
+        if let Some(p) = self.packets.iter_mut().find(|p| p.id == pid) {
+            *p = PrefixPacket { id: pid, flags: 0, packet_type: 0, use_count: 0, hidden_count: 0, data: Vec::new() };
+        }
+    }
+
+    /// Whether a code, in `tokens` or in a packet, or another packet names the packet `pid`.
+    pub(crate) fn is_used(&self, pid: u16, tokens: &[Token]) -> bool {
+        let codes = super::stream::decode_codes(&super::stream::encode_document_area(tokens)).unwrap_or_default();
+        let uses = self.packet_uses(&codes);
+        usize::from(pid).checked_sub(1).and_then(|i| uses.get(i)).is_some_and(|u| *u != (0, 0))
+    }
+
     /// Encode `tokens` as a type-`0x08` Subdocument packet and return its 1-based prefix ID.
     pub fn add_subdocument_packet(&mut self, tokens: &[Token]) -> u16 {
         let data = PrefixPacket::make_subdocument_data(&self.encode_text(tokens));
@@ -1615,6 +1676,14 @@ impl WpdPrefix {
             .find(|&cid| self.graphics_data_bytes(cid).is_some())
     }
 
+    /// The file name of a picture that stays on disk (`Image on Disk`): the packet has only the name.
+    pub fn picture_on_disk(&self, pid: u16) -> Option<String> {
+        let p = self.packet_by_id(pid).filter(|p| p.packet_type == PACKET_GRAPHICS_BOX_STYLE && p.flags & 1 == 0)?;
+        let units = p.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|u| *u != 0);
+        let name: String = char::decode_utf16(units).map(|c| c.unwrap_or('?')).collect();
+        (!name.is_empty()).then_some(name)
+    }
+
     /// Return the decoded Extended Document Summary (`0x12`) packet, if present.
     pub fn document_summary(&self) -> Option<DocumentSummary> {
         self.packets
@@ -1741,51 +1810,24 @@ impl PrefixPacket {
         out
     }
 
-    /// Decode a WP 6/7/8 Bookmark (`0x09`) packet (live-verified `p_bmk.wpd` & corpus).
-    ///
-    /// Byte 2 flags: `0x48` = QuickMark, `0x08` = Point Bookmark, `0x88` = Paired Start, `0xC8` = Paired End.
+    /// Decode a WP 6/7/8 Bookmark (`0x09`) packet. In byte 2 bit `40` is a QuickMark and bit `10` a bookmark around
+    /// text (counted in 4,500 bookmarks of real files; `docs/re/42-menu-gate.md`). Byte 3 differs from file to file.
+    /// Which end of the text a code stands at is said by the code: [`WpdPrefix::bookmark_of`].
     pub fn parse_bookmark_data(&self) -> Option<BookmarkPacketData> {
         if self.packet_type != PACKET_BOOKMARK_DATA || self.data.len() < 4 {
             return None;
         }
         let flag = self.data[2];
-        let is_quickmark = (flag & 0x40) != 0 && (flag & 0x80) == 0;
-        let is_selected = (flag & 0x80) != 0;
-        let is_selected_end = (flag & 0xC0) == 0xC0;
-        if is_quickmark {
-            return Some(BookmarkPacketData {
-                name: String::new(),
-                is_quickmark: true,
-                is_selected: false,
-                is_selected_end: false,
-            });
+        if flag & 0x40 != 0 {
+            return Some(BookmarkPacketData { is_quickmark: true, ..Default::default() });
         }
-        if is_selected_end {
-            return Some(BookmarkPacketData {
-                name: String::new(),
-                is_quickmark: false,
-                is_selected: true,
-                is_selected_end: true,
-            });
-        }
-        let units = self.data[3] as usize;
-        let byte_len = units.checked_mul(2)?;
-        let avail = &self.data[4..];
-        let slice = if byte_len <= avail.len() {
-            &avail[..byte_len]
-        } else {
-            avail
-        };
-        let name = crate::refs::take_name(&mut &*slice);
-        if name.is_empty() && flag != 0x08 && !is_selected {
+        // A generated name is a 1 and a number, and has something else than its length here.
+        let generated = flag & 4 != 0;
+        let name = if generated { crate::refs::bookmark_name(&self.data[4..]) } else { crate::refs::take_name(&mut &self.data[4..]) };
+        if name.is_empty() && flag & 0x18 == 0 {
             return None;
         }
-        Some(BookmarkPacketData {
-            name,
-            is_quickmark: false,
-            is_selected,
-            is_selected_end: false,
-        })
+        Some(BookmarkPacketData { name, is_quickmark: false, is_selected: flag & 0x10 != 0, is_selected_end: false, generated })
     }
 
     /// Encode a Bookmark (`0x09`) packet matching live WP 8.1 `p_bmk.wpd`.
@@ -1793,13 +1835,10 @@ impl PrefixPacket {
         if data.is_quickmark {
             return vec![0x00, 0x00, 0x48, 0x00, 0x00, 0x00];
         }
-        if data.is_selected_end {
-            return vec![0x00, 0x00, 0xC8, 0x00, 0x00, 0x00];
-        }
         let mut out = Vec::new();
         out.push(0x00);
         out.push(0x00);
-        out.push(if data.is_selected { 0x88 } else { 0x08 });
+        out.push(if data.is_selected { 0x18 } else { 0x08 });
         let mut name = crate::refs::name_bytes(&data.name);
         name.truncate(2 * (usize::from(u8::MAX) - 1));
         if !name.ends_with(&[0, 0]) || name.len() % 2 == 1 {
@@ -1886,16 +1925,7 @@ impl PrefixPacket {
         }
         let name_end = usize::from(word(29)?);
         let name = match d.get(47..name_end)? {
-            [id @ 0xAD..=0xB3, 0, 0, 0] => [
-                "Paragraph",
-                "Outline",
-                "Legal",
-                "Bullets",
-                "Headings",
-                "Legal 2",
-                "Numbers",
-            ][usize::from(id - 0xAD)]
-            .to_string(),
+            [id @ 0xAD..=0xB3, 0, 0, 0] => WP_OUTLINES[usize::from(id - 0xAD)].to_string(),
             raw => decode_utf16le_nul_terminated(raw),
         };
         let mut templates: [String; 8] = Default::default();
@@ -1905,41 +1935,59 @@ impl PrefixPacket {
                 let [lo, set] = u.to_le_bytes();
                 t.push(if set == 0 {
                     char::from(lo)
+                } else if u == 0x0403 {
+                    crate::outline::SMALL_BULLET
                 } else {
                     crate::wp_charsets::wp_extended_char_to_unicode(set, lo).unwrap_or('?')
                 });
                 off += 2;
             }
         }
+        let text_end = usize::from(word(31)?);
         Some(OutlineStylePacket {
             name,
             hash: word(19)?,
             methods: d.get(21..29)?.try_into().ok()?,
             templates,
+            // WP's own have their number here once more.
+            description: match d.get(name_end..text_end) {
+                None | Some([0xAD..=0xB3, 0, 0, 0]) => String::new(),
+                Some(raw) => decode_utf16le_nul_terminated(raw),
+            },
+            flags: *d.get(18)?,
+            styles: std::array::from_fn(|i| word(2 + 2 * i).unwrap_or(0)),
         })
     }
 
     /// Encode an Outline Style (`0x31`) packet payload in WP 8.1's layout.
     pub fn make_outline_style(def: &OutlineStylePacket) -> Vec<u8> {
         let mut out = vec![0x08, 0x00];
-        out.extend_from_slice(&[0; 16]); // no per-level paragraph styles
-        out.push(crate::codes::OUTLINE_FLAGS_PLAIN_NUMBERS);
+        for style in def.styles {
+            out.extend_from_slice(&style.to_le_bytes());
+        }
+        out.push(def.flags);
         out.extend_from_slice(&def.hash.to_le_bytes());
         out.extend_from_slice(&def.methods);
         out.resize(47, 0);
-        for u in def.name.encode_utf16().take(63) {
-            out.extend_from_slice(&u.to_le_bytes());
-        }
-        out.extend_from_slice(&[0, 0]);
-        let name_end = (out.len() as u16).to_le_bytes();
-        out[29..31].copy_from_slice(&name_end);
-        out.extend_from_slice(&[0, 0]);
+        // WP writes the number of one of its own in the place of the name and of the description.
+        let own = WP_OUTLINES.iter().position(|n| *n == def.name).filter(|_| def.is_wps_own());
+        let number = own.map(|n| [0xAD + n as u8, 0, 0, 0]);
+        let mut text = |t: &str, most: usize| match number {
+            Some(number) => out.extend_from_slice(&number),
+            None => out.extend(t.encode_utf16().take(most).chain([0]).flat_map(u16::to_le_bytes)),
+        };
+        text(&def.name, 63);
+        text(&def.description, 127);
+        let name_end: u16 = if own.is_some() { 51 } else { 49 + 2 * def.name.encode_utf16().take(63).count() as u16 };
+        out[29..31].copy_from_slice(&name_end.to_le_bytes());
         for (i, t) in def.templates.iter().enumerate() {
             let off = (out.len() as u16).to_le_bytes();
             out[31 + i * 2..33 + i * 2].copy_from_slice(&off);
             for c in t.chars() {
                 let unit = if c.is_ascii() {
                     [c as u8, 0]
+                } else if c == crate::outline::SMALL_BULLET {
+                    [3, 4]
                 } else {
                     let (set, n) =
                         crate::wp_charsets::unicode_to_wp_extended_char(c).unwrap_or((0, b'?'));
@@ -1960,6 +2008,9 @@ pub struct BookmarkPacketData {
     pub is_quickmark: bool,
     pub is_selected: bool,
     pub is_selected_end: bool,
+    /// Made by Generate for its links: no bookmark of a person.
+    #[serde(default)]
+    pub generated: bool,
 }
 
 /// Decoded Counters Data (`0x11`) packet definition.
@@ -1978,10 +2029,29 @@ impl WpdPrefix {
         self.append_packet(0x00, PACKET_BOOKMARK_DATA, 1, payload)
     }
 
+    /// Take the definition in packet `pid` away. WP 8.1 turns one that the text used into a packet of type `0x2E`; an
+    /// unused one leaves an empty slot, because numbers of packets must not change.
+    pub(crate) fn drop_definition(&mut self, pid: u16, used: bool) {
+        let Some(p) = self.packets.iter_mut().find(|p| p.id == pid) else { return };
+        if used {
+            p.packet_type = 0x2E;
+        } else {
+            (p.packet_type, p.flags) = (0, 0);
+            p.data.clear();
+        }
+    }
+
     /// Look up and decode a Bookmark (`0x09`) packet by PID.
     pub fn bookmark_by_pid(&self, pid: u16) -> Option<BookmarkPacketData> {
         self.packet_by_id(pid)
             .and_then(PrefixPacket::parse_bookmark_data)
+    }
+
+    /// What a Bookmark code (`0xD4 0x25`) says: its packet, and the end of the text it stands at.
+    pub fn bookmark_of(&self, code: &crate::codes::RawVariableFunction) -> Option<BookmarkPacketData> {
+        let data = self.bookmark_by_pid(code.bookmark_pid()?)?;
+        let end = code.bookmark_end();
+        Some(BookmarkPacketData { is_selected: end.is_some(), is_selected_end: end == Some(true), ..data })
     }
 
     /// Append a Comment Reference (`0x1B`) packet wrapping a `0x08` subdocument PID.
@@ -2048,6 +2118,33 @@ impl WpdPrefix {
         }
     }
 
+    /// Add the style of a bullet or number that the Return key goes on with.
+    pub(crate) fn add_list_style(&mut self, name: &str, on: &[Token], off: &[Token]) -> u16 {
+        let (pid, _) = self.add_style_data_packet(name, StyleKind::Paragraph, &[], on, &[], off);
+        self.go_on_after_enter(pid);
+        pid
+    }
+
+    pub fn set_style_description(&mut self, pid: u16, text: &str) {
+        if let Some(p) = self.packets.iter_mut().find(|p| p.id == pid) {
+            p.set_style_description(text);
+        }
+    }
+
+    /// Whether Enter in a paragraph of the list style `pid` begins the next one with it.
+    pub(crate) fn set_goes_on_after_enter(&mut self, pid: u16, on: bool) {
+        if let Some(flags) = self.packets.iter_mut().find(|p| p.id == pid).and_then(|p| p.data.get_mut(27)) {
+            *flags = if on { 0x1C } else { 0x14 };
+        }
+    }
+
+    /// WP's choice New Bullet or Number on ENTER, which is on at first: the flags of the style `pid`.
+    fn go_on_after_enter(&mut self, pid: u16) {
+        if let Some(flags) = self.packets.iter_mut().find(|p| p.id == pid).and_then(|p| p.data.get_mut(27)) {
+            *flags = 0x1C;
+        }
+    }
+
     /// Ensure the paragraph style used for bullets of 1-based `level` exists: the bullet
     /// character followed by a left indent, both in the style's second On part as WP 8.1 does.
     pub fn ensure_bullet_style(&mut self, level: u8) -> StyleDefinition {
@@ -2066,6 +2163,7 @@ impl WpdPrefix {
         ];
         let (pid, hash) =
             self.add_style_data_packet(&name, StyleKind::Paragraph, &[], &on, &[], &[]);
+        self.go_on_after_enter(pid);
         StyleDefinition {
             pid,
             name,

@@ -117,7 +117,7 @@ impl Translator<'_> {
             l.v_flags = if v == 0 { 2 } else { 0 };
         }
         (l.h_offset, l.v_offset) = (field(8) as i16, field(10) as i16);
-        l.rgb = tint([0; 3], b.get(32).map_or(100, |&s| s.min(100)));
+        (l.rgb, l.style_color) = (tint([0; 3], b.get(32).map_or(100, |&s| s.min(100))), false);
         if self.prefix.packets.len() < super::MAX_PACKETS {
             put_token(out, l.write(&mut self.prefix));
         }
@@ -133,6 +133,17 @@ impl Translator<'_> {
         let mut s = BoxSpec::system(STYLES[usize::from(sub)]);
         (s.fill, s.caption_flags) = (options.fill, options.caption_flags);
         s.border = Some(options.border.clone());
+        for edge in s.border.iter_mut().flat_map(|border| border.edges.iter_mut().flatten()) {
+            // The widths of the document at the box: a single, a thick or an extra thick line.
+            if let [line] = edge.lines.as_mut_slice() {
+                match line.width {
+                    16 => line.width = self.line_widths[0],
+                    75 => line.width = self.line_widths[4],
+                    150 => line.width = self.line_widths[5],
+                    _ => {}
+                }
+            }
+        }
         let percent = |at: usize| i32::from(field(at).clamp(1, 1000)) * 65_536 / 100;
         if field(40) > 0 && field(42) > 0 {
             s.scale = (percent(40), percent(42));
@@ -192,7 +203,7 @@ impl Translator<'_> {
             }
             f if f & 0x10 != 0 => {
                 s.content = CONTENT_TEXT;
-                s.text_pid = self.subdocument(text, at, None).unwrap_or(0);
+                s.text_pid = self.subdocument(text, at, super::Part::Box { caption: false }).unwrap_or(0);
                 s.text_turns = b[46] & 3;
                 if s.text_turns != 0 {
                     s.content_align = 8;
@@ -208,7 +219,7 @@ impl Translator<'_> {
             _ => {}
         }
         if !caption.is_empty() {
-            s.caption_pid = self.subdocument(caption, at, None).unwrap_or(0);
+            s.caption_pid = self.subdocument(caption, at, super::Part::Box { caption: true }).unwrap_or(0);
         }
         let content = if !picture.is_empty() {
             Some(NewContent::Image(&picture))
@@ -309,7 +320,7 @@ mod tests {
         assert_eq!((read[0].h_flags, read[0].v_flags, read[0].length, read[0].thickness), (9, 2, 1500, 20));
         assert_eq!((read[1].h_flags, read[1].v_flags, read[1].h_offset, read[1].v_offset), (0, 0, 1300, 1400));
         assert_eq!((read[2].vertical, read[2].h_flags, read[2].length, read[2].thickness), (true, 5, 20, 1500));
-        assert_eq!(read[0].rgb, [128; 3]);
+        assert_eq!(read[0].rgb, [127; 3]);
     }
 
     #[test]
@@ -326,7 +337,7 @@ mod tests {
         assert_eq!((text_of(&prefix, b.text_pid), text_of(&prefix, b.caption_pid)), ("Inside".into(), "Title".into()));
         assert_eq!((b.h_flags, b.v_flags, b.wrap), (9, 1, 0));
         assert_eq!((b.width, b.height, b.v_offset), ((0, 1800), (0, 900), 540));
-        assert_eq!((b.fill, b.caption_flags), (Some([128; 3]), 0x62));
+        assert_eq!((b.fill, b.caption_flags), (Some([127; 3]), 0x62));
         let edges = b.border.unwrap().edges.map(|e| e.map(|l| (l.lines.len(), l.lines[0].dash)));
         assert_eq!(edges, [None, Some((2, 0)), Some((1, 4)), None]);
     }

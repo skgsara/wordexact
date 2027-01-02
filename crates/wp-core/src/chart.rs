@@ -4,231 +4,11 @@
 //! WPG 2.0 vector drawings and charts are bit-identical across all 9 platforms.
 
 use crate::graphics::{
-    decode_wpg2, encode_wpg2, integer_sin_cos_1024, VectorGraphic, VectorPrimitive,
+    decode_wpg2, integer_sin_cos_1024, VectorGraphic, VectorPrimitive,
 };
 use serde::{Deserialize, Serialize};
 
-/// Editable shape inside a clean-room `VectorScene`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum VectorShape {
-    Line {
-        x0: i32,
-        y0: i32,
-        x1: i32,
-        y1: i32,
-        stroke_rgb: [u8; 3],
-        stroke_wpu: i32,
-        #[serde(default)]
-        arrow_end: bool,
-        #[serde(default)]
-        dashed: bool,
-    },
-    Rect {
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        #[serde(default)]
-        radius_wpu: i32,
-        fill_rgb: Option<[u8; 3]>,
-        stroke_rgb: Option<[u8; 3]>,
-        stroke_wpu: i32,
-    },
-    Ellipse {
-        cx: i32,
-        cy: i32,
-        rx: i32,
-        ry: i32,
-        fill_rgb: Option<[u8; 3]>,
-        stroke_rgb: Option<[u8; 3]>,
-        stroke_wpu: i32,
-    },
-    Polygon {
-        points: Vec<[i32; 2]>,
-        fill_rgb: Option<[u8; 3]>,
-        stroke_rgb: Option<[u8; 3]>,
-        stroke_wpu: i32,
-    },
-    Text {
-        x: i32,
-        y: i32,
-        text: String,
-        size_50pt: u32,
-        rgb: [u8; 3],
-        #[serde(default)]
-        bold: bool,
-    },
-}
-
-/// Editable clean-room vector drawing scene (`xwpdraw` equivalent).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VectorScene {
-    pub width_wpu: i32,
-    pub height_wpu: i32,
-    #[serde(default)]
-    pub bg_rgb: Option<[u8; 3]>,
-    pub shapes: Vec<VectorShape>,
-}
-
-impl Default for VectorScene {
-    fn default() -> Self {
-        Self {
-            width_wpu: 3000,
-            height_wpu: 2000,
-            bg_rgb: Some([255, 255, 255]),
-            shapes: Vec::new(),
-        }
-    }
-}
-
-impl VectorScene {
-    /// Convert editable shapes to a `VectorGraphic` (with lossless `WEV1` metadata).
-    pub fn to_vector_graphic(&self) -> VectorGraphic {
-        let mut primitives = Vec::new();
-        for shape in &self.shapes {
-            match shape {
-                VectorShape::Line {
-                    x0,
-                    y0,
-                    x1,
-                    y1,
-                    stroke_rgb,
-                    stroke_wpu,
-                    arrow_end,
-                    dashed,
-                } => {
-                    primitives.push(VectorPrimitive::Line {
-                        x0: *x0,
-                        y0: *y0,
-                        x1: *x1,
-                        y1: *y1,
-                        stroke_rgb: *stroke_rgb,
-                        stroke_wpu: (*stroke_wpu).max(1),
-                        dashed: *dashed,
-                    });
-                    if *arrow_end {
-                        let dx = (*x1 - *x0) as i64;
-                        let dy = (*y1 - *y0) as i64;
-                        let len = isqrt_i64(dx * dx + dy * dy).max(1);
-                        let head_len = ((*stroke_wpu).max(12) as i64 * 6).clamp(80, 220);
-                        let head_w = head_len * 2 / 3;
-                        let bx = *x1 as i64 - (dx * head_len) / len;
-                        let by = *y1 as i64 - (dy * head_len) / len;
-                        let px = (-dy * head_w) / (2 * len);
-                        let py = (dx * head_w) / (2 * len);
-                        primitives.push(VectorPrimitive::Polygon {
-                            points: vec![
-                                [*x1, *y1],
-                                [(bx + px) as i32, (by + py) as i32],
-                                [(bx - px) as i32, (by - py) as i32],
-                            ],
-                            closed: true,
-                            fill_rgb: Some(*stroke_rgb),
-                            stroke_rgb: Some(*stroke_rgb),
-                            stroke_wpu: 12,
-                        });
-                    }
-                }
-                VectorShape::Rect {
-                    x,
-                    y,
-                    w,
-                    h,
-                    radius_wpu,
-                    fill_rgb,
-                    stroke_rgb,
-                    stroke_wpu,
-                } => {
-                    primitives.push(VectorPrimitive::Rect {
-                        x: *x,
-                        y: *y,
-                        w: (*w).max(1),
-                        h: (*h).max(1),
-                        radius_wpu: (*radius_wpu).max(0),
-                        fill_rgb: *fill_rgb,
-                        stroke_rgb: *stroke_rgb,
-                        stroke_wpu: (*stroke_wpu).max(1),
-                    });
-                }
-                VectorShape::Ellipse {
-                    cx,
-                    cy,
-                    rx,
-                    ry,
-                    fill_rgb,
-                    stroke_rgb,
-                    stroke_wpu,
-                } => {
-                    primitives.push(VectorPrimitive::Ellipse {
-                        cx: *cx,
-                        cy: *cy,
-                        rx: (*rx).max(1),
-                        ry: (*ry).max(1),
-                        fill_rgb: *fill_rgb,
-                        stroke_rgb: *stroke_rgb,
-                        stroke_wpu: (*stroke_wpu).max(1),
-                    });
-                }
-                VectorShape::Polygon {
-                    points,
-                    fill_rgb,
-                    stroke_rgb,
-                    stroke_wpu,
-                } => {
-                    if !points.is_empty() {
-                        primitives.push(VectorPrimitive::Polygon {
-                            points: points.clone(),
-                            closed: true,
-                            fill_rgb: *fill_rgb,
-                            stroke_rgb: *stroke_rgb,
-                            stroke_wpu: (*stroke_wpu).max(1),
-                        });
-                    }
-                }
-                VectorShape::Text {
-                    x,
-                    y,
-                    text,
-                    size_50pt,
-                    rgb,
-                    bold,
-                } => {
-                    primitives.push(VectorPrimitive::Text {
-                        x: *x,
-                        y: *y,
-                        text: text.clone(),
-                        size_50pt: (*size_50pt).max(100),
-                        rgb: *rgb,
-                        bold: *bold,
-                    });
-                }
-            }
-        }
-        let meta = serde_json::json!({ "kind": "vector_scene", "data": self }).to_string();
-        VectorGraphic {
-            width_wpu: self.width_wpu.max(120),
-            height_wpu: self.height_wpu.max(120),
-            bg_rgb: self.bg_rgb,
-            primitives,
-            meta_json: Some(meta),
-        }
-    }
-
-    pub fn to_wpg2_bytes(&self) -> Vec<u8> {
-        encode_wpg2(&self.to_vector_graphic())
-    }
-
-    pub fn from_wpg2_bytes(bytes: &[u8]) -> Option<Self> {
-        let vg = decode_wpg2(bytes).ok()?;
-        let val: serde_json::Value = serde_json::from_str(vg.meta_json.as_deref()?).ok()?;
-        if val.get("kind")?.as_str()? == "vector_scene" {
-            serde_json::from_value(val.get("data")?.clone()).ok()
-        } else {
-            None
-        }
-    }
-}
+pub use crate::drawing::{VectorScene, VectorShape};
 
 /// Supported chart types compiled deterministically to WPG 2.0 vector graphics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,6 +84,12 @@ pub struct ChartSpec {
     pub width_wpu: i32,
     #[serde(default = "default_chart_h")]
     pub height_wpu: i32,
+    /// What WP's chart editor offers beyond the kind and the titles.
+    #[serde(default)]
+    pub look: crate::chart_look::ChartLook,
+    /// The settings record of a chart that WP made. What wordexact has no name for stays as it is.
+    #[serde(skip)]
+    pub wp_settings: Vec<u8>,
 }
 
 fn default_chart_w() -> i32 {
@@ -344,6 +130,8 @@ impl ChartSpec {
             series,
             width_wpu: default_chart_w(),
             height_wpu: default_chart_h(),
+            look: crate::chart_look::ChartLook::default(),
+            wp_settings: Vec::new(),
         }
     }
 
@@ -355,16 +143,21 @@ impl ChartSpec {
 
         // White background and thin outer frame.
         prims.push(VectorPrimitive::Rect {
-            x: 0,
-            y: 0,
-            w,
-            h,
+            // All of its line is inside the picture.
+            x: 6,
+            y: 6,
+            w: w - 12,
+            h: h - 12,
             radius_wpu: 0,
             fill_rgb: Some([255, 255, 255]),
             stroke_rgb: Some([120, 120, 120]),
             stroke_wpu: 12,
         });
 
+        if self.look != crate::chart_look::ChartLook::default() {
+            self.draw_looks(&mut prims, w, h);
+            return VectorGraphic { width_wpu: w, height_wpu: h, bg_rgb: Some([255, 255, 255]), primitives: prims, meta_json: None };
+        }
         let mut top_pad = 160i32;
         if !self.title.is_empty() {
             let est_w = (self.title.len() as i32 * 110).min(w - 200);
@@ -374,7 +167,7 @@ impl ChartSpec {
                 text: self.title.clone(),
                 size_50pt: 600,
                 rgb: [0, 0, 0],
-                bold: true,
+                outline_rgb: None, bold: true,
             });
             top_pad = 400;
         }
@@ -388,7 +181,7 @@ impl ChartSpec {
                 text: self.y_label.clone(),
                 size_50pt: 400,
                 rgb: [0; 3],
-                bold: false,
+                outline_rgb: None, bold: false,
             });
         }
 
@@ -411,7 +204,8 @@ impl ChartSpec {
                 .first()
                 .map(|s| s.values_milli.iter().map(|v| (*v).max(0)).collect())
                 .unwrap_or_default();
-            let total: i64 = vals.iter().sum::<i64>().max(1);
+            let total = vals.iter().map(|v| i128::from(*v)).sum::<i128>().max(1);
+            let share = |v: i64, whole: i128| (i128::from(v) * whole + total / 2) / total;
             let cx = plot_x + plot_w / 2;
             let cy = plot_y + plot_h / 2;
             let rad = (plot_w.min(plot_h) / 2 - 40).max(120);
@@ -420,7 +214,7 @@ impl ChartSpec {
                 if val <= 0 {
                     continue;
                 }
-                let sweep = ((val * 3600 + total / 2) / total).clamp(10, 3600) as i32;
+                let sweep = share(val, 3600).clamp(10, 3600) as i32;
                 let end_deg10 = cur_deg10 - sweep;
                 let rgb = DEFAULT_CHART_PALETTE[i % DEFAULT_CHART_PALETTE.len()];
                 prims.push(VectorPrimitive::Arc {
@@ -457,10 +251,10 @@ impl ChartSpec {
                     prims.push(VectorPrimitive::Text {
                         x: lx + 160,
                         y: ly + 100,
-                        text: format!("{lbl} ({}%)", (val * 100 + total / 2) / total),
+                        text: format!("{lbl} ({}%)", share(val, 100)),
                         size_50pt: 400,
                         rgb: [0, 0, 0],
-                        bold: false,
+                        outline_rgb: None, bold: false,
                     });
                 }
                 cur_deg10 = end_deg10;
@@ -472,40 +266,31 @@ impl ChartSpec {
                 .len()
                 .max(self.series.iter().map(|s| s.values_milli.len()).max().unwrap_or(0))
                 .max(1);
-            let max_val = match self.chart_type {
-                ChartType::StackedBar => {
-                    let mut m = 1000i64;
-                    for ci in 0..num_cats {
-                        let sum: i64 = self
-                            .series
-                            .iter()
-                            .map(|s| s.values_milli.get(ci).copied().unwrap_or(0).max(0))
-                            .sum();
-                        m = m.max(sum);
-                    }
-                    m
-                }
-                _ => self
-                    .series
-                    .iter()
-                    .flat_map(|s| s.values_milli.iter().copied())
-                    .fold(1000i64, |acc, v| acc.max(v)),
+            // The axis goes `below` marks under zero and `marks` in all, `step` from one to the next.
+            let (step, below, marks) = self.value_axis();
+            let zero_y = plot_y + plot_h - plot_h * below / marks;
+            let range = step * i64::from(marks);
+            // Way of a value from zero, upwards.
+            let up = |value: i64| -> i32 {
+                let n = i128::from(value) * i128::from(plot_h);
+                let half = i128::from(range / 2) * n.signum();
+                let way = (n + half) / i128::from(range);
+                way.clamp(i128::from(zero_y - plot_y - plot_h), i128::from(zero_y - plot_y)) as i32
             };
-            let nice_max = nice_ceil_milli(max_val);
 
-            // Gridlines & Y-axis tick labels (4 intervals).
-            for t in 0..=4i32 {
-                let gy = plot_y + plot_h - (plot_h * t) / 4;
+            // Gridlines and the values at them.
+            for t in 0..=marks {
+                let gy = plot_y + plot_h - (plot_h * t) / marks;
                 prims.push(VectorPrimitive::Line {
                     x0: plot_x,
                     y0: gy,
                     x1: plot_x + plot_w,
                     y1: gy,
-                    stroke_rgb: if t == 0 { [0, 0, 0] } else { [208, 208, 208] },
+                    stroke_rgb: if t == below { [0, 0, 0] } else { [208, 208, 208] },
                     stroke_wpu: 12,
                     dashed: false,
                 });
-                let tick_v = (nice_max * t as i64) / 4;
+                let tick_v = step * i64::from(t - below);
                 prims.push(VectorPrimitive::Text {
                     x: 80,
                     y: gy + 48,
@@ -513,7 +298,7 @@ impl ChartSpec {
                     size_50pt: 350,
                     // WP crowds the letters of text that is not black at these sizes.
                     rgb: [0; 3],
-                    bold: false,
+                    outline_rgb: None, bold: false,
                 });
             }
             // Y-axis spine.
@@ -537,14 +322,13 @@ impl ChartSpec {
                     for ci in 0..num_cats {
                         let gx = plot_x + ci as i32 * slot_w + (slot_w - bar_w * n_ser) / 2;
                         for (si, ser) in self.series.iter().enumerate() {
-                            let val = ser.values_milli.get(ci).copied().unwrap_or(0).max(0);
-                            let bh = ((val * plot_h as i64 + nice_max / 2) / nice_max).clamp(0, plot_h as i64) as i32;
-                            if bh > 0 {
+                            let bh = up(ser.values_milli.get(ci).copied().unwrap_or(0));
+                            if bh != 0 {
                                 prims.push(VectorPrimitive::Rect {
                                     x: gx + si as i32 * bar_w,
-                                    y: plot_y + plot_h - bh,
+                                    y: zero_y - bh.max(0),
                                     w: (bar_w - 10).max(12),
-                                    h: bh,
+                                    h: bh.abs(),
                                     radius_wpu: 0,
                                     fill_rgb: Some(ser.rgb),
                                     stroke_rgb: Some([0, 0, 0]),
@@ -558,23 +342,25 @@ impl ChartSpec {
                     let bar_w = ((slot_w * 6) / 10).max(32);
                     for ci in 0..num_cats {
                         let bx = plot_x + ci as i32 * slot_w + (slot_w - bar_w) / 2;
-                        let mut acc_h = 0i32;
+                        // Values under zero are stacked downwards.
+                        let (mut above, mut under) = (0i64, 0i64);
                         for ser in &self.series {
-                            let val = ser.values_milli.get(ci).copied().unwrap_or(0).max(0);
-                            let bh = ((val * plot_h as i64 + nice_max / 2) / nice_max)
-                                .clamp(0, (plot_h - acc_h) as i64) as i32;
-                            if bh > 0 {
+                            let val = ser.values_milli.get(ci).copied().unwrap_or(0);
+                            let sum = if val < 0 { &mut under } else { &mut above };
+                            let from = up(*sum);
+                            *sum = sum.saturating_add(val);
+                            let to = up(*sum);
+                            if from != to {
                                 prims.push(VectorPrimitive::Rect {
                                     x: bx,
-                                    y: plot_y + plot_h - acc_h - bh,
+                                    y: zero_y - from.max(to),
                                     w: bar_w,
-                                    h: bh,
+                                    h: (to - from).abs(),
                                     radius_wpu: 0,
                                     fill_rgb: Some(ser.rgb),
                                     stroke_rgb: Some([0, 0, 0]),
                                     stroke_wpu: 12,
                                 });
-                                acc_h += bh;
                             }
                         }
                     }
@@ -583,18 +369,15 @@ impl ChartSpec {
                     for ser in &self.series {
                         let mut pts = Vec::with_capacity(num_cats);
                         for ci in 0..ser.values_milli.len() {
-                            let val = ser.values_milli[ci].max(0);
                             let px = plot_x + ci as i32 * slot_w + slot_w / 2;
-                            let py = plot_y + plot_h
-                                - ((val * plot_h as i64 + nice_max / 2) / nice_max)
-                                    .clamp(0, plot_h as i64) as i32;
+                            let py = zero_y - up(ser.values_milli[ci]);
                             pts.push([px, py]);
                         }
                         if self.chart_type == ChartType::Area && pts.len() >= 2 {
                             let mut poly = Vec::with_capacity(pts.len() + 2);
-                            poly.push([pts[0][0], plot_y + plot_h]);
+                            poly.push([pts[0][0], zero_y]);
                             poly.extend_from_slice(&pts);
-                            poly.push([pts[pts.len() - 1][0], plot_y + plot_h]);
+                            poly.push([pts[pts.len() - 1][0], zero_y]);
                             let tint = [
                                 ((ser.rgb[0] as u32 * 45 + 255 * 55 + 50) / 100) as u8,
                                 ((ser.rgb[1] as u32 * 45 + 255 * 55 + 50) / 100) as u8,
@@ -635,9 +418,7 @@ impl ChartSpec {
                     for ser in &self.series {
                         for (ci, &val) in ser.values_milli.iter().enumerate() {
                             let px = plot_x + ci as i32 * slot_w + slot_w / 2;
-                            let py = plot_y + plot_h
-                                - ((val.max(0) * plot_h as i64 + nice_max / 2) / nice_max)
-                                    .clamp(0, plot_h as i64) as i32;
+                            let py = zero_y - up(val);
                             prims.push(VectorPrimitive::Ellipse {
                                 cx: px,
                                 cy: py,
@@ -662,7 +443,7 @@ impl ChartSpec {
                     text: cat.clone(),
                     size_50pt: 350,
                     rgb: [0, 0, 0],
-                    bold: false,
+                    outline_rgb: None, bold: false,
                 });
             }
             if !self.x_label.is_empty() {
@@ -672,7 +453,7 @@ impl ChartSpec {
                     text: self.x_label.clone(),
                     size_50pt: 400,
                     rgb: [0; 3],
-                    bold: false,
+                    outline_rgb: None, bold: false,
                 });
             }
             // Legend when multiple series.
@@ -696,27 +477,73 @@ impl ChartSpec {
                         text: ser.name.clone(),
                         size_50pt: 380,
                         rgb: [0, 0, 0],
-                        bold: false,
+                        outline_rgb: None, bold: false,
                     });
                 }
             }
         }
 
-        let meta = serde_json::json!({ "kind": "chart_spec", "data": self }).to_string();
         VectorGraphic {
             width_wpu: w,
             height_wpu: h,
             bg_rgb: Some([255, 255, 255]),
             primitives: prims,
-            meta_json: Some(meta),
+            meta_json: None,
         }
     }
 
-    pub fn to_wpg2_bytes(&self) -> Vec<u8> {
-        encode_wpg2(&self.to_vector_graphic())
+    /// Top of the value axis.
+    fn highest_milli(&self) -> i64 {
+        let values = |c: usize| self.series.iter().map(move |s| s.values_milli.get(c).copied().unwrap_or(0).max(0));
+        let columns = 0..self.series.iter().map(|s| s.values_milli.len()).max().unwrap_or(0);
+        let top = match self.chart_type {
+            ChartType::StackedBar => columns.map(|c| values(c).fold(0, i64::saturating_add)).max(),
+            _ => columns.flat_map(values).max(),
+        };
+        nice_ceil_milli(top.unwrap_or(0).max(1000))
     }
 
+    /// Distance of the marks of the value axis, how many are below zero, and how many there are in all.
+    fn value_axis(&self) -> (i64, i32, i32) {
+        let highest = self.highest_milli();
+        let values = |c: usize| self.series.iter().map(move |s| s.values_milli.get(c).copied().unwrap_or(0).min(0));
+        let columns = 0..self.series.iter().map(|s| s.values_milli.len()).max().unwrap_or(0);
+        let lowest = match self.chart_type {
+            ChartType::StackedBar => columns.map(|c| values(c).fold(0, i64::saturating_add)).min(),
+            _ => columns.flat_map(values).min(),
+        };
+        let deep = lowest.unwrap_or(0).saturating_neg();
+        if deep <= 0 {
+            return (highest / 4, 0, 4);
+        }
+        let none_above = self.series.iter().all(|s| s.values_milli.iter().all(|v| *v <= 0));
+        let step = (if none_above { nice_ceil_milli(deep) } else { highest.max(nice_ceil_milli(deep)) } / 4).max(1);
+        let marks = |v: i64| (v / step + i64::from(v % step != 0)).clamp(0, 8) as i32;
+        let below = marks(deep).max(1);
+        (step, below, below + if none_above { 0 } else { marks(highest) })
+    }
+
+    /// The picture of the chart with the records by which WP's chart editor knows it again.
+    pub fn to_wpg2_bytes(&self) -> Vec<u8> {
+        let picture = self.to_vector_graphic();
+        let sized = Self { width_wpu: picture.width_wpu, height_wpu: picture.height_wpu, ..self.clone() };
+        let (step, below, marks) = self.value_axis();
+        let (top, step) = if self.look == crate::chart_look::ChartLook::default() {
+            (step * i64::from(marks - below).max(1), step)
+        } else {
+            let axis = self.axis_of_look();
+            (axis.high, self.look.step_milli.unwrap_or(axis.step))
+        };
+        crate::wpg2::encode_chart(&picture, &crate::wp_chart::records(&sized, top, step))
+    }
+
+    /// The chart in a picture: one that WP made, or wordexact.
     pub fn from_wpg2_bytes(bytes: &[u8]) -> Option<Self> {
+        if let Some([settings, sheet]) = crate::wpg2::chart_records(bytes) {
+            let (w, h) = crate::graphics::decode_graphic(bytes).ok()?.natural_size_wpu();
+            return crate::wp_chart::read(settings, sheet).map(|c| Self { width_wpu: w, height_wpu: h, ..c });
+        }
+        // Earlier versions of wordexact had a record of their own.
         let vg = decode_wpg2(bytes).ok()?;
         let val: serde_json::Value = serde_json::from_str(vg.meta_json.as_deref()?).ok()?;
         if val.get("kind")?.as_str()? == "chart_spec" {
@@ -727,8 +554,13 @@ impl ChartSpec {
     }
 }
 
-fn nice_ceil_milli(v: i64) -> i64 {
-    let target = v.max(1000);
+/// The color of a slice of a pie.
+pub(crate) fn slice_color(i: usize) -> [u8; 3] {
+    DEFAULT_CHART_PALETTE[i % DEFAULT_CHART_PALETTE.len()]
+}
+
+pub(crate) fn nice_ceil_milli(v: i64) -> i64 {
+    let target = v.clamp(1000, 100_000_000_000_000_000);
     let mut mag = 1000i64;
     while mag * 10 < target {
         mag *= 10;
@@ -742,12 +574,12 @@ fn nice_ceil_milli(v: i64) -> i64 {
     mag * 10
 }
 
-fn fmt_milli_short(milli: i64) -> String {
+pub(crate) fn fmt_milli_short(milli: i64) -> String {
     if milli % 1000 == 0 {
         format!("{}", milli / 1000)
     } else {
         let neg = milli < 0;
-        let a = milli.abs();
+        let a = milli.unsigned_abs();
         let w = a / 1000;
         let f = (a % 1000) / 100;
         if neg {
@@ -756,6 +588,13 @@ fn fmt_milli_short(milli: i64) -> String {
             format!("{w}.{f}")
         }
     }
+}
+
+/// A value in full.
+pub fn milli_text(milli: i64) -> String {
+    let sign = if milli < 0 { "-" } else { "" };
+    let text = format!("{sign}{}.{:03}", milli.unsigned_abs() / 1000, milli.unsigned_abs() % 1000);
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// Parse a numeric string like `"$1,234.50"` into integer thousandths (`1234500`).
@@ -787,7 +626,7 @@ pub fn parse_milli_int(s: &str) -> i64 {
     if neg { -out } else { out }
 }
 
-fn isqrt_i64(n: i64) -> i64 {
+pub(crate) fn isqrt_i64(n: i64) -> i64 {
     if n <= 0 {
         return 0;
     }
@@ -829,6 +668,7 @@ mod tests {
                     fill_rgb: Some([220, 232, 248]),
                     stroke_rgb: Some([40, 80, 140]),
                     stroke_wpu: 12,
+                    dash: 0,
                 },
                 VectorShape::Line {
                     x0: 900,
@@ -838,7 +678,7 @@ mod tests {
                     stroke_rgb: [0, 0, 0],
                     stroke_wpu: 12,
                     arrow_end: true,
-                    dashed: false,
+                    dash: 0,
                 },
             ],
         };

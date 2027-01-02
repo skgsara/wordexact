@@ -4,13 +4,20 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 
 > **Hard Rule:** Store extracted binaries, ISOs, `.deb` packages, proprietary fonts, and Ghidra project databases (`*.rep`, `*.gpr`) strictly inside `/reference/` (gitignored). Commit only clean-room notes here.
 
+> **Read this first.** "Completed" in the headings below means built and tested inside wordexact on
+> the day the note was written. It does not mean equal to WP 8.1: see [the status page](../STATUS.md)
+> and the two audits ([2026-12-30](../AUDIT-2026-12-30.md), [2026-12-31](../AUDIT-2026-12-31.md)).
+> Notes 04 to 17 are kept as history. Their test counts, sizes, `f1_1px` scores and digest counts are
+> out of date; an `f1_1px` of 0.93 to 0.99 corresponds to 55 to 82% of ink pixels being equal. Notes
+> 18 onward describe WP's own behaviour and are the ones to rely on.
+
 ## Completed (Phase 0)
 - [00-triage.md](00-triage.md) — Binary triage of `xwp` (7.8 MB ELF32 i386, `libc5`, statically linked X11/Motif), companion `wpbin/`/`shbin10/` tools, SCCS source idents, `.wpd` prefix header table, font/driver inventory, and verified Docker `--tmpfs` + host `Xvfb` oracle setup.
 - [01-symbols.md](01-symbols.md) — Headless Ghidra 12.1.4 symbol map of `xwp` (25,887 functions, 23 entry points, 209 `<EXTERNAL>` imported symbols, memory blocks, domain keyword groups, and top 50 largest functions).
 
 ## Completed (Phase 1)
 - [02-wpd-format.md](02-wpd-format.md) — `.wpd` prefix header (`index_area_ptr = 0x0200`), extended header `file_size`, 14-byte index table, document-area token stream codec, and live WP 8.1 Gate A–D round-trip verification.
-- [03-corpus-testing.md](03-corpus-testing.md) — Real-world WP `<= 8.1` corpus pipeline, empirical `0x5E` Prefix TimeStamp version filter, stress-test results, and pinned public-domain [`corpus-v1`](https://github.com/skgsara/wordexact/releases/tag/corpus-v1) GitHub Release.
+- [03-corpus-testing.md](03-corpus-testing.md) — Real-world WP `<= 8.1` corpus pipeline, empirical `0x5E` Prefix TimeStamp version filter, stress-test results, and pinned [`corpus-v1`](https://github.com/skgsara/wordexact/releases/tag/corpus-v1) GitHub Release.
 
 ## Completed (Phase 2)
 - [04-font-metrics-layout.md](04-font-metrics-layout.md) — Corel Type 1 font metrics, deterministic FreeType monochrome rasterization flags, WPU line-breaking/layout math, Reveal Codes split-pane visual spec, and live WP 8.1 Phase 2 Gate visual diff results.
@@ -72,7 +79,22 @@ Clean-room documentation index for binary triage, symbol maps, file format notes
 ## Phase 13 (canvas and print fidelity)
 - [27-line-breaking.md](27-line-breaking.md) — How WP 8.1 fills lines and pages: widths, justified lines, tabs and indents, line heights, page ends, notes, styles, the choice of font, and the metrics table.
 
-- [29-glyph-rasterizer.md](29-glyph-rasterizer.md) — How WP 8.1 turns Type 1 outlines into pixels and places them on the screen. A description only; not implemented yet.
+- [29-glyph-rasterizer.md](29-glyph-rasterizer.md) — How WP 8.1 turns Type 1 outlines into pixels and places them on the screen, the figures of the implementation against WP's bitmaps, and how WP prints the bundled free fonts for the committed test data.
 
 ## Phase 12 (speed and memory)
-- [28-performance.md](28-performance.md) — Page-by-page layout, drawing once per frame, the random tests that compare with work done from scratch, and the measured comparison with WP 8.1.
+- [28-performance.md](28-performance.md) — Page-by-page layout, line ends kept between layouts, scrolling inside the X server, tokens in four bytes, drawing once per frame, the random tests that compare with work done from scratch, and the measured comparison with WP 8.1.
+
+## Phase 14 (features and interface)
+- [30-menu-inventory.md](30-menu-inventory.md) — Every command in the menus of live WP 8.1 with its key, mapped to working, shallow or missing in wordexact, and the keys pressed in the live program.
+- [31-filename-code.md](31-filename-code.md) — The file name code of Insert > Other > Filename, read from files made in live WP 8.1 and checked in both directions.
+- [32-format-menu-codes.md](32-format-menu-codes.md) — Line Height, Force Page, Word/Letter Spacing and Paragraph Format as WP 8.1 writes them, and the bytes of Overstrike and Line Numbering.
+- [33-editing-parts.md](33-editing-parts.md) — How WP 8.1 edits headers, footers, watermarks, notes and comments (on the page or in a window of its own), its dialogs for them, and wordexact's editing windows.
+- [34-wp-dialogs.md](34-wp-dialogs.md) — WP 8.1's Font, Print, Open and Save As dialogs as captured, control by control, and what each control does in wordexact's rebuilt dialogs.
+- [35-help.md](35-help.md) — What each command of WP 8.1's Help menu does, every page of PerfectExpert, and wordexact's own help pages, search and panel.
+- [37-format-commands.md](37-format-commands.md) — Line numbering, drop caps, page and paragraph borders and fills, hidden text, typesetting, redline method, two-sided printing, note options and the view switches: WP 8.1's codes, its layout rules, and what is left.
+- [38-graphics.md](38-graphics.md) — Shapes, line and dash strokes, boxes in a line of text, graphics styles, equations with the formula WP keeps, charts and drawings of WP Draw, bar codes: WP 8.1's bytes, its rules for the screen and the print, and what is left.
+- [40-tools-menu.md](40-tools-menu.md) — The Tools menu: the bars and dialogs of Reference, outlines, merge, our grammar checker and its false alarms, language and character mapping, our address book, and the macro language with the shipped macros.
+- [41-file-menu.md](41-file-menu.md) — The File menu: converters for Word, RTF, HTML, WordPerfect 4.2 to 5.1 and text, ExpressDocs, Version Control and its file format, linked spreadsheets and their codes, mail, remote files, the file dialog.
+
+## Phase 15 (packaging)
+- [36-packaging.md](36-packaging.md) — How releases are built and packaged, which systems they run on and how that is checked, and what CI does in real windows.

@@ -1,0 +1,93 @@
+.TH WORDEXACT\-CLI 1 "@DATE@" "wordexact @VERSION@" "User Commands"
+.SH NAME
+wordexact\-cli \- work on WordPerfect documents from the command line
+.SH SYNOPSIS
+.B wordexact\-cli
+.I command
+.RI [ options ]
+.SH DESCRIPTION
+.B wordexact\-cli
+converts, prints, checks and changes documents without a window.
+The options of a command are shown by
+.BI "wordexact\-cli " command " \-\-help" .
+.SH COMMANDS
+.TP
+.B info
+Print the version and the parts of the program, and facts about a document with \-\-wpd.
+.TP
+.B inspect
+Print a document's text and codes.
+.TP
+.B convert
+Convert between WordPerfect, RTF, HTML and plain text.
+.TP
+.B export\-pdf
+Write a document as PDF.
+.TP
+.B export\-ps
+Write a document as PostScript.
+.TP
+.B print
+Print a document through the system's printer service.
+.TP
+.B render
+Draw a page into a PNG picture.
+.TP
+.B layout
+Print where every line of a document stands.
+.TP
+.B compare
+Compare two documents and mark the differences in a third.
+.TP
+.B diff\-wpd
+Compare the contents of two files code by code.
+.TP
+.B roundtrip
+Read a document and write it again.
+.TP
+.B generate
+Write the contents, lists, index and cross-references of a document anew.
+.TP
+.B recalc
+Calculate the formulas of all tables anew.
+.TP
+.B mail\-merge
+Merge a form document with a data file.
+.TP
+.B sort
+Sort lines, paragraphs, records or table rows.
+.TP
+.B spell\-check
+List the words that are not in the word list.
+.TP
+.B thesaurus
+Look up a word.
+.TP
+.B play\-macro
+Play a macro on a new or an existing document.
+.TP
+.B inspect\-macro
+Check a macro and print its commands.
+.TP
+.B encode\-macro
+Write a macro file from its text.
+.TP
+.B inspect\-graphic
+Print what a graphic file contains.
+.TP
+.B json
+Read commands as JSON, one on each line, and answer in JSON.
+.TP
+.B bench
+Measure the speed of parts of the program.
+.TP
+.B glyph\-dump
+Print the bitmaps of a Type 1 font's letters as JSON.
+.SH EXAMPLES
+.nf
+wordexact\-cli convert \-\-in letter.wpd \-\-out letter.rtf
+wordexact\-cli export\-pdf \-\-wpd letter.wpd \-\-out letter.pdf
+wordexact\-cli mail\-merge \-\-form form.wpd \-\-data names.wpd \-\-out letters.wpd
+.fi
+.SH SEE ALSO
+.BR wordexact (1)

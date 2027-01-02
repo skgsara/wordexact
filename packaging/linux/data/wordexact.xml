@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Adds to the type that shared-mime-info already has (*.wpd, *.wp, *.wp5, ...) the other names
+     WordPerfect gives its documents, and its file mark with the document types. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/vnd.wordperfect">
+    <comment>WordPerfect document</comment>
+    <glob pattern="*.wpd"/>
+    <glob pattern="*.wpt"/>
+    <glob pattern="*.wp5"/>
+    <glob pattern="*.wp6"/>
+    <glob pattern="*.frm"/>
+    <magic priority="60">
+      <!-- FF "WPC", then the product (1 = WordPerfect) and the kind of file (0A = document). -->
+      <match type="string" offset="0" value="\xffWPC">
+        <match type="byte" offset="8" value="1">
+          <match type="byte" offset="9" value="10"/>
+        </match>
+      </match>
+    </magic>
+  </mime-type>
+</mime-info>

@@ -25,6 +25,9 @@ pub const PACKET_LINK_BOOKMARK: u8 = 0x17;
 
 /// WP's system styles for links and generated text.
 const STYLE_HYPERTEXT: u32 = 0x97;
+/// The two character styles of Format in a page of the Web.
+pub(crate) const STYLE_MONOSPACED: u32 = 0xCC;
+pub(crate) const STYLE_CUSTOM_HTML: u32 = 0xCD;
 const STYLE_TOC_1: u32 = 0x98;
 const STYLE_INDEX_1: u32 = 0x9D;
 const STYLE_INDEX_2: u32 = 0x9E;
@@ -46,6 +49,8 @@ pub(crate) fn system_style_name(id: u32) -> Option<&'static str> {
         STYLE_INDEX_2 => "Index2",
         STYLE_LIST => "List",
         STYLE_TOA => "TableOfAuth",
+        STYLE_MONOSPACED => "Monospaced",
+        STYLE_CUSTOM_HTML => "Custom HTML",
         _ => return None,
     })
 }
@@ -64,6 +69,15 @@ pub(crate) fn name_bytes(text: &str) -> Vec<u8> {
     }
     out.extend_from_slice(&[0, 0]);
     out
+}
+
+/// The name of a bookmark or of the one a link leads to. Generate gives its own ones a 1 and a number that is not
+/// text; they are `_Page12` here, which can stand in any file format.
+pub(crate) fn bookmark_name(bytes: &[u8]) -> String {
+    match bytes {
+        [1, 0, lo, hi, ..] => format!("_Page{}", u16::from_le_bytes([*lo, *hi])),
+        mut text => take_name(&mut text),
+    }
 }
 
 /// Read a name written like [`name_bytes`] from the front of `bytes` and skip it.
@@ -88,6 +102,20 @@ pub enum RefDefinition {
     List(DefList),
     Index { format: TocPageFormat, combine: bool },
     Toa(DefToa),
+}
+
+/// What a definition can name besides its numbering: see `docs/re/40-tools-menu.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DefinitionOptions {
+    /// Name of the style of each level; empty for WP's own (`TableOfCont1`, `Index1`, ...).
+    pub styles: Vec<String>,
+    /// A page number format of its own (`U+F920` for the number); `None` uses that of the document.
+    pub page_format: Option<String>,
+    /// An index: the document with the words to look up. Empty for none.
+    pub concordance: String,
+    /// A list: take the captions of the boxes with this counter (`0x81` figure, `0x82` table,
+    /// `0x83` text, `0x84` user, `0x85` equation).
+    pub captions: Option<u8>,
 }
 
 /// A link or reference code with the contents of the packets it names.
@@ -197,13 +225,27 @@ pub fn decode(prefix: Option<&WpdPrefix>, code: &RawVariableFunction) -> Option<
             RefCode::CrossRef(kind, take_name(&mut nd()?))
         }
         (0xD4, 0x34) => RefCode::LinkBegin(HyperlinkDef {
-            target: packet_name(prefix, pid, PACKET_LINK_TARGET),
-            bookmark: packet_name(prefix, ids.get(1).copied(), PACKET_LINK_BOOKMARK),
+            target: match nd() {
+                // 1: a document or bookmark, 2: a macro.
+                Some([2, ..]) => format!("{MACRO_LINK}{}", packet_name(prefix, pid, PACKET_LINK_TARGET)),
+                _ => packet_name(prefix, pid, PACKET_LINK_TARGET),
+            },
+            bookmark: bookmark_name(packet_data(prefix, ids.get(1).copied(), PACKET_LINK_BOOKMARK)),
         }),
         (0xD4, 0x36) => RefCode::LinkEnd,
         _ => return None,
     })
 }
+
+impl crate::document::Document {
+    /// The style WP shows links in, once the document has one.
+    pub fn hyperlink_style(&self) -> Option<u16> {
+        self.styles().into_iter().find(|s| s.system_id == Some(STYLE_HYPERTEXT)).map(|s| s.pid)
+    }
+}
+
+/// Stands in front of the name of a macro that a hypertext link plays.
+pub const MACRO_LINK: &str = "macro:";
 
 fn decode_definition(prefix: &WpdPrefix, pid: u16) -> Option<RefDefinition> {
     let pkt = prefix.packet_by_id(pid)?;
@@ -241,6 +283,30 @@ fn decode_definition(prefix: &WpdPrefix, pid: u16) -> Option<RefDefinition> {
             section: take_name(&mut name),
         }),
         _ => return None,
+    })
+}
+
+/// The [`DefinitionOptions`] of the definition in packet `pid`.
+pub(crate) fn definition_options(prefix: &WpdPrefix, pid: u16) -> Option<DefinitionOptions> {
+    let children = prefix.packet_by_id(pid)?.child_ids().unwrap_or_default();
+    let levels = match decode_definition(prefix, pid)? {
+        RefDefinition::Toc(d) => usize::from(d.num_levels),
+        RefDefinition::Index { .. } => 2,
+        RefDefinition::List(_) | RefDefinition::Toa(_) => 1,
+    };
+    let child = |i: usize| children.get(i).copied().and_then(|pid| prefix.packet_by_id(pid));
+    let is_index = levels == 2 && children.len() == 4 && child(2).is_none_or(|p| p.packet_type == PACKET_LINK_TARGET);
+    let after = levels + usize::from(is_index);
+    Some(DefinitionOptions {
+        styles: (0..levels)
+            .map(|i| child(i).and_then(|p| p.parse_style_data()).map(|s| s.name).unwrap_or_default())
+            .collect(),
+        page_format: child(after).and_then(|p| p.page_num_format_string()).filter(|f| !f.is_empty()),
+        concordance: if is_index { packet_name(Some(prefix), children.get(2).copied(), PACKET_LINK_TARGET) } else { String::new() },
+        captions: child(after + 1)
+            .filter(|p| p.packet_type == crate::wpd::PACKET_COUNTERS_DATA)
+            .and_then(|p| p.data.first().copied())
+            .filter(|n| (0x81..=0x85).contains(n)),
     })
 }
 
@@ -433,6 +499,8 @@ fn system_style_hash(id: u32) -> [u8; 2] {
         0x9C => [0x4A, 0xED],
         0x9D => [0x0A, 0x63],
         0x9F => [0x48, 0xDD],
+        STYLE_MONOSPACED => [0x8A, 0xA8],
+        STYLE_CUSTOM_HTML => [0x86, 0xB7],
         _ => [0xC6, 0x0C],
     }
 }
@@ -466,7 +534,12 @@ impl WpdPrefix {
     }
 
     /// WP's own system style `id`, with the contents WP 8.1 gives it.
-    fn ensure_ref_style(&mut self, id: u32) -> StyleDefinition {
+    pub(crate) fn ensure_ref_style(&mut self, id: u32) -> StyleDefinition {
+        self.ensure_style_with(id, 0)
+    }
+
+    /// [`Self::ensure_ref_style`]; `face` is the font of the style for letters of one width.
+    pub(crate) fn ensure_style_with(&mut self, id: u32, face: u16) -> StyleDefinition {
         let find = |prefix: &Self| {
             prefix
                 .packets
@@ -481,6 +554,12 @@ impl WpdPrefix {
         let (parts, kind): ([Vec<u8>; 4], [u8; 2]) = if id == STYLE_HYPERTEXT {
             let (on, off) = (encode(&link_style_on()), encode(&link_style_off()));
             ([on, Vec::new(), Vec::new(), off], [2, 0x03])
+        } else if id == STYLE_MONOSPACED {
+            let face = encode(&[Token::RawVariable(RawVariableFunction::font_face(face, 600))]);
+            ([face.clone(), Vec::new(), Vec::new(), face], [2, 0x03])
+        } else if id == STYLE_CUSTOM_HTML {
+            let all = [Attribute::Redline, Attribute::DoubleUnderline];
+            ([encode(&all.map(Token::AttrOn)), Vec::new(), Vec::new(), encode(&all.map(Token::AttrOff))], [2, 0x13])
         } else {
             let [before, on, after] = system_style_parts(id).map(|t| encode(&t));
             ([before, on, after, Vec::new()], [3, 0x1F])
@@ -569,6 +648,87 @@ impl WpdPrefix {
         })
     }
 
+    /// The code `0xD3 0x16` for the definition in packet `pid`.
+    pub(crate) fn definition_code(kind: u8, pid: u16) -> Token {
+        RawVariableFunction::with_packets(0xD3, 0x16, 0x80, &[pid], &[kind], &[0, 0])
+    }
+
+    /// Packet of the style `name`: one of the document, or one of WP's own, which is made.
+    fn style_named(&mut self, name: &str, standard: u32) -> u16 {
+        let wanted = name.trim();
+        if wanted.is_empty() {
+            return self.ensure_ref_style(standard).pid;
+        }
+        let same = |n: &str| n.eq_ignore_ascii_case(wanted);
+        if let Some(id) = (STYLE_TOC_1..=STYLE_TOA).find(|id| system_style_name(*id).is_some_and(same)) {
+            return self.ensure_ref_style(id).pid;
+        }
+        let of_document = self.packets.iter().filter_map(|p| p.parse_style_data()).find(|d| same(&d.name)).map(|d| d.pid);
+        of_document.unwrap_or_else(|| self.ensure_ref_style(standard).pid)
+    }
+
+    /// Packet of a definition with options. `old` is the packet it replaces, if any: a changed list
+    /// keeps its packet, because marks name it.
+    pub(crate) fn definition_with(&mut self, def: &RefDefinition, options: &DefinitionOptions, old: Option<u16>) -> (u8, u16) {
+        if old.is_none() && *options == DefinitionOptions::default() {
+            return self.definition(def);
+        }
+        let style = |prefix: &mut Self, i: usize, standard: u32| {
+            prefix.style_named(options.styles.get(i).map_or("", |s| s), standard)
+        };
+        let (kind, mut children, rest): (u8, Vec<u16>, Vec<u8>) = match def {
+            RefDefinition::Toc(d) => {
+                let levels = d.num_levels.clamp(1, 5);
+                let children = (0..levels).map(|i| style(self, i.into(), STYLE_TOC_1 + u32::from(i))).collect();
+                let mut rest = vec![0];
+                rest.extend(d.formats[..usize::from(levels)].iter().map(|f| f.to_u8()));
+                rest.extend_from_slice(&[u8::from(d.wrap_last_level), 0, 0]);
+                (0, children, rest)
+            }
+            RefDefinition::List(d) => {
+                let mut rest = vec![1, d.format.to_u8(), 0];
+                rest.extend(name_bytes(&d.name));
+                (1, vec![style(self, 0, STYLE_LIST)], rest)
+            }
+            RefDefinition::Index { format, combine } => {
+                let mut children = vec![style(self, 0, STYLE_INDEX_1), style(self, 1, STYLE_INDEX_2)];
+                children.push(match &options.concordance[..] {
+                    "" => 0,
+                    path => self.shared_packet(0, PACKET_LINK_TARGET, name_bytes(path)),
+                });
+                (2, children, vec![2, format.to_u8(), 2 * u8::from(*combine), 0, 0])
+            }
+            RefDefinition::Toa(d) => {
+                let flags = u8::from(d.underlining_allowed) | 2 * u8::from(d.combine);
+                let mut rest = vec![3, d.format.to_u8(), flags];
+                rest.extend(name_bytes(&d.section));
+                (3, vec![style(self, 0, STYLE_TOA)], rest)
+            }
+        };
+        children.push(match options.page_format.as_deref().filter(|f| !f.is_empty()) {
+            Some(format) => self.add_page_num_format_packet(format),
+            None => 0,
+        });
+        if matches!(def, RefDefinition::List(_)) {
+            children.push(options.captions.map_or(0, |n| self.caption_counter(n)));
+        }
+        if let Some(pid) = old {
+            let mut data = (children.len() as u16).to_le_bytes().to_vec();
+            children.iter().for_each(|pid| data.extend_from_slice(&pid.to_le_bytes()));
+            data.extend_from_slice(&rest);
+            if let Some(p) = self.packets.iter_mut().find(|p| p.id == pid) {
+                p.data = data;
+            }
+            return (kind, pid);
+        }
+        (kind, self.definition_packet(&children, &rest))
+    }
+
+    /// WP's counter for the captions of a kind of box.
+    fn caption_counter(&mut self, counter: u8) -> u16 {
+        crate::native_graphics::counter_packet(self, counter)
+    }
+
     fn definition(&mut self, def: &RefDefinition) -> (u8, u16) {
         match def {
             RefDefinition::Toc(d) => {
@@ -616,7 +776,11 @@ impl WpdPrefix {
     pub(crate) fn cross_ref(&mut self, kind: &CrossRefKind, target: &str, value: &str) -> Vec<Token> {
         let counter = match kind {
             CrossRefKind::Counter(name) | CrossRefKind::Box(name) => {
-                self.counter_by_name(name).map_or(0, |(pid, _)| pid)
+                let of_boxes = name.strip_prefix("System Counter ").and_then(|n| n.parse::<u8>().ok()).filter(|n| (1..=5).contains(n));
+                match of_boxes {
+                    Some(n) => self.caption_counter(0x80 + n),
+                    None => self.counter_by_name(name).map_or(0, |(pid, _)| pid),
+                }
             }
             _ => 0,
         };
@@ -635,16 +799,31 @@ impl WpdPrefix {
             text => self.shared_packet(0, packet_type, name_bytes(text)),
         };
         let pids = [
-            name(PACKET_LINK_TARGET, &def.target),
+            name(PACKET_LINK_TARGET, def.target.strip_prefix(MACRO_LINK).unwrap_or(&def.target)),
             name(PACKET_LINK_BOOKMARK, &def.bookmark),
         ];
+        let kind = if def.target.starts_with(MACRO_LINK) { 2 } else { 1 };
+        self.link_codes(pids, kind)
+    }
+
+    /// A bookmark that Generate makes for a link, and its name for the link. WP names it with a 1 and a number that is
+    /// not text, sets bit 4 and writes `kind` where the length of a name is: `0xFF` for a mark around text, 8 for a
+    /// target, 0 for an index mark.
+    pub(crate) fn numbered_bookmark(&mut self, number: u16, kind: u8) -> (u16, u16) {
+        let [lo, hi] = number.to_le_bytes();
+        let bookmark = self.shared_packet(0, crate::wpd::PACKET_BOOKMARK_DATA, vec![0, 0, 0x0C, kind, 1, 0, lo, hi, 0, 0]);
+        (bookmark, self.shared_packet(0, PACKET_LINK_BOOKMARK, vec![1, 0, lo, hi, 0, 0]))
+    }
+
+    /// The codes of a link to the document and the bookmark in packets `pids`; `kind` 1, or 2 for a macro.
+    pub(crate) fn link_codes(&mut self, pids: [u16; 2], kind: u8) -> [Vec<Token>; 2] {
         let style = self.ensure_ref_style(STYLE_HYPERTEXT);
         let raw = |subgroup: u8, body: &[u8]| {
             Token::RawVariable(RawVariableFunction::new(0xD4, subgroup, body.to_vec()))
         };
         let style_code = Token::RawVariable;
         let mut open = vec![
-            RawVariableFunction::with_packets(0xD4, 0x34, 0x82, &pids, &[1], &NO_OFFSET),
+            RawVariableFunction::with_packets(0xD4, 0x34, 0x82, &pids, &[kind], &NO_OFFSET),
             style_code(RawVariableFunction::style_char_begin_on(style.pid, style.hash)),
         ];
         open.extend(link_style_on());
@@ -685,14 +864,27 @@ pub(crate) fn subdoc_text(pid: u16) -> [Token; 2] {
     ]
 }
 
-/// One paragraph of generated text in `style`: `text`, then the page numbers.
+/// Stands for a hyphen of a page number format in the text of page numbers.
+pub(crate) const FORMAT_HYPHEN: char = '\u{2010}';
+
+/// One paragraph of generated text in `style`: `text`, then the page numbers. `contents`: it
+/// stands in a table of contents. `wrapped`: the last
+/// level of contents that wraps. Its lines hang, and the number stands behind the text, in brackets
+/// where it would stand at the margin.
 pub(crate) fn generated_entry(
     style: Option<&StyleDefinition>,
-    text: Vec<Token>,
-    format: TocPageFormat,
+    mut text: Vec<Token>,
+    mut format: TocPageFormat,
     pages: &str,
+    [contents, wrapped]: [bool; 2],
 ) -> Vec<Token> {
     let code = Token::RawVariable;
+    if wrapped {
+        text.splice(..0, [code(RawVariableFunction::new(0xE0, 0x00, vec![0, 0, 0])), code(RawVariableFunction::hard_left_indent())]);
+        if matches!(format, TocPageFormat::FlushRight | TocPageFormat::FlushRightDotLeader) {
+            format = TocPageFormat::FollowsEntryParens;
+        }
+    }
     let mut out = Vec::new();
     if let Some(s) = style {
         out.extend(RawVariableFunction::para_style_on_tokens(s));
@@ -700,7 +892,8 @@ pub(crate) fn generated_entry(
     out.extend(text);
     if !pages.is_empty() {
         let (before, after) = match format {
-            TocPageFormat::None => (None, None),
+            // Contents keep the two codes around the number.
+            TocPageFormat::None => (contents.then(Vec::new), None),
             TocPageFormat::FollowsEntry => (Some(vec![Token::Char(' ')]), None),
             TocPageFormat::FollowsEntryParens => {
                 (Some(vec![Token::Char(' '), Token::Char('(')]), Some(Token::Char(')')))
@@ -714,7 +907,9 @@ pub(crate) fn generated_entry(
             out.extend(before);
             // WP marks the page numbers with these two codes.
             out.push(Token::RawSingleByte(0x8A));
-            out.extend(pages.chars().map(Token::Char));
+            // A hyphen of the page number format is WP's hyphen code, that of a range is a character.
+            let pages = if format == TocPageFormat::None { "" } else { pages };
+            out.extend(pages.chars().map(|c| if c == FORMAT_HYPHEN { Token::RawSingleByte(0x84) } else { Token::Char(c) }));
             out.push(Token::RawSingleByte(0x8B));
         }
         out.extend(after);
@@ -752,8 +947,13 @@ impl LinkCodes {
     }
 }
 
+/// `0x88`: WP 8.1 writes it behind text that follows `[Hd Center on Marg]` or `[Hd Flush Right]`,
+/// in front of the line end or the next such code (docs/re/18). Its converter writes it for the
+/// "end of centring or alignment" code of WP 5.1. Reveal Codes shows nothing for it.
+pub const END_OF_ALIGNED_TEXT: u8 = 0x88;
+
 /// Tells which tokens Reveal Codes does not show because they belong to a code before them: WP
-/// shows each end of a link and a whole cross-reference as one code.
+/// shows each end of a link, a whole cross-reference and a note as one code.
 #[derive(Debug, Default)]
 pub struct HiddenCodes {
     until: Option<(u8, u8)>,
@@ -776,8 +976,9 @@ impl HiddenCodes {
                 return true;
             }
             _ if self.deleted => return true,
-            // Stands around words that WP's checks while typing looked at. WP does not show it.
-            Token::RawVariable(v) if (v.group, v.subgroup) == (0xD4, 0x5F) => return true,
+            // The marks WP keeps for itself: the end of centred text, what its formatter
+            // and its checks while typing leave behind (docs/re/22, section 4).
+            tok if tok.is_unseen_mark() => return true,
             Token::RawVariable(v) => (v.group, v.subgroup),
             _ => (0, 0),
         };
@@ -787,10 +988,12 @@ impl HiddenCodes {
             }
             return !tok.is_line_break();
         }
-        if matches!(code, (0xD4, 0x34 | 0x36) | (0xD5, 0x00..=0x11)) && code.1 & 1 == 0 {
+        // The raised number of a footnote or endnote belongs to its code too.
+        if matches!(code, (0xD4, 0x34 | 0x36) | (0xD5, 0x00..=0x11) | (0xD7, 0x00..=0x03)) && code.1 & 1 == 0 || code == (0xD1, 0x16) {
             self.until = Some((code.0, code.1 + 1));
         }
-        false
+        // The end of a run of due delayed codes whose begin is gone.
+        code == (0xD1, 0x17)
     }
 }
 

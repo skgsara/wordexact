@@ -4,6 +4,7 @@
 //! wordexact versions. See `docs/re/23-native-graphics.md` for the record layouts.
 
 use crate::codes::Token;
+use crate::fill::{FillKind, FillPattern, GradientShape};
 use crate::graphics::{
     arc_polygon_points, integer_sin_cos_1024, DecodedRaster, VectorGraphic, VectorPrimitive,
     MAX_GRAPHIC_DIM, MAX_RASTER_BYTES, WPG_META_MAGIC,
@@ -95,10 +96,29 @@ struct Object {
 struct Pen {
     rgb: [u8; 3],
     width: i64,
-    dashed: bool,
+    /// Number of a dash style, 0 for a whole line.
+    dash: u16,
+    /// Shapes of the start and end of open lines: 1 flat, 2 square, 3 round.
+    ends: [u8; 2],
 }
 
+/// The brush apart from its first color.
+#[derive(Clone, Copy, Default)]
+struct Brush {
+    back: [u8; 3],
+    pattern: u8,
+    /// Shape, angle and center of a gradient.
+    gradient: Option<GradientShape>,
+    degrees: i16,
+    center: (u16, u16),
+}
+
+/// More pieces of a dashed line than this are drawn as a whole line.
+const MAX_DASHES: usize = 4000;
+
 struct Decoder {
+    /// For an editor: lines with patterns stay whole, and groups are noted.
+    whole: Option<Whole>,
     double: bool,
     upi: i64,
     /// Left edge and top edge (largest y) of the picture, 16.16.
@@ -106,12 +126,14 @@ struct Decoder {
     top: i64,
     pen: Pen,
     brush: [u8; 3],
+    brush_look: Brush,
     palette: Vec<[u8; 4]>,
     bitmap: Option<([i64; 4], Matrix)>,
     text_at: Option<(i64, i64, Matrix)>,
-    /// Area of the last capsule in WPU, and its metafile until a WPG 2.0 version of it turns up.
-    capsule: Option<[i32; 4]>,
-    metafile: Option<(Vec<u8>, [i32; 4])>,
+    /// That place is the top edge of a block, not a baseline.
+    from_top: bool,
+    /// Parts of the last objects that are still to come, such as the letters of a text.
+    parts_due: usize,
     /// Open groups: records left and transform.
     groups: Vec<(usize, Matrix)>,
     /// Open compound polygon: records left, object, collected subpaths.
@@ -132,20 +154,46 @@ pub(crate) fn repair_start_record(wpg: &mut [u8]) {
     }
 }
 
+/// What is noted for an editor.
+#[derive(Default)]
+struct Whole {
+    dashes: Vec<u8>,
+    groups: Vec<(usize, usize)>,
+    /// First objects of the open groups.
+    open: Vec<usize>,
+}
+
 /// Decode a WPG 2.0 file whose records follow at `start`.
 pub(crate) fn decode(bytes: &[u8], start: usize) -> VectorGraphic {
+    decode_as(bytes, start, None).0
+}
+
+/// The objects of a picture as they stand in the file. `None`: no WPG 2.
+pub(crate) fn decode_whole(bytes: &[u8]) -> Option<crate::drawing::WholePicture> {
+    if !is_native(bytes) {
+        return None;
+    }
+    let start = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+    let (picture, whole) = decode_as(bytes, start, Some(Whole::default()));
+    let whole = whole?;
+    Some(crate::drawing::WholePicture { picture, dashes: whole.dashes, groups: whole.groups })
+}
+
+fn decode_as(bytes: &[u8], start: usize, whole: Option<Whole>) -> (VectorGraphic, Option<Whole>) {
     let mut d = Decoder {
+        whole,
         double: false,
         upi: 1200,
         left: 0,
         top: 0,
-        pen: Pen { rgb: [0; 3], width: 0, dashed: false },
+        pen: Pen { rgb: [0; 3], width: 0, dash: 0, ends: [1; 2] },
         brush: [255; 3],
+        brush_look: Brush::default(),
         palette: Vec::new(),
         bitmap: None,
         text_at: None,
-        capsule: None,
-        metafile: None,
+        from_top: false,
+        parts_due: 0,
         groups: Vec::new(),
         compound: None,
         raster_bytes: 0,
@@ -158,6 +206,9 @@ pub(crate) fn decode(bytes: &[u8], start: usize) -> VectorGraphic {
         },
     };
     d.records(bytes.get(start..).unwrap_or_default(), 0);
+    d.parts_due = 0;
+    d.end_groups();
+    d.note_dash();
     // A plain rectangle behind everything is the paper.
     let whole = (d.out.width_wpu, d.out.height_wpu);
     if let Some(VectorPrimitive::Rect { x: 0, y: 0, w, h, radius_wpu: 0, fill_rgb: Some(c), stroke_rgb: None, .. }) =
@@ -166,9 +217,15 @@ pub(crate) fn decode(bytes: &[u8], start: usize) -> VectorGraphic {
         if (*w, *h) == whole {
             d.out.bg_rgb = Some(*c);
             d.out.primitives.remove(0);
+            if let Some(whole) = &mut d.whole {
+                whole.dashes.remove(0);
+                for (from, to) in &mut whole.groups {
+                    (*from, *to) = (from.saturating_sub(1), to.saturating_sub(1));
+                }
+            }
         }
     }
-    d.out
+    (d.out, d.whole)
 }
 
 impl Decoder {
@@ -178,9 +235,6 @@ impl Decoder {
             let Some((parts, len)) = r.var().zip(r.var()) else { return };
             let Some(rec) = r.at.checked_add(len).and_then(|end| b.get(r.at..end)) else { return };
             r.at += len;
-            if kind != 0x12 {
-                self.play_metafile();
-            }
             if kind == 0x02 || self.out.primitives.len() >= MAX_PRIMITIVES {
                 break;
             }
@@ -189,15 +243,7 @@ impl Decoder {
                 self.record(kind, parts, rec, depth);
             }
         }
-        self.play_metafile();
         self.finish_compound();
-    }
-
-    /// Draw the metafile of a capsule that has no WPG 2.0 version of the same picture.
-    fn play_metafile(&mut self) {
-        if let Some((bytes, area)) = self.metafile.take() {
-            self.out.primitives.extend(crate::wmf::play(&bytes, area));
-        }
     }
 
     fn record(&mut self, kind: u8, parts: usize, rec: &[u8], depth: usize) {
@@ -233,27 +279,56 @@ impl Decoder {
                     self.text(rec, x, y, &m);
                 }
             }
-            // Object image inside a capsule: a WMF, or WPG 2.0 records after a zero word.
+            // Object image inside a capsule: WPG 2.0 records after a zero word, or a WMF. WP 8.1 for
+            // Linux leaves the box empty when there is only the WMF, on the screen and in print.
             0x12 if depth < MAX_NESTING && rec.get(2) == Some(&4) && rec.get(3) != Some(&0) => {
-                self.metafile = None;
                 self.records(&rec[2..], depth + 1);
-            }
-            0x12 => {
-                let data = rec.get(2..).filter(|d| crate::wmf::is_wmf(d));
-                self.metafile = data.map(<[u8]>::to_vec).zip(self.capsule);
             }
             0x25 => {
                 if let Some(c) = rec.first_chunk::<3>() {
                     self.pen.rgb = *c;
                 }
             }
-            0x29 => self.pen.dashed = r.u16().is_some_and(|v| v != 0),
+            0x29 => self.pen.dash = r.u16().unwrap_or(0),
+            0x2D => {
+                if let Some(ends) = rec.first_chunk::<2>() {
+                    self.pen.ends = *ends;
+                }
+            }
+            0x2F => {
+                r.u16();
+                if let (Some(degrees), Some(x), Some(y)) = (r.u16(), r.u16(), r.u16()) {
+                    (self.brush_look.degrees, self.brush_look.center) = (degrees as i16, (x, y));
+                }
+            }
+            0x33 => {
+                if let Some(c) = rec.first_chunk::<3>() {
+                    self.brush_look.back = *c;
+                }
+            }
+            0x35 => self.brush_look.pattern = rec.first().copied().unwrap_or(0),
             0x2B => self.pen.width = r.i16().unwrap_or(0) * ONE,
             0x2C => self.pen.width = r.i32().unwrap_or(0),
-            // Brush color; gradients are shown in their first color.
+            // Brush color; or kind, count and colors of a gradient.
             0x31 => {
-                if let Some(c) = rec.get(1..4) {
+                let kind = rec.first().copied().unwrap_or(0);
+                let (gradient, at) = match kind {
+                    0 => (None, 1),
+                    4 => (Some(GradientShape::Radial), 3),
+                    0x0A => (Some(GradientShape::Rectangular), 3),
+                    1 => (Some(GradientShape::Linear), 3),
+                    _ => (None, 3),
+                };
+                if let Some(c) = rec.get(at..at + 3) {
                     self.brush = [c[0], c[1], c[2]];
+                }
+                self.brush_look.gradient = gradient;
+                match rec.get(at + 4..at + 7) {
+                    Some(c) if gradient.is_some() => self.brush_look.back = [c[0], c[1], c[2]],
+                    _ => self.brush_look.gradient = None,
+                }
+                if kind != 0 {
+                    self.brush_look.pattern = 0;
                 }
             }
             0x15..=0x21 => {
@@ -262,8 +337,22 @@ impl Decoder {
             }
             _ => {}
         }
-        if is_object {
-            self.count_down(in_compound, self.groups.len() > open);
+        // A part of a text, a bitmap or a chart is none of the group around it. Everything else is, pens included.
+        if self.parts_due > 0 {
+            self.parts_due -= 1;
+        } else if in_compound {
+            if is_object {
+                self.count_down(true, false);
+            }
+        } else {
+            self.count_down(false, self.groups.len() > open);
+        }
+        if !matches!(kind, 0x1A | 0x20) {
+            self.parts_due += parts.min(0xFFFF);
+        }
+        // The letters of a text belong to its group too.
+        if self.parts_due == 0 {
+            self.end_groups();
         }
     }
 
@@ -275,14 +364,25 @@ impl Decoder {
                     self.finish_compound();
                 }
             }
+            return;
         }
         // A new group counts as one part of the group around it.
         let at = self.groups.len().checked_sub(1 + usize::from(opened));
         if let Some((left, _)) = at.and_then(|i| self.groups.get_mut(i)) {
             *left = left.saturating_sub(1);
         }
+    }
+
+    /// Close the groups that have all their parts.
+    fn end_groups(&mut self) {
         while self.groups.last().is_some_and(|(left, _)| *left == 0) {
             self.groups.pop();
+            let now = self.out.primitives.len();
+            if let Some(whole) = &mut self.whole {
+                if let Some(from) = whole.open.pop().filter(|from| *from < now) {
+                    whole.groups.push((from, now));
+                }
+            }
         }
     }
 
@@ -388,11 +488,17 @@ impl Decoder {
                     knots.push([a, b, c].map(|p| self.place(&o.m, p)));
                 }
                 let start = knots.first()?[1];
-                let segments: Vec<[i32; 6]> = knots
+                let mut segments: Vec<[i32; 6]> = knots
                     .windows(2)
                     .map(|w| [w[0][2][0], w[0][2][1], w[1][0][0], w[1][0][1], w[1][1][0], w[1][1][1]])
                     .collect();
                 let closed = o.closed || o.filled;
+                // A closed curve runs back to its first point by the control points of both ends.
+                if let (true, [first, .., last]) = (closed, &knots[..]) {
+                    if last[1] != first[1] || last[2] != last[1] || first[0] != first[1] {
+                        segments.push([last[2][0], last[2][1], first[0][0], first[0][1], first[1][0], first[1][1]]);
+                    }
+                }
                 if let Some((.., paths)) = &mut self.compound {
                     let mut points = vec![start];
                     let mut from = start;
@@ -404,7 +510,7 @@ impl Decoder {
                     }
                     paths.push(points);
                 } else {
-                    self.out.primitives.push(VectorPrimitive::PolyCurve {
+                    self.push(VectorPrimitive::PolyCurve {
                         start, segments, closed, fill_rgb: fill, stroke_rgb: stroke, stroke_wpu,
                     });
                 }
@@ -414,7 +520,7 @@ impl Decoder {
                 let radius = self.coord(r).unwrap_or(0);
                 if o.m.b == 0 && o.m.c == 0 && self.compound.is_none() {
                     let (p, q) = (self.place(&o.m, a), self.place(&o.m, b));
-                    self.out.primitives.push(VectorPrimitive::Rect {
+                    self.push(VectorPrimitive::Rect {
                         x: p[0].min(q[0]),
                         y: p[1].min(q[1]),
                         w: (p[0] - q[0]).abs(),
@@ -425,8 +531,16 @@ impl Decoder {
                         stroke_wpu,
                     });
                 } else {
-                    let corners = [a, (b.0, a.1), b, (a.0, b.1)].map(|p| self.place(&o.m, p));
-                    self.path(corners.to_vec(), true, fill, stroke, stroke_wpu);
+                    let corners: Vec<[i32; 2]> = if radius > 0 {
+                        // Turned: the round corners in the units of the file.
+                        let unit = |v: i64| (v / ONE) as i32;
+                        let (x, y, w, h) = (unit(a.0.min(b.0)), unit(a.1.min(b.1)), unit((b.0 - a.0).abs()), unit((b.1 - a.1).abs()));
+                        let round = crate::graphics::rounded_rect_polygon_points(x, y, w, h, unit(radius));
+                        round.into_iter().map(|[x, y]| self.place(&o.m, (i64::from(x) * ONE, i64::from(y) * ONE))).collect()
+                    } else {
+                        [a, (b.0, a.1), b, (a.0, b.1)].map(|p| self.place(&o.m, p)).to_vec()
+                    };
+                    self.path(corners, true, fill, stroke, stroke_wpu);
                 }
             }
             0x19 => {
@@ -453,19 +567,169 @@ impl Decoder {
             }
             0x1D => {
                 let (a, b) = (self.point(r)?, self.point(r)?);
-                // A block starts at its top edge; the first baseline is about one line lower.
-                self.text_at = Some((a.0.min(b.0), a.1.max(b.1) - 160 * ONE, o.m));
+                // A block starts at its top edge.
+                self.text_at = Some((a.0.min(b.0), a.1.max(b.1), o.m));
+                self.from_top = true;
             }
-            0x21 => {
-                let (a, b) = (self.point(r)?, self.point(r)?);
-                let (a, b) = (self.place(&o.m, a), self.place(&o.m, b));
-                let size = |i: usize| (a[i] - b[i]).abs();
-                self.capsule = Some([a[0].min(b[0]), a[1].min(b[1]), size(0), size(1)]);
+            0x20 if parts > 0 && self.groups.len() < 64 => {
+                self.groups.push((parts, o.m));
+                if let Some(whole) = &mut self.whole {
+                    whole.open.push(self.out.primitives.len());
+                }
             }
-            0x20 if parts > 0 && self.groups.len() < 64 => self.groups.push((parts, o.m)),
             _ => {}
         }
         Some(())
+    }
+
+    /// Add an object, with its fill and line as WP draws them.
+    fn push(&mut self, p: VectorPrimitive) {
+        if self.whole.is_some() && self.shading(self.brush).is_none() {
+            self.out.primitives.push(p);
+            self.note_dash();
+        } else {
+            self.push_drawn(p);
+            self.note_dash();
+        }
+    }
+
+    /// The pattern of the pen for the objects that have none yet.
+    fn note_dash(&mut self) {
+        let (now, dash) = (self.out.primitives.len(), u8::try_from(self.pen.dash).unwrap_or(0));
+        if let Some(whole) = &mut self.whole {
+            whole.dashes.resize(now, dash);
+        }
+    }
+
+    fn push_drawn(&mut self, mut p: VectorPrimitive) {
+        let (mut fill, mut stroke, outline, closed) = match &mut p {
+            VectorPrimitive::Rect { x, y, w, h, radius_wpu, fill_rgb, stroke_rgb, .. } => {
+                let points = crate::graphics::rounded_rect_polygon_points(*x, *y, *w, *h, *radius_wpu);
+                (fill_rgb.take(), stroke_rgb.take(), points, true)
+            }
+            VectorPrimitive::Ellipse { cx, cy, rx, ry, fill_rgb, stroke_rgb, .. } => {
+                let points = arc_polygon_points(*cx, *cy, *rx, *ry, 0, 3600, false);
+                (fill_rgb.take(), stroke_rgb.take(), points, true)
+            }
+            VectorPrimitive::Arc { cx, cy, rx, ry, start_deg10, end_deg10, pie, fill_rgb, stroke_rgb, .. } => {
+                let points = arc_polygon_points(*cx, *cy, *rx, *ry, *start_deg10, *end_deg10, *pie);
+                (fill_rgb.take(), stroke_rgb.take(), points, *pie)
+            }
+            VectorPrimitive::Polygon { points, closed, fill_rgb, stroke_rgb, .. } => {
+                (fill_rgb.take(), stroke_rgb.take(), points.clone(), *closed)
+            }
+            VectorPrimitive::PolyCurve { start, segments, closed, fill_rgb, stroke_rgb, .. } => {
+                let (mut points, mut from) = (vec![*start], *start);
+                for s in segments.iter() {
+                    let to = [s[4], s[5]];
+                    points.extend(crate::graphics::subdivide_cubic_bezier(from, [s[0], s[1]], [s[2], s[3]], to, 8));
+                    from = to;
+                }
+                (fill_rgb.take(), stroke_rgb.take(), points, *closed)
+            }
+            VectorPrimitive::Line { x0, y0, x1, y1, stroke_rgb, .. } => {
+                (None, Some(*stroke_rgb), vec![[*x0, *y0], [*x1, *y1]], false)
+            }
+            _ => return self.out.primitives.push(p),
+        };
+        if let Some(pattern) = fill.and_then(|fg| self.shading(fg)) {
+            fill = None;
+            self.shade(&outline, pattern);
+        }
+        // The fill is below the pieces of the line.
+        let at = self.out.primitives.len();
+        if let Some(rgb) = stroke.filter(|_| self.pen.dash != 0 || !closed && self.pen.ends != [1; 2]) {
+            if self.dashes(&outline, closed, rgb) {
+                stroke = None;
+            }
+        }
+        if fill.is_none() && stroke.is_none() {
+            return;
+        }
+        match &mut p {
+            VectorPrimitive::Rect { fill_rgb, stroke_rgb, .. }
+            | VectorPrimitive::Ellipse { fill_rgb, stroke_rgb, .. }
+            | VectorPrimitive::Arc { fill_rgb, stroke_rgb, .. }
+            | VectorPrimitive::Polygon { fill_rgb, stroke_rgb, .. }
+            | VectorPrimitive::PolyCurve { fill_rgb, stroke_rgb, .. } => (*fill_rgb, *stroke_rgb) = (fill, stroke),
+            _ => {}
+        }
+        self.out.primitives.insert(at, p);
+    }
+
+    fn shading(&self, fg: [u8; 3]) -> Option<FillPattern> {
+        let b = &self.brush_look;
+        let kind = match (b.gradient, b.pattern) {
+            (Some(shape), _) => FillKind::Gradient { shape, steps: 0, degrees: b.degrees, center: b.center },
+            (None, n @ 1..=31) => FillKind::Pattern(n),
+            _ => return None,
+        };
+        Some(FillPattern { kind, fg, bg: b.back })
+    }
+
+    fn shade(&mut self, points: &[[i32; 2]], pattern: FillPattern) {
+        let range = |i: usize| {
+            let v = points.iter().map(|p| p[i]);
+            v.clone().min().zip(v.max())
+        };
+        let (Some((x, x1)), Some((y, y1))) = (range(0), range(1)) else { return };
+        let (w, h) = ((x1 - x).max(1), (y1 - y).max(1));
+        // The pieces of very many shaded areas would take too much memory; they get one color.
+        let left = (MAX_RASTER_BYTES / 4).saturating_sub(self.raster_bytes);
+        let raster = (left > 0).then(|| pattern.raster((w, h))).filter(|r| r.rgba.len() <= left);
+        let Some(raster) = raster else {
+            self.raster_bytes = self.raster_bytes.max(MAX_RASTER_BYTES / 4);
+            return self.out.primitives.push(VectorPrimitive::Polygon {
+                points: points.to_vec(), closed: true, fill_rgb: Some(pattern.average()), stroke_rgb: None, stroke_wpu: 1,
+            });
+        };
+        self.raster_bytes += raster.rgba.len();
+        self.out.primitives.push(VectorPrimitive::Shaded { points: points.to_vec(), x, y, w, h, pattern, raster });
+    }
+
+    /// Draw a line in pieces, or with other ends than flat ones. `false`: draw it whole.
+    fn dashes(&mut self, points: &[[i32; 2]], closed: bool, rgb: [u8; 3]) -> bool {
+        let width = self.scaled(&IDENTITY, self.pen.width).max(1);
+        let mut points = points.to_vec();
+        points.dedup();
+        if points.len() < 2 {
+            return false;
+        }
+        if closed {
+            points.push(points[0]);
+        } else {
+            let last = points.len() - 1;
+            for (end, at, from) in [(self.pen.ends[0], 0, 1), (self.pen.ends[1], last, last - 1)] {
+                let [x, y] = points[at];
+                let (dx, dy) = (i64::from(x - points[from][0]), i64::from(y - points[from][1]));
+                let length = ((dx * dx + dy * dy) as u64).isqrt().max(1) as i64;
+                match end {
+                    2 => {
+                        let more = |d: i64| (d * i64::from(width) / (2 * length)) as i32;
+                        points[at] = [x + more(dx), y + more(dy)];
+                    }
+                    3 => self.out.primitives.push(VectorPrimitive::Ellipse {
+                        cx: x, cy: y, rx: width / 2, ry: width / 2, fill_rgb: Some(rgb), stroke_rgb: None, stroke_wpu: 1,
+                    }),
+                    _ => {}
+                }
+            }
+        }
+        let pattern = crate::draw_object::dash_pattern(self.pen.dash);
+        let line = |a: [i32; 2], b: [i32; 2], dashed| VectorPrimitive::Line {
+            x0: a[0], y0: a[1], x1: b[0], y1: b[1], stroke_rgb: rgb, stroke_wpu: width, dashed,
+        };
+        let pieces = if pattern.is_empty() { None } else { split_dashes(&points, pattern) };
+        match pieces {
+            Some(pieces) if self.out.primitives.len() + pieces.len() < MAX_PRIMITIVES => {
+                self.out.primitives.extend(pieces.into_iter().map(|[a, b]| line(a, b, true)));
+            }
+            _ if points.len() == 2 => self.out.primitives.push(line(points[0], points[1], false)),
+            _ => self.out.primitives.push(VectorPrimitive::Polygon {
+                points, closed, fill_rgb: None, stroke_rgb: Some(rgb), stroke_wpu: width,
+            }),
+        }
+        true
     }
 
     fn path(
@@ -479,11 +743,11 @@ impl Decoder {
         if let Some((.., paths)) = &mut self.compound {
             paths.push(points);
         } else if let ([a, b], false, Some(rgb)) = (&points[..], closed, stroke_rgb) {
-            self.out.primitives.push(VectorPrimitive::Line {
-                x0: a[0], y0: a[1], x1: b[0], y1: b[1], stroke_rgb: rgb, stroke_wpu, dashed: self.pen.dashed,
+            self.push(VectorPrimitive::Line {
+                x0: a[0], y0: a[1], x1: b[0], y1: b[1], stroke_rgb: rgb, stroke_wpu, dashed: false,
             });
         } else if points.len() > 1 {
-            self.out.primitives.push(VectorPrimitive::Polygon { points, closed, fill_rgb, stroke_rgb, stroke_wpu });
+            self.push(VectorPrimitive::Polygon { points, closed, fill_rgb, stroke_rgb, stroke_wpu });
         }
     }
 
@@ -502,7 +766,7 @@ impl Decoder {
                 }
             }
             if !points.is_empty() {
-                self.out.primitives.push(VectorPrimitive::Polygon {
+                self.push(VectorPrimitive::Polygon {
                     points, closed: true, fill_rgb: Some(self.brush), stroke_rgb: None, stroke_wpu: 1,
                 });
             }
@@ -538,7 +802,7 @@ impl Decoder {
             let center = self.place(&o.m, c);
             let edge = self.place(&o.m, (c.0 + radii.0, c.1 + radii.1));
             let (rx, ry) = ((edge[0] - center[0]).abs(), (edge[1] - center[1]).abs());
-            self.out.primitives.push(if whole {
+            self.push(if whole {
                 VectorPrimitive::Ellipse {
                     cx: center[0], cy: center[1], rx, ry, fill_rgb: fill, stroke_rgb: stroke, stroke_wpu,
                 }
@@ -578,7 +842,9 @@ impl Decoder {
     fn text(&mut self, rec: &[u8], x: i64, y: i64, m: &Matrix) {
         let Ok(tokens) = crate::wpd::decode_document_area(rec) else { return };
         let mut size_50pt = 600u32;
-        let (mut bold, mut rgb, mut text) = (false, [0u8; 3], String::new());
+        let (mut bold, mut text) = (false, String::new());
+        // Without a brush WP fills the letters black.
+        let (mut pen, mut brush) = ([0u8; 3], [0u8; 3]);
         let mut lines = Vec::new();
         for t in &tokens {
             match &*t.typed() {
@@ -596,7 +862,12 @@ impl Decoder {
                 }
                 Token::RawVariable(rv) if rv.group == 0xE1 && rv.subgroup == 0x0C => {
                     if let Some(c) = rv.body.get(3..6) {
-                        rgb = [c[0], c[1], c[2]];
+                        pen = [c[0], c[1], c[2]];
+                    }
+                }
+                Token::RawVariable(rv) if rv.group == 0xE1 && rv.subgroup == 0x16 => {
+                    if let Some(c) = rv.body.get(4..7) {
+                        brush = [c[0], c[1], c[2]];
                     }
                 }
                 t if t.is_line_break() => lines.push(std::mem::take(&mut text)),
@@ -604,25 +875,100 @@ impl Decoder {
             }
         }
         lines.push(text);
+        let outline_rgb = Some(pen).filter(|&pen| pen != brush);
+        let top = std::mem::take(&mut self.from_top);
+        let y = if top { y - i64::from(below_top(size_50pt)) * ONE } else { y };
         let [px, mut py] = self.place(m, (x, y));
         for text in lines {
             if !text.is_empty() {
-                self.out.primitives.push(VectorPrimitive::Text { x: px, y: py, text, size_50pt, rgb, bold });
+                self.out.primitives.push(VectorPrimitive::Text { x: px, y: py, text, size_50pt, rgb: brush, outline_rgb, bold });
             }
             py = py.saturating_add((size_50pt * 28 / 60) as i32);
         }
     }
 }
 
+/// From the top of a block of text to its first baseline, in WPU. Measured in WP's print of a drawing with
+/// letters of 12 sizes from 4 to 60 points, all within 2; the height of the block does not matter.
+fn below_top(size_50pt: u32) -> i32 {
+    (size_50pt.min(100_000) / 3) as i32 * 754 / 1000 + 58
+}
+
+/// Cut dashed lines that came whole from older formats into WP's dashes.
+pub(crate) fn split_dashed_lines(primitives: &mut Vec<VectorPrimitive>) {
+    if !primitives.iter().any(|p| matches!(p, VectorPrimitive::Line { dashed: true, .. })) {
+        return;
+    }
+    let mut out = Vec::with_capacity(primitives.len());
+    for p in std::mem::take(primitives) {
+        let VectorPrimitive::Line { x0, y0, x1, y1, stroke_rgb, stroke_wpu, dashed: true } = p else {
+            out.push(p);
+            continue;
+        };
+        let pieces = split_dashes(&[[x0, y0], [x1, y1]], crate::draw_object::dash_pattern(3));
+        let pieces = pieces.filter(|p| out.len() + p.len() < MAX_PRIMITIVES);
+        out.extend(pieces.unwrap_or_else(|| vec![[[x0, y0], [x1, y1]]]).into_iter().map(|[a, b]| {
+            VectorPrimitive::Line { x0: a[0], y0: a[1], x1: b[0], y1: b[1], stroke_rgb, stroke_wpu, dashed: true }
+        }));
+    }
+    *primitives = out;
+}
+
+/// The pieces of a dashed line. The pattern goes on around corners, as in PostScript.
+fn split_dashes(points: &[[i32; 2]], pattern: &[i32]) -> Option<Vec<[[i32; 2]; 2]>> {
+    let mut out = Vec::new();
+    let (mut at, mut left) = (0, i64::from(pattern[0]));
+    for w in points.windows(2) {
+        let (dx, dy) = (i64::from(w[1][0] - w[0][0]), i64::from(w[1][1] - w[0][1]));
+        let length = ((dx * dx + dy * dy) as u64).isqrt() as i64;
+        let point = |d: i64| {
+            let part = |v: i64| (v * d + length / 2 * v.signum()) / length.max(1);
+            [w[0][0] + part(dx) as i32, w[0][1] + part(dy) as i32]
+        };
+        let mut done = 0;
+        while done < length {
+            let step = left.min(length - done);
+            if at % 2 == 0 {
+                out.push([point(done), point(done + step)]);
+                if out.len() > MAX_DASHES {
+                    return None;
+                }
+            }
+            done += step;
+            left -= step;
+            if left == 0 {
+                at += 1;
+                left = i64::from(pattern[at % pattern.len()]);
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Angle of a point on an ellipse, in tenths of a degree counterclockwise from the right.
 fn angle((x, y): (i64, i64), (rx, ry): (i64, i64)) -> i32 {
     let (x, y) = (i128::from(x) * i128::from(ry.abs().max(1)), i128::from(y) * i128::from(rx.abs().max(1)));
-    (0..3600)
-        .max_by_key(|&a| {
-            let (s, c) = integer_sin_cos_1024(a);
-            x * i128::from(c) + y * i128::from(s)
-        })
-        .unwrap_or(0)
+    match (x.signum(), y.signum()) {
+        (1, 0) | (0, 0) => return 0,
+        (0, 1) => return 900,
+        (-1, 0) => return 1800,
+        (0, -1) => return 2700,
+        _ => {}
+    }
+    // The distance from the line through the middle says more than the one along it, which hardly changes.
+    let off = |a: i32| {
+        let (s, c) = integer_sin_cos_1024(a);
+        (y * i128::from(c) - x * i128::from(s)).abs()
+    };
+    let first = match (x > 0, y > 0) {
+        (true, true) => 1,
+        (false, true) => 901,
+        (false, false) => 1801,
+        (true, false) => 2701,
+    };
+    let best = (first..first + 899).map(off).min().unwrap_or(0);
+    let alike: Vec<i32> = (first..first + 899).filter(|a| off(*a) == best).collect();
+    alike[alike.len() / 2]
 }
 
 /// Decode a bitmap data record: width, height, color format, compression, data.
@@ -772,8 +1118,13 @@ fn pack_rle(data: &[u8], row: usize, element: usize) -> Vec<u8> {
 }
 
 struct Writer {
+    /// WP's number of the pattern of lines.
+    dash: u8,
     out: Vec<u8>,
     height: i32,
+    /// Records written that are not part of another one, and how many parts are still to come.
+    count: usize,
+    due: u8,
 }
 
 fn push_words(out: &mut Vec<u8>, values: &[i32]) {
@@ -783,7 +1134,29 @@ fn push_words(out: &mut Vec<u8>, values: &[i32]) {
 }
 
 impl Writer {
+    /// The start of a group of `count` records in an area.
+    fn open_group(&mut self, count: usize, [x0, y0, x1, y1]: [i32; 4]) {
+        self.out.extend([4, 0x20]);
+        match u16::try_from(count.min(0x7FFF)).unwrap_or(0) {
+            n @ 0..=0xFE => self.out.push(n as u8),
+            n => {
+                self.out.push(0xFF);
+                self.out.extend(n.to_le_bytes());
+            }
+        }
+        let mut group = vec![2, 0x80];
+        group.resize(14, 0);
+        push_words(&mut group, &[x0, self.height.saturating_sub(y1), x1, self.height.saturating_sub(y0)]);
+        self.out.push(group.len() as u8);
+        self.out.extend(group);
+    }
+
     fn record(&mut self, class: u8, kind: u8, parts: u8, data: &[u8]) {
+        match self.due {
+            0 => self.count += 1,
+            n => self.due = n - 1,
+        }
+        self.due += parts;
         self.out.extend([class, kind, parts]);
         match u32::try_from(data.len()).unwrap_or(0) {
             n @ 0..=0xFE => self.out.push(n as u8),
@@ -808,7 +1181,7 @@ impl Writer {
         }
         if let Some([r, g, b]) = stroke {
             self.record(4, 0x25, 0, &[r, g, b, 0]);
-            self.record(4, 0x29, 0, &[if dashed { 3 } else { 0 }, 0]);
+            self.record(4, 0x29, 0, &[if dashed { 3 } else { self.dash }, 0]);
             let mut size = Vec::new();
             push_words(&mut size, &[width.max(1); 2]);
             self.record(4, 0x2B, 0, &size);
@@ -871,22 +1244,40 @@ impl Writer {
             VectorPrimitive::PolyCurve { start, segments, closed, fill_rgb, stroke_rgb, stroke_wpu } => {
                 let mut d = self.style(*fill_rgb, *stroke_rgb, *stroke_wpu, false, *closed);
                 let segments = &segments[..segments.len().min(0xFFFE)];
+                // WP does not write the first point of a closed curve again.
+                let back = segments.last().filter(|s| *closed && segments.len() > 1 && [s[4], s[5]] == *start);
+                let segments = if back.is_some() { &segments[..segments.len() - 1] } else { segments };
                 d.extend_from_slice(&(segments.len() as u16 + 1).to_le_bytes());
-                let mut before = *start;
+                let mut before = back.map_or(*start, |s| [s[2], s[3]]);
                 let mut at = *start;
                 for s in segments {
                     self.points(&mut d, [before, at, [s[0], s[1]]]);
                     (before, at) = ([s[2], s[3]], [s[4], s[5]]);
                 }
-                self.points(&mut d, [before, at, at]);
+                self.points(&mut d, [before, at, back.map_or(at, |s| [s[0], s[1]])]);
                 self.record(4, 0x17, 0, &d);
             }
-            VectorPrimitive::Text { x, y, text, size_50pt, rgb, bold } => {
-                let mut d = vec![0, 0, 0, 0];
-                self.points(&mut d, [[*x, *y]]);
-                d.extend([0, 3, 0, 0, 0, 0]);
-                self.record(4, 0x1C, 1, &d);
-                self.record(4, 0x0F, 0, &text_stream(text, *size_50pt, *rgb, *bold));
+            VectorPrimitive::Text { x, y, text, size_50pt, rgb, outline_rgb, bold } => {
+                // A block as WP Draw writes it, which it can edit: moved to its lower left corner, and its size.
+                let em = (size_50pt / 3) as i32;
+                let high = em * 105 / 100;
+                let bottom = self.height.saturating_sub(*y).saturating_add(below_top(*size_50pt) - high);
+                // WP Draw takes the color of the letters from the pen and brush.
+                self.style(Some(*rgb), Some(*rgb), 1, false, true);
+                let mut d = vec![2, 0x80];
+                for v in [*x, bottom] {
+                    d.extend([0, 0]);
+                    d.extend(v.to_le_bytes());
+                }
+                let width = text.chars().count().min(1000) as i32 * em * 6 / 10;
+                push_words(&mut d, &[0, 0, width, high]);
+                self.record(4, 0x1D, 1, &d);
+                self.record(4, 0x0F, 0, &text_stream(text, *size_50pt, *rgb, outline_rgb.unwrap_or(*rgb), *bold));
+            }
+            VectorPrimitive::Shaded { points, pattern, .. } => {
+                self.primitive(&VectorPrimitive::Polygon {
+                    points: points.clone(), closed: true, fill_rgb: Some(pattern.average()), stroke_rgb: None, stroke_wpu: 1,
+                });
             }
             VectorPrimitive::Raster { x, y, w, h, raster } => {
                 let mut d = vec![0, 0];
@@ -908,7 +1299,7 @@ impl Writer {
 }
 
 /// A WP text stream with the font, size and color codes that WPG text records carry.
-fn text_stream(text: &str, size_50pt: u32, [r, g, b]: [u8; 3], bold: bool) -> Vec<u8> {
+fn text_stream(text: &str, size_50pt: u32, [r, g, b]: [u8; 3], pen: [u8; 3], bold: bool) -> Vec<u8> {
     let size = (size_50pt.min(0xFFFF) as u16).to_le_bytes();
     let name = if bold { "Helve-WP Bold" } else { "Helve-WP" };
     let mut names: Vec<u8> = name.encode_utf16().chain([0, 0]).flat_map(u16::to_le_bytes).collect();
@@ -928,11 +1319,18 @@ fn text_stream(text: &str, size_50pt: u32, [r, g, b]: [u8; 3], bold: bool) -> Ve
         out.extend_from_slice(body);
         out.extend([len[0], len[1], group]);
     };
+    // The pen and brush of the letters, as WP Draw has them for plain text; without them it shows outlines.
+    code(0xE1, 0x12, &[0, 4, 0, 1, 0, 1, 0]);
+    code(0xE1, 0x0C, &[0, 4, 0, pen[0], pen[1], pen[2], 0]);
+    code(0xE1, 0x0E, &[0, 4, 0, 0, 0, 0, 0]);
+    code(0xE1, 0x1A, &[0, 2, 0, 0, 0]);
+    code(0xE1, 0x16, &[0, 7, 0, 0, r, g, b, 0]);
+    code(0xE1, 0x18, &[0, 4, 0, 255, 255, 255, 0]);
+    code(0xE1, 0x1B, &[0, 1, 0, 0]);
     code(0xD4, 0x1A, &font);
     code(0xD4, 0x1B, &[
         0x80, 1, 0, 0, 8, 0, size[0], size[1], 0xFF, 0xFF, 0, 0, 0, 0, size[0], size[1], size[0], size[1],
     ]);
-    code(0xE1, 0x0C, &[0, 4, 0, r, g, b, 0]);
     let tokens: Vec<Token> = text.chars().map(Token::Char).collect();
     out.extend(crate::wpd::encode_document_area(&tokens));
     out
@@ -940,10 +1338,79 @@ fn text_stream(text: &str, size_50pt: u32, [r, g, b]: [u8; 3], bold: bool) -> Ve
 
 /// Encode a picture as WPG 2.0 with single-precision coordinates, 1200 units per inch.
 pub(crate) fn encode(vg: &VectorGraphic) -> Vec<u8> {
+    encode_with(vg, None)
+}
+
+/// A picture of a chart, with the settings and the sheet for WP's chart editor before it.
+pub(crate) fn encode_chart(vg: &VectorGraphic, records: &[Vec<u8>; 2]) -> Vec<u8> {
+    encode_with(vg, Some(records))
+}
+
+/// Settings and sheet of the first chart in a WPG 2.0 picture.
+pub(crate) fn chart_records(bytes: &[u8]) -> Option<[&[u8]; 2]> {
+    if !is_native(bytes) {
+        return None;
+    }
+    let start = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let mut r = Reader { b: bytes, at: usize::try_from(start).ok()? };
+    let mut settings = None;
+    while let Some((_, kind)) = r.u8().zip(r.u8()) {
+        let (_, len) = r.var().zip(r.var())?;
+        let data = bytes.get(r.at..r.at.checked_add(len)?)?;
+        r.at += len;
+        match (kind, settings) {
+            (0x10, _) => settings = Some(data),
+            (0x11, Some(settings)) => return Some([settings, data]),
+            (0x02, _) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A drawing with its groups.
+pub(crate) fn encode_shapes(scene: &crate::drawing::VectorScene) -> Vec<u8> {
+    let empty = VectorGraphic {
+        width_wpu: scene.width_wpu.max(120),
+        height_wpu: scene.height_wpu.max(120),
+        bg_rgb: scene.bg_rgb,
+        primitives: Vec::new(),
+        meta_json: None,
+    };
+    encode_all(&empty, None, &scene.shapes)
+}
+
+impl crate::drawing::ShapeWriter for Writer {
+    fn object(&mut self, p: &VectorPrimitive, dash: u8) {
+        self.dash = dash;
+        self.primitive(p);
+        self.dash = 0;
+    }
+
+    fn group(&mut self, area: [i32; 4], fill: &mut dyn FnMut(&mut Self)) {
+        let (before, outside) = (self.out.len(), self.count);
+        self.count = 0;
+        fill(self);
+        let inside = self.out.split_off(before);
+        let count = self.count;
+        self.count = outside;
+        if count > 0 {
+            self.open_group(count, area);
+            self.count += 1;
+            self.out.extend(inside);
+        }
+    }
+}
+
+fn encode_with(vg: &VectorGraphic, chart: Option<&[Vec<u8>; 2]>) -> Vec<u8> {
+    encode_all(vg, chart, &[])
+}
+
+fn encode_all(vg: &VectorGraphic, chart: Option<&[Vec<u8>; 2]>, shapes: &[crate::drawing::VectorShape]) -> Vec<u8> {
     let (w, h) = (vg.width_wpu.clamp(1, 32_000), vg.height_wpu.clamp(1, 32_000));
     let mut out = b"\xFFWPC".to_vec();
     out.extend([0x1A, 0, 0, 0, 1, 0x16, 2, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    let mut writer = Writer { out, height: h };
+    let mut writer = Writer { dash: 0, out, height: h, count: 0, due: 0 };
     let mut start = vec![0xB0, 0x04, 0xB0, 0x04, 0];
     push_words(&mut start, &[0, 0, w, h, 0, 0, w, h]);
     start.extend([0, 0]);
@@ -954,6 +1421,8 @@ pub(crate) fn encode(vg: &VectorGraphic) -> Vec<u8> {
     if let Some(meta) = &vg.meta_json {
         writer.record(0, 0x0A, 0, &[WPG_META_MAGIC, meta.as_bytes()].concat());
     }
+    let before = writer.out.len();
+    writer.count = 0;
     if let Some(bg) = vg.bg_rgb {
         writer.primitive(&VectorPrimitive::Rect {
             x: 0, y: 0, w, h, radius_wpu: 0, fill_rgb: Some(bg), stroke_rgb: None, stroke_wpu: 1,
@@ -961,6 +1430,19 @@ pub(crate) fn encode(vg: &VectorGraphic) -> Vec<u8> {
     }
     for p in &vg.primitives {
         writer.primitive(p);
+    }
+    crate::drawing::write_shapes(&mut writer, shapes, 0);
+    if let Some([settings, sheet]) = chart {
+        // The chart has three parts: its settings, its sheet, and the group of what is drawn.
+        let drawn = writer.out.split_off(before);
+        let count = writer.count;
+        let mut area = vec![0, 0];
+        push_words(&mut area, &[0, 0, w, h]);
+        writer.record(4, 0x1F, 3, &[&area[..], &[0, 0, 0]].concat());
+        writer.record(4, 0x10, 0, settings);
+        writer.record(4, 0x11, 0, sheet);
+        writer.open_group(count, [0, 0, w, h]);
+        writer.out.extend(drawn);
     }
     writer.record(4, 0x02, 0, &[]);
     writer.out
@@ -1025,6 +1507,24 @@ mod tests {
         assert_eq!(unpack_rle(&pack_rle(&data, 90, 3), 90, 301), data);
     }
 
+    /// WP 8.1 for Linux leaves the box of an OLE object empty when its picture is a metafile only.
+    #[test]
+    fn a_capsule_with_a_metafile_only_is_empty() {
+        // A metafile with one rectangle, in a capsule over the whole picture.
+        let words = [1, 9, 0x300, 24, 0, 0, 7, 0, 0, 7, 0, 0x41B, 50, 50, 0, 0, 3, 0, 0];
+        let wmf: Vec<u8> = words.iter().flat_map(|w: &u16| w.to_le_bytes()).chain([0]).collect();
+        assert!(crate::wmf::decode(&wmf).is_some_and(|g| !g.primitives.is_empty()));
+        let empty = VectorGraphic { width_wpu: 1000, height_wpu: 800, bg_rgb: None, primitives: vec![], meta_json: None };
+        let mut w = Writer { dash: 0, out: encode(&empty), height: 800, count: 0, due: 0 };
+        w.out.truncate(w.out.len() - 4);
+        let mut corners = vec![0, 0];
+        push_words(&mut corners, &[0, 0, 1000, 800]);
+        w.record(4, 0x21, 1, &corners);
+        w.record(4, 0x12, 0, &[&[0, 0], &wmf[..]].concat());
+        w.record(4, 0x02, 0, &[]);
+        assert!(crate::graphics::decode_wpg2(&w.out).unwrap().primitives.is_empty());
+    }
+
     /// WP fills with the brush of class 4 records; the class 3 ones are defaults of the program
     /// that made the picture.
     #[test]
@@ -1047,5 +1547,21 @@ mod tests {
         let at = picture.windows(4).position(|w| w == [4, 0x31, 0, 5]).unwrap();
         picture[at] = 3;
         assert_ne!(fill(&picture), Some([1, 2, 3]));
+    }
+}
+
+#[cfg(test)]
+mod review {
+    use super::*;
+
+    /// Live WP 8.1 printed letters of these sizes with their baseline this far below the top of their block.
+    #[test]
+    fn text_stands_where_wp_prints_it() {
+        for (size_50pt, want) in [(200, 108), (600, 209), (1000, 309), (1500, 435), (3000, 812)] {
+            assert!((below_top(size_50pt) - want).abs() <= 2, "{size_50pt}");
+            let text = VectorPrimitive::Text { x: 100, y: 1500, text: "H".into(), size_50pt, rgb: [0; 3], outline_rgb: None, bold: false };
+            let vg = VectorGraphic { width_wpu: 3000, height_wpu: 2000, bg_rgb: None, primitives: vec![text.clone()], meta_json: None };
+            assert_eq!(crate::graphics::decode_wpg2(&encode(&vg)).unwrap().primitives, [text], "{size_50pt}");
+        }
     }
 }

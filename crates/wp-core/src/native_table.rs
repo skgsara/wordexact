@@ -10,7 +10,7 @@ use crate::codes::{Token,
     Attribute, BorderEdgeStyle, BorderLineStyle, FloatingCellDef, RawVariableFunction,
     TableCellSpan, TableCellStyle, TableVertAlign,
 };
-use crate::layout::{Justification, LayoutRule};
+use crate::layout::{Justification, LayoutRule, RulePart};
 use crate::native_formula::{decode_formula, encode_formula, encode_literal, literal_number};
 use crate::portable_math;
 use crate::table_formula::CellNumberFormat;
@@ -142,7 +142,9 @@ impl NumberType {
     fn shows(self, value: f64, shown: f64) -> bool {
         let half = 0.500_001;
         let tolerance = match self.decode() {
-            CellNumberFormat::General => value.abs() * 1e-11,
+            CellNumberFormat::General if value.abs() >= 1.0 => value.abs() * 1e-11,
+            // Fewer digits below 1, see `format_cell_number`.
+            CellNumberFormat::General => (value - crate::table_formula::format_cell_number(value, CellNumberFormat::General).parse().unwrap_or(value)).abs() * 1.01 + 1e-15,
             CellNumberFormat::Percent(d) => half / portable_math::pow(10.0, f64::from(d) + 2.0),
             CellNumberFormat::Scientific(d) => value.abs() / portable_math::pow(10.0, d.into()),
             _ => half / portable_math::pow(10.0, (self.0[0] & 0x0F).into()),
@@ -175,10 +177,75 @@ impl NumberType {
         }
         let is_zero = !text.contains(|c: char| ('1'..='9').contains(&c));
         Some(match () {
+            _ if flags & 0x80 != 0 => format!("{text} {}", if value >= 0.0 || is_zero { "CR" } else { "DR" }),
             _ if value >= 0.0 || is_zero => text,
             _ if flags & 0x40 != 0 => format!("({text})"),
             _ => format!("-{text}"),
         })
+    }
+}
+
+/// The characters that numbers in tables are written with: `[Thousands Sep]` (`D4 01`) and
+/// `[Dec/Align Char]` (`D4 00`) change them from their place in the text on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NumberMarks {
+    pub thousands: char,
+    pub decimal: char,
+}
+
+impl Default for NumberMarks {
+    fn default() -> Self {
+        Self { thousands: ',', decimal: '.' }
+    }
+}
+
+impl NumberMarks {
+    /// The marks in force from each code on, in the order of the text.
+    pub(crate) fn all_of(tokens: &crate::TokenBuffer) -> Vec<(usize, Self)> {
+        let mut now = Self::default();
+        let mut out = Vec::new();
+        for (i, tok) in tokens.non_chars() {
+            let Token::RawVariable(v) = tok else { continue };
+            match (v.thousands_separator(), v.decimal_align_char()) {
+                (Some(c), _) => now.thousands = c,
+                (None, Some(c)) => now.decimal = c,
+                _ => continue,
+            }
+            out.push((i, now));
+        }
+        out
+    }
+
+    /// Those in force at token `at` of the text that gave `all`.
+    pub(crate) fn at(all: &[(usize, Self)], at: usize) -> Self {
+        let n = all.partition_point(|(i, _)| *i < at);
+        n.checked_sub(1).map_or_else(Self::default, |k| all[k].1)
+    }
+
+    /// `text`, a number with `,` and `.`, with these marks.
+    pub(crate) fn write(self, text: String) -> String {
+        if self == Self::default() {
+            return text;
+        }
+        let mark = |c| match c {
+            ',' => self.thousands,
+            '.' => self.decimal,
+            c => c,
+        };
+        text.chars().map(mark).collect()
+    }
+
+    /// The number in `text`, which has these marks.
+    pub(crate) fn read(self, text: &str) -> Option<f64> {
+        if self == Self::default() {
+            return crate::table_formula::parse_numeric_cell_text(text);
+        }
+        let plain: String = text
+            .chars()
+            .filter(|&c| c == self.decimal || c != self.thousands)
+            .map(|c| if c == self.decimal { '.' } else { c })
+            .collect();
+        crate::table_formula::parse_numeric_cell_text(&plain)
     }
 }
 
@@ -539,6 +606,19 @@ impl CellCode {
         self.gate(0x88)?.first_chunk::<3>().map(|b| NumberType(*b))
     }
 
+    pub(crate) fn set_number_type(&mut self, number: NumberType) {
+        let [a, b, c] = number.0;
+        self.set_gate(0x88, Some(vec![a, b, c, 1]));
+    }
+
+    /// The formula or number of another cell; references move along.
+    pub(crate) fn take_content_of(&mut self, other: &Self) {
+        self.set_content(other.content().map(<[u8]>::to_vec));
+        for gate in [0x89, 0x8C] {
+            self.set_gate(gate, other.gate(gate).map(<[u8]>::to_vec));
+        }
+    }
+
     pub fn set_number_format(&mut self, format: CellNumberFormat) {
         if self.number_type().unwrap_or_default().decode() == format {
             return;
@@ -600,10 +680,12 @@ impl CellCode {
         self.gate(0x89)?.first_chunk().map(|b| f64::from_le_bytes(*b))
     }
 
-    /// Store the result of a calculation: a value, or one of WP's error numbers.
-    pub fn set_result(&mut self, result: Result<f64, u16>) {
+    /// Store the result of a calculation: a value, `None` for a text or nothing, or one of WP's error
+    /// numbers.
+    pub fn set_result(&mut self, result: Result<Option<f64>, u16>) {
         let (value, error) = match result {
-            Ok(v) => {
+            Ok(None) => (None, None),
+            Ok(Some(v)) => {
                 let mut p = v.to_le_bytes().to_vec();
                 p.push(0);
                 (Some(p), None)
@@ -616,13 +698,13 @@ impl CellCode {
 
     /// Make the stored number match the text of a cell without a formula. WP calculates with the
     /// stored number, not with the text. Returns `true` if anything changed.
-    pub fn sync_number(&mut self, text: &str, column: NumberType) -> bool {
+    pub(crate) fn sync_number(&mut self, text: &str, column: NumberType, marks: NumberMarks) -> bool {
         let kind = self.number_type().unwrap_or(column);
         if self.has_formula() || matches!(kind.decode(), CellNumberFormat::Text | CellNumberFormat::Date(_)) {
             return false;
         }
         let stored = self.value();
-        let shown = crate::table_formula::parse_numeric_cell_text(text);
+        let shown = marks.read(text);
         let same = match (stored, shown) {
             (None, None) => self.content().is_none(),
             (Some(v), Some(s)) => kind.shows(v, s),
@@ -635,7 +717,7 @@ impl CellCode {
         }
         self.set_content(shown.map(encode_literal));
         match shown {
-            Some(v) => self.set_result(Ok(v)),
+            Some(v) => self.set_result(Ok(Some(v))),
             None => {
                 self.set_gate(0x89, None);
                 self.set_gate(0x8C, None);
@@ -680,6 +762,19 @@ impl CellCode {
         self.deletable.clear();
         for gate in [0x81, 0x85, 0x89, 0x8C] {
             self.set_gate(gate, None);
+        }
+    }
+
+    /// Take everything of the cell `from` but what belongs to its row and its place in the table.
+    pub(crate) fn take_cell_from(&mut self, from: Option<&Self>) {
+        const PLACE: [u8; 4] = [0x80, 0x82, 0x83, 0x85];
+        self.gates.retain(|(gate, _)| PLACE.contains(gate));
+        self.pids.clear();
+        let Some(from) = from else { return };
+        self.flags = from.flags;
+        self.pids = from.pids.clone();
+        for (gate, payload) in from.gates.iter().filter(|(gate, _)| !PLACE.contains(gate)) {
+            self.set_gate(*gate, Some(payload.clone()));
         }
     }
 
@@ -881,6 +976,12 @@ impl ColumnFormat {
             .map_or_else(NumberType::default, NumberType)
     }
 
+    pub(crate) fn set_number_type(rv: &mut RawVariableFunction, number: NumberType) {
+        if rv.non_deletable_and_deletable().is_some_and(|(nd, _)| nd.len() >= 17) {
+            rv.patch_non_deletable(14, &number.0);
+        }
+    }
+
     /// Change `rv` to this format, keeping the details that have no field here.
     pub fn apply(&self, rv: &mut RawVariableFunction) {
         let number = match Self::number_type(rv) {
@@ -929,10 +1030,10 @@ pub struct LineLook {
     strokes: Vec<Stroke>,
 }
 
-/// Blend a colour given as red, green, blue and shade percentage with white.
+/// A color and its strength in percent, on white. WP 8.1 drops the fraction (200 of 200 in its window).
 fn shaded(c: &[u8; 4]) -> [u8; 3] {
     let shade = u32::from(c[3].min(100));
-    [c[0], c[1], c[2]].map(|v| ((u32::from(v) * shade + 255 * (100 - shade) + 50) / 100) as u8)
+    [c[0], c[1], c[2]].map(|v| ((u32::from(v) * shade + 255 * (100 - shade)) / 100) as u8)
 }
 
 /// The part of a style packet after its child list and its style number or name.
@@ -946,7 +1047,7 @@ fn style_payload(data: &[u8]) -> Option<&[u8]> {
 
 impl LineLook {
     fn single() -> Self {
-        Self { strokes: vec![Stroke { gap: 0, thickness: 16, pattern: 1, rgb: [0; 3] }] }
+        Self { strokes: vec![Stroke { gap: 0, thickness: 16, pattern: 0, rgb: [0; 3] }] }
     }
 
     fn parse(data: &[u8]) -> Option<Self> {
@@ -988,6 +1089,10 @@ impl LineLook {
             }
             _ => 0,
         }
+    }
+
+    pub(crate) fn is_one_stroke(&self) -> bool {
+        self.strokes.len() == 1
     }
 
     fn total(&self) -> i32 {
@@ -1073,6 +1178,10 @@ impl TableLook {
         }
     }
 
+    pub(crate) fn has_default_line(&self) -> bool {
+        self.default_line.is_some()
+    }
+
     /// The lines drawn inside the cell for side `side`, given the matching side of its neighbour
     /// (`None` at the edge of the table or page).
     fn resolve<'a>(&'a self, cell: &'a CellLook, side: usize, neighbor: Option<&Side>) -> Option<&'a LineLook> {
@@ -1098,9 +1207,25 @@ pub struct CellFrame<'a> {
     /// Pieces of the top, left, bottom and right side, in order: where each piece starts and
     /// ends, and the opposite side of the cell next to it (`None` = edge of the table or page).
     pub neighbors: [Vec<(i32, i32, Option<&'a Side>)>; 4],
+    /// For the beginning and the end of each side: the line across it goes on behind this side, into
+    /// the next cell.
+    pub crossed: [[bool; 2]; 4],
 }
 
 impl TableLook {
+    /// What a cell fills: its box up to the innermost strokes of its lines.
+    pub fn inside(&self, frame: &CellFrame) -> [i32; 4] {
+        let depth = |side: usize| {
+            let pieces = &frame.neighbors[side];
+            let lines = pieces.iter().map(|p| self.resolve(frame.look, side, p.2).map_or(0, |l| l.offset(0)));
+            // At the edge of the table the lines of the cells stand inside its border.
+            let around = self.border.as_ref().filter(|_| pieces.iter().any(|p| p.2.is_none()));
+            around.and_then(|b| b[side].as_ref()).map_or(0, LineLook::total) + lines.min().unwrap_or(0)
+        };
+        let [x0, y0, x1, y1] = frame.rect;
+        [x0 + depth(LEFT), y0 + depth(TOP), x1 - depth(RIGHT), y1 - depth(BOTTOM)]
+    }
+
     /// Draw the lines of a cell. All lines lie inside the box of their cell.
     pub fn draw_lines(&self, frame: &CellFrame, out: &mut BTreeSet<LayoutRule>) {
         let [x0, y0, x1, y1] = frame.rect;
@@ -1114,7 +1239,7 @@ impl TableLook {
             for side in 0..4 {
                 if let Some(line) = around[side] {
                     let (from, to) = if side % 2 == 0 { (x0, x1) } else { (y0, y1) };
-                    draw_side(line, side, [x0, y0, x1, y1], (from, to), corner_lines(side, &around), out);
+                    draw_side(line, side, [x0, y0, x1, y1], (from, to), corner_lines(side, &around), [false; 2], false, out);
                     inset[side] = line.total();
                 }
             }
@@ -1147,9 +1272,10 @@ impl TableLook {
                         ends[1].filter(|_| j == pieces.len()),
                     ];
                     let range = (pieces[i].0.max(lo), pieces[j - 1].1.min(hi));
+                    let crossed = frame.crossed[side];
                     match recolor {
-                        Some(_) => draw_side(&line.clone().recolored(recolor), side, rect, range, corners, out),
-                        None => draw_side(line, side, rect, range, corners, out),
+                        Some(_) => draw_side(&line.clone().recolored(recolor), side, rect, range, corners, crossed, frame.crossed[LEFT][0], out),
+                        None => draw_side(line, side, rect, range, corners, crossed, frame.crossed[LEFT][0], out),
                     }
                 }
                 i = j;
@@ -1162,57 +1288,44 @@ fn corner_lines<'a>(side: usize, around: &[Option<&'a LineLook>; 4]) -> [Option<
     if side % 2 == 0 { [around[LEFT], around[RIGHT]] } else { [around[TOP], around[BOTTOM]] }
 }
 
-/// Draw the strokes of `line` along one side of `rect`. At a corner, stroke `k` ends at stroke
-/// `k` of the crossing line, both counted from the inside.
+/// Draw the strokes of `line` along one side of `rect`. `joined`: the top line goes on to the left. At a corner, stroke `k` ends at stroke
+/// `k` of the crossing line, both counted from the inside. Where the crossing line goes on into the next
+/// cell the outermost stroke ends at its innermost one, so that the room between the strokes stays open.
 fn draw_side(
     line: &LineLook,
     side: usize,
     rect: [i32; 4],
     (from, to): (i32, i32),
     corners: [Option<&LineLook>; 2],
+    crossed: [bool; 2],
+    joined: bool,
     out: &mut BTreeSet<LayoutRule>,
 ) {
     for (k, s) in line.strokes.iter().enumerate() {
-        let from = from + corners[0].map_or(0, |l| l.offset(k));
-        let to = to - corners[1].map_or(0, |l| l.offset(k));
+        let is_outermost = k > 0 && k + 1 == line.strokes.len();
+        let insets = [0, 1].map(|i| {
+            let at = if is_outermost && crossed[i] { 0 } else { k };
+            corners[i].map_or(0, |l| l.offset(at))
+        });
+        let (from, to) = (from + insets[0], to - insets[1]);
         let across = match side {
             TOP => rect[1] + line.offset(k),
             LEFT => rect[0] + line.offset(k),
             BOTTOM => rect[3] - line.offset(k) - s.thickness,
             _ => rect[2] - line.offset(k) - s.thickness,
         };
-        // WP's own printer output: dashes of 64 with gaps of 16, dots of 18 with gaps of 18.
-        let (dash, gap) = match s.pattern {
-            PATTERN_DASHED => (64, 16),
-            PATTERN_DOTTED => (18, 18),
-            _ => ((to - from).max(1), 1),
-        };
-        let mut at = from;
-        while at < to {
-            // A rule is drawn `thickness` longer than the distance between its ends.
-            let end = (at + dash).min(to) - s.thickness;
-            let end = end.max(at);
-            let (x0, y0, x1, y1) =
-                if side % 2 == 0 { (at, across, end, across) } else { (across, at, across, end) };
-            if side % 2 == 1 && y0 == y1 {
-                // A piece shorter than it is thick; keep it upright.
-                out.insert(rule(x0, y0, x1, y1 + 1, s));
-            } else {
-                out.insert(rule(x0, y0, x1, y1, s));
-            }
-            at += dash + gap;
+        let (x, y) = if side % 2 == 0 { (from, across) } else { (across, from) };
+        let rule = LayoutRule::new(side % 2 == 1, x, y, to - from, s.thickness, s.rgb);
+        let (offset_wpu, far) = (line.offset(k), side == BOTTOM || side == RIGHT);
+        let part = Some(RulePart { offset_wpu, total_wpu: line.total(), far, in_table: true, insets });
+        if to > from {
+            out.insert(LayoutRule { dash: s.pattern, part, ..rule });
         }
-    }
-}
-
-fn rule(x0: i32, y0: i32, x1: i32, y1: i32, s: &Stroke) -> LayoutRule {
-    LayoutRule {
-        x0_wpu: x0,
-        y0_wpu: y0,
-        x1_wpu: x1,
-        y1_wpu: y1,
-        thickness_wpu: s.thickness,
-        rgb: s.rgb,
+        if side == TOP && is_outermost && crossed[0] && joined {
+            // The corner between the lines of the cells above and beside this one.
+            let part = part.map(|p| RulePart { insets: [0; 2], ..p });
+            out.insert(LayoutRule { part, ..LayoutRule::new(false, rect[0], across, s.thickness, s.thickness, s.rgb) });
+        }
     }
 }
 
@@ -1296,7 +1409,7 @@ impl WpdPrefix {
         let back = shaded(p.get(5..9)?.first_chunk()?);
         let shade = u32::from(fore[3].min(100));
         Some([0, 1, 2].map(|i| {
-            ((u32::from(fore[i]) * shade + u32::from(back[i]) * (100 - shade) + 50) / 100) as u8
+            ((u32::from(fore[i]) * shade + u32::from(back[i]) * (100 - shade)) / 100) as u8
         }))
     }
 
@@ -1358,6 +1471,28 @@ impl WpdPrefix {
     /// Name of the table a Table Define code starts.
     pub fn table_name(&self, table_define: &RawVariableFunction) -> Option<String> {
         packet_name(self.typed_data(*table_define.prefix_ids().get(3)?, PACKET_TABLE_NAME)?)
+    }
+
+    /// Names of cells in the packet with the name of the table, each with its row and column.
+    pub(crate) fn table_cell_names(&self, table_define: &RawVariableFunction) -> Vec<(String, usize, usize)> {
+        let pid = table_define.prefix_ids().get(3).copied();
+        let Some(data) = pid.and_then(|pid| self.typed_data(pid, PACKET_TABLE_NAME)) else { return Vec::new() };
+        let word = |at: usize| data.get(at..at + 2).map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])));
+        // `03 01`, the number of names, the name of the table; then for each name its size, the
+        // name, one byte, row and column.
+        let (Some(0x0103), Some(count)) = (word(0), word(2)) else { return Vec::new() };
+        let Some(own) = packet_name(data) else { return Vec::new() };
+        let mut at = 4 + 2 * (own.encode_utf16().count() + 1);
+        let mut out = Vec::new();
+        for _ in 0..count {
+            let Some(size) = word(at).filter(|s| (7..1024).contains(s)) else { break };
+            let units = data.get(at + 2..at + size - 5).unwrap_or_default().as_chunks::<2>().0.iter();
+            let units: Vec<u16> = units.map(|c| u16::from_le_bytes(*c)).take_while(|u| *u != 0).collect();
+            let (Some(row), Some(column)) = (word(at + size - 4), word(at + size - 2)) else { break };
+            out.push((String::from_utf16_lossy(&units), row, column));
+            at += size;
+        }
+        out
     }
 
     /// Add the packets for a new table: its number and its name (`TABLE A`, `TABLE B`, ...).
@@ -1547,9 +1682,9 @@ pub(crate) fn change_floating_cell(
 }
 
 /// Store the result of a calculation in a Floating Cell Begin code.
-pub fn set_floating_result(rv: &mut RawVariableFunction, result: Result<f64, u16>) {
+pub fn set_floating_result(rv: &mut RawVariableFunction, result: Result<Option<f64>, u16>) {
     if let Some(cell) = FloatingCell::parse(rv) {
-        write_floating_cell(rv, cell.number, &cell.tokens, Some(result));
+        write_floating_cell(rv, cell.number, &cell.tokens, result.transpose());
     }
 }
 

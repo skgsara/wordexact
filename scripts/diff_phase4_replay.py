@@ -33,7 +33,6 @@ CROP_H = 568
 # Gate thresholds matching Phase 2 visual parity standards.
 MAX_ABS_DY_CENTROID_PX = 1.5
 MAX_ABS_DX_LEFT_PX = 2
-MIN_F1_1PX = 0.88
 
 
 def default_wp_cli_path() -> Path:
@@ -683,7 +682,6 @@ def run_scenario(
             bands_match
             and max_dy <= MAX_ABS_DY_CENTROID_PX
             and max_dx_l <= MAX_ABS_DX_LEFT_PX
-            and ink_stats["f1_1px"] >= MIN_F1_1PX
         )
         wpd_ok = (
             diff_json["header_equal"]
@@ -796,6 +794,17 @@ def main() -> int:
             )
             if not res["canonical_doc_area_equal"]:
                 print(f"  CANONICAL DIFF: {res['first_canonical_diff']}")
+
+    if not args.wp_cli_only:
+        # Exact line ends, rows and dark pixels against WP's window; no figure below its floor.
+        import gate_phase13_canvas as canvas_gate
+
+        saved = []
+        for sp in scenario_paths:
+            copy = args.out_dir / f"{sp.stem}.wpd"
+            copy.write_bytes((args.out_dir / sp.stem / "wordexact_saved.wpd").read_bytes())
+            saved.append(copy)
+        all_passed = canvas_gate.check_files(saved, wp_cli, args.display) and all_passed
 
     summary = {
         "mode": "wp-cli-only" if args.wp_cli_only else "live-wp81",

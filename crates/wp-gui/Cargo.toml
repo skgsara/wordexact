@@ -13,3 +13,5 @@ fltk.workspace = true
 [features]
 default = []
 no-pango = ["fltk/no-pango"]
+# Windows releases: no Visual C++ runtime to install. Goes with RUSTFLAGS=-Ctarget-feature=+crt-static.
+static-crt = ["fltk/static-msvcrt"]

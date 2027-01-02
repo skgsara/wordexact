@@ -65,3 +65,32 @@ fn notes_can_be_numbered_with_characters() {
     assert_eq!(code.note_numbering(), Some((NoteKind::Endnote, section)));
     assert_eq!(NoteNumbering::characters([]), None);
 }
+
+/// What live WP 8.1 added behind the chart box of a wordexact file when it saved it: twelve
+/// times `E2 00` (flag 1, room for text from 1200 to 1201) with the line end `B0`, then `E2 00`
+/// with the full width. Its Reveal Codes shows `[Box ...][HRt]` and nothing between.
+#[test]
+fn the_lines_wp_leaves_empty_beside_a_box_are_not_shown() {
+    let room = |flag: u8, right: u16| {
+        let mut nd = vec![flag];
+        for edge in [1200u16, right, 1200, right] {
+            nd.extend(edge.to_le_bytes());
+        }
+        let mut body = vec![0x00];
+        body.extend((nd.len() as u16).to_le_bytes());
+        body.extend(nd);
+        Token::RawVariable(RawVariableFunction::new(0xE2, 0x00, body))
+    };
+    let mut tokens = vec![Token::Char('a')];
+    for _ in 0..12 {
+        tokens.extend([room(1, 1201), Token::RawSingleByte(0xB0)]);
+    }
+    tokens.extend([room(0, 9000), Token::HardReturn, Token::Char('b')]);
+    let mut doc = Document::new();
+    doc.insert_tokens(&tokens);
+    let again = Document::from_wpd_bytes(&doc.to_wpd_bytes()).unwrap();
+    assert_eq!(again.reveal_codes_string(), "[Open Style: InitialStyle]a[HRt]b");
+    assert_eq!(again.plain_text(), "a\nb");
+    // The codes themselves stay in the file.
+    assert_eq!(again.tokens().iter().filter(|t| **t == Token::RawSingleByte(0xB0)).count(), 12);
+}

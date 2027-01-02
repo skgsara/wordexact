@@ -9,7 +9,7 @@ Supports:
 - `--wp-cli-only`: offline CI-safe verification emitting 6 deterministic SHA-256 digests under
   `summary["artifacts"]` (zero `reference/` dependency; `--fixed-date 2026-01-15` everywhere).
 - `--gui-xvfb`: launch `wp-gui --spell-as-you-go` with `--smoke-dump-canvas` (verifying red
-  squiggle pixels `[220,20,20,255] > 0` and `gui_drawn: true`) plus interactive `Ctrl+Q` exit `0`.
+  squiggle pixels `[220,20,20,255] > 0` and `gui_drawn: true`) plus interactive `Shift+Ctrl+F4` exit `0`.
 - `--corpus-legacy`: convert all 286 legacy files in `reference/corpus/filtered/{wp42_and_mac,wp50,wp51}`
   to `.wpd` via `wp-cli convert`, asserting 0 crashes/panics and clean re-parse via `wp-cli inspect`.
 """
@@ -752,7 +752,7 @@ def run_gui_xvfb(wp_gui: Path, wp_cli: Path, out_dir: Path, font_dirs: list[Path
         if shutil.which("import"):
             shot = gui_dir / "gui_m4_interactive.png"
             subprocess.run(["import", "-display", disp, "-window", "root", str(shot)], check=True)
-        subprocess.run(["xdotool", "key", "ctrl+q"], env=env, check=True)
+        subprocess.run(["xdotool", "key", "ctrl+shift+F4"], env=env, check=True)
         rc = gui_proc.wait(timeout=10)
     finally:
         xvfb.terminate()

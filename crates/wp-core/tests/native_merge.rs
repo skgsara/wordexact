@@ -129,14 +129,46 @@ fn merge_codes_show_as_in_wp() {
     let reveal = form.reveal_codes_string();
     assert!(reveal.contains("[MRG: FIELD]Name[MRG: FIELD][MRG: DATE]"), "{reveal}");
     let mut long = Document::new();
+    long.insert_str(&"a ".repeat(40));
+    long.insert_merge_field(&"W".repeat(18));
+    assert!(lines(&long).iter().any(|l| l.trim_end().ends_with("FIELD(")), "a line can end before the parameters: {:?}", lines(&long));
+    // A parameter that is longer than a line begins behind the code (WP's print of the shipped forms).
+    let mut long = Document::new();
     long.insert_merge_field(&"W".repeat(60));
-    assert_eq!(lines(&long)[0], "FIELD(", "a line can end before the parameters");
+    assert!(lines(&long)[0].starts_with("FIELD(WWW"), "{:?}", lines(&long));
     form.set_merge_display(MergeDisplay::Hide);
     let hidden = reload(&form);
     assert_eq!(hidden.merge_display(), MergeDisplay::Hide);
     assert_eq!(lines(&hidden), ["Dear "]);
     form.set_merge_display(MergeDisplay::Marker);
     assert_eq!(lines(&reload(&form)), ["Dear \u{2726}\u{2726}"]);
+}
+
+/// Live WP 8.1 ends a line before the closing bracket of a merge command that does not fit: with
+/// `FIELD(` and 16 letters that reach the margin, the next line holds the bracket alone.
+#[test]
+fn a_line_can_end_before_the_closing_bracket_of_a_command() {
+    // Find how many letters fill the line up to less than the width of a bracket.
+    let line = |letters: usize, after: &str| {
+        let mut doc = Document::new();
+        doc.insert_str(&"i ".repeat(20));
+        doc.insert_merge_field(&"i".repeat(letters));
+        doc.insert_str(after);
+        lines(&reload(&doc))
+    };
+    let fits = (1..400).take_while(|&n| line(n, "").len() == 1).last().unwrap();
+    for after in ["", "x"] {
+        let wrapped = line(fits + 1, after);
+        assert_eq!(wrapped.len(), 2, "{wrapped:?}");
+        assert!(wrapped[0].ends_with(&"i".repeat(fits + 1)), "{wrapped:?}");
+        assert_eq!(wrapped[1], format!("){after}"));
+    }
+    // And after it (live WP 8.1: `FIELD(abcdefgh)` that ends 41 WPU before the margin, then `, tail`:
+    // the next line starts with the comma).
+    let wrapped = line(fits, "WWWW");
+    assert_eq!(wrapped.len(), 2, "{wrapped:?}");
+    assert!(wrapped[0].ends_with(&format!("{})", "i".repeat(fits))), "{wrapped:?}");
+    assert_eq!(wrapped[1], "WWWW");
 }
 
 #[test]
@@ -512,4 +544,225 @@ fn the_line_between_columns_has_the_style_of_the_border() {
     assert_eq!(border_lines(0x11), [(5100, 0x60, [0, 0, 0xFF])]);
     // Left and right edge only.
     assert_eq!(border_lines(0x03), []);
+}
+
+/// 17 commands about the screen, the keys and the watching of a merge were skipped without a
+/// word; a form that uses one now gets a warning for it.
+#[test]
+fn skipped_merge_commands_warn() {
+    let data = MergeDataSource::from_wpd_data_doc(&reload(&people(&[["Ann", "Rome"]])));
+    let names = [
+        "BEEP", "CANCELOFF", "CANCELON", "DISPLAYSTOP", "PROCESSON", "PROCESSOFF", "REWRITE", "STEPOFF", "STEPON",
+        "FEPOFF", "FEPON", "REPEATROW", "ONCANCEL", "ONERROR", "PROMPT", "STATUSPROMPT", "WAIT",
+    ];
+    for name in names {
+        let command = wp_core::merge_codes::merge_command_by_name(name).unwrap_or_else(|| panic!("{name}"));
+        let mut form = Document::new();
+        form.insert_str("Dear ");
+        form.insert_merge_field("Name");
+        form.insert_merge_command(command, "1");
+        form.insert_str("!");
+        let (merged, report) = execute_mail_merge(&reload(&form), &data, &MergeOptions::default()).unwrap();
+        assert_eq!(merged.plain_text().trim_end(), "Dear Ann!", "{name}");
+        assert_eq!(report.warnings.len(), 1, "{name}: {:?}", report.warnings);
+        assert!(report.warnings[0].starts_with(&format!("{name} is skipped")), "{name}: {:?}", report.warnings);
+    }
+    // A plain form still merges without a warning.
+    let mut form = Document::new();
+    form.insert_merge_field("Name");
+    let (_, report) = execute_mail_merge(&reload(&form), &data, &MergeOptions::default()).unwrap();
+    assert_eq!(report.warnings, Vec::<String>::new());
+}
+
+/// Live WP 8.1 (docs/re/24): a form `Top`, a table with a header row, a row `FIELD(Name)` |
+/// `FIELD(City)REPEATROW` and a last row gave one table: the header, one row for each record,
+/// the last row, and no page break between the records.
+#[test]
+fn repeatrow_writes_its_row_once_for_each_record() {
+    let build = |repeat: bool| {
+        let mut form = Document::new();
+        form.insert_str("Top\n");
+        let text = |s: &str| s.chars().map(Token::Char).collect::<Vec<_>>();
+        let mut city = merge_command_from_text(cmd::FIELD, "City");
+        if repeat {
+            city.extend(merge_command_from_text(0x20, ""));
+        }
+        let cells =
+            [text("Name"), text("City"), merge_command_from_text(cmd::FIELD, "Name"), city, text("last"), text("row")];
+        form.insert_table(2, 3, None, &cells, None);
+        form
+    };
+    let data = people(&[["Ann", "Oslo"], ["Bob", "Rome"], ["Cy", "Bern"]]);
+    let source = MergeDataSource::from_wpd_data_doc(&reload(&data));
+    let (merged, report) = execute_mail_merge(&reload(&build(true)), &source, &MergeOptions::default()).unwrap();
+    let rows = merged.tokens().iter().filter(|t| matches!(t, Token::RawVariable(v) if v.is_table_row())).count();
+    assert_eq!(rows, 5, "{}", merged.reveal_codes_string());
+    assert_eq!(text_of(&merged.tokens().iter().cloned().collect::<Vec<_>>()).matches("Top").count(), 1);
+    let text = merged.plain_text();
+    for word in ["Ann", "Oslo", "Bob", "Rome", "Cy", "Bern", "last", "row"] {
+        assert_eq!(text.matches(word).count(), 1, "{word} in {text:?}");
+    }
+    assert!(text.find("Bern").unwrap() < text.find("last").unwrap());
+    assert!(!merged.tokens().iter().any(|t| matches!(*t.typed(), Token::HardPage)), "no page for each record");
+    assert_eq!(report.records_merged, 3);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    // Without the command every record gets the whole form on a page of its own.
+    let (merged, _) = execute_mail_merge(&reload(&build(false)), &source, &MergeOptions::default()).unwrap();
+    assert_eq!(merged.plain_text().matches("Top").count(), 3);
+}
+
+/// Merged in live WP 8.1 with two and three records (docs/re/24): the first REPEATROW uses all of them. What
+/// follows has the values of the last record, but the last field of the data file is empty if it is asked for
+/// first and the last look for a record comes after it was read. Outside a table row the command changes nothing.
+#[test]
+fn what_follows_a_repeated_row_has_the_last_record() {
+    let field = |name: &str| merge_command_from_text(cmd::FIELD, name);
+    let with_repeat = |name: &str| {
+        let mut cell = field(name);
+        cell.extend(merge_command_from_text(0x20, ""));
+        cell
+    };
+    let data = people(&[["Ann", "Oslo"], ["Bob", "Rome"], ["Cy", "Bern"]]);
+    let source = MergeDataSource::from_wpd_data_doc(&reload(&data));
+    let merge = |cells: &[Vec<Token>], rows: usize| {
+        let mut form = Document::new();
+        form.insert_table(2, rows, None, cells, None);
+        let (merged, _) = execute_mail_merge(&reload(&form), &source, &MergeOptions::default()).unwrap();
+        let mut cells = vec![String::new()];
+        for t in merged.tokens().iter().skip(merged.min_cursor()) {
+            match t {
+                Token::RawVariable(v) if v.is_table_row() || v.is_table_cell() => cells.push(String::new()),
+                t => cells.last_mut().unwrap().extend(t.to_plain_text().filter(|c| *c != '\n')),
+            }
+        }
+        cells.split_off(1).join("|")
+    };
+    let text = |s: &str| s.chars().map(Token::Char).collect::<Vec<_>>();
+    let records = "Ann|Oslo|Bob|Rome|Cy|Bern";
+    // One row: what follows has the last record.
+    let form = [field("Name"), with_repeat("City"), field("City"), field("1")];
+    assert_eq!(merge(&form, 2), format!("{records}|Bern|Cy"));
+    // Two rows with the command.
+    let form = [field("Name"), with_repeat("City"), field("City"), with_repeat("Name"), text("z"), field("City")];
+    assert_eq!(merge(&form, 3), format!("{records}||Cy|z|"));
+    // Twice in one row.
+    let form = [with_repeat("Name"), with_repeat("City"), text("z"), field("City")];
+    assert_eq!(merge(&form, 2), format!("{records}|z|"));
+    // The last field was not read in the repeated row.
+    let form = [with_repeat("Name"), text("-"), field("City"), field("City")];
+    assert_eq!(merge(&form, 2), "Ann|-|Bob|-|Cy|-||Bern");
+    let form = [with_repeat("Name"), text("-"), field("Name"), field("City")];
+    assert_eq!(merge(&form, 2), "Ann|-|Bob|-|Cy|-|Cy|Bern");
+    // Outside a table.
+    let mut form = Document::new();
+    form.insert_merge_field("Name");
+    form.insert_merge_command(0x20, "");
+    form.insert_str(" end");
+    let (merged, report) = execute_mail_merge(&reload(&form), &source, &MergeOptions::default()).unwrap();
+    assert_eq!(merged.plain_text(), "Ann end\nBob end\nCy end");
+    assert_eq!(report.warnings.len(), 1);
+}
+
+/// Live WP 8.1 (docs/re/40): NESTMACRO and EMBEDMACRO play their macro where they stand,
+/// CHAINMACRO after the last record, SYSTEM(page) gives the page of the result, and PRINT sends
+/// what was made so far and goes on with an empty document.
+#[test]
+fn a_host_plays_the_macros_of_a_form_and_prints() {
+    use wp_core::merge_engine::{play_merge_macro, MergeHost, MergeMacro};
+    struct Host {
+        printed: Vec<String>,
+        allowed: bool,
+    }
+    impl MergeHost for Host {
+        fn play_macro(&mut self, what: &MergeMacro, doc: &mut Document) -> Result<(), String> {
+            let MergeMacro::Source(_) = what else {
+                // A file: stands for one with this text.
+                return play_merge_macro(std::path::Path::new("."), &MergeMacro::Source("Type (\"ZZ\")".into()), doc, None);
+            };
+            if self.allowed { play_merge_macro(std::path::Path::new("."), what, doc, None) } else { Err("is not allowed".into()) }
+        }
+        fn print(&mut self, doc: &Document) -> bool {
+            self.printed.push(doc.plain_text());
+            self.allowed
+        }
+    }
+    let data = MergeDataSource::from_wpd_data_doc(&reload(&people(&[["Ann", "Rome"], ["Bob", "Oslo"]])));
+    let run = |command: &str, param: &str, allowed: bool| {
+        let command = wp_core::merge_codes::merge_command_by_name(command).unwrap();
+        let mut form = Document::new();
+        form.insert_str("A ");
+        form.insert_merge_command(command, param);
+        form.insert_str(" ");
+        form.insert_merge_field("Name");
+        let mut host = Host { printed: Vec::new(), allowed };
+        let (doc, report) =
+            wp_core::execute_mail_merge_with_host(&reload(&form), &data, &MergeOptions::default(), &mut host).unwrap();
+        (doc.plain_text().replace('\u{c}', "|"), host.printed, report.warnings.len())
+    };
+    let text = |s: (String, Vec<String>, usize)| (s.0.split_whitespace().collect::<Vec<_>>().join(" "), s.2);
+    assert_eq!(text(run("NESTMACRO", "zz", true)).1, 0);
+    assert!(run("NESTMACRO", "zz", true).0.matches("A ZZ ").count() == 2, "{:?}", run("NESTMACRO", "zz", true));
+    assert!(run("EMBEDMACRO", "Type (\"YY\")", true).0.contains("A YY Bob"));
+    let refused = run("EMBEDMACRO", "Type (\"YY\")", false);
+    assert!(!refused.0.contains("YY") && refused.2 == 1, "{refused:?}");
+    assert!(run("CHAINMACRO", "zz", true).0.trim_end().ends_with("A  BobZZ"), "{:?}", run("CHAINMACRO", "zz", true));
+    assert!(run("SYSTEM", "page", true).0.contains("A 2 Bob"), "{:?}", run("SYSTEM", "page", true));
+    let (rest, printed, _) = run("PRINT", "", true);
+    assert_eq!((rest.trim(), printed.len()), ("Bob", 2));
+    assert!(printed[1].contains("Ann") && printed[1].trim_end().ends_with('A'), "{printed:?}");
+    let (kept, _, warnings) = run("PRINT", "", false);
+    assert!(kept.contains("Ann") && warnings == 1, "{kept}");
+}
+
+/// A macro that merges the form which plays it ends instead of filling the stack.
+#[test]
+fn a_form_and_its_macro_cannot_start_each_other_for_ever() {
+    use wp_core::merge_engine::{play_merge_macro, MergeMacro};
+    let dir = std::env::temp_dir().join(format!("wx_nest_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut form = Document::new();
+    form.insert_str("A");
+    form.insert_merge_command(wp_core::merge_codes::merge_command_by_name("NESTMACRO").unwrap(), "again");
+    std::fs::write(dir.join("form.wpd"), form.to_wpd_bytes()).unwrap();
+    std::fs::write(dir.join("data.wpd"), people(&[["Ann", "Rome"]]).to_wpd_bytes()).unwrap();
+    let source = format!("MergeRun (FormFile!; \"{0}/form.wpd\"; DataFile!; \"{0}/data.wpd\"; ToNewDoc!)", dir.display());
+    std::fs::write(dir.join("again.wcm"), wp_core::encode_wcm_bytes(&source)).unwrap();
+    let mut doc = Document::new();
+    play_merge_macro(&dir, &MergeMacro::File("again".into()), &mut doc, None).unwrap();
+    assert!(play_merge_macro(std::path::Path::new(""), &MergeMacro::File("again".into()), &mut doc, None).is_err());
+    assert!(play_merge_macro(&dir, &MergeMacro::File("..".into()), &mut doc, None).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Live WP 8.1, with the label template `buscard2.wpt` and copies of it with another size in the code.
+#[test]
+fn a_paper_size_ends_labels_unless_it_is_that_of_their_sheet() {
+    let form = LabelPreset::Avery5160.spec().form();
+    for (size, label) in [(form.sheet, true), ((8400, 10800), false)] {
+        let mut doc = Document::new();
+        doc.insert_labels(Some(&form));
+        doc.insert_paper_size(wp_core::Wpu(size.0), wp_core::Wpu(size.1));
+        doc.insert_str("Text");
+        let out = layout(&reload(&doc));
+        let page = &out.pages[0];
+        assert_eq!((page.sheet.is_some(), page.page_width_wpu), (label, if label { form.label.0 } else { size.0 }));
+    }
+}
+
+/// Live WP 8.1: a line with an empty field goes, but not if its last field is one that the data file does not have.
+#[test]
+fn only_fields_of_the_data_file_take_their_line_away() {
+    let form = |fields: &[&str]| {
+        let mut form = Document::new();
+        form.insert_str("a\n");
+        fields.iter().for_each(|f| form.insert_merge_field(f));
+        form.insert_str("\nb");
+        merge(&form, &people(&[["Bob", ""]]))
+    };
+    assert_eq!(form(&["City"]), "a\nb");
+    assert_eq!(form(&["2"]), "a\nb");
+    assert_eq!(form(&["Nobody"]), "a\n\nb");
+    assert_eq!(form(&["Nobody?"]), "a\n\nb");
+    assert_eq!(form(&["City", "Nobody"]), "a\n\nb");
+    assert_eq!(form(&["Nobody", "City"]), "a\nb");
 }

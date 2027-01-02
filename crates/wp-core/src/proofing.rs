@@ -9,7 +9,9 @@ use crate::lexicon;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 
 /// Classification of a spelling or grammar-lite issue found by `SpellDictionary`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,7 +46,7 @@ impl Default for SpellCheckOptions {
         Self {
             check_duplicate_words: true,
             check_irregular_caps: true,
-            ignore_words_with_numbers: true,
+            ignore_words_with_numbers: false,
             ignore_all_caps: true,
         }
     }
@@ -68,6 +70,10 @@ pub struct SpellDictionary {
     user_words: BTreeSet<String>,
     skip_all: BTreeSet<String>,
     replace_all_map: BTreeMap<String, String>,
+    /// Lists for other languages than English, by their code. `None`: there is none.
+    foreign: RefCell<BTreeMap<[u8; 2], Option<Rc<SpellDictionary>>>>,
+    /// Folders with hunspell lists for other languages; none are looked for without them.
+    pub list_folders: Vec<std::path::PathBuf>,
     pub options: SpellCheckOptions,
 }
 
@@ -94,6 +100,8 @@ impl SpellDictionary {
             user_words: BTreeSet::new(),
             skip_all: BTreeSet::new(),
             replace_all_map: BTreeMap::new(),
+            foreign: RefCell::default(),
+            list_folders: Vec::new(),
             options: SpellCheckOptions::default(),
         }
     }
@@ -283,6 +291,33 @@ impl SpellDictionary {
             }
         }
         0
+    }
+
+    /// The word list for `language`, read when it is first needed. English has none here.
+    pub fn foreign_list(&self, language: [u8; 2]) -> Option<Rc<SpellDictionary>> {
+        if let Some(known) = self.foreign.borrow().get(&language) {
+            return known.clone();
+        }
+        let names = crate::language::LANGUAGES.iter().find(|l| l.code == language).map_or(&[][..], |l| l.lists);
+        let files = names.iter().flat_map(|n| self.list_folders.iter().map(move |f| f.join(format!("{n}.dic"))));
+        let found = files.filter(|f| f.is_file()).find_map(|f| {
+            let mut list = SpellDictionary::empty();
+            list.options = self.options.clone();
+            (list.load_from_path(&f).ok()? > 0).then(|| Rc::new(list))
+        });
+        self.foreign.borrow_mut().insert(language, found.clone());
+        found
+    }
+
+    /// The word list for the text at a place: this one, another, or none, where nothing is checked.
+    fn list_for(&self, writing: crate::language::Writing) -> Option<Option<Rc<SpellDictionary>>> {
+        if writing.tools_off {
+            return None;
+        }
+        if crate::language::is_english(writing.language) {
+            return Some(None);
+        }
+        self.foreign_list(writing.language).map(Some)
     }
 
     #[inline]
@@ -643,15 +678,30 @@ impl SpellDictionary {
         let mut prev_word: Option<(usize, String)> = None;
         // Unknown words usually repeat, and a suggestion search walks the whole list.
         let mut suggested: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut read = words.first().map_or(0, |w| w.0);
+        let mut writing = doc.writing_at(read);
+        let mut list = self.list_for(writing);
 
         for (start_tok, end_tok, word) in words {
             if issues.len() >= max_issues {
                 break;
             }
+            let before = writing;
+            for tok in doc.tokens().iter_range(read..start_tok) {
+                writing.pass(tok);
+            }
+            read = start_tok;
+            if writing != before {
+                list = self.list_for(writing);
+            }
             if end_tok <= from_tok {
                 prev_word = Some((end_tok, word));
                 continue;
             }
+            let Some(other) = &list else {
+                prev_word = None;
+                continue;
+            };
             if self.options.check_duplicate_words {
                 if let Some((prev_end, ref prev)) = prev_word {
                     if prev.eq_ignore_ascii_case(&word)
@@ -670,7 +720,7 @@ impl SpellDictionary {
                     }
                 }
             }
-            if self.options.check_irregular_caps && has_irregular_two_caps(&word) {
+            if other.is_none() && self.options.check_irregular_caps && has_irregular_two_caps(&word) {
                 let fixed = fix_two_caps(&word);
                 let known = self.contains_exact_lower(&normalize_key(&word));
                 if !known && self.check_word(&fixed) {
@@ -685,11 +735,16 @@ impl SpellDictionary {
                     continue;
                 }
             }
-            if !self.check_word(&word) {
+            // Words the person has added hold for every language.
+            let known = match other {
+                Some(other) => other.check_word(&word) || self.contains_exact_lower(&normalize_key(&word)),
+                None => self.check_word(&word),
+            };
+            if !known {
                 let suggestions = if with_suggestions {
                     suggested
                         .entry(word.clone())
-                        .or_insert_with(|| self.suggest(&word, 8))
+                        .or_insert_with(|| other.as_deref().unwrap_or(self).suggest(&word, 8))
                         .clone()
                 } else {
                     Vec::new()
@@ -1078,7 +1133,7 @@ fn scan_words_in(doc: &Document, range: std::ops::Range<usize>) -> Vec<(usize, u
             // inside a word don't break it.
             Token::AttrOn(_)
             | Token::AttrOff(_)
-            | Token::RawSingleByte(HYPH_SOFT | HYPH_SOFT_RETURN | HYPH_CANCEL) => continue,
+            | Token::RawSingleByte(HYPH_SOFT | crate::codes::HYPH_SOFT_AT_END | HYPH_SOFT_RETURN | HYPH_CANCEL) => continue,
             _ => None,
         };
         match ch {
@@ -1141,8 +1196,8 @@ fn has_irregular_two_caps(word: &str) -> bool {
     chars[0].is_ascii_uppercase()
         && chars[1].is_ascii_uppercase()
         && chars[2..].iter().all(|c| c.is_ascii_lowercase())
-        // PCs, TVs, IDs and similar are correct as written.
-        && !is_acronym_plural(word)
+        // Of 25 such words live WP 8.1 leaves these alone; `IDs` and `DJs` become `Ids` and `Djs`.
+        && !matches!(word, "CDs" | "PCs" | "TVs" | "RVs")
         && !lexicon::has_exact_case(word)
 }
 
@@ -1473,9 +1528,50 @@ pub struct QuickCorrectOptions {
     pub enabled: bool,
     pub capitalize_sentence: bool,
     pub correct_two_caps: bool,
+    /// Two spaces between words become one.
     pub double_space_to_single: bool,
+    pub sentence_spaces: SentenceSpaces,
     pub smart_quotes: bool,
+    pub smart_single_quotes: bool,
+    /// A mark behind a digit stays straight: 6'.
+    pub straight_after_numbers: bool,
+    pub double_marks: [char; 2],
+    pub single_marks: [char; 2],
     pub quick_ordinals: bool,
+    pub quick_symbols: bool,
+    pub quick_lines: bool,
+    pub quick_bullets: bool,
+    /// The Tab key makes indents behind text and at the start of later lines.
+    pub quick_indent: bool,
+    /// Addresses become hypertext links.
+    pub quick_links: bool,
+}
+
+impl QuickCorrectOptions {
+    /// The choices with a name of their own in the preferences file.
+    pub(crate) fn named(&mut self) -> [(&'static str, &mut bool); 8] {
+        [
+            ("single_quotes", &mut self.smart_single_quotes),
+            ("straight_after_numbers", &mut self.straight_after_numbers),
+            ("ordinals", &mut self.quick_ordinals),
+            ("symbols", &mut self.quick_symbols),
+            ("lines", &mut self.quick_lines),
+            ("bullets", &mut self.quick_bullets),
+            ("indent", &mut self.quick_indent),
+            ("links", &mut self.quick_links),
+        ]
+    }
+}
+
+/// What QuickCorrect does with the spaces behind a sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SentenceSpaces {
+    #[default]
+    Any,
+    /// One space becomes two.
+    Two,
+    /// Two spaces become one.
+    One,
 }
 
 impl Default for QuickCorrectOptions {
@@ -1484,9 +1580,19 @@ impl Default for QuickCorrectOptions {
             enabled: true,
             capitalize_sentence: true,
             correct_two_caps: true,
-            double_space_to_single: false,
-            smart_quotes: false,
+            double_space_to_single: true,
+            sentence_spaces: SentenceSpaces::Any,
+            smart_quotes: true,
+            smart_single_quotes: true,
+            straight_after_numbers: true,
+            double_marks: ['\u{201C}', '\u{201D}'],
+            single_marks: ['\u{2018}', '\u{2019}'],
             quick_ordinals: true,
+            quick_symbols: true,
+            quick_lines: true,
+            quick_bullets: true,
+            quick_indent: true,
+            quick_links: true,
         }
     }
 }
@@ -1503,6 +1609,10 @@ pub struct QuickCorrectEvent {
 #[derive(Debug, Clone)]
 pub struct QuickCorrectEngine {
     entries: BTreeMap<String, String>,
+    /// Words that become links when they are typed behind `@`, and where they lead.
+    links: BTreeMap<String, String>,
+    /// Abbreviations after which a sentence goes on, without their full stop.
+    exceptions: BTreeSet<String>,
     pub options: QuickCorrectOptions,
 }
 
@@ -1520,7 +1630,52 @@ impl QuickCorrectEngine {
         }
         Self {
             entries,
+            links: LINK_WORDS.iter().map(|(w, to)| (w.to_string(), to.to_string())).collect(),
+            exceptions: EXCEPTIONS.split_whitespace().map(str::to_string).collect(),
             options: QuickCorrectOptions::default(),
+        }
+    }
+
+    pub fn links(&self) -> &BTreeMap<String, String> {
+        &self.links
+    }
+
+    pub fn set_links(&mut self, links: BTreeMap<String, String>) {
+        self.links = links;
+    }
+
+    pub fn exceptions(&self) -> &BTreeSet<String> {
+        &self.exceptions
+    }
+
+    pub fn set_exceptions(&mut self, exceptions: BTreeSet<String>) {
+        self.exceptions = exceptions;
+    }
+
+    /// Everything the lists hold, under names that tell them apart.
+    pub(crate) fn all_lists(&self) -> BTreeMap<String, String> {
+        let links = self.links.iter().map(|(w, to)| (format!("{LINK}{w}"), to.clone()));
+        let exceptions = self.exceptions.iter().map(|w| (format!("{EXCEPTION}{w}"), "yes".to_string()));
+        self.entries.clone().into_iter().chain(links).chain(exceptions).collect()
+    }
+
+    /// Put one line of [`Self::all_lists`] in, or take it out.
+    pub(crate) fn change_list(&mut self, word: &str, with: Option<&str>) {
+        if let Some(link) = word.strip_prefix(LINK) {
+            match with {
+                Some(to) => _ = self.links.insert(link.to_string(), to.to_string()),
+                None => _ = self.links.remove(link),
+            }
+        } else if let Some(stop) = word.strip_prefix(EXCEPTION) {
+            match with {
+                Some(_) => _ = self.exceptions.insert(stop.to_string()),
+                None => _ = self.exceptions.remove(stop),
+            }
+        } else {
+            match with {
+                Some(with) => self.add_entry(word, with),
+                None => _ = self.remove_entry(word),
+            }
         }
     }
 
@@ -1548,59 +1703,10 @@ impl QuickCorrectEngine {
     ) -> Option<QuickCorrectEvent> {
         use crate::codes::Token;
 
-        if !self.options.enabled {
-            return None;
-        }
         let cursor = doc.cursor();
         let min_c = doc.min_cursor();
         if cursor <= min_c {
             return None;
-        }
-
-        // Optional double-space collapse (`' '` after `' '`).
-        if self.options.double_space_to_single && trigger_char == ' ' && cursor >= min_c + 2 {
-            if matches!(doc.tokens().get(cursor - 1), Some(Token::Char(' ')))
-                && matches!(doc.tokens().get(cursor - 2), Some(Token::Char(' ')))
-            {
-                doc.delete_backward();
-                return Some(QuickCorrectEvent {
-                    original: "  ".to_string(),
-                    replacement: " ".to_string(),
-                    start_tok: cursor - 2,
-                });
-            }
-        }
-
-        // Smart quotes when typing `"` or `'`.
-        if self.options.smart_quotes && (trigger_char == '"' || trigger_char == '\'') {
-            let prev = if cursor >= min_c + 2 {
-                doc.tokens().get(cursor - 2).map(|t| t.typed().into_owned())
-            } else {
-                None
-            };
-            let is_open = matches!(
-                prev,
-                None | Some(Token::Char(' '))
-                    | Some(Token::HardReturn)
-                    | Some(Token::Tab)
-                    | Some(Token::Char('('))
-                    | Some(Token::Char('['))
-            );
-            let q = match (trigger_char, is_open) {
-                ('"', true) => '\u{201C}',
-                ('"', false) => '\u{201D}',
-                ('\'', true) => '\u{2018}',
-                _ => '\u{2019}',
-            };
-            if matches!(doc.tokens().get(cursor - 1), Some(Token::Char(c)) if *c == trigger_char) {
-                doc.delete_backward();
-                doc.insert_char(q);
-                return Some(QuickCorrectEvent {
-                    original: trigger_char.to_string(),
-                    replacement: q.to_string(),
-                    start_tok: cursor - 1,
-                });
-            }
         }
 
         // Only expand preceding token on word-boundary triggers.
@@ -1636,7 +1742,8 @@ impl QuickCorrectEngine {
         // Handle punctuation symbols like `(c)` or `...` directly, otherwise strip outer quotes.
         let lower = raw_word.to_ascii_lowercase();
 
-        let mut replacement = if let Some(rep) = self.entries.get(&lower) {
+        let entry = self.entries.get(&lower).filter(|_| self.options.enabled);
+        let mut replacement = if let Some(rep) = entry {
             if lower.chars().any(|c| c.is_ascii_alphabetic()) {
                 match_word_case(&raw_word, rep)
             } else {
@@ -1645,7 +1752,7 @@ impl QuickCorrectEngine {
         } else if self.options.correct_two_caps && has_irregular_two_caps(&raw_word) {
             fix_two_caps(&raw_word)
         } else if self.options.capitalize_sentence
-            && is_sentence_start(doc, min_c, word_start)
+            && is_sentence_start(doc, min_c, word_start, &self.exceptions)
             && raw_word
                 .chars()
                 .next()
@@ -1657,7 +1764,7 @@ impl QuickCorrectEngine {
         };
 
         if self.options.capitalize_sentence
-            && is_sentence_start(doc, min_c, word_start)
+            && is_sentence_start(doc, min_c, word_start, &self.exceptions)
             && lower.chars().any(|c| c.is_ascii_alphabetic())
             && replacement
                 .chars()
@@ -1719,40 +1826,43 @@ impl QuickCorrectEngine {
     }
 }
 
-/// Abbreviations (lowercase, without the full stop) that are usually followed by more of the
-/// same sentence. WP 8.1 has such a list too: it leaves the word after `vs.`, `dr.`, `etc.` and
-/// `approx.` alone, although not the word after `mr.` or `vol.`.
-const ABBREVIATIONS: &[&str] = &[
-    "al", "approx", "apr", "aug", "ave", "blvd", "bros", "ca", "capt", "cf", "ch", "cir",
-    "co", "col", "corp", "ct", "dec", "dept", "dr", "ed", "eds", "est", "etc", "ext", "feb", "fig",
-    "figs", "ft", "gen", "gov", "hon", "hr", "hrs", "inc", "jan", "jr", "jul", "jun", "lb",
-    "lbs", "lt", "ltd", "messrs", "min", "misc", "mr", "mrs", "ms", "mt", "no", "nos", "nov",
-    "oct", "oz", "para", "pl", "pp", "pres", "prof", "pt", "rd", "ref", "rep", "rev", "sec", "sen",
-    "sept", "seq", "sgt", "sr", "st", "supp", "tel", "thu", "tue", "univ", "viz", "vol", "vols",
-    "vs", "yr", "yrs",
-];
+/// Words that a full stop shortens, so that the next word gets no capital. Measured: of 474 abbreviations typed into
+/// live WP 8.1 it takes these for exceptions. The list can be changed in the dialog, as in WP.
+const EXCEPTIONS: &str =
+    "a acct approx appt apr apt assoc asst aug ave avg b bu c co cont corp ct cu d dec dept dr e esp est etc ext \
+     f feb fri ft g gal gov govt h hr hrs ib ibid inc int is j jan jr jul k l lit ln m mar max mfg mi min misc \
+     mon n nat natl neg no nos nov o obj oct orig p pl pos prev psi pt q qt qty r rd rec rel rev s sat sci sep \
+     sept spec specif sq sr st subj sun t temp thurs tot tues u univ v var vs w wed x y yd z";
+
+/// Words behind `@` that become links, seen in live WP 8.1.
+const LINK_WORDS: [(&str, &str); 2] = [("corel", "http://www.corel.com"), ("yahoo", "http://www.yahoo.com")];
+
+/// How links and exceptions stand among the changed words in the preferences.
+const LINK: &str = "link:";
+const EXCEPTION: &str = "exception:";
 
 /// `true` if the full stop at `dot` belongs to an abbreviation: a listed one, a single letter
 /// (`v.`, `J.`) or letters with stops between them (`e.g.`, `p.m.`, also `...`).
-fn is_abbreviation_stop(doc: &Document, min_c: usize, dot: usize) -> bool {
+fn is_abbreviation_stop(doc: &Document, min_c: usize, dot: usize, exceptions: &BTreeSet<String>) -> bool {
     use crate::codes::Token;
     let mut letters = String::new();
     let mut i = dot;
     while i > min_c {
         i -= 1;
         match doc.tokens().get(i) {
-            Some(Token::Char('.')) => return letters.chars().count() <= 1,
+            // The letters behind the last stop count: `e.g.`, `p.m.`.
+            Some(Token::Char('.')) if letters.is_empty() => return true,
+            Some(Token::Char('.')) => break,
             Some(Token::Char(c)) if c.is_alphabetic() => letters.insert(0, *c),
             Some(Token::Char(c)) if c.is_ascii_digit() => return false,
             Some(Token::AttrOn(_)) | Some(Token::AttrOff(_)) => {}
             _ => break,
         }
     }
-    let lower = letters.to_lowercase();
-    (letters.chars().count() == 1 && lower != "i") || ABBREVIATIONS.contains(&lower.as_str())
+    exceptions.contains(&letters.to_lowercase())
 }
 
-fn is_sentence_start(doc: &Document, min_c: usize, word_start: usize) -> bool {
+pub(crate) fn is_sentence_start(doc: &Document, min_c: usize, word_start: usize, exceptions: &BTreeSet<String>) -> bool {
     use crate::codes::Token;
     let mut i = word_start;
     let mut saw_space = false;
@@ -1762,10 +1872,15 @@ fn is_sentence_start(doc: &Document, min_c: usize, word_start: usize) -> bool {
             Some(Token::Char(' ')) | Some(Token::HardSpace) | Some(Token::Tab) => {
                 saw_space = true;
             }
-            Some(Token::HardReturn) | Some(Token::HardPage) => return true,
+            // A paragraph after one without an end mark goes on with its sentence, as in WP 8.1.
+            Some(t) if t.is_paragraph_end() => saw_space = true,
             Some(Token::AttrOn(_)) | Some(Token::AttrOff(_)) => {}
+            Some(Token::RawVariable(rv)) => saw_space |= rv.group == 0xE0,
+            Some(t) if t.is_unseen_mark() => {}
+            // Marks that open a quotation or a remark.
+            Some(Token::Char('(' | '[' | '"' | '\'' | '\u{201C}' | '\u{2018}')) if !saw_space => {}
             Some(Token::Char('.')) => {
-                return saw_space && !is_abbreviation_stop(doc, min_c, i);
+                return saw_space && !is_abbreviation_stop(doc, min_c, i, exceptions);
             }
             Some(Token::Char('!' | '?')) => return saw_space,
             Some(_) => return false,
@@ -2096,7 +2211,8 @@ const BUILTIN_QUICK_CORRECT: &[(&str, &str)] = &[
     ("(c)", "©"),
     ("(r)", "®"),
     ("(tm)", "™"),
-    ("--", "—"),
+    ("--", "–"),
+    ("---", "—"),
     ("...", "…"),
     ("1/2", "½"),
     ("1/4", "¼"),
@@ -2712,11 +2828,20 @@ mod tests {
             "X nw si ehr nad ot fo yr NAD OT FO YR CNA Nw Si Ehr Nad Ot Fo Yr cna ",
             "X fruit, e.g. apples, i.e. the usual, etc. and so on, 5 p.m. on the corner, U.S. senator ",
             "X Dr. van Berg, no. seven, Inc. and Co. or approx. five, J. smith ",
-            // WP 8.1 writes `Mr. De` and `vol. Ii`; that is not worth copying.
-            "X Mr. de Gaulle, vol. ii, fig. four, Ltd. entities ",
         ] {
             assert_eq!(quick_typed(text), text);
         }
+        // These are no exceptions in WP 8.1's list, and wordexact does as WP does.
+        assert_eq!(quick_typed("X Mr. de Gaulle, vol. two, Ltd. entities "), "X Mr. De Gaulle, vol. Two, Ltd. Entities ");
+        let mut engine = QuickCorrectEngine::new();
+        engine.change_list("exception:mr", Some("yes"));
+        engine.change_list("exception:dr", None);
+        let mut doc = Document::new();
+        for c in "X Mr. de Gaulle, Dr. van Berg ".chars() {
+            doc.insert_char(c);
+            engine.after_typing(&mut doc, c);
+        }
+        assert_eq!(doc.plain_text(), "X Mr. de Gaulle, Dr. Van Berg ");
         assert_eq!(quick_typed("x TEH ADN. test. the end! he said? she "), "X THE AND. Test. The end! He said? She ");
         assert_eq!(quick_typed("X so do I. the end of 1999. the "), "X so do I. The end of 1999. The ");
 

@@ -152,11 +152,18 @@ pub(crate) fn upgrade_legacy_codes(prefix: &mut WpdPrefix, mut tokens: Vec<Token
 pub(crate) fn incomplete_paragraph_styles<'a>(
     tokens: impl IntoIterator<Item = &'a Token>,
 ) -> Vec<(usize, u16, u16)> {
+    incomplete_paragraph_styles_at(tokens.into_iter().enumerate())
+}
+
+/// `incomplete_paragraph_styles` for tokens given with their places; characters may be left out.
+pub(crate) fn incomplete_paragraph_styles_at<'a>(
+    tokens: impl Iterator<Item = (usize, &'a Token)>,
+) -> Vec<(usize, u16, u16)> {
     let mut found = Vec::new();
     // Style and, once seen, the end of its first pair of codes.
     let mut open: Option<(u16, u16, Option<usize>)> = None;
     let mut undo_depth = 0usize;
-    for (i, tok) in tokens.into_iter().enumerate() {
+    for (i, tok) in tokens {
         let rv = match tok {
             Token::RawFixed { code: 0xF1, payload } => {
                 match payload.first() {

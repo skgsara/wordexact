@@ -2,7 +2,8 @@
 """Drive the real wp-gui in Xvfb through the ways a save can go wrong.
 
 Checks: Return at the unsaved-changes prompt saves; Escape keeps the document open; a full disk
-leaves the old file intact and the document open; Save on a file that another window changed;
+leaves the old file intact and the document open; a file open in two windows is read-only in the second, and
+Save replaces what another program wrote;
 preferences saved in their usual place are used at the next start; Save on a WP 5.1 file asks for the format;
 Original Document Backup; Timed Backup + `kill -9` + recovery; no recovery files after a clean
 exit. The full-disk check mounts a tiny tmpfs and is skipped when not root.
@@ -30,7 +31,7 @@ class Gui:
     def __init__(self, t: "Suite", *args: str):
         self.env = t.env
         self.shots = t.shots
-        self.proc = subprocess.Popen([str(t.gui), *map(str, args)], env=t.env)
+        self.proc = subprocess.Popen([str(t.gui), "--reveal-codes", *map(str, args)], env=t.env)
         self.main = self.wait_windows(lambda w: any("wordexact" in self.name(x) for x in w))
         self.main = next(x for x in self.main if "wordexact" in self.name(x))
         time.sleep(0.8)
@@ -152,13 +153,13 @@ class Suite:
         before = d.read_bytes()
         g = self.start(d)
         g.type("EDITONE ")
-        g.key("ctrl+q")
+        g.key("ctrl+shift+F4")
         g.dialog("WordPerfect")
         g.shot("prompt")
         g.key("Escape")
         g.no_dialog()
         assert g.alive() and d.read_bytes() == before, "Escape must cancel"
-        g.key("ctrl+q")
+        g.key("ctrl+shift+F4")
         g.dialog("WordPerfect")
         g.key("Return")
         assert g.exited() == 0
@@ -166,7 +167,7 @@ class Suite:
         saved = d.read_bytes()
         g = self.start(d)
         g.type("EDITTWO ")
-        g.key("ctrl+q")
+        g.key("ctrl+shift+F4")
         g.dialog("WordPerfect")
         g.key("alt+n")
         assert g.exited() == 0
@@ -196,7 +197,7 @@ class Suite:
             assert sorted(p.name for p in mnt.iterdir()) == ["doc.wpd", "filler"]
             self.answer_error(g)
             # Yes at the prompt with a save that fails must keep the document open.
-            g.key("ctrl+q")
+            g.key("ctrl+shift+F4")
             g.dialog("WordPerfect")
             g.key("Return")
             time.sleep(0.8)
@@ -209,7 +210,7 @@ class Suite:
             time.sleep(0.8)
             g.no_dialog()
             assert "word word" in self.text(d)
-            g.key("ctrl+q")
+            g.key("ctrl+shift+F4")
             assert g.exited() == 0
             return None
         finally:
@@ -237,7 +238,7 @@ class Suite:
         g.key("Escape")
         g.no_dialog()
         assert d.read_bytes() == WP51, "Cancel must leave the WP 5.1 file alone"
-        g.key("ctrl+q")
+        g.key("ctrl+shift+F4")
         g.dialog("WordPerfect")
         g.key("Return")
         g.dialog("Save Format")
@@ -251,7 +252,7 @@ class Suite:
         assert d.read_bytes()[8:12] == bytes([1, 10, 2, 1]), "Return writes WordPerfect 6/7/8"
         g.key("ctrl+s")  # already in WordPerfect format: no more questions
         g.no_dialog()
-        g.key("ctrl+q")
+        g.key("ctrl+shift+F4")
         assert g.exited() == 0
 
     def recovery(self) -> None:
@@ -293,7 +294,7 @@ class Suite:
         time.sleep(1.0)
         assert g2.windows() == [g2.main]
         g2.run("windowfocus", "--sync", g2.main)
-        g2.key("ctrl+q")
+        g2.key("ctrl+shift+F4")
         assert g2.exited() == 0
         g.dialog("Timed Backup")
         g.key("Return")
@@ -307,16 +308,16 @@ class Suite:
         assert len(list(user_dir.glob("*.wpd"))) == 1, "old copy goes once the new one exists"
         # Save asks for a name and proposes the original file.
         g.key("ctrl+s")
-        g.dialog("Save Document")
+        g.dialog("Save As")
         g.shot("recovered_save_as")
         g.key("Escape")
         g.no_dialog()
-        g.key("ctrl+q")
+        g.key("ctrl+shift+F4")
         g.dialog("WordPerfect")
         g.key("alt+n")
         assert g.exited() == 0
         other.run("windowfocus", "--sync", other.main)
-        other.key("ctrl+q")
+        other.key("ctrl+shift+F4")
         other.dialog("WordPerfect")
         other.key("alt+n")
         assert other.exited() == 0
@@ -325,44 +326,48 @@ class Suite:
         g = self.start(self.doc("last.wpd"))
         time.sleep(0.5)
         assert g.windows() == [g.main], "nothing to offer after clean exits"
-        g.key("ctrl+q")
+        g.key("ctrl+shift+F4")
         assert g.exited() == 0
 
-    # ---- 5. The file was changed by another window; default preferences ----
+    # ---- 5. The file is open in another program, or changed by one; default preferences ----
     def changed(self) -> None:
         ini = self.home / ".wprc" / "wordexact.ini"
         ini.parent.mkdir(exist_ok=True)
         ini.write_text("[files]\noriginal_doc_backup = true\n")
         d = self.doc("shared.wpd")
         original = d.read_bytes()
-        a, b = self.start(d), self.start(d)
+        a = self.start(d)
+        b = self.start(d)
+        assert "(Read Only)" in b.name(b.main) and "(Read Only)" not in a.name(a.main)
         a.type("AAAA ")
         a.key("ctrl+s")
+        end = time.monotonic() + 5
+        while d.read_bytes() == original and time.monotonic() < end:
+            time.sleep(0.1)
         assert (self.tmp / "shared.wpdBK!").read_bytes() == original, "preferences not loaded"
         first = d.read_bytes()
         b.type("BBBB ")
         b.key("ctrl+s")
-        b.dialog("File Changed")
-        b.shot("file_changed")
+        b.dialog("Save As")
+        b.shot("read_only")
         b.key("Escape")
         b.no_dialog()
-        assert d.read_bytes() == first and b.name(b.main).endswith("*")
-        b.key("ctrl+s")
-        b.dialog("File Changed")
-        b.key("Return")
-        b.dialog("Save Document")
-        b.key("Escape")
-        b.no_dialog()
-        assert d.read_bytes() == first
-        b.key("ctrl+s")
-        b.dialog("File Changed")
-        b.key("alt+o")
-        b.no_dialog()
-        assert "BBBB" in self.text(d)
-        b.type("CC ")
-        b.key("ctrl+s")
-        assert b.windows() == [b.main], "a file this window wrote itself is not a change"
+        assert d.read_bytes() == first, "the read-only window changed the file"
+        assert "*" in b.name(b.main), b.name(b.main)
+        # A program without the lock: WP 8.1 replaces what it wrote, without a question.
+        d.write_bytes(original)
+        a.type("CC ")
+        a.key("ctrl+s")
+        end = time.monotonic() + 5
+        while d.read_bytes() == original and time.monotonic() < end:
+            time.sleep(0.1)
+        assert a.windows() == [a.main], [a.name(w) for w in a.windows()]
+        text = self.text(d)
+        assert "AAAA" in text and "CC" in text, text
         ini.unlink()
+
+
+CHECKS = ("prompt", "full_disk", "legacy", "changed", "recovery")
 
 
 def main() -> int:
@@ -372,10 +377,14 @@ def main() -> int:
     ap.add_argument("--display", type=int, default=96)
     ap.add_argument("--shots", type=Path, default=REPO_ROOT / "reference" / "safe_saving")
     ap.add_argument("--only", help="run one check by name")
+    ap.add_argument("--list", action="store_true", help="print the names of the checks")
     args = ap.parse_args()
+    if args.list:
+        print("\n".join(CHECKS))
+        return 0
     tmp = Path(tempfile.mkdtemp(prefix="wx_safe_"))
     xvfb = subprocess.Popen(
-        ["Xvfb", f":{args.display}", "-screen", "0", "1024x768x24", "-ac"],
+        ["Xvfb", f":{args.display}", "-screen", "0", "1024x768x24", "-ac", "-noreset"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -383,7 +392,7 @@ def main() -> int:
     failed = 0
     try:
         time.sleep(1.0)
-        for name in ("prompt", "full_disk", "legacy", "changed", "recovery"):
+        for name in CHECKS:
             if args.only and args.only != name:
                 continue
             try:

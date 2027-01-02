@@ -167,6 +167,22 @@ mod tests {
         }
     }
 
+    /// Live WP 8.1 lays its line printer face out 72 WPU a letter and 149 WPU a line, whatever
+    /// size is asked for (`docs/re/27-line-breaking.md`).
+    #[test]
+    fn the_line_printer_face_has_one_size() {
+        use wp_core::font_choice::{printer_size, LINE_PRINTER};
+        use wp_core::FontMetricsProvider;
+        let catalog = bundled();
+        for asked in [250, 350, 425, 600, 800] {
+            let style = FontStyle { size_50pt: printer_size(LINE_PRINTER, asked), ..style(LINE_PRINTER, false, false) };
+            assert_eq!(catalog.char_advance_wpu(&style, 'M'), 72, "{asked}");
+            assert_eq!(catalog.char_advance_wpu(&style, ' '), 72, "{asked}");
+            let lm = catalog.line_metrics_wpu(&style);
+            assert_eq!((lm.line_height_wpu, lm.ascender_wpu - lm.descender_wpu), (149, 149), "{asked}");
+        }
+    }
+
     #[test]
     fn every_style_resolves_to_a_distinct_bundled_face() {
         let catalog = bundled();
@@ -209,13 +225,14 @@ mod tests {
                     assert!(glyph.coverage.contains(&255), "{family} {ch:?} is blank");
                 }
                 assert!(catalog.char_width_em(&st, '²') >= 300, "{family} ²");
-                // Accented letters are as wide as their base letter, not the default width.
-                for (accented, base) in [('ą', 'a'), ('ń', 'n'), ('Ő', 'O'), ('ě', 'e'), ('ū', 'u')] {
-                    assert_eq!(
-                        catalog.char_width_em(&st, accented),
-                        catalog.char_width_em(&st, base),
-                        "{family} {accented}"
-                    );
+                // Accented letters that WP's text fonts lack are as wide as in the font WP takes them from, which
+                // is the same for every face (scripts/measure_symbol_widths.py).
+                for (accented, width) in [('ą', 444), ('ń', 500), ('Ő', 722), ('ě', 444), ('ū', 500)] {
+                    assert_eq!(catalog.char_width_em(&st, accented), width, "{family} {accented}");
+                }
+                // The others are as wide as their letter.
+                for (accented, base) in [('é', 'e'), ('ü', 'u'), ('ñ', 'n')] {
+                    assert_eq!(catalog.char_width_em(&st, accented), catalog.char_width_em(&st, base), "{family} {accented}");
                 }
             }
         }
@@ -300,7 +317,7 @@ mod tests {
         let needle = b"/TeXGyreTermes-Regular";
         assert!(pdf.windows(needle.len()).any(|w| w == needle));
         // TeX Gyre names superscript digits differently from the standard encodings.
-        let needle = b"/Differences [178 /two.superior 179 /three.superior 185 /one.superior]";
+        let needle = b"/Differences [39 /quoteright 96 /quoteleft 129 /quotesingle 178 /two.superior 179 /three.superior 185 /one.superior]";
         assert!(pdf.windows(needle.len()).any(|w| w == needle));
         for face in &FACES {
             let afm = face.metrics().unwrap();
@@ -308,6 +325,39 @@ mod tests {
             let font = bundled().resolve_type1_font(&st).unwrap();
             assert_eq!(font.font_name, afm.font_name);
             wp_core::export::parse_pfb_segments(&font.pfb_bytes).unwrap();
+        }
+    }
+
+    /// The signs, pictures, mathematics and Greek of WP's sets 4, 5, 6 and 8 have a picture each: a hollow box stands only
+    /// for those listed here. (Of phonetic signs, large mathematics and Hebrew, sets 2, 7 and 9, most are missing.)
+    #[test]
+    fn known_signs_of_wp_do_not_show_as_a_hollow_box() {
+        let catalog = FontCatalog::from_dirs(&[]);
+        let st = style("Roman-WP", false, false);
+        let picture = |ch| catalog.with_cached_glyph(&st, 100, RasterMode::Monochrome, ch, |g| format!("{g:?}"));
+        let missing = picture('\u{E000}');
+        let mut boxes = String::new();
+        for (set, number) in [4, 5, 6, 8].into_iter().flat_map(|set| (0..=255u8).map(move |n| (set, n))) {
+            let Some(ch) = wp_core::wp_extended_char_to_unicode(set, number) else { continue };
+            if picture(ch).is_none_or(|p| Some(p) == missing) {
+                boxes.push(ch);
+            }
+        }
+        assert_eq!(boxes, "⁎‛‟℞₣₢₠℆␉␌␍␊␤␋₦₨ℒℭℨ⋤⋥⋠⋡⋢⋣ℱℋ");
+    }
+
+    /// Letters the free fixed-pitch face lacks come from the one with serifs, as WP takes them from its own font.
+    #[test]
+    fn accented_letters_in_a_face_of_one_width_are_no_boxes() {
+        let catalog = FontCatalog::from_dirs(&[]);
+        let picture = |family, bold, ch| {
+            catalog.with_cached_glyph(&style(family, bold, false), 100, RasterMode::Monochrome, ch, |g| format!("{g:?}")).unwrap()
+        };
+        for ch in "ąńŐěū".chars() {
+            assert_ne!(picture("Courier-WP", false, ch), picture("Courier-WP", false, '\u{E000}'), "{ch}");
+            assert_eq!(picture("Courier-WP", false, ch), picture("Roman-WP", false, ch), "{ch}");
+            // And bold text has the regular letter, made thicker once.
+            assert_eq!(picture("Helve-WP", true, ch), picture("Roman-WP", true, ch), "{ch}");
         }
     }
 }

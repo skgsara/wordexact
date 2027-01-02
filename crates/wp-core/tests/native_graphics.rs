@@ -3,7 +3,7 @@
 
 use wp_core::native_graphics::{is_graphics_code, BoxSpec, LineSpec, STYLE_FIGURE, STYLE_TEXT};
 use wp_core::{
-    decode_wpg2, layout_document_pages, BoxAnchor, BoxHorizAlign, Document, DocumentLayout, FallbackMetrics, FontLineMetrics,
+    decode_wpg2, layout_document_pages, BoxAnchor, LayoutLine, BoxHorizAlign, Document, DocumentLayout, FallbackMetrics, FontLineMetrics,
     FontMetricsProvider, FontStyle, GraphicsBoxDef,
     GraphicsBoxKind, LayoutBoxContent, LayoutOptions, RawVariableFunction, Token, VectorPrimitive,
 };
@@ -111,10 +111,11 @@ fn lines_at_a_set_position_do_not_move_text() {
     let place = |d: &Document| layout(d).pages.iter().map(|p| p.lines.len()).collect::<Vec<_>>();
     let (plain, ruled) = (place(&plain), layout(&ruled));
     assert_eq!(ruled.pages.len(), plain.len());
-    assert!(ruled.pages.iter().all(|p| p.graphics_boxes.len() == 3 && p.graphics_boxes.iter().all(|b| b.y_wpu == 0)));
+    assert!(ruled.pages.iter().all(|p| p.graphics_boxes.len() == 3 && p.graphics_boxes.iter().all(|b| (b.y_wpu, b.height_wpu) == (360, 12_480))));
 }
 
-/// A text line that holds nothing but a graphics line is as high as that line.
+/// A text line that holds nothing but a graphics line is one unit lower than that line is thick: in WP's print the
+/// texts above and below a line of 16 stand 239 apart (`row_heights.rs` has other thicknesses).
 #[test]
 fn line_on_the_baseline_takes_only_its_own_height() {
     let mut doc = Document::new();
@@ -125,8 +126,8 @@ fn line_on_the_baseline_takes_only_its_own_height() {
     doc.insert_str("Below");
     let out = layout(&doc);
     let lines = &out.pages[0].lines;
-    assert_eq!(lines[1].line_height_wpu, 16);
-    assert_eq!(lines[2].y_top_wpu, lines[1].y_top_wpu + 16);
+    assert_eq!(lines[1].line_height_wpu, 15);
+    assert_eq!(lines[2].baseline_y_wpu, lines[0].baseline_y_wpu + 239);
 }
 
 /// WP writes only what differs from the box style, in the order of the flag bits.
@@ -560,17 +561,22 @@ fn a_paragraph_box_that_does_not_fit_moves_up() {
     }
 }
 
-/// Empty lines before a hard page stay on the page of a box that leaves no room for text.
+/// An empty line behind a box as high as the text makes a page of its own before the hard page; without one
+/// the next page follows (7 documents printed by live WP 8.1). The box is no larger than the area of the text.
 #[test]
-fn empty_lines_beside_a_full_box_do_not_make_a_page() {
-    let mut doc = Document::new();
-    doc.insert_text_box(&chars("Box"), page_box(wp_core::BoxAnchor::Page, 0, 9840, 13_400), None);
-    doc.insert_token(Token::HardReturn);
-    doc.insert_token(Token::HardPage);
-    doc.insert_str("after");
-    let out = layout(&doc);
-    assert_eq!(out.pages.len(), 2);
-    assert_eq!(out.pages[1].lines[0].text(), "after");
+fn empty_lines_behind_a_full_box_make_a_page() {
+    for (empty, pages) in [(0, 2), (1, 3), (3, 3)] {
+        let mut doc = Document::new();
+        doc.insert_text_box(&chars("Box"), page_box(wp_core::BoxAnchor::Page, 0, 9840, 13_400), None);
+        doc.insert_str(&"\n".repeat(empty));
+        doc.insert_token(Token::HardPage);
+        doc.insert_str("after");
+        let out = layout(&doc);
+        assert_eq!(out.pages.len(), pages, "{empty}");
+        assert_eq!(out.pages[pages - 1].lines[0].text(), "after");
+        let b = &out.pages[0].graphics_boxes[0];
+        assert_eq!((b.x_wpu, b.y_wpu, b.width_wpu, b.height_wpu), (1200, 1200, 7800, 10_800));
+    }
 
     // Text has to go to the next page, though.
     let mut doc = Document::new();
@@ -579,7 +585,8 @@ fn empty_lines_beside_a_full_box_do_not_make_a_page() {
     doc.insert_str("text");
     let out = layout(&doc);
     assert!(out.pages[0].lines.iter().all(|l| l.text() != "text"));
-    assert_eq!((out.pages.len(), out.pages[1].lines[0].text()), (2, "text".to_string()));
+    let second: Vec<String> = out.pages[1].lines.iter().map(|l| l.text()).collect();
+    assert_eq!((out.pages.len(), second), (2, vec![String::new(), "text".to_string()]));
 }
 
 /// Pages with boxes in the text, a header and a watermark are the same whether they are laid out
@@ -737,7 +744,7 @@ fn watermarks_are_shaded_and_centered_by_their_codes_only() {
 #[test]
 fn the_wpg_start_record_counts_its_attribute_records_only() {
     let line = |i: i32| wp_core::VectorShape::Line {
-        x0: i * 50, y0: 0, x1: i * 50, y1: 100, stroke_rgb: [0; 3], stroke_wpu: 20, arrow_end: false, dashed: false,
+        x0: i * 50, y0: 0, x1: i * 50, y1: 100, stroke_rgb: [0; 3], stroke_wpu: 20, arrow_end: false, dash: 0,
     };
     let scene = wp_core::VectorScene {
         width_wpu: 2000,
@@ -763,6 +770,8 @@ fn the_wedges_of_a_pie_chart_survive_as_wedges() {
         y_label: String::new(),
         width_wpu: 3000,
         height_wpu: 2000,
+        look: Default::default(),
+        wp_settings: Vec::new(),
     };
     let drawn = decode_wpg2(&chart.to_wpg2_bytes()).unwrap();
     let sweeps: Vec<_> = drawn
@@ -922,4 +931,245 @@ fn text_stays_clear_of_the_gap_above_a_caption() {
     let line = 224;
     assert_eq!(text_top(978), text_top(900));
     assert_eq!(text_top(980), text_top(900) + line);
+}
+
+fn side_box(align: BoxHorizAlign, width: i32, offset: i32) -> GraphicsBoxDef {
+    GraphicsBoxDef {
+        anchor: BoxAnchor::Paragraph,
+        horiz_align: align,
+        x_offset_wpu: offset,
+        ..def(GraphicsBoxKind::TextBox, width, 1000)
+    }
+}
+
+const WORDS: &str = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau ";
+
+/// WP 8.1 fills every room that boxes leave in a row of text, from the left, each with a line of
+/// its own (`b_c`, `pg3` and `hr` of docs/re/23-native-graphics.md). A hard return ends the row.
+#[test]
+fn text_fills_every_room_beside_a_box_from_the_left() {
+    let mut doc = Document::new();
+    doc.insert_text_box(&chars("b"), side_box(BoxHorizAlign::Center, 2000, 0), None);
+    doc.insert_str(&WORDS.repeat(8));
+    let out = layout(&doc);
+    let (b, lines) = (&out.pages[0].graphics_boxes[0], &out.pages[0].lines);
+    // WP's print has it at 4101: a center is half a unit to the right.
+    assert_eq!((b.x_wpu, b.y_wpu), (4101, 1200));
+    let mut rows = 0;
+    for pair in lines.chunks(2).take_while(|p| p[0].y_top_wpu < b.y_wpu + b.height_wpu) {
+        let (left, right) = (&pair[0], &pair[1]);
+        assert_eq!(left.y_top_wpu, right.y_top_wpu, "both rooms of a row are filled");
+        assert_eq!(left.x_start_wpu, 1200);
+        assert!(left.x_start_wpu + left.width_wpu <= b.x_wpu - 120);
+        assert_eq!(right.x_start_wpu, b.x_wpu + b.width_wpu + 120);
+        assert_eq!(left.end_token, right.start_token, "the text goes on in the next room");
+        rows += 1;
+    }
+    assert!(rows >= 4, "{rows} rows beside the box");
+    let below: Vec<_> = lines.iter().filter(|l| l.y_top_wpu >= b.y_wpu + b.height_wpu + 120).collect();
+    assert!(below.len() >= 2 && below.windows(2).all(|w| w[0].y_top_wpu < w[1].y_top_wpu));
+    assert!(below.iter().all(|l| l.x_start_wpu == 1200));
+
+    let mut doc = Document::new();
+    doc.insert_text_box(&chars("b"), side_box(BoxHorizAlign::Center, 2000, 0), None);
+    doc.insert_str("one\ntwo\nthree");
+    let out = layout(&doc);
+    let tops: Vec<_> = out.pages[0].lines.iter().map(|l| (l.x_start_wpu, l.y_top_wpu)).collect();
+    assert_eq!(tops.len(), 3);
+    assert!(tops.iter().all(|t| t.0 == 1200) && tops[0].1 < tops[1].1 && tops[1].1 < tops[2].1, "{tops:?}");
+}
+
+/// A row is as high as its highest line (`fs`: 24 point text in the second room).
+#[test]
+fn a_row_beside_a_box_is_as_high_as_its_highest_line() {
+    let mut doc = Document::new();
+    doc.insert_text_box(&chars("b"), side_box(BoxHorizAlign::Center, 2000, 0), None);
+    doc.insert_str(&WORDS[..40]);
+    doc.insert_font_size(1200);
+    doc.insert_str(WORDS);
+    doc.insert_font_size(600);
+    doc.insert_str(&WORDS.repeat(4));
+    let out = layout(&doc);
+    let lines = &out.pages[0].lines;
+    assert_eq!(lines[0].y_top_wpu, lines[1].y_top_wpu);
+    assert!(lines[1].line_height_wpu > lines[0].line_height_wpu);
+    assert_eq!(lines[2].y_top_wpu, lines[1].y_top_wpu + lines[1].line_height_wpu);
+}
+
+/// A room narrower than two average letters of the font stays empty (12 point Times: 165 WPU is
+/// left empty and 166 is used; `p165`, `p166`, `s164`, `s200`, and other fonts and sizes).
+#[test]
+fn a_narrow_room_beside_a_box_stays_empty() {
+    let first_start = |room: i32| {
+        let mut doc = Document::new();
+        doc.insert_text_box(&chars("b"), side_box(BoxHorizAlign::Left, 2000, room + 120), None);
+        doc.insert_str(&format!("ii ll ii ll {}", WORDS.repeat(4)));
+        let out = layout(&doc);
+        let lines = &out.pages[0].lines;
+        (lines[0].x_start_wpu, lines[0].y_top_wpu, lines[1].y_top_wpu)
+    };
+    // The letters of the test font are about as wide as those of Times.
+    let least = (100..300).find(|&room| first_start(room).0 == 1200).expect("a room that is used");
+    assert!((160..=172).contains(&least), "the narrowest room used is {least}");
+    let (x, y0, y1) = first_start(least - 1);
+    assert!(x > 3000 && y1 > y0, "a narrower room is left empty: {x}");
+    let (_, y0, y1) = first_start(least);
+    assert_eq!(y0, y1, "the text goes on beside the box in the same row");
+}
+
+/// A word that was taken to the next room is cut where that room ends (`n170`: `la`, `o`).
+#[test]
+fn a_word_is_cut_at_the_end_of_a_narrow_room() {
+    let mut doc = Document::new();
+    doc.insert_text_box(&chars("b"), side_box(BoxHorizAlign::Left, 2000, 250 + 120), None);
+    doc.insert_str(&WORDS.repeat(4));
+    let out = layout(&doc);
+    let lines = &out.pages[0].lines;
+    let narrow: Vec<_> = lines.iter().filter(|l| l.x_start_wpu == 1200 && l.y_top_wpu < 2200).collect();
+    assert!(narrow.len() >= 4);
+    for l in narrow {
+        assert!(l.width_wpu <= 250, "{:?} is {} wide", l.text(), l.width_wpu);
+    }
+    let texts: Vec<_> = lines.iter().take(6).map(LayoutLine::text).collect();
+    assert_eq!(texts[0], "alp", "the word is cut where the room ends");
+    assert!(texts[1].starts_with("ha beta"), "{texts:?}");
+    assert_eq!(texts[2], "mu", "a word that fits stays whole: {texts:?}");
+}
+
+/// An indent code at the start of a line beside a box is a tab on that line. It was counted twice.
+#[test]
+fn an_indent_beside_a_box_is_counted_once() {
+    let mut doc = Document::new();
+    doc.insert_text_box(&chars("b"), side_box(BoxHorizAlign::Right, 2000, 0), None);
+    doc.insert_tab_action(wp_core::TabAction::LeftIndent);
+    doc.insert_str(&WORDS.repeat(4));
+    let out = layout(&doc);
+    let lines = &out.pages[0].lines;
+    let first_letter = |n: usize| lines[n].glyphs.iter().find(|g| g.ch.is_alphabetic()).map(|g| g.x_wpu);
+    assert_eq!(first_letter(0), Some(1800));
+    assert_eq!(first_letter(1), Some(1800));
+}
+
+/// A box wider than the room left for it gets the width of the room, whatever its alignment. An offset
+/// takes it into the margin, up to the edge of the printer. Live WP 8.1: the text right of it starts at
+/// 2080, 1900 and 1400 (`w1` to `w4`, `b_2`), and the sides of 360 boxes in WP's print agree.
+#[test]
+fn a_box_wider_than_its_room_gets_the_width_of_the_room() {
+    use BoxHorizAlign::{Center, Left, Right};
+    for (align, offset, x, text) in [
+        (Right, 0, 1200, 2080),
+        (Center, 0, 1200, 2080),
+        (Left, 0, 1200, 2080),
+        (Right, -300, 900, 1900),
+        (Right, -800, 400, 1400),
+        (Right, -2000, 348, 1348),
+    ] {
+        let mut doc = Document::new();
+        doc.insert_text_box(&chars("b"), side_box(Left, 1500, 1000), None);
+        doc.insert_text_box(&chars("b"), GraphicsBoxDef { height_wpu: 1500, ..side_box(align, 1500, offset) }, None);
+        doc.insert_str(&WORDS.repeat(6));
+        let out = layout(&doc);
+        let b = &out.pages[0].graphics_boxes[1];
+        assert_eq!((b.x_wpu, b.width_wpu), (x, 880), "{align:?} {offset}");
+        let beside = out.pages[0].lines.iter().find(|l| l.y_top_wpu >= 2320).expect("line below the first box");
+        assert_eq!(beside.x_start_wpu, text, "{align:?} {offset}");
+    }
+}
+
+/// An offset to the right takes a box out of its room only where the room ends at the margin.
+#[test]
+fn an_offset_moves_a_box_over_the_right_margin_but_not_over_another_box() {
+    use BoxHorizAlign::{Left, Right};
+    let second = |first: GraphicsBoxDef, align, offset| {
+        let mut doc = Document::new();
+        doc.insert_text_box(&chars("a"), first, None);
+        doc.insert_text_box(&chars("b"), side_box(align, 500, offset), None);
+        let out = layout(&doc);
+        out.pages[0].graphics_boxes[1].x_wpu
+    };
+    // WP's print: a box of 1000 at the left, the second at the right margin and 700 further right.
+    assert_eq!(second(side_box(Left, 1000, 0), Right, 0), 8500);
+    assert_eq!(second(side_box(Left, 1000, 0), Right, 700), 9200);
+    assert_eq!(second(side_box(Left, 1000, 0), Left, -900), 2320);
+    // A box of 2000 at the right margin: the room ends at 6880.
+    assert_eq!(second(side_box(Right, 2000, 0), Right, 700), 6380);
+}
+
+/// The caret goes from a row beside a box to the next row, not to the next room of the same row,
+/// and stays on the side it is on (WP's line walk reports one stop for each row).
+#[test]
+fn the_caret_moves_by_rows_beside_a_box() {
+    let mut doc = Document::new();
+    doc.insert_text_box(&chars("b"), side_box(BoxHorizAlign::Center, 2000, 0), None);
+    doc.insert_str(&WORDS.repeat(8));
+    let out = layout(&doc);
+    let lines = &out.pages[0].lines;
+    assert!(out.pages[0].same_row(0, 1) && !out.pages[0].same_row(1, 2));
+    // From the left room down: the left room of the next row.
+    let from = lines[0].glyphs[3].token_index;
+    let (to, _) = out.move_cursor_vertical(from, 1, None, 0).expect("moves");
+    assert!(lines[2].start_token <= to && to < lines[2].end_token, "{to} is not in the third line");
+    // From the right room down and up again.
+    let from = lines[1].glyphs[3].token_index;
+    let (to, x) = out.move_cursor_vertical(from, 1, None, 0).expect("moves");
+    assert!(lines[3].start_token <= to && to < lines[3].end_token, "{to} is not in the fourth line");
+    let (back, _) = out.move_cursor_vertical(to, -1, Some(x), 0).expect("moves");
+    assert_eq!(back, from);
+    // A selection over both rooms of a row has one rectangle in each.
+    let rects = out.pages[0].selection_rects_wpu(lines[0].glyphs[2].token_index, lines[1].glyphs[4].token_index);
+    assert_eq!(rects.len(), 2);
+    assert_eq!(rects[0].y_top_wpu, rects[1].y_top_wpu);
+    assert!(rects[0].x_end_wpu <= 3980 && rects[1].x_start_wpu >= 6220, "{rects:?}");
+}
+
+/// The text of a table cell stands in the room a box of the page leaves in the cell, and below the
+/// box if there is none (`t1`, `t3`, `t8`: a paragraph box and a table of three columns in WP 8.1).
+#[test]
+fn cell_text_stays_clear_of_a_box_beside_the_table() {
+    let table = |align: BoxHorizAlign, first: &str| {
+        let mut doc = Document::new();
+        doc.insert_text_box(&chars("b"), side_box(align, 2000, 0), None);
+        let cells: Vec<_> = [first, "b", "c", "d", "e", "f"].iter().map(|s| chars(s)).collect();
+        assert!(doc.insert_table(3, 2, None, &cells, None));
+        let out = layout(&doc);
+        let lines: Vec<_> = out.pages[0].lines.iter().map(|l| (l.text(), l.x_start_wpu, l.y_top_wpu)).collect();
+        lines
+    };
+    let find = |lines: &[(String, i32, i32)], text: &str| {
+        lines.iter().find(|l| l.0.trim() == text).map(|l| (l.1, l.2)).expect("cell text")
+    };
+    // A box at the left, 1200 to 3200 with 120 around it: the first column has room from 3320 on.
+    let lines = table(BoxHorizAlign::Left, "a");
+    assert_eq!(find(&lines, "a"), (3320, 1300));
+    assert_eq!(find(&lines, "b"), (3900, 1300));
+    assert_eq!(find(&lines, "d"), (3320, 1672), "the row is as high as without the box");
+    // A box in the middle leaves 80 on either side of the second column: its text goes below.
+    let lines = table(BoxHorizAlign::Center, "a");
+    assert_eq!(find(&lines, "a"), (1300, 1300));
+    assert_eq!(find(&lines, "b"), (3900, 1300 + 5 * 224));
+    assert_eq!(find(&lines, "d"), (1300, 2792));
+    // Long text in the first cell runs beside the box and then below it in the whole cell.
+    let lines = table(BoxHorizAlign::Left, &"a ".repeat(60));
+    let starts: Vec<_> = lines.iter().filter(|l| l.0.starts_with('a')).map(|l| l.1).collect();
+    assert_eq!(starts[..6], [3320, 3320, 3320, 3320, 3320, 1300]);
+    assert_eq!(find(&lines, "d").1, 3464);
+}
+
+/// The space above a paragraph box counts as soon as the box is moved down (boxes 300 to 600 below
+/// the top of their paragraph with 120 around them: `y_300` to `y_600` in WP 8.1).
+#[test]
+fn text_stays_clear_of_the_space_above_a_lowered_box() {
+    let starts = |offset: i32| {
+        let mut doc = Document::new();
+        doc.insert_text_box(&chars("b"), GraphicsBoxDef { y_offset_wpu: offset, ..side_box(BoxHorizAlign::Left, 2000, 0) }, None);
+        doc.insert_str(&WORDS.repeat(8));
+        let out = layout(&doc);
+        out.pages[0].lines.iter().take(3).map(|l| l.x_start_wpu).collect::<Vec<_>>()
+    };
+    // Lines are 224 high; the room beside the box starts at 3320.
+    assert_eq!(starts(0), [3320, 3320, 3320]);
+    assert_eq!(starts(330), [3320, 3320, 3320], "the first line ends 14 below the space above the box");
+    assert_eq!(starts(350), [1200, 3320, 3320]);
+    assert_eq!(starts(560), [1200, 3320, 3320]);
+    assert_eq!(starts(600), [1200, 1200, 3320]);
 }

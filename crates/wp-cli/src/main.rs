@@ -1,7 +1,12 @@
 //! Headless CLI and JSON line-protocol runner for automated differential testing.
 
 mod diff;
+mod edit_commands;
+mod file_commands;
+mod format_commands;
+mod graphics_commands;
 mod json_session;
+mod tools_commands;
 
 pub use json_session::{Command, JsonSession};
 
@@ -62,6 +67,9 @@ enum Subcommands {
     Inspect {
         #[arg(long)]
         wpd: PathBuf,
+        /// Also list the text of headers, footers, watermarks, notes, comments and text boxes.
+        #[arg(long)]
+        parts: bool,
     },
     /// Lay out a .wpd document in WPU coordinates and emit JSON line breaks and metrics.
     Layout {
@@ -123,6 +131,12 @@ enum Subcommands {
         no_kerning: bool,
         #[arg(long)]
         spell_as_you_go: bool,
+        /// Draw the marks of View > Show ¶ (spaces, hard returns, tabs, indents).
+        #[arg(long)]
+        show_symbols: bool,
+        /// Zoom in percent, as in the View menu (25 to 400).
+        #[arg(long, default_value_t = 100)]
+        zoom: u16,
     },
     /// Export a .wpd document to deterministic PostScript (DSC 3.0).
     ExportPs {
@@ -138,12 +152,23 @@ enum Subcommands {
         /// Kerning is off anyway; accepted for older scripts.
         #[arg(long, conflicts_with = "kerning")]
         no_kerning: bool,
+        /// Lay out text in printer fonts as the window does. Without this option such text has the
+        /// widths of a PostScript printer's fonts, as in WordPerfect's own print, and its lines and
+        /// pages can end elsewhere than in the window.
+        #[arg(long)]
+        window_fonts: bool,
+        /// This is the default; accepted for older scripts.
+        #[arg(long, hide = true, conflicts_with = "window_fonts")]
+        postscript_printer: bool,
         #[arg(long)]
         embed_fonts: bool,
         #[arg(long)]
         pages: Option<String>,
         #[arg(long)]
         reverse: bool,
+        /// Two pages of a divided page beside each other, in the order for folding.
+        #[arg(long)]
+        booklet: bool,
         #[arg(long)]
         title: Option<String>,
         #[arg(long)]
@@ -163,12 +188,23 @@ enum Subcommands {
         /// Kerning is off anyway; accepted for older scripts.
         #[arg(long, conflicts_with = "kerning")]
         no_kerning: bool,
+        /// Lay out text in printer fonts as the window does. Without this option such text has the
+        /// widths of a PostScript printer's fonts, as in WordPerfect's own print, and its lines and
+        /// pages can end elsewhere than in the window.
+        #[arg(long)]
+        window_fonts: bool,
+        /// This is the default; accepted for older scripts.
+        #[arg(long, hide = true, conflicts_with = "window_fonts")]
+        postscript_printer: bool,
         #[arg(long)]
         embed_fonts: bool,
         #[arg(long)]
         pages: Option<String>,
         #[arg(long)]
         reverse: bool,
+        /// Two pages of a divided page beside each other, in the order for folding.
+        #[arg(long)]
+        booklet: bool,
         #[arg(long)]
         title: Option<String>,
         #[arg(long)]
@@ -191,6 +227,9 @@ enum Subcommands {
         input: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
+        /// JSON list of answers for the dialogs the macro shows: [{"button": "OK", "values": {"Name": "x"}}].
+        #[arg(long)]
+        answers: Option<PathBuf>,
         #[arg(long = "font-dir")]
         font_dirs: Vec<PathBuf>,
         #[arg(long)]
@@ -284,6 +323,48 @@ enum Subcommands {
         #[arg(long)]
         file: PathBuf,
     },
+    /// Rasterize glyphs of a Type 1 font with wordexact's own rasterizer and print the bitmaps
+    /// as JSON, in the form `scripts/glyph_reference.py` stores WP's bitmaps.
+    GlyphDump {
+        /// The font file (.pfb or .pfa).
+        #[arg(long)]
+        pfb: PathBuf,
+        /// Whole pixels per em. Alternatively give --size-50pt and --dpi.
+        #[arg(long)]
+        ppem: Option<u32>,
+        /// Thousandths of a pixel per em, for sizes between whole pixels
+        #[arg(long)]
+        em_1000: Option<u32>,
+        /// The same across, if it is another one
+        #[arg(long)]
+        across_1000: Option<u32>,
+        /// Size in 1/50 pt (600 = 12 pt).
+        #[arg(long)]
+        size_50pt: Option<u32>,
+        #[arg(long, default_value_t = 300)]
+        dpi: u32,
+        /// Character codes, e.g. "33-126" or "65,66,200-210" (WP's Latin codes; default 33-126).
+        #[arg(long)]
+        codes: Option<String>,
+        /// Glyph names, comma separated, instead of codes.
+        #[arg(long)]
+        glyphs: Option<String>,
+        /// Synthetic italic (the face has no italic of its own).
+        #[arg(long)]
+        slanted: bool,
+        /// Also give the hinted outlines as polygons, in 1/65536 pixel.
+        #[arg(long)]
+        outlines: bool,
+        /// The line of the Outline attribute instead of the filled glyph.
+        #[arg(long)]
+        contour: bool,
+        /// Flatness of curves in 1/65536 pixel, for study.
+        #[arg(long)]
+        flatness: Option<i32>,
+        /// Leave out the clean-up of small sizes (note 29, section 4.4), to see what it does.
+        #[arg(long)]
+        no_cleanup: bool,
+    },
     /// Run clean-room spell checking (and optional Hunspell/wordlist loading) on a .wpd file.
     SpellCheck {
         #[arg(long)]
@@ -355,6 +436,10 @@ enum Subcommands {
         password: Option<String>,
         #[arg(long)]
         encrypt_password: Option<String>,
+        /// The date that Date codes of an imported WP 4.2/5.x file show (`YYYY-MM-DD`), in
+        /// place of today's.
+        #[arg(long)]
+        fixed_date: Option<String>,
     },
     /// Print a .wpd document via native OS spooler (CUPS / Win32) with dry-run and spool-to-file support.
     Print {
@@ -368,6 +453,15 @@ enum Subcommands {
         pages: Option<String>,
         #[arg(long)]
         reverse: bool,
+        /// Two pages of a divided page beside each other, in the order for folding.
+        #[arg(long)]
+        booklet: bool,
+        /// `high` (as the printer is set), `medium` or `draft`.
+        #[arg(long, default_value = "high")]
+        quality: String,
+        /// Shades of grey, also on a printer with colours.
+        #[arg(long)]
+        black: bool,
         #[arg(long)]
         collate: bool,
         #[arg(long)]
@@ -460,6 +554,12 @@ fn warn_off_page(layout: &wp_core::DocumentLayout) {
     }
 }
 
+fn print_options(enable_kerning: bool, window_fonts: bool) -> LayoutOptions {
+    use wp_core::OutputDevice::{PostScriptPrinter, Printer};
+    let device = if window_fonts { Printer } else { PostScriptPrinter };
+    LayoutOptions { enable_kerning, device, ..LayoutOptions::default() }
+}
+
 fn build_renderer(font_dirs: &[PathBuf]) -> PageRenderer {
     if font_dirs.is_empty() {
         PageRenderer::new()
@@ -491,7 +591,7 @@ fn run_json_stream<R: BufRead>(
         if trimmed.is_empty() {
             continue;
         }
-        let response = match serde_json::from_str::<Command>(trimmed) {
+        let response = match Command::parse(trimmed) {
             Ok(cmd) => match session.execute(cmd) {
                 Ok(resp) => resp,
                 Err(err) => {
@@ -517,6 +617,23 @@ fn run_json_stream<R: BufRead>(
         }
     }
     Ok(had_error)
+}
+
+/// The format named by `--from` or `--to`. A name this tool does not know is an error: the
+/// document must not come out as WordPerfect under another name.
+fn named_format(option: &str, name: Option<&str>) -> Result<Option<wp_core::DocumentFormat>, String> {
+    const KNOWN: &str = "wpd, ole2, encrypted, wp51, wp50, wp42, docx, rtf, html, txt, ascii, ascii_generic, \
+        latin1, latin_generic, csv; only to read: doc, ws, ascii_srt";
+    match name {
+        None => Ok(None),
+        Some(name) => match wp_core::DocumentFormat::from_name(name) {
+            Some(format) if option == "--to" && !format.is_written() => {
+                Err(format!("convert: {} files can only be read, not written", format.display_name()))
+            }
+            Some(format) => Ok(Some(format)),
+            None => Err(format!("convert: unknown {option} format '{name}'; known formats: {KNOWN}")),
+        },
+    }
 }
 
 fn main() {
@@ -598,16 +715,23 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             }
             println!("{}", serde_json::to_string_pretty(&summary)?);
         }
-        Subcommands::Inspect { wpd } => {
+        Subcommands::Inspect { wpd, parts } => {
             let bytes = fs::read(&wpd)?;
             let doc = Document::from_wpd_bytes(&bytes)?;
             let packet_count = doc.wpd_prefix().map(|p| p.packets.len()).unwrap_or(0);
-            let out = serde_json::json!({
+            let mut out = serde_json::json!({
                 "plain_text": doc.plain_text(),
                 "reveal_codes": doc.reveal_codes_string(),
                 "token_count": doc.tokens().len(),
                 "packet_count": packet_count,
             });
+            if parts {
+                let list: Vec<_> = (0..doc.tokens().len())
+                    .filter_map(|at| doc.part_text(at).map(|(kind, text)| (at, kind, text)))
+                    .map(|(at, kind, text)| serde_json::json!({"token": at, "kind": format!("{kind:?}"), "text": text}))
+                    .collect();
+                out["parts"] = serde_json::Value::Array(list);
+            }
             println!("{}", serde_json::to_string_pretty(&out)?);
         }
         Subcommands::Layout {
@@ -618,7 +742,9 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             no_kerning: _,
         } => {
             let bytes = fs::read(&wpd)?;
-            let doc = Document::from_wpd_bytes(&bytes)?;
+            let mut doc = Document::from_wpd_bytes(&bytes)?;
+            // As WP shows the file: with the codes of each style as the style is now.
+            doc.refresh_styles();
             let renderer = build_renderer(&font_dirs);
             let doc_layout = renderer.layout_document(&doc, kerning);
             let page = doc_layout.first_page();
@@ -669,6 +795,14 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                         "line_count": pg.lines.len(),
                         "lines": pg.lines.iter().map(serialize_line).collect::<Vec<_>>(),
                     });
+                    if !pg.line_numbers.is_empty() {
+                        obj["line_numbers"] =
+                            serde_json::json!(pg.line_numbers.iter().map(serialize_line).collect::<Vec<_>>());
+                    }
+                    if !pg.footnote_lines.is_empty() {
+                        obj["footnote_lines"] =
+                            serde_json::json!(pg.footnote_lines.iter().map(serialize_line).collect::<Vec<_>>());
+                    }
                     if !pg.graphics_boxes.is_empty() {
                         obj["graphics_box_count"] = serde_json::json!(pg.graphics_boxes.len());
                         obj["graphics_boxes"] = pg
@@ -733,6 +867,8 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             kerning,
             no_kerning: _,
             spell_as_you_go,
+            show_symbols,
+            zoom,
         } => {
             let mut doc = match wpd {
                 Some(path) => {
@@ -757,6 +893,11 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 raster_mode: raster_mode.into(),
                 show_margin_guides: !no_margin_guides,
+                guides: wp_render::Guides {
+                    table: !no_margin_guides,
+                    columns: !no_margin_guides,
+                    header_footer: !no_margin_guides,
+                },
                 show_cursor,
                 scroll_x_px: 0,
                 scroll_y_px: scroll_y,
@@ -766,6 +907,8 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 enable_kerning: kerning,
                 selection: None,
                 show_spell_as_you_go: spell_as_you_go,
+                show_symbols,
+                zoom_percent: zoom,
                 ..RenderConfig::default()
             };
             let renderer = build_renderer(&font_dirs);
@@ -791,16 +934,19 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             font_dirs,
             kerning,
             no_kerning: _,
+            window_fonts,
+            postscript_printer: _,
             embed_fonts,
             pages,
             reverse,
+            booklet,
             title,
             author,
         } => {
             let bytes = fs::read(&wpd)?;
             let doc = Document::from_wpd_bytes(&bytes)?;
             let renderer = build_renderer(&font_dirs);
-            let doc_layout = renderer.layout_document(&doc, kerning);
+            let doc_layout = renderer.layout_document_with_options(&doc, &print_options(kerning, window_fonts));
             let page_subset = match pages.as_deref() {
                 Some(spec) => PageSubset::parse(spec)?,
                 None => PageSubset::All,
@@ -813,6 +959,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 page_subset,
                 reverse_order: reverse,
+                booklet: booklet.then_some(wp_core::Booklet::FrontsFirst),
                 emit_page_labels: true,
                 metadata: ExportMetadata {
                     title,
@@ -849,16 +996,19 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             font_dirs,
             kerning,
             no_kerning: _,
+            window_fonts,
+            postscript_printer: _,
             embed_fonts,
             pages,
             reverse,
+            booklet,
             title,
             author,
         } => {
             let bytes = fs::read(&wpd)?;
             let doc = Document::from_wpd_bytes(&bytes)?;
             let renderer = build_renderer(&font_dirs);
-            let doc_layout = renderer.layout_document(&doc, kerning);
+            let doc_layout = renderer.layout_document_with_options(&doc, &print_options(kerning, window_fonts));
             let page_subset = match pages.as_deref() {
                 Some(spec) => PageSubset::parse(spec)?,
                 None => PageSubset::All,
@@ -871,6 +1021,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 page_subset,
                 reverse_order: reverse,
+                booklet: booklet.then_some(wp_core::Booklet::FrontsFirst),
                 emit_page_labels: true,
                 metadata: ExportMetadata {
                     title,
@@ -912,6 +1063,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             macro_path,
             input,
             out,
+            answers,
             font_dirs,
             dump_codes,
             fixed_date,
@@ -928,11 +1080,21 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 host.doc_path = Some(p.to_string_lossy().into_owned());
             }
             host.fixed_date = fixed_date;
+            if let Some(p) = answers {
+                host.answers = serde_json::from_slice(&fs::read(&p)?)?;
+            }
+            let lay_out = |doc: &Document, device| {
+                let options = wp_core::LayoutOptions { enable_kerning: true, device, ..Default::default() };
+                renderer.layout_document_with_options(doc, &options)
+            };
+            host.layout = Some(wp_core::MacroLayout::new(&lay_out));
             let run = execute_macro(&source, &mut host, DEFAULT_MAX_MACRO_STEPS)?;
             let out_bytes = doc.to_wpd_bytes_with_layout(&renderer.layout_document(&doc, true));
             write_file_with_parent(&out, &out_bytes)?;
             let mut summary = serde_json::json!({
-                "ok": true,
+                // Not ok when commands were skipped: the document is then not what WP would make.
+                "ok": run.unknown_commands.is_empty(),
+                "unknown_commands": run.unknown_commands,
                 "macro": macro_path,
                 "out": out,
                 "bytes": out_bytes.len(),
@@ -1055,7 +1217,10 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 enable_kerning: kerning,
                 ..LayoutOptions::default()
             };
-            let report = wp_core::generate_document(&mut doc, &catalog, &opts);
+            let (report, missing) = wp_core::generate::generate_document_in(&mut doc, &catalog, &opts, input.parent());
+            for file in missing {
+                eprintln!("the concordance file {file} was not found");
+            }
             let out_bytes = if doc.save_needs_layout() {
                 doc.to_wpd_bytes_with_layout(&wp_core::layout_document_pages(&doc, &catalog, &opts))
             } else {
@@ -1138,6 +1303,59 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     "report": report,
                 }))?
             );
+        }
+        Subcommands::GlyphDump { pfb, ppem, em_1000, across_1000, size_50pt, dpi, codes, glyphs, slanted, outlines, contour, flatness, no_cleanup } => {
+            use wp_render::t1;
+            let bytes = fs::read(&pfb)?;
+            let font = t1::Font::parse(&bytes).ok_or("not a readable Type 1 font")?;
+            let ppem = match (ppem, size_50pt) {
+                (Some(p), _) => p,
+                (None, Some(s)) => t1::hints::Scale::ppem_for(s, dpi),
+                (None, None) if em_1000.is_some() => 0,
+                (None, None) => return Err("give --ppem or --size-50pt".into()),
+            };
+            let sized = match em_1000 {
+                Some(em) => match across_1000 {
+                    Some(across) => t1::SizedFont::stretched(&font, across, em),
+                    None => t1::hints::Scale::exact(em, slanted).map(|s| t1::SizedFont::at(&font, s)),
+                },
+                None => t1::SizedFont::new(&font, ppem, slanted),
+            };
+            let mut sized = sized.ok_or("pixels per em out of range (1..=400)")?;
+            sized.clean = !no_cleanup;
+            sized.hints.tolerance = flatness.unwrap_or(sized.hints.tolerance);
+            let mut wanted: Vec<(String, String)> = Vec::new();
+            if let Some(names) = glyphs {
+                wanted.extend(names.split(',').filter(|n| !n.is_empty()).map(|n| (n.to_string(), n.to_string())));
+            } else {
+                for part in codes.as_deref().unwrap_or("33-126").split(',') {
+                    let (a, b) = match part.split_once('-') {
+                        Some((a, b)) => (a.trim().parse::<u32>()?, b.trim().parse::<u32>()?),
+                        None => (part.trim().parse::<u32>()?, part.trim().parse::<u32>()?),
+                    };
+                    for code in a..=b.min(255) {
+                        if let Some(name) = t1::parse::wp_latin_glyph_name(code as u8) {
+                            wanted.push((code.to_string(), name.to_string()));
+                        }
+                    }
+                }
+            }
+            let mut out = serde_json::Map::new();
+            for (key, name) in wanted {
+                let Some(bm) = (if contour { sized.contour(&name) } else { sized.rasterize(&name) }) else { continue };
+                let mut entry = serde_json::json!({
+                    "name": name, "w": bm.width, "h": bm.height, "left": bm.left, "top": bm.top,
+                    "rows": bm.hex_rows(),
+                });
+                if outlines {
+                    // Pixels as decimal text with 5 places would hide the last bit: give 1/65536 px.
+                    entry["polygons"] = serde_json::json!(sized.polygons(&name).unwrap_or_default());
+                }
+                out.insert(key, entry);
+            }
+            println!("{}", serde_json::to_string(&serde_json::json!({
+                "font_name": font.font_name, "ppem": ppem, "slanted": slanted, "glyphs": out,
+            }))?);
         }
         Subcommands::InspectGraphic { file } => {
             let bytes = fs::read(&file)?;
@@ -1356,14 +1574,19 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             to,
             password,
             encrypt_password,
+            fixed_date,
         } => {
+            if let Some(text) = fixed_date.as_deref() {
+                let date = wp_core::dates::DateTime::parse(text)
+                    .ok_or_else(|| format!("--fixed-date: {text} is no date (YYYY-MM-DD)"))?;
+                wp_core::set_import_date(Some((date.year, date.month, date.day)));
+            }
+            let in_fmt = named_format("--from", from.as_deref())?;
+            let to_fmt = named_format("--to", to.as_deref())?;
             let bytes = fs::read(&input)?;
-            let in_fmt = from.as_deref().and_then(wp_core::DocumentFormat::from_name);
             let (doc, detected) =
                 wp_core::import_document(&bytes, in_fmt, Some(&input), password.as_deref())?;
-            let out_fmt = to
-                .as_deref()
-                .and_then(wp_core::DocumentFormat::from_name)
+            let out_fmt = to_fmt
                 .or_else(|| {
                     out.extension()
                         .and_then(|e| e.to_str())
@@ -1397,6 +1620,9 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
             copies,
             pages,
             reverse,
+            booklet,
+            quality,
+            black,
             collate,
             duplex,
             format,
@@ -1420,7 +1646,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                 let bytes = fs::read(&wpd_path)?;
                 let (doc, _) = wp_core::import_document(&bytes, None, Some(&wpd_path), None)?;
                 let renderer = build_renderer(&font_dirs);
-                let layout = renderer.layout_document(&doc, true);
+                let layout = renderer.layout_for_print(&doc, false);
                 let payload_format = match format.to_ascii_lowercase().as_str() {
                     "pdf" => wp_core::PrintPayloadFormat::Pdf,
                     _ => wp_core::PrintPayloadFormat::PostScript,
@@ -1448,6 +1674,13 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                     &layout,
                     provider,
                     &wp_core::PrintJobOptions {
+                        quality: match quality.as_str() {
+                            "draft" => wp_core::PrintQuality::Draft,
+                            "medium" => wp_core::PrintQuality::Medium,
+                            "high" => wp_core::PrintQuality::High,
+                            other => return Err(format!("no print quality {other}").into()),
+                        },
+                        black_only: black,
                         printer_name: printer,
                         copies: copies.max(1),
                         collate,
@@ -1461,6 +1694,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
                             font_embed_mode,
                             page_subset,
                             reverse_order: reverse,
+                booklet: booklet.then_some(wp_core::Booklet::FrontsFirst),
                             ..ExportOptions::default()
                         },
                         dry_run,
@@ -1706,6 +1940,57 @@ mod tests {
         JsonSession::new(config, PageRenderer::with_font_dirs(&[]))
     }
 
+    /// `wp-cli convert --to doc` wrote a WordPerfect file under the name `o.doc` and said ok.
+    #[test]
+    fn convert_refuses_a_format_it_does_not_know() {
+        assert_eq!(named_format("--to", None), Ok(None));
+        assert_eq!(named_format("--to", Some("rtf")), Ok(Some(wp_core::DocumentFormat::Rtf)));
+        assert_eq!(named_format("--from", Some("WP51")), Ok(Some(wp_core::DocumentFormat::Wp51)));
+        let error = named_format("--to", Some("odt")).unwrap_err();
+        assert!(error.contains("unknown --to format 'odt'") && error.contains("rtf"), "{error}");
+        assert!(named_format("--from", Some("pages")).is_err());
+        let error = named_format("--to", Some("doc")).unwrap_err();
+        assert!(error.contains("can only be read"), "{error}");
+        assert_eq!(named_format("--from", Some("doc")), Ok(Some(wp_core::DocumentFormat::Doc)));
+    }
+
+    #[test]
+    fn a_wrong_command_says_what_is_wrong_with_it() {
+        let error = |json: &str| Command::parse(json).unwrap_err().to_string();
+        assert!(error(r#"{"cmd":"insert_text"}"#).contains("missing field `text`"));
+        assert!(error(r#"{"cmd":"set_drop_cap"}"#).contains("missing field `lines`"));
+        assert!(error(r#"{"cmd":"nonsense"}"#).contains("unknown variant `nonsense`"));
+        for chars in ["chars", "text"] {
+            let json = format!(r#"{{"cmd":"insert_overstrike","{chars}":"a/"}}"#);
+            assert!(matches!(Command::parse(&json), Ok(Command::InsertOverstrike { .. })));
+        }
+    }
+
+    /// Right after `insert_table` the cursor is behind the table; the answer was a bare
+    /// `{"ok": false}`.
+    #[test]
+    fn a_table_command_outside_a_table_says_why() {
+        let mut session = test_session();
+        let run = |session: &mut JsonSession, json: &str| {
+            session.execute(Command::parse(json).unwrap()).unwrap()
+        };
+        run(&mut session, r#"{"cmd":"insert_text","text":"Before"}"#);
+        run(&mut session, r#"{"cmd":"press_key","key":"enter"}"#);
+        run(&mut session, r#"{"cmd":"insert_table","cols":2,"rows":2,"cells":["1","2","3","4"]}"#);
+        let formula = r#"{"cmd":"table_set_cell_formula","row":1,"col":1,"formula":"A1*10"}"#;
+        let outside = run(&mut session, formula);
+        assert_eq!(outside["ok"], false);
+        let error = outside["error"].as_str().unwrap_or_default();
+        assert!(error.starts_with("table_set_cell_formula: the cursor is not in a table"), "{outside}");
+        run(&mut session, r#"{"cmd":"table_move_cell","dir":"prev"}"#);
+        let inside = run(&mut session, formula);
+        assert_eq!(inside["ok"], true, "{inside}");
+        assert!(inside.get("error").is_none());
+        let no_cell = run(&mut session, r#"{"cmd":"table_set_cell_formula","row":9,"col":9,"formula":"1+1"}"#);
+        assert_eq!(no_cell["ok"], false);
+        assert!(no_cell["error"].as_str().unwrap_or_default().contains("no such cell"), "{no_cell}");
+    }
+
     #[test]
     fn json_command_deserializes_and_executes() {
         let mut session = test_session();
@@ -1852,6 +2137,8 @@ mod tests {
 
         let ps_resp = s
             .execute(Command::ExportPs {
+                booklet: false,
+                range: None,
                 out: ps_path.clone(),
                 embed_fonts: false,
                 pages: None,
@@ -1865,6 +2152,8 @@ mod tests {
 
         let pdf_resp = s
             .execute(Command::ExportPdf {
+                booklet: false,
+                range: None,
                 out: pdf_path.clone(),
                 embed_fonts: false,
                 pages: None,
@@ -1941,6 +2230,8 @@ mod tests {
         let tmp = std::env::temp_dir().join("wp_cli_phase5_exports");
         let ps_resp = s
             .execute(Command::ExportPs {
+                booklet: false,
+                range: None,
                 out: tmp.join("p5.ps"),
                 embed_fonts: false,
                 pages: None,
@@ -1951,6 +2242,8 @@ mod tests {
             .unwrap();
         let pdf_resp = s
             .execute(Command::ExportPdf {
+                booklet: false,
+                range: None,
                 out: tmp.join("p5.pdf"),
                 embed_fonts: false,
                 pages: None,
@@ -2188,6 +2481,8 @@ mod tests {
 
         let r_ps = session
             .execute(Command::ExportPs {
+                booklet: false,
+                range: None,
                 out: ps_path.clone(),
                 embed_fonts: false,
                 pages: None,
@@ -2198,6 +2493,8 @@ mod tests {
             .unwrap();
         let r_pdf = session
             .execute(Command::ExportPdf {
+                booklet: false,
+                range: None,
                 out: pdf_path.clone(),
                 embed_fonts: false,
                 pages: None,
@@ -2271,6 +2568,8 @@ mod tests {
         let pdf_path = tmp.join("m3_subset.pdf");
         let r_ps = session
             .execute(Command::ExportPs {
+                booklet: false,
+                range: None,
                 out: ps_path.clone(),
                 embed_fonts: true,
                 pages: None,
@@ -2288,6 +2587,8 @@ mod tests {
 
         let r_pdf = session
             .execute(Command::ExportPdf {
+                booklet: false,
+                range: None,
                 out: pdf_path.clone(),
                 embed_fonts: true,
                 pages: Some("2-3".to_string()),
@@ -2357,6 +2658,7 @@ mod tests {
             .execute(Command::PlayMacro {
                 path: Some(wcm_path),
                 source: None,
+                answers: Vec::new(),
             })
             .unwrap();
         assert_eq!(run["ok"], true);
@@ -2615,6 +2917,16 @@ mod tests {
         ] {
             let cmd: json_session::Command = serde_json::from_str(line).unwrap();
             assert_eq!(sess.execute(cmd).unwrap()["ok"], true);
+        }
+    }
+
+    #[test]
+    fn the_manual_page_names_every_command() {
+        use clap::CommandFactory;
+        let page = include_str!("../../../packaging/linux/data/wordexact-cli.1");
+        for cmd in Cli::command().get_subcommands() {
+            let entry = format!(".TP\n.B {}\n", cmd.get_name().replace('-', "\\-"));
+            assert!(page.contains(&entry), "{} is not in the manual page", cmd.get_name());
         }
     }
 }

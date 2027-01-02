@@ -74,7 +74,7 @@ Record clean-room findings in `docs/re/`.
 
 ## 4. Real-World WP `<= 8.1` Test Corpus (Local Only)
 
-Fast path — download and SHA-256-verify the pinned public-domain / permissive [`corpus-v1` GitHub Release](https://github.com/skgsara/wordexact/releases/tag/corpus-v1) into gitignored `reference/corpus/`:
+Fast path — download and SHA-256-verify the pinned public-domain / permissive [`corpus-v1` GitHub Release](https://github.com/skgsara/wordexact/releases/tag/corpus-v1) into gitignored `reference/corpus/` (five files are circulars, copyright International Maritime Organization, and not public domain; see `docs/re/03-corpus-testing.md`, section 6):
 
 ```bash
 python3 scripts/fetch_wpd_corpus.py --from-release
@@ -225,3 +225,45 @@ python3 scripts/diff_phase9_m2.py --wp-cli-only \
 ```
 
 All generated PDFs, Ghostscript renders, live oracle captures (`live_oracle/`), bisect probes (`reference/phase9_m2_probes/`), staged CI Charter fonts (`reference/ci_stage_fonts/`), and parity reports (`reference/ci_parity_m2/`) stay strictly under gitignored `reference/`. See `docs/re/15-longdoc-legal-academic.md` for empirical wire formats, the `0xDC 0x11` collision bisect/fix, live WP 8.1 cross-open quirks, and full verification counts.
+
+## 15. WP's Own Print Output and Glyph Bitmaps (Local Only)
+
+Genuine WP 8.1 PostScript is the print reference and the source of WP's glyph bitmaps. Both scripts
+keep everything under gitignored directories here; nothing of it may be committed.
+
+```bash
+python3 scripts/wp_print_reference.py setup --display 97     # once, about 45 s, needs Docker and Xvfb
+python3 scripts/wp_print_reference.py print some.wpd --out /tmp/ps
+python3 scripts/compare_real_files.py printed --sets native shipped
+python3 scripts/glyph_reference.py collect --faces base       # then: compare --faces base
+```
+
+- `reference/print/xwppmgr`: private copy of Print Manager with one byte changed (why and which:
+  `docs/re/09-postscript-pdf-export.md`, section 1). Used only for the one-time printer setup.
+- `reference/print/wprc/`: the two settings files WP wrote for the printer "Passthru PostScript"
+  with destination Disk. With them `wprint` prints headless.
+- `reference/glyphs/<face>/<size>.json`: WP's bitmaps of the characters 33-126, taken from the
+  Type 3 fonts of its PostScript (`docs/re/29-glyph-rasterizer.md`, section 0.1).
+
+### Free fonts in the lab copy of WP
+
+WP knows a Type 1 face only if `shlib10/wp.drs` lists it, and `shbin10/wpfi` (run without
+arguments) writes that list from the `.pfb`/`.afm` pairs in `/usr/X11R6/lib/X11/fonts/Type1`. To
+print the bundled TeX Gyre fonts with WP, without touching the sysroot:
+
+```bash
+python3 scripts/glyph_reference.py free-setup            # reference/free_fonts/{type1,shlib10}
+python3 scripts/glyph_reference.py collect --free --sizes 3,3.5,4,6,8,8.4,12
+python3 scripts/glyph_reference.py compare --free        # wp-cli glyph-dump against WP's bitmaps
+python3 scripts/glyph_reference.py export                # crates/wp-render/tests/data/wp_glyphs_texgyre.txt
+```
+
+- `reference/free_fonts/type1`: a copy of the Type 1 directory plus the 12 bundled faces (their
+  `.afm` unpacked); `reference/free_fonts/shlib10`: a copy of `shlib10` with the `wp.drs` that
+  `wpfi` wrote for that directory. `wp_print_reference.print_files(type1_dir=, shlib_dir=)` mounts
+  both in place of the originals for one print run.
+- WP's names for the faces are `TeXGyreTermes-`, `TeXGyreTermes- Bold`, `TeXGyreTermes- Italic`,
+  `TeXGyreTermes- Bold Italic` (likewise `TeXGyreHeros-`, `TeXGyreCursor-`); a font code with any
+  other name prints in Roman-WP.
+- `reference/glyphs_free/<face>/<size>.json`: WP's bitmaps of the free fonts. Only these, as the
+  text file written by `export`, may be committed; nothing from `reference/glyphs/` may.

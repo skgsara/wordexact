@@ -1,7 +1,6 @@
 //! Compact delta undo/redo log for `Document`, replacing full-document snapshots.
 
-use crate::codes::Token;
-use crate::document::{Document, PageGeometry};
+use crate::document::{CopiedText, Document, PageGeometry};
 use crate::wpd::{PrefixPacket, WpdPrefix};
 use std::collections::VecDeque;
 use std::mem::size_of;
@@ -16,16 +15,16 @@ pub const DEFAULT_MAX_UNDO_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenPatch {
     pub pos: usize,
-    pub removed: Vec<Token>,
-    pub inserted: Vec<Token>,
+    /// Kept as text and codes, not as tokens: a deleted document would take sixteen times its
+    /// size otherwise.
+    pub removed: CopiedText,
+    pub inserted: CopiedText,
 }
 
 impl TokenPatch {
     /// Approximate heap bytes owned by this patch.
     pub fn estimated_bytes(&self) -> usize {
-        size_of::<Self>()
-            + self.removed.iter().map(estimate_token_bytes).sum::<usize>()
-            + self.inserted.iter().map(estimate_token_bytes).sum::<usize>()
+        size_of::<Self>() + self.removed.estimated_bytes() + self.inserted.estimated_bytes()
     }
 }
 
@@ -105,6 +104,12 @@ impl Default for UndoLog {
 }
 
 impl UndoLog {
+    /// Keep this many entries at most from now on.
+    pub fn set_max_entries(&mut self, most: usize) {
+        self.max_entries = most.max(1);
+        self.evict_excess();
+    }
+
     /// Create a new bounded undo log.
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
@@ -186,6 +191,16 @@ impl UndoLog {
         self.redo.len()
     }
 
+    /// The edits that can be undone, the latest first.
+    pub fn undo_entries(&self) -> impl Iterator<Item = &UndoEntry> {
+        self.undo.iter().rev()
+    }
+
+    /// The edits that can be redone, the next one first.
+    pub fn redo_entries(&self) -> impl Iterator<Item = &UndoEntry> {
+        self.redo.iter().rev()
+    }
+
     pub fn estimated_bytes(&self) -> usize {
         self.undo_bytes.saturating_add(self.redo_bytes)
     }
@@ -198,15 +213,6 @@ impl UndoLog {
     }
 }
 
-fn estimate_token_bytes(tok: &Token) -> usize {
-    let base = size_of::<Token>();
-    match tok {
-        Token::RawFixed { payload, .. } => base + payload.len(),
-        Token::RawVariable(rv) => base + rv.body.len(),
-        _ => base,
-    }
-}
-
 fn estimate_packet_bytes(pkt: &PrefixPacket) -> usize {
     size_of::<PrefixPacket>() + pkt.data.len()
 }
@@ -214,4 +220,33 @@ fn estimate_packet_bytes(pkt: &PrefixPacket) -> usize {
 fn estimate_prefix_bytes(prefix: &WpdPrefix) -> usize {
     size_of::<WpdPrefix>()
         + prefix.packets.iter().map(estimate_packet_bytes).sum::<usize>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_history_lists_the_latest_edit_first() {
+        let mut doc = Document::new();
+        let mut log = UndoLog::default();
+        for word in ["one", "two", "three"] {
+            doc.begin_undo_capture();
+            doc.insert_str(word);
+            log.push(doc.finish_undo_capture(None, None).expect("an edit"));
+        }
+        let typed = |e: &UndoEntry| {
+            let chars = e.token_patches.iter().flat_map(|p| p.inserted.iter());
+            chars.filter_map(|t| t.to_plain_text()).collect::<String>()
+        };
+        let undo: Vec<String> = log.undo_entries().map(typed).collect();
+        assert_eq!(undo, ["three", "two", "one"]);
+        assert_eq!(log.redo_entries().count(), 0);
+        let mut sel = None;
+        log.undo(&mut doc, &mut sel);
+        log.undo(&mut doc, &mut sel);
+        let redo: Vec<String> = log.redo_entries().map(typed).collect();
+        assert_eq!(redo, ["two", "three"], "the next edit to redo comes first");
+        assert_eq!(log.undo_entries().map(typed).collect::<Vec<_>>(), ["one"]);
+    }
 }

@@ -99,8 +99,9 @@ Other known differences:
 
 - With default options WP also writes undo history (`F1`) and spelling state (`D4 5F`). wordexact does
   not. The comparison above therefore turned both off in WP.
-- WP turns Tab after text into an indent (QuickIndent) and ends such lines with `D0 04`. wordexact
-  inserts a tab. Indents that wordexact inserts keep the short form without position.
+- WP ends a line that holds an indent or two alignment codes with `D0 04` instead of `CC`; wordexact
+  writes `CC`. Indents that wordexact inserts keep the short form without position. (The Tab key
+  behind text writes an indent since 2027-01-01, see [note 18](18-native-outline-encoding.md).)
 - Soft returns (`D0 01`) are not written into new documents.
 - Tabs at centre, right, decimal or dot-leader stops, and codes inside headers, footers and
   notes, keep the short form.

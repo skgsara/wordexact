@@ -163,3 +163,90 @@ fn back_tab_in_a_column_or_cell_forgets_the_tabs_it_removes() {
         assert!(glyphs('W') + glyphs('b') > 0);
     }
 }
+
+mod not_documents {
+    use wp_core::{detect_format, import_document, DocumentFormat};
+
+    /// A small generator, so that the "random" file is the same everywhere.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn with_body(magic: &[u8], len: usize) -> Vec<u8> {
+        let mut out = magic.to_vec();
+        out.extend(noise(len));
+        // The two bytes that made the old check take any file for WP 4.2 text.
+        out.extend([0x9D, 0x41, 0x9C, 0x94, 0x42, 0x95]);
+        out
+    }
+
+    /// The audit of 2026-12-31: a 366-byte TIFF, a PNG, a ZIP, random bytes and `/bin/ls` were
+    /// all opened as WP 4.2 text.
+    #[test]
+    fn pictures_archives_and_programs_are_refused() {
+        let mut bmp = b"BM".to_vec();
+        bmp.extend(406u32.to_le_bytes());
+        bmp.extend(noise(400));
+        let mut mz = b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xFF\xFF\x00\x00".to_vec();
+        mz.extend(noise(400));
+        let mut wpg = vec![0xFF, b'W', b'P', b'C', 16, 0, 0, 0, 1, 22, 1, 0, 0, 0, 0, 0];
+        wpg.extend(noise(200));
+        let files: Vec<(&str, Vec<u8>)> = vec![
+            ("tiff-le", with_body(b"II*\0\x08\0\0\0", 350)),
+            ("tiff-be", with_body(b"MM\0*\0\0\0\x08", 350)),
+            ("png", with_body(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 4000)),
+            ("jpeg", with_body(b"\xFF\xD8\xFF\xE0\0\x10JFIF\0", 4000)),
+            ("gif", with_body(b"GIF89a\x10\0\x10\0", 500)),
+            ("bmp", bmp),
+            ("pdf", with_body(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n", 3000)),
+            ("zip", with_body(b"PK\x03\x04\x14\0\0\0\x08\0", 4000)),
+            ("elf", with_body(b"\x7FELF\x02\x01\x01\0\0\0\0\0\0\0\0\0", 4000)),
+            ("mz", mz),
+            ("wpg", wpg),
+            ("random", with_body(b"", 4096)),
+            // Valid UTF-8, and no text: zero bytes, and bytes below 0x20.
+            ("zeros", vec![0u8; 5000]),
+            ("controls", (0..4000u32).map(|i| (i % 0x20) as u8).collect()),
+        ];
+        for (name, bytes) in &files {
+            let result = import_document(bytes, None, None, None);
+            let error = result.err().map(|e| e.to_string());
+            assert!(error.as_ref().is_some_and(|e| e.starts_with("not a document")), "{name}: {error:?}");
+            // A WordPerfect file of another kind keeps its old format name; importing refuses it.
+            if *name != "wpg" {
+                assert_ne!(detect_format(bytes, None), DocumentFormat::Wp42, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn real_wp42_structure_is_still_recognised() {
+        // Margins, a tab set of 104 bytes with NUL bytes inside, bold, text, a centred line.
+        let mut file = vec![0xC0, 10, 74, 10, 74, 0xC0, 0xF1];
+        file.extend([0u8; 104]);
+        file.push(0xF1);
+        file.extend(b"Dear Sir,\x0AThis is \x9Dbold\x9C text.\x0D\x83centred\x0A");
+        assert_eq!(detect_format(&file, None), DocumentFormat::Wp42);
+        let (doc, format) = import_document(&file, None, None, None).unwrap();
+        assert_eq!(format, DocumentFormat::Wp42);
+        assert!(doc.plain_text().contains("This is bold text."), "{:?}", doc.plain_text());
+    }
+
+    #[test]
+    fn text_in_an_old_code_page_is_text_not_wp42() {
+        // "Très bien, déjà vu." in Latin-1 starts no WP 4.2 function that ends.
+        let text = b"Tr\xE8s bien, d\xE9j\xE0 vu. \x9Dx\x9C\r\n";
+        assert_eq!(detect_format(text, None), DocumentFormat::PlainText);
+        assert!(import_document(text, None, None, None).is_ok());
+        // An explicit format is still obeyed.
+        assert!(import_document(text, Some(DocumentFormat::Wp42), None, None).is_ok());
+    }
+}

@@ -42,10 +42,25 @@ same way. Reveal Codes calls them `MRG: NAME`, with a pointed end on the chip of
 show: `02` as text, `06` as red markers (a star with four points), `00` not at all. In the last two
 the parameters do not show either.
 
+**Line ends.** A line can end before the name of a command, after its opening bracket, before its
+closing bracket and after it. Measured with `scripts/wp_line_probe.py` (2026-12-31, right margin 9000, `FIELDNAMES(`
+1336 wide): after text that ends at 8334 the whole `FIELDNAMES(ab)` starts the next line; after text to
+7473 the line ends after the opening bracket; with parameters that reach 8967 or 8978, also ones with a
+space in them, the next line holds the closing bracket alone, or the bracket and the `x` typed after it.
+When the bracket still fits and the text after it does not (`FIELD(abcdefgh)` to 8959, then `, tail`),
+the line ends after the bracket and the next one starts with the comma.
+In the data file `tests/fixtures/phase9_m4_data.wpd` WP ends the first line after `Balance` and marks
+the place with `BC`. WP's window shows that file on 5 pages, as wordexact does.
+
 **File type.** Packet `0x56` (2 bytes): 1 form file, 2 data in a table, 4 data as text. Packet `0x59`
 names the associated file. Without `0x56` WP does not show its merge bar. The first merge code that
 wordexact inserts makes a document a form or a data file (index flags `08`, use count 1). A merged document
 has neither packet.
+
+**Line ends at merge codes** (WP's print of the shipped forms, 2027-01-02). A line can end in front of the text of a
+code and behind it. Behind it only if the next word fits on a line of its own; the word goes on to the next space,
+with the texts of further codes in it. A longer one (`Name;Name)VARIABLE(Name)`) fills the line and is divided
+between two letters.
 
 **Not merge codes.** `0xDB 0x00` is Counter Increase. `0xDB 0x01`-`0x09` raise the numbers WP keeps
 itself: box, page, secondary page, chapter, volume, paragraph, footnote, endnote and line number
@@ -72,7 +87,8 @@ secondary page, chapter and volume numbers follow them (see
   those of the data file. A form that runs either for every record never ends in WP; wordexact stops it.
 - `MRGCMND` puts its parameters into the result as they are, codes included, without running them.
 - `LOOK` leaves its variable empty when no key is pressed.
-- `PRINT` prints the text made so far and takes it out of the result. wordexact leaves it there and warns.
+- `PRINT` prints the text made so far and takes it out of the result. So does the window of wordexact, after
+  asking; without a printer the text stays and the report says so ([note 40](40-tools-menu.md)).
 - `ONERROR` and `ONCANCEL` have no effect in a merge without errors. With the name of a label that does not
   exist WP stops the merge with an error.
 - A label form or subdivision at the start of a form is written once, not for every record.
@@ -82,10 +98,70 @@ DEFAULT, DOCUMENT, FIELD, FIRSTCAP, FOREACH, FORNEXT, GETSTRING, GO, the four IF
 LABEL, LOOK, MRGCMND, NESTDATA, NESTFORM, NEXT, NEXTRECORD, NTOC, PAGEOFF, PAGEON, POSTNET, QUIT, the three RETURNs,
 STOP, STRLEN, STRPOS, SUBSTDATA, SUBSTFORM, SUBSTR, SWITCH, TOLOWER, TOUPPER, VARIABLE, WHILE.
 
-PRINT, SYSTEM, CHAINMACRO, EMBEDMACRO and NESTMACRO do nothing and add a warning to the report: a form
-must not start programs or macros. The commands about the screen, the keys and the speed of a merge that
-someone watches do nothing; WP's results without anybody at the keys are the same. Files named by a form are only looked for in the folder of the form. Work, output and
-depth are limited, so a form that never ends stops with a warning.
+PRINT, CHAINMACRO, EMBEDMACRO and NESTMACRO depend on who merges: the window asks the person first, `wp-cli`
+plays macros only when told where they are, and otherwise the report has a warning. SYSTEM is in note 40. Files named by a form are only looked for in the folder of the form.
+Work, output and depth are limited, so a form that never ends stops with a warning.
+
+**The commands about the screen, the keys and the speed of a merge (live WP 8.1, 2027-01-01).** For
+each, the form `A FIELD(Name) ` command ` B FIELD(Tier) end` was merged with a data file of two
+records by `MergeRun (FormFile!; ..; DataFile!; ..; ToNewDoc!)` in WP and by wordexact, and the two
+results were compared code for code:
+
+| Command | WP 8.1 | wordexact |
+|---|---|---|
+| BEEP, CANCELOFF, CANCELON, DISPLAYSTOP, PROCESSON, PROCESSOFF, REWRITE, STEPOFF, FEPOFF, FEPON | the text as without the command | equal; warning "is skipped" |
+| ONCANCEL(x), ONERROR(x), PROMPT(Say), STATUSPROMPT(Say), WAIT(5) | the text as without the command | equal; warning |
+| STEPON, STEPON with a STEPOFF later | WP waits for a key after every letter it writes; with the space bar pressed until the end (third round) the same text and codes as without the command | equal; warning |
+| REPEATROW | see below | built |
+
+**REPEATROW.** A form `Top`, then a table with a header row, a row `FIELD(Name)` | `FIELD(Tier)REPEATROW`
+and, in a second run, a last row `last` | `row`. WP's result is one document without a page break:
+`Top`, one table with the header row, one row for each record (`Alice` | `Gold`, `Bob` | `Std`) and
+the last row. The same form without REPEATROW gives the whole form once for each record with a
+hard page between, as before. wordexact now writes the form once and the row that holds REPEATROW
+once for each record (`repeated_row` in `merge_engine.rs`); both results equal WP's code for code,
+and WP opens and saves wordexact's result with all rows. Outside a table row (in
+plain text, in front of a table, behind one) the command does nothing in WP: every record gets the
+whole form on a page of its own. wordexact does the same and says so in a warning.
+
+The second review merged three more forms with three records. REPEATROW in the first cell of a
+table of one row, and a form with a header row, the repeated row and a last row that holds
+`FIELD(Who)` (WP fills it from the last record), equal WP's result code for code. REPEATROW in
+two rows, in two tables, or twice in one row: the first one uses all records, and the text up to
+the row of the second still has the last record. The row of the second comes once, and from there on
+only the first field of the data file has a value, that of the last record; the others are empty.
+(With the command twice in one row this begins behind the row.) wordexact does this since the
+third round. Nine forms with three records were merged in both programs, seven with REPEATROW and
+two with STEPON; all nine results are equal code for code.
+
+Five more forms in the review: three are equal (REPEATROW beside a condition; in a table and before it; fields
+behind the table). Two are not, both with a field behind the command: with REPEATROW in front of the
+fields of its row (`{REPEATROW}{Tier}`, `{Name}`), `{Note}` in the next row is empty in WP and has the
+value of the last record here; with the command in three rows, `{Tier}` behind the second command
+still has its value in WP and is empty here.
+
+**The rule behind this (live, 2027-01-02).** After WP has looked for another record and found none, the last record
+is still there, with one exception: the field that is last in the data file is empty if it is the first one the
+form asks for from then on and was not asked for before in this record. So it makes no difference in which row the
+field stands. `PastEnd` in `merge_engine.rs` does this. 30 of 30 forms of four rounds (REPEATROW in one, two and
+three rows, before and behind fields, twice in a row, with conditions, with one to three records) equal WP's code for
+code, the two forms above among them. The sentence about "only the first field" above describes one case of it.
+
+**SYSTEM in tables (live, 2027-01-02).** `SYSTEM(row)`, `(column)` and `(cell)` give the place in the table of the
+result, `SYSTEM(line)` the line with its decimals, as `1.0`, and `(footnote)` and `(endnote)` the number of the last
+note. Four forms equal. `line` needs a layout, which `MergeHost::lay_out` makes; the window and the macros use rough
+widths for it.
+
+**Empty lines (live, 2027-01-02).** A line whose field is empty goes. If the last field of the line is one that the data file does not
+have, the line stays. Nine forms equal.
+
+**EMBEDMACRO** fails in WP 8.1 for Linux itself: it reports that the macro it has just written to its temporary
+directory does not exist. wordexact plays the macro. **STEPON** waits for a key after every step in WP; a merge here
+runs without showing its steps, so the command is passed over with a warning.
+
+**Envelopes in macros.** `MergeEnvelope (On!)` with the text between `MergeEnvelopeDefinitionBegin` and `...End` gives one
+envelope for each record, behind all letters, each on a page of its own. 2 of 2 forms equal. The codes that
+the dialog Envelopes... writes for the size of the paper were not compared.
 
 **Checked:** Corel's `form.ltr` merged with its address data file gives 8 records whose 187 lines of
 text equal WP's own merge. Before this change wordexact found 3 records and filled no field. WP in turn
@@ -184,10 +260,16 @@ with block protect. `0xD2 0x03` is no column type but **Col Border**: with a bor
 that of boxes (see [23](23-native-graphics.md)) with a fifth edge, bit `10`: the line between columns.
 wordexact draws that line with its thickness, colors and parallel lines, but not dashed. Borders with
 outer edges ("Column All" and all box styles) show in WP half the column spacing outside the outer
-columns, and its window then shows no line between them. wordexact does not draw outer edges.
+columns, and its window then shows no line between them.
+
+The code stands in front of the one that defines the columns. Measured in live WP 8.1 with seven documents
+(borders Single, Double, Thick, Column All and Column Between, a fill, 2 and 3 columns, spaces of 300 to 1200 WPU): the top line begins
+where the columns would begin, 33 WPU stand between it and the text, and 33 WPU are left under the last line of text,
+beside the bottom line. A fill alone takes no room and ends at the margins. wordexact draws it so, within a pixel.
 
 ## What remains
 
 - After a loop whose start is past its end, WP leaves another value in the variable than wordexact.
-- Outer edges and dashes of column borders.
+- Dashes of column borders, and a border whose code stands within the columns: only its line between them is drawn.
+- A border around columns that go on on the next page was not compared; wordexact closes it on every page.
 - Draft and Two-Page view show each label as a page.

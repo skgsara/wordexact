@@ -5,7 +5,7 @@
 //! zero timestamps, and zero random IDs so output bytes are bit-for-bit
 //! identical across Linux, macOS, and Windows.
 
-use crate::sheet::compose_sheets;
+use crate::sheet::{booklet_sheets, compose_sheets};
 use crate::afm::AfmMetrics;
 use crate::codes::PageNumberMethod;
 use crate::graphics::{DecodedGraphic, DecodedRaster, SharedGraphic};
@@ -17,6 +17,8 @@ use thiserror::Error;
 /// Errors returned by configurable PostScript / PDF export APIs.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ExportError {
+    #[error("For booklet printing, each page must be a 1x2 or 2x1 label/subdivided page.")]
+    NotABooklet,
     #[error("invalid PFB Type 1 font data: {0}")]
     InvalidPfb(String),
     #[error("invalid page subset specification '{0}'")]
@@ -188,12 +190,23 @@ pub struct ExportMetadata {
     pub keywords: Option<String>,
 }
 
+/// The order in which WP 8.1 prints the sides of a booklet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Booklet {
+    /// First the front of every sheet, then every back: the paper is turned by hand.
+    FrontsFirst,
+    /// The back follows its front, for a printer that prints on both sides.
+    TwoSided,
+}
+
 /// Options controlling deterministic PostScript and PDF 1.4 export.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportOptions {
     pub font_embed_mode: FontEmbedMode,
     pub page_subset: PageSubset,
     pub reverse_order: bool,
+    /// The pages of a booklet: two beside each other on a sheet, in the order for folding.
+    pub booklet: Option<Booklet>,
     pub emit_page_labels: bool,
     pub metadata: ExportMetadata,
 }
@@ -204,6 +217,7 @@ impl Default for ExportOptions {
             font_embed_mode: FontEmbedMode::Base14,
             page_subset: PageSubset::All,
             reverse_order: false,
+            booklet: None,
             emit_page_labels: true,
             metadata: ExportMetadata::default(),
         }
@@ -317,7 +331,7 @@ pub fn unicode_to_winansi_opt(ch: char) -> Option<u8> {
         '’' => 0x92,
         '“' => 0x93,
         '”' => 0x94,
-        '•' => 0x95,
+        '•' | '∙' => 0x95,
         '–' => 0x96,
         '—' => 0x97,
         '˜' => 0x98,
@@ -478,6 +492,36 @@ pub fn adobe_symbol_to_unicode(byte: u8) -> Option<char> {
     ADOBE_SYMBOL_MAP
         .iter()
         .find_map(|&(b, mapped)| (b == byte).then_some(mapped))
+}
+
+/// How a character that no font of a printer has is drawn instead of `?`.
+enum Missing {
+    /// By the Latin letter that looks the same.
+    Like(char),
+    Strokes(crate::stroke_signs::StrokeSign),
+}
+
+fn missing_character(ch: char) -> Option<Missing> {
+    if is_box_drawing_char(ch) || unicode_to_winansi_opt(ch).is_some() || unicode_to_adobe_symbol(ch).is_some() {
+        return None;
+    }
+    let like = crate::stroke_signs::latin_look_alike(ch).map(Missing::Like);
+    like.or_else(|| crate::stroke_signs::stroke_sign(ch).map(Missing::Strokes))
+}
+
+/// The polylines of a drawn character in hundredths of a point, the width of their pen, and whether they are
+/// filled and whether they are paper.
+fn stroke_lines(sign: &crate::stroke_signs::StrokeSign, x_c: i64, y_c: i64, size_c: i64, bold: bool) -> Vec<(Vec<(i64, i64)>, i64, bool, bool)> {
+    let pen = if bold { 80 } else { 42 };
+    let at = |em: i32| (i64::from(em) * size_c).div_euclid(1000);
+    let lines = sign.strokes.iter().map(|stroke| {
+        let mut points: Vec<(i64, i64)> = stroke.points.iter().map(|&(x, y)| (x_c + at(x), y_c + at(y))).collect();
+        if points.len() == 1 {
+            points.push(points[0]);
+        }
+        (points, at(if stroke.dot { pen * 3 / 2 } else if stroke.filled { pen / 4 } else { pen }).max(1), stroke.filled, stroke.paper)
+    });
+    lines.collect()
 }
 
 fn should_route_to_symbol(ch: char) -> Option<u8> {
@@ -745,6 +789,20 @@ fn format_byte_literal(byte: u8) -> String {
     s
 }
 
+/// A code, free in WinAnsiEncoding, for the glyph with which WP prints the typographic apostrophe in
+/// the fonts of a PostScript printer (`docs/re/09`).
+const PRINTED_QUOTES: [(u8, &str, char); 1] = [(0x81, "quotesingle", '’')];
+
+/// The string of a letter of the text.
+fn format_text_glyph(ch: char, style: &FontStyle) -> String {
+    if ch == '∙' && style.family.starts_with("Printer ") {
+        // The small bullet, character 4,3, is the printer's `periodcentered`.
+        return format_glyph_string('·');
+    }
+    let own = PRINTED_QUOTES.iter().find(|quote| quote.2 == ch && style.family.starts_with("Printer "));
+    own.map_or_else(|| format_glyph_string(ch), |quote| format_byte_literal(quote.0))
+}
+
 /// Format a literal PostScript/PDF string for a single character.
 fn format_glyph_string(ch: char) -> String {
     format_byte_literal(char_to_winansi(ch))
@@ -923,7 +981,8 @@ fn glyph_fg_rgb(g: &PositionedGlyph) -> (u8, u8, u8) {
     if g.reverse_video {
         (255, 255, 255)
     } else if g.redline {
-        (191, 0, 0)
+        // As WP prints it.
+        (255, 64, 64)
     } else {
         (g.color_rgb[0], g.color_rgb[1], g.color_rgb[2])
     }
@@ -977,7 +1036,7 @@ fn decoration_rules_centipt(
     }
     if g.strikeout {
         let y_c = page_y_centipt(page_height_wpu, g.baseline_y_wpu - g.strikeout_offset_wpu);
-        rules.push((x_c, y_c, w_c, thick_c));
+        rules.push((x_c, y_c, w_c, wpu_to_centipt(10)));
     }
     rules
 }
@@ -1042,6 +1101,36 @@ enum ResolvedFont {
     },
 }
 
+/// The ASCII quotes as WP prints them, and what they mean when text is copied from a PDF.
+const CURLY_QUOTES: [(u8, &str); 2] = [(39, "quoteright"), (96, "quoteleft")];
+const QUOTES_TO_UNICODE: &str = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /WEQuotesToUnicode def\n\
+/CMapType 2 def\n1 begincodespacerange\n<20> <FF>\nendcodespacerange\n3 beginbfchar\n<27> <0027>\n<60> <0060>\n<81> <2019>\n\
+endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
+
+/// Codes whose glyph is not that of WinAnsiEncoding, in every font.
+fn base14_differences() -> impl Iterator<Item = (u8, &'static str)> {
+    CURLY_QUOTES.into_iter().chain(PRINTED_QUOTES.map(|(code, glyph, _)| (code, glyph)))
+}
+
+/// Codes whose glyph in an embedded font is not that of WinAnsiEncoding: curly quotes and superscripts.
+fn pdf_overrides(afm: &AfmMetrics) -> Vec<(u8, &'static str)> {
+    let mut all: Vec<_> = base14_differences().filter(|(_, glyph)| afm.widths_by_name.contains_key(*glyph)).collect();
+    all.extend(superior_digit_overrides(afm));
+    all
+}
+
+/// Codes whose glyph in an embedded font is not that of the PostScript prologue.
+fn ps_overrides(afm: &AfmMetrics) -> Vec<(u8, &'static str)> {
+    let mut all: Vec<_> = [(39, "quoteright", "quotesingle"), (96, "quoteleft", "grave"), (0x81, "quotesingle", "quoteright")]
+        .into_iter()
+        .filter(|(_, curly, _)| !afm.widths_by_name.contains_key(*curly))
+        .map(|(code, _, straight)| (code, straight))
+        .collect();
+    all.extend(superior_digit_overrides(afm));
+    all
+}
+
 /// WinAnsi codes of superscript digits that an embedded font (such as TeX Gyre) names
 /// `two.superior` instead of the standard `twosuperior`; empty for conventionally named fonts.
 fn superior_digit_overrides(afm: &AfmMetrics) -> Vec<(u8, &'static str)> {
@@ -1056,6 +1145,11 @@ fn superior_digit_overrides(afm: &AfmMetrics) -> Vec<(u8, &'static str)> {
     })
     .map(|(code, _, own)| (code, own))
     .collect()
+}
+
+/// How far the shadow of a letter stands from it.
+fn shadow_offset_centipt(g: &PositionedGlyph) -> i64 {
+    i64::from(g.style.size_50pt) / 10
 }
 
 /// Text matrix that slants letters as WP 8.1 does for a font without italics: 15 to 64.
@@ -1168,7 +1262,7 @@ impl FontRegistry {
                             } = prim
                             {
                                 let st = FontStyle {
-                                    family: crate::layout::DEFAULT_FONT_FAMILY.into(),
+                                    family: crate::graphics::TEXT_FAMILY.into(),
                                     size_50pt: *size_50pt,
                                     bold: *bold,
                                     italic: false,
@@ -1239,7 +1333,10 @@ pub fn export_postscript_with_options(
         .page_subset
         .select_indices(layout.pages.len(), options.reverse_order)?;
     let refs: Vec<&PageLayout> = indices.into_iter().map(|i| &*layout.pages[i]).collect();
-    let sheets = compose_sheets(&refs);
+    let sheets = match options.booklet {
+        Some(order) => booklet_sheets(&refs, order == Booklet::TwoSided).ok_or(ExportError::NotABooklet)?,
+        None => compose_sheets(&refs),
+    };
     let refs: Vec<&PageLayout> = sheets.iter().map(AsRef::as_ref).collect();
     Ok(export_postscript_pages(&refs, options, fonts))
 }
@@ -1311,15 +1408,17 @@ fn export_postscript_pages(
     ps.push_str("%%BeginProlog\n");
     ps.push_str("/WE_Dict 16 dict def\n");
     ps.push_str("WE_Dict begin\n");
-    // Re-encode any Base-14 or embedded Type 1 font to exact PDF WinAnsiEncoding parity.
+    // Re-encode any Base-14 or embedded Type 1 font to the PDF's encoding: WinAnsiEncoding with the two
+    // ASCII quotes of Adobe's StandardEncoding, which are curly. WP prints these.
     ps.push_str("/WE_MakeWinAnsi {\n");
     ps.push_str("  exch findfont dup length dict begin\n");
     ps.push_str("    { 1 index /FID ne { def } { pop pop } ifelse } forall\n");
     ps.push_str("    ISOLatin1Encoding dup length array copy\n");
-    ps.push_str("    dup 39 /quotesingle put\n");
+    ps.push_str("    dup 39 /quoteright put\n");
     ps.push_str("    dup 45 /hyphen put\n");
-    ps.push_str("    dup 96 /grave put\n");
+    ps.push_str("    dup 96 /quoteleft put\n");
     ps.push_str("    dup 128 /Euro put\n");
+    ps.push_str("    dup 129 /quotesingle put\n");
     ps.push_str("    dup 130 /quotesinglbase put\n");
     ps.push_str("    dup 131 /florin put\n");
     ps.push_str("    dup 132 /quotedblbase put\n");
@@ -1382,7 +1481,7 @@ fn export_postscript_pages(
             let _ = writeln!(ps, "/{name} /WE_{name} WE_MakeWinAnsi");
         }
         if let ResolvedFont::Embedded { afm, .. } = rf {
-            let overrides = superior_digit_overrides(afm);
+            let overrides = ps_overrides(afm);
             if !overrides.is_empty() {
                 let _ = writeln!(ps, "/WE_{name} findfont dup length dict begin");
                 ps.push_str("  { 1 index /FID ne { def } { pop pop } ifelse } forall\n");
@@ -1771,6 +1870,12 @@ fn equation_as_layout_line(
     crate::layout::LayoutLine {
         tab_ends: Vec::new(),
         boxes: Vec::new(),
+        end_x_wpu: ox + eq.width_wpu,
+        grown_wpu: 0,
+        measured: Vec::new(),
+        cell: None,
+        spread: None,
+        part: None,
         line_index: 0,
         start_token: 0,
         end_token: 0,
@@ -1811,10 +1916,10 @@ fn vector_text_runs(
         i64::from(gbox.content_h_wpu.max(1)),
         vh,
     ))
-    .clamp(200, 12_000) as u32;
+    .clamp(20, 12_000) as u32;
     let size_c = size_50pt_to_centipt(scaled_50pt);
     let style = FontStyle {
-        family: crate::layout::DEFAULT_FONT_FAMILY.into(),
+        family: crate::graphics::TEXT_FAMILY.into(),
         size_50pt: scaled_50pt,
         bold,
         italic: false,
@@ -1875,6 +1980,8 @@ fn emit_ps_rect_stroke(
     t_c: i64,
 ) {
     let th = t_c.max(6).min(w_c.max(6)).min(h_c.max(6));
+    // The line lies on the edge, half of it outside.
+    let (x_c, y_bot_c, w_c, h_c) = (x_c - th / 2, y_bot_c - th / 2, w_c + th, h_c + th);
     for (rx, ry, rw, rh) in [
         (x_c, y_bot_c + h_c - th, w_c, th),
         (x_c, y_bot_c, w_c, th),
@@ -2037,21 +2144,15 @@ fn render_ps_graphics_box(
                         y1,
                         stroke_rgb,
                         stroke_wpu,
-                        dashed,
+                        ..
                     } => {
                         emit_ps_rgb(ps, cur_rgb, (stroke_rgb[0], stroke_rgb[1], stroke_rgb[2]));
                         let lw = vec_stroke_centipt(gbox, vw, *stroke_wpu);
                         let p0 = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x0, *y0);
                         let p1 = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x1, *y1);
                         let _ = writeln!(ps, "{} setlinewidth", fmt_centipt(lw));
-                        if *dashed {
-                            ps.push_str("[4 3] 0 setdash\n");
-                        }
                         emit_ps_poly_path(ps, &[p0, p1], false);
                         ps.push_str("stroke\n");
-                        if *dashed {
-                            ps.push_str("[] 0 setdash\n");
-                        }
                     }
                     VectorPrimitive::Rect {
                         x,
@@ -2123,7 +2224,7 @@ fn render_ps_graphics_box(
                         stroke_wpu,
                     } => {
                         let pts: Vec<(i64, i64)> =
-                            crate::graphics::ellipse_polygon_points(*cx, *cy, *rx, *ry, 36)
+                            crate::graphics::ellipse_polygon_points(*cx, *cy, *rx, *ry, 72)
                                 .into_iter()
                                 .map(|p| vec_pt_centipt(gbox, vw, vh, page_height_wpu, p[0], p[1]))
                                 .collect();
@@ -2245,6 +2346,7 @@ fn render_ps_graphics_box(
                         size_50pt,
                         rgb,
                         bold,
+                        ..
                     } => {
                         let (style, _x_c, y_c, size_c, runs) =
                             vector_text_runs(gbox, vw, vh, page_height_wpu, *x, *y, text, *size_50pt, *bold);
@@ -2267,6 +2369,16 @@ fn render_ps_graphics_box(
                             }
                             let _ = writeln!(ps, "{lit} {} {} T", fmt_centipt(rx_c), fmt_centipt(y_c));
                         }
+                    }
+                    VectorPrimitive::Shaded { points, x, y, w, h, raster, .. } => {
+                        let place = |[x, y]: [i32; 2]| vec_pt_centipt(gbox, vw, vh, page_height_wpu, x, y);
+                        let points: Vec<_> = points.iter().map(|p| place(*p)).collect();
+                        let (a, b) = (place([*x, *y]), place([x.saturating_add(*w), y.saturating_add(*h)]));
+                        ps.push_str("gsave\n");
+                        emit_ps_poly_path(ps, &points, true);
+                        ps.push_str("eoclip newpath\n");
+                        emit_ps_raster(ps, a.0, b.1, b.0 - a.0, a.1 - b.1, raster, images);
+                        ps.push_str("grestore\n");
                     }
                     VectorPrimitive::Raster {
                         x,
@@ -2319,8 +2431,7 @@ fn render_ps_graphics_box(
                     y0_wpu: oy + rule.y0_wpu,
                     x1_wpu: ox + rule.x1_wpu,
                     y1_wpu: oy + rule.y1_wpu,
-                    thickness_wpu: rule.thickness_wpu,
-                    rgb: rule.rgb,
+                    ..*rule
                 };
                 emit_ps_rgb(ps, cur_rgb, (shifted.rgb[0], shifted.rgb[1], shifted.rgb[2]));
                 let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, &shifted);
@@ -2335,10 +2446,10 @@ fn render_ps_graphics_box(
             }
             if !eq.segments.is_empty() {
                 let saved_rgb = *cur_rgb;
-                ps.push_str("gsave\n0 setlinecap 0 setlinejoin\n");
+                ps.push_str("gsave\n1 setlinecap 1 setlinejoin\n");
                 for seg in &eq.segments {
                     emit_ps_rgb(ps, cur_rgb, (seg.rgb[0], seg.rgb[1], seg.rgb[2]));
-                    let lw = wpu_to_centipt(seg.thickness_wpu.max(12));
+                    let lw = wpu_to_centipt(seg.thickness_wpu.max(4));
                     let x0 = wpu_to_centipt(ox + seg.x0_wpu);
                     let y0 = page_y_centipt(page_height_wpu, oy + seg.y0_wpu);
                     let x1 = wpu_to_centipt(ox + seg.x1_wpu);
@@ -2363,9 +2474,9 @@ fn render_ps_graphics_box(
     }
 
     // 3. Border rules.
-    for rule in &gbox.border_rules {
+    for rule in gbox.border_rules.iter().flat_map(crate::layout::LayoutRule::pieces) {
         emit_ps_rgb(ps, cur_rgb, (rule.rgb[0], rule.rgb[1], rule.rgb[2]));
-        let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, rule);
+        let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, &rule);
         let _ = writeln!(
             ps,
             "{} {} {} {} TF",
@@ -2436,10 +2547,10 @@ fn render_ps_page_body(
             fmt_centipt(h_c)
         );
     }
-    for rule in layout.table_rules.iter().chain(layout.footnote_rules.iter()) {
+    for rule in layout.table_rules.iter().chain(layout.footnote_rules.iter()).flat_map(crate::layout::LayoutRule::pieces) {
         let rgb = (rule.rgb[0], rule.rgb[1], rule.rgb[2]);
         emit_ps_rgb(ps, &mut cur_rgb, rgb);
-        let (rx, ry, rw, rh) = rule_rect_centipt(layout.page_height_wpu, rule);
+        let (rx, ry, rw, rh) = rule_rect_centipt(layout.page_height_wpu, &rule);
         let _ = writeln!(
             ps,
             "{} {} {} {} TF",
@@ -2458,19 +2569,53 @@ fn render_ps_page_body(
         }
     }
 
-    render_ps_lines(
-        ps,
-        layout.all_drawable_lines().into_iter(),
-        layout.page_height_wpu,
-        registry,
-        &mut cur_font,
-        &mut cur_rgb,
-    );
+    render_ps_text(ps, layout, registry, &mut cur_font, &mut cur_rgb);
 
     for gbox in &layout.graphics_boxes {
         if gbox.wrap == crate::codes::BoxWrapType::NoWrapInFront {
             render_ps_graphics_box(ps, gbox, layout.page_height_wpu, registry, &mut cur_font, &mut cur_rgb, images);
         }
+    }
+}
+
+/// The text of a page, with its printer commands where they stand in it.
+fn render_ps_text(
+    ps: &mut String,
+    layout: &PageLayout,
+    registry: &FontRegistry,
+    cur_font: &mut Option<(String, i64)>,
+    cur_rgb: &mut (u8, u8, u8),
+) {
+    let all = layout.all_drawable_lines();
+    if layout.printer_commands.is_empty() {
+        return render_ps_lines(ps, all, layout.page_height_wpu, registry, cur_font, cur_rgb);
+    }
+    let mut commands = layout.printer_commands.iter().peekable();
+    let send = |ps: &mut String, command: &crate::typesetting::PrinterCommand, cur_font: &mut Option<(String, i64)>| {
+        let bytes = command.bytes().unwrap_or_default();
+        ps.extend(bytes.iter().filter(|b| b.is_ascii()).map(|b| char::from(*b)));
+        ps.push('\n');
+        // The command may have changed the font.
+        *cur_font = None;
+    };
+    for line in all {
+        let part = |ps: &mut String, cur_font: &mut _, cur_rgb: &mut _, glyphs: &[PositionedGlyph]| {
+            let part = crate::layout::LayoutLine { glyphs: glyphs.to_vec(), ..line.clone() };
+            render_ps_lines(ps, [&part], layout.page_height_wpu, registry, cur_font, cur_rgb);
+        };
+        let mut rest = &line.glyphs[..];
+        while let Some((token, command)) = commands.peek() {
+            let Some(at) = rest.iter().position(|g| g.token_index > *token) else { break };
+            let (before, after) = rest.split_at(at);
+            part(ps, cur_font, cur_rgb, before);
+            send(ps, command, cur_font);
+            rest = after;
+            commands.next();
+        }
+        part(ps, cur_font, cur_rgb, rest);
+    }
+    for (_, command) in commands {
+        send(ps, command, cur_font);
     }
 }
 
@@ -2528,12 +2673,32 @@ fn render_ps_lines<'a>(
             let x_c = wpu_to_centipt(g.x_wpu);
             let y_c = page_y_centipt(page_height_wpu, g.baseline_y_wpu);
             let size_c = size_50pt_to_centipt(g.style.size_50pt);
+            let missing = missing_character(g.ch);
+            if let Some(Missing::Strokes(sign)) = &missing {
+                emit_ps_rgb(ps, cur_rgb, fg_rgb);
+                // The comment says which character this is, for scripts that read the file.
+                let _ = writeln!(ps, "% U+{:04X} {} {}", u32::from(g.ch), fmt_centipt(x_c), fmt_centipt(y_c));
+                ps.push_str("gsave 1 setlinecap 1 setlinejoin\n");
+                for (points, pen, filled, paper) in stroke_lines(sign, x_c, y_c, size_c, g.style.bold || g.style.family.contains("Bold")) {
+                    let _ = writeln!(ps, "{} setlinewidth", fmt_centipt(pen));
+                    for (i, (x, y)) in points.iter().enumerate() {
+                        let op = if i == 0 { "moveto" } else { "lineto" };
+                        let start = if i == 0 { "newpath " } else { "" };
+                        let _ = writeln!(ps, "{start}{} {} {op}", fmt_centipt(*x), fmt_centipt(*y));
+                    }
+                    let paint = if filled { "closepath gsave fill grestore stroke" } else { "stroke" };
+                    let _ = if paper { writeln!(ps, "gsave 1 setgray {paint} grestore") } else { writeln!(ps, "{paint}") };
+                }
+                ps.push_str("grestore\n");
+                continue;
+            }
+            let shown = if let Some(Missing::Like(latin)) = missing { latin } else { g.ch };
             let (ps_font_id, lit) = if let Some(sym_byte) = should_route_to_symbol(g.ch) {
                 ("/Symbol".to_string(), format_byte_literal(sym_byte))
             } else {
                 let font_name = registry.font_name_for(&g.style);
                 let slanted = if registry.is_slanted(&g.style) { "_Slanted" } else { "" };
-                (format!("/WE_{font_name}{slanted}"), format_glyph_string(g.ch))
+                (format!("/WE_{font_name}{slanted}"), format_text_glyph(shown, &g.style))
             };
 
             if cur_font
@@ -2544,16 +2709,16 @@ fn render_ps_lines<'a>(
                 *cur_font = Some((ps_font_id, size_c));
             }
             if g.shadow {
-                emit_ps_rgb(ps, cur_rgb, (128, 128, 128));
-                let _ = writeln!(
-                    ps,
-                    "{lit} {} {} T",
-                    fmt_centipt(x_c + 60),
-                    fmt_centipt(y_c - 60)
-                );
+                // As WP prints it: the letter a twentieth of the size lower and further right, and over it an
+                // outlined white one.
+                let off = shadow_offset_centipt(g);
+                emit_ps_rgb(ps, cur_rgb, fg_rgb);
+                let _ = writeln!(ps, "{lit} {} {} T", fmt_centipt(x_c + off), fmt_centipt(y_c - off));
+                emit_ps_rgb(ps, cur_rgb, (255, 255, 255));
+                let _ = writeln!(ps, "{lit} {} {} T", fmt_centipt(x_c), fmt_centipt(y_c));
             }
             emit_ps_rgb(ps, cur_rgb, fg_rgb);
-            if g.outline {
+            if g.outline || g.shadow {
                 let _ = writeln!(ps, "{lit} {} {} TO", fmt_centipt(x_c), fmt_centipt(y_c));
             } else {
                 let _ = writeln!(ps, "{lit} {} {} T", fmt_centipt(x_c), fmt_centipt(y_c));
@@ -2605,7 +2770,10 @@ pub fn export_pdf_with_options(
         .page_subset
         .select_indices(layout.pages.len(), options.reverse_order)?;
     let refs: Vec<&PageLayout> = indices.into_iter().map(|i| &*layout.pages[i]).collect();
-    let sheets = compose_sheets(&refs);
+    let sheets = match options.booklet {
+        Some(order) => booklet_sheets(&refs, order == Booklet::TwoSided).ok_or(ExportError::NotABooklet)?,
+        None => compose_sheets(&refs),
+    };
     let refs: Vec<&PageLayout> = sheets.iter().map(AsRef::as_ref).collect();
     Ok(export_pdf_pages(&refs, options, fonts))
 }
@@ -2629,6 +2797,8 @@ fn emit_pdf_rect_stroke(
     t_c: i64,
 ) {
     let th = t_c.max(6).min(w_c.max(6)).min(h_c.max(6));
+    // The line lies on the edge, half of it outside.
+    let (x_c, y_bot_c, w_c, h_c) = (x_c - th / 2, y_bot_c - th / 2, w_c + th, h_c + th);
     for (rx, ry, rw, rh) in [
         (x_c, y_bot_c + h_c - th, w_c, th),
         (x_c, y_bot_c, w_c, th),
@@ -2789,7 +2959,7 @@ fn render_pdf_graphics_box(
                         y1,
                         stroke_rgb,
                         stroke_wpu,
-                        dashed,
+                        ..
                     } => {
                         close_text(content, in_text);
                         emit_pdf_rgb(content, cur_rgb, (stroke_rgb[0], stroke_rgb[1], stroke_rgb[2]));
@@ -2797,14 +2967,8 @@ fn render_pdf_graphics_box(
                         let p0 = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x0, *y0);
                         let p1 = vec_pt_centipt(gbox, vw, vh, page_height_wpu, *x1, *y1);
                         let _ = writeln!(content, "{} w", fmt_centipt(lw));
-                        if *dashed {
-                            content.push_str("[4 3] 0 d\n");
-                        }
                         emit_pdf_poly_path(content, &[p0, p1], false);
                         content.push_str("S\n");
-                        if *dashed {
-                            content.push_str("[] 0 d\n");
-                        }
                     }
                     VectorPrimitive::Rect {
                         x,
@@ -2878,7 +3042,7 @@ fn render_pdf_graphics_box(
                     } => {
                         close_text(content, in_text);
                         let pts: Vec<(i64, i64)> =
-                            crate::graphics::ellipse_polygon_points(*cx, *cy, *rx, *ry, 36)
+                            crate::graphics::ellipse_polygon_points(*cx, *cy, *rx, *ry, 72)
                                 .into_iter()
                                 .map(|p| vec_pt_centipt(gbox, vw, vh, page_height_wpu, p[0], p[1]))
                                 .collect();
@@ -3003,6 +3167,7 @@ fn render_pdf_graphics_box(
                         size_50pt,
                         rgb,
                         bold,
+                        ..
                     } => {
                         let (style, _x_c, y_c, size_c, runs) =
                             vector_text_runs(gbox, vw, vh, page_height_wpu, *x, *y, text, *size_50pt, *bold);
@@ -3036,6 +3201,20 @@ fn render_pdf_graphics_box(
                                 fmt_centipt(y_c)
                             );
                         }
+                    }
+                    VectorPrimitive::Shaded { points, x, y, w, h, .. } => {
+                        close_text(content, in_text);
+                        let place = |[x, y]: [i32; 2]| vec_pt_centipt(gbox, vw, vh, page_height_wpu, x, y);
+                        let points: Vec<_> = points.iter().map(|p| place(*p)).collect();
+                        let (a, b) = (place([*x, *y]), place([x.saturating_add(*w), y.saturating_add(*h)]));
+                        if let Some(index) = page_images.get(*img_cursor) {
+                            content.push_str("q\n");
+                            emit_pdf_poly_path(content, &points, true);
+                            content.push_str("W* n\n");
+                            emit_pdf_raster(content, a.0, b.1, b.0 - a.0, a.1 - b.1, *index);
+                            content.push_str("Q\n");
+                        }
+                        *img_cursor += 1;
                     }
                     VectorPrimitive::Raster {
                         x,
@@ -3109,8 +3288,7 @@ fn render_pdf_graphics_box(
                     y0_wpu: oy + rule.y0_wpu,
                     x1_wpu: ox + rule.x1_wpu,
                     y1_wpu: oy + rule.y1_wpu,
-                    thickness_wpu: rule.thickness_wpu,
-                    rgb: rule.rgb,
+                    ..*rule
                 };
                 emit_pdf_rgb(content, cur_rgb, (shifted.rgb[0], shifted.rgb[1], shifted.rgb[2]));
                 let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, &shifted);
@@ -3125,10 +3303,10 @@ fn render_pdf_graphics_box(
             }
             if !eq.segments.is_empty() {
                 let saved_rgb = *cur_rgb;
-                content.push_str("q\n0 J 0 j\n");
+                content.push_str("q\n1 J 1 j\n");
                 for seg in &eq.segments {
                     emit_pdf_rgb(content, cur_rgb, (seg.rgb[0], seg.rgb[1], seg.rgb[2]));
-                    let lw = wpu_to_centipt(seg.thickness_wpu.max(12));
+                    let lw = wpu_to_centipt(seg.thickness_wpu.max(4));
                     let x0 = wpu_to_centipt(ox + seg.x0_wpu);
                     let y0 = page_y_centipt(page_height_wpu, oy + seg.y0_wpu);
                     let x1 = wpu_to_centipt(ox + seg.x1_wpu);
@@ -3158,9 +3336,9 @@ fn render_pdf_graphics_box(
     // 3. Border rules.
     if !gbox.border_rules.is_empty() {
         close_text(content, in_text);
-        for rule in &gbox.border_rules {
+        for rule in gbox.border_rules.iter().flat_map(crate::layout::LayoutRule::pieces) {
             emit_pdf_rgb(content, cur_rgb, (rule.rgb[0], rule.rgb[1], rule.rgb[2]));
-            let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, rule);
+            let (rx, ry, rw, rh) = rule_rect_centipt(page_height_wpu, &rule);
             let _ = writeln!(
                 content,
                 "{} {} {} {} re f",
@@ -3306,10 +3484,10 @@ fn render_pdf_page_stream(
             fmt_centipt(h_c)
         );
     }
-    for rule in layout.table_rules.iter().chain(layout.footnote_rules.iter()) {
+    for rule in layout.table_rules.iter().chain(layout.footnote_rules.iter()).flat_map(crate::layout::LayoutRule::pieces) {
         let rgb = (rule.rgb[0], rule.rgb[1], rule.rgb[2]);
         emit_pdf_rgb(&mut content, &mut cur_rgb, rgb);
-        let (rx, ry, rw, rh) = rule_rect_centipt(layout.page_height_wpu, rule);
+        let (rx, ry, rw, rh) = rule_rect_centipt(layout.page_height_wpu, &rule);
         let _ = writeln!(
             content,
             "{} {} {} {} re f",
@@ -3441,17 +3619,55 @@ fn render_pdf_lines<'a>(
                 }
                 continue;
             }
+            let x_c = wpu_to_centipt(g.x_wpu);
+            let y_c = page_y_centipt(page_height_wpu, g.baseline_y_wpu);
+            let size_c = size_50pt_to_centipt(g.style.size_50pt);
+            let missing = missing_character(g.ch);
+            if let Some(Missing::Strokes(sign)) = &missing {
+                if *in_text {
+                    content.push_str("ET\n");
+                    *in_text = false;
+                }
+                emit_pdf_rgb(content, cur_rgb, fg_rgb);
+                content.push_str("q 1 J 1 j\n");
+                for (points, pen, filled, paper) in stroke_lines(sign, x_c, y_c, size_c, g.style.bold || g.style.family.contains("Bold")) {
+                    if paper {
+                        content.push_str("q 1 g 1 G ");
+                    }
+                    let _ = write!(content, "{} w", fmt_centipt(pen));
+                    for (i, (x, y)) in points.iter().enumerate() {
+                        let op = if i == 0 { 'm' } else { 'l' };
+                        let _ = write!(content, " {} {} {op}", fmt_centipt(*x), fmt_centipt(*y));
+                    }
+                    content.push_str(if filled { " b" } else { " S" });
+                    content.push_str(if paper { " Q\n" } else { "\n" });
+                }
+                content.push_str("Q\n");
+            }
             if !*in_text {
                 content.push_str("BT\n");
                 *in_text = true;
             }
-            let x_c = wpu_to_centipt(g.x_wpu);
-            let y_c = page_y_centipt(page_height_wpu, g.baseline_y_wpu);
-            let size_c = size_50pt_to_centipt(g.style.size_50pt);
+            // What stands in for a character says which one it is, so that the text can be searched and copied.
+            let shown = match missing {
+                Some(Missing::Like(latin)) => latin,
+                Some(Missing::Strokes(_)) => 'x',
+                None => g.ch,
+            };
+            if missing.is_some() {
+                let mut units = [0u16; 2];
+                let text: String = g.ch.encode_utf16(&mut units).iter().map(|u| format!("{u:04X}")).collect();
+                let _ = writeln!(content, "/Span <</ActualText <FEFF{text}>>> BDC");
+                if shown == 'x' {
+                    // As wide as the letter it stands for, so that words stay together.
+                    let half_em = i64::from((g.style.size_50pt / 6).max(1));
+                    let _ = writeln!(content, "{} Tz", (i64::from(g.advance_wpu) * 100 / half_em).clamp(10, 400));
+                }
+            }
             let (font_name, lit) = if let Some(sym_byte) = should_route_to_symbol(g.ch) {
                 ("Symbol", format_byte_literal(sym_byte))
             } else {
-                (registry.font_name_for(&g.style), format_glyph_string(g.ch))
+                (registry.font_name_for(&g.style), format_text_glyph(shown, &g.style))
             };
             let matrix = registry.pdf_text_matrix(&g.style, g.ch);
 
@@ -3463,20 +3679,19 @@ fn render_pdf_lines<'a>(
                 let _ = writeln!(content, "/{res_name} {} Tf", fmt_centipt(size_c));
                 *cur_font = Some((font_name.to_string(), size_c));
             }
-            if g.shadow {
+            if g.shadow && !matches!(missing, Some(Missing::Strokes(_))) {
                 if *cur_tr != 0 {
                     content.push_str("0 Tr\n");
                     *cur_tr = 0;
                 }
-                emit_pdf_rgb(content, cur_rgb, (128, 128, 128));
-                let _ = writeln!(
-                    content,
-                    "{matrix} {} {} Tm {lit} Tj",
-                    fmt_centipt(x_c + 60),
-                    fmt_centipt(y_c - 60)
-                );
+                let off = shadow_offset_centipt(g);
+                emit_pdf_rgb(content, cur_rgb, fg_rgb);
+                let _ = writeln!(content, "{matrix} {} {} Tm {lit} Tj", fmt_centipt(x_c + off), fmt_centipt(y_c - off));
+                emit_pdf_rgb(content, cur_rgb, (255, 255, 255));
+                let _ = writeln!(content, "{matrix} {} {} Tm {lit} Tj", fmt_centipt(x_c), fmt_centipt(y_c));
             }
-            let want_tr = if g.outline { 1 } else { 0 };
+            // The letter under drawn strokes is not painted.
+            let want_tr = if matches!(missing, Some(Missing::Strokes(_))) { 3 } else { u8::from(g.outline || g.shadow) };
             if *cur_tr != want_tr {
                 if want_tr == 1 {
                     content.push_str("0.30 w\n");
@@ -3491,6 +3706,9 @@ fn render_pdf_lines<'a>(
                 fmt_centipt(x_c),
                 fmt_centipt(y_c)
             );
+            if missing.is_some() {
+                content.push_str(if shown == 'x' { "100 Tz\nEMC\n" } else { "EMC\n" });
+            }
         }
 
         // 3. Merged underline / double-underline / strikeout runs.
@@ -3550,7 +3768,8 @@ fn build_pdf_page_labels(pages: &[&PageLayout]) -> String {
 fn build_tounicode_cmap() -> Vec<u8> {
     let mut entries = Vec::with_capacity(224);
     for b in 0x20u8..=0xFFu8 {
-        if let Some(ch) = winansi_to_unicode(b) {
+        let own = PRINTED_QUOTES.iter().find(|quote| quote.0 == b).map(|quote| quote.2);
+        if let Some(ch) = own.or_else(|| winansi_to_unicode(b)) {
             entries.push((b, ch as u32));
         }
     }
@@ -3626,8 +3845,8 @@ fn export_pdf_pages(
     for (name, rf) in &registry.fonts {
         match rf {
             ResolvedFont::Base14(_) => {
-                font_ids.insert(name.clone(), (next_id, None));
-                next_id += 1;
+                font_ids.insert(name.clone(), (next_id, Some((next_id + 1, 0, 0))));
+                next_id += 2;
             }
             ResolvedFont::Base14Symbol => {
                 font_ids.insert(name.clone(), (next_id, Some((next_id + 1, 0, 0))));
@@ -3796,11 +4015,15 @@ fn export_pdf_pages(
     for (name, rf) in &registry.fonts {
         let (obj_id, extra) = font_ids[name];
         match (rf, extra) {
-            (ResolvedFont::Base14(b14), None) => {
+            (ResolvedFont::Base14(b14), Some((quotes_id, _, _))) => {
+                let quotes: Vec<String> = base14_differences().map(|(code, glyph)| format!("{code} /{glyph}")).collect();
+                let quotes = quotes.join(" ");
                 let font_dict = format!(
-                    "<< /Type /Font /Subtype /Type1 /BaseFont /{b14} /Encoding /WinAnsiEncoding >>"
+                    "<< /Type /Font /Subtype /Type1 /BaseFont /{b14} /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [{quotes}] >> /ToUnicode {quotes_id} 0 R >>"
                 );
                 push_obj(&mut pdf, &mut offsets, obj_id, font_dict.as_bytes());
+                let cmap_obj = format!("<< /Length {} >>\nstream\n{QUOTES_TO_UNICODE}endstream", QUOTES_TO_UNICODE.len());
+                push_obj(&mut pdf, &mut offsets, quotes_id, cmap_obj.as_bytes());
             }
             (ResolvedFont::Base14Symbol, Some((sym_tu_id, _, _))) => {
                 let font_dict = format!(
@@ -3823,15 +4046,16 @@ fn export_pdf_pages(
                 },
                 Some((desc_id, fontfile_id, tounicode_id)),
             ) => {
+                let overrides = pdf_overrides(afm);
                 let widths: Vec<String> = (32u8..=255u8)
                     .map(|b| {
-                        let w = winansi_to_unicode(b)
-                            .map(|ch| afm.char_width_em(ch))
+                        let own = overrides.iter().find(|o| o.0 == b).and_then(|o| afm.widths_by_name.get(o.1).copied());
+                        let w = own
+                            .or_else(|| winansi_to_unicode(b).map(|ch| afm.char_width_em(ch)))
                             .unwrap_or(afm.default_width);
                         w.to_string()
                     })
                     .collect();
-                let overrides = superior_digit_overrides(afm);
                 let encoding = if overrides.is_empty() {
                     "/WinAnsiEncoding".to_string()
                 } else {
@@ -4164,9 +4388,9 @@ mod tests {
         let ps_text = String::from_utf8(ps1).expect("PS is ASCII");
         assert!(ps_text.starts_with("%!PS-Adobe-3.0\n"));
         assert!(ps_text.contains("%%BeginProlog\n"));
-        assert!(ps_text.contains("dup 39 /quotesingle put\n"));
+        assert!(ps_text.contains("dup 39 /quoteright put\n"));
         assert!(ps_text.contains("dup 45 /hyphen put\n"));
-        assert!(ps_text.contains("dup 96 /grave put\n"));
+        assert!(ps_text.contains("dup 96 /quoteleft put\n"));
         assert!(ps_text.contains("dup 156 /oe put\n"));
         assert!(ps_text.contains("%%Page: 1 1\n"));
         assert!(ps_text.contains("%%PageOrientation: Portrait\n"));
@@ -4226,6 +4450,7 @@ mod tests {
             font_embed_mode: FontEmbedMode::Base14,
             page_subset: PageSubset::All,
             reverse_order: false,
+            booklet: None,
             emit_page_labels: true,
             metadata: ExportMetadata {
                 title: Some("Phase 5 (M3) Test".to_string()),
@@ -4495,6 +4720,7 @@ mod tests {
                 fill_rgb: Some([200, 220, 250]),
                 stroke_rgb: Some([20, 40, 100]),
                 stroke_wpu: 18,
+                dash: 0,
             }],
         };
         doc.insert_vector_box(&scene, vec_def, None);
@@ -4529,5 +4755,21 @@ mod tests {
         assert!(pdf.contains("/Filter /ASCIIHexDecode"));
         assert!(pdf.contains("/Im1 Do"));
         assert!(pdf.contains("re W n"));
+    }
+
+    /// Letters no printer font has were printed as `?`.
+    #[test]
+    fn cyrillic_is_drawn_and_can_be_searched() {
+        let mut doc = Document::new();
+        doc.insert_str("Жук и ещё");
+        let layout = crate::layout::layout_document_pages(&doc, &crate::layout::FallbackMetrics, &Default::default());
+        let options = ExportOptions::default();
+        let ps = String::from_utf8_lossy(&export_postscript_with_options(&layout, &options, None).unwrap()).into_owned();
+        let pdf = String::from_utf8_lossy(&export_pdf_with_options(&layout, &options, None).unwrap()).into_owned();
+        assert!(!ps.contains("(?)") && !pdf.contains("(?)"));
+        assert_eq!(ps.matches("1 setlinecap").count(), 4, "Ж, к, и, щ");
+        for unit in "Жукиещё".encode_utf16() {
+            assert!(pdf.contains(&format!("/ActualText <FEFF{unit:04X}>")), "{unit:04X}");
+        }
     }
 }

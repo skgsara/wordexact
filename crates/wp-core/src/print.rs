@@ -71,6 +71,9 @@ pub struct PrintJobOptions {
     pub copies: u16,
     pub collate: bool,
     pub duplex: DuplexMode,
+    pub quality: PrintQuality,
+    /// Shades of grey, also on a printer with colours.
+    pub black_only: bool,
     pub job_title: String,
     pub payload_format: PrintPayloadFormat,
     pub export_options: ExportOptions,
@@ -85,6 +88,8 @@ impl Default for PrintJobOptions {
             copies: 1,
             collate: true,
             duplex: DuplexMode::Simplex,
+            quality: PrintQuality::High,
+            black_only: false,
             job_title: "wordexact Document".to_string(),
             payload_format: PrintPayloadFormat::PostScript,
             export_options: ExportOptions::default(),
@@ -92,6 +97,16 @@ impl Default for PrintJobOptions {
             dry_run: false,
         }
     }
+}
+
+/// Print Quality of the Print dialog. High is what the printer is set to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrintQuality {
+    #[default]
+    High,
+    Medium,
+    Draft,
 }
 
 /// Planned OS command invocation for printing.
@@ -122,7 +137,7 @@ pub enum PrintError {
     Export(#[from] ExportError),
     #[error("I/O error during print spooling: {0}")]
     Io(#[from] std::io::Error),
-    #[error("no native print spooler succeeded: {0}")]
+    #[error("The printer could not be reached. Check that a printer is set up on this computer.\n\n{0}")]
     SpoolerFailed(String),
 }
 
@@ -157,6 +172,15 @@ pub fn plan_print_command(
             };
             args.push("-o".to_string());
             args.push(format!("sides={sides}"));
+            // The names of the Internet Printing Protocol, which CUPS passes on to the printer.
+            let quality = match opts.quality {
+                PrintQuality::High => None,
+                PrintQuality::Medium => Some("print-quality=4"),
+                PrintQuality::Draft => Some("print-quality=3"),
+            };
+            for option in quality.into_iter().chain(opts.black_only.then_some("print-color-mode=monochrome")) {
+                args.extend(["-o".to_string(), option.to_string()]);
+            }
             args.push("-".to_string());
 
             let mut fb = Vec::new();
@@ -300,10 +324,24 @@ pub fn parse_windows_printer_csv(csv: &str) -> Vec<PrinterInfo> {
     out
 }
 
+/// A command without a console window of its own: on Windows one would open for a moment each time
+/// the window program `wp-gui.exe`, which has no console, starts PowerShell.
+fn quiet_command(program: &str) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Query installed OS printers (gracefully returns empty list if no spooler is installed).
 pub fn list_printers() -> Vec<PrinterInfo> {
     if cfg!(target_os = "windows") {
-        let out = Command::new("powershell.exe")
+        let out = quiet_command("powershell.exe")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -403,7 +441,7 @@ pub fn print_document_layout(
         ));
         fs::write(&tmp_path, &payload)?;
         let win_plan = plan_print_command(PrintTargetOs::Windows, opts, &tmp_path.display().to_string());
-        let res = Command::new(&win_plan.program).args(&win_plan.args).output();
+        let res = quiet_command(&win_plan.program).args(&win_plan.args).output();
         let _ = fs::remove_file(&tmp_path);
         return match res {
             Ok(o) if o.status.success() => Ok(PrintJobReport {

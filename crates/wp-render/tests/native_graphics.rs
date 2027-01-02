@@ -4,14 +4,14 @@ use wp_core::native_graphics::{BoxSpec, LineSpec, CONTENT_TEXT, STYLE_USER};
 use wp_core::{Document, Token};
 use wp_render::{PageRenderer, RenderConfig};
 
-/// Left, top, right and bottom of the pixels for which `is` holds.
+/// Left, top, right and bottom of the pixels of the page for which `is` holds, without its edge and shadow.
 fn bounds(doc: &Document, is: fn(&[u8]) -> bool) -> [usize; 4] {
-    let config = RenderConfig { width_px: 900, height_px: 700, show_margin_guides: false, ..RenderConfig::default() };
+    let config = RenderConfig { width_px: 850, height_px: 700, show_margin_guides: false, ..RenderConfig::default() };
     let buf = PageRenderer::new().render(doc, &config);
     let mut b = [usize::MAX, usize::MAX, 0, 0];
     for (i, px) in buf.as_bytes().chunks_exact(4).enumerate() {
         if is(px) {
-            let (x, y) = (i % 900, i / 900);
+            let (x, y) = (i % 850, i / 850);
             b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
         }
     }

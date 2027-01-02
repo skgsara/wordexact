@@ -6,6 +6,7 @@
 pub mod byte_characters;
 pub mod header;
 pub(crate) mod complete;
+mod first_open;
 pub(crate) mod legacy;
 mod legacy_refs;
 mod legacy_tables;
@@ -17,6 +18,7 @@ pub use header::{
     parse_header, write_header, WpdHeader, WPD_DEFAULT_INDEX_AREA_PTR, WPD_FILE_SIZE_OFFSET,
     WPD_HEADER_LEN, WPD_MAGIC,
 };
+pub(crate) use first_open::complete_system_styles;
 pub(crate) use legacy::{has_legacy_tables, upgrade_legacy_codes};
 pub use prefix::{
     bullet_style_name, compute_style_hash, FORMAT_PARTS, FORMAT_TOTAL_PAGES, system_style_id_for_name, system_style_name, BookmarkPacketData,
@@ -29,7 +31,7 @@ pub use prefix::{
     PACKET_MERGE_ASSOCIATED_FILE, PACKET_MERGE_FILE_KIND, PACKET_PAGE_COUNT, PACKET_PAGE_NUM_FORMAT, PACKET_PREFIX_TIMESTAMP, PACKET_PRINTER_SELECTION,
     PACKET_STYLE_DATA, PACKET_SUBDOCUMENT, WPD_INDEX_ENTRY_LEN,
 };
-pub use stream::{
+pub use stream::{has_a_place, 
     decode_document_area, encode_document_area, encode_document_area_iter, fixed_function_len,
     encode_paired_document_area, unpaired_expansion_codes,
 };

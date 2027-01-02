@@ -8,7 +8,7 @@ use wp_core::merge_codes;
 use wp_core::{
     compare_documents, condense_master_document_with, CondenseOptions, decode_wcm_source, encode_wcm_bytes,
     execute_macro, expand_master_document, export_pdf_with_options,
-    export_postscript_with_options, generate_document, remove_compare_markings, sha256_hex,
+    export_postscript_with_options, remove_compare_markings, sha256_hex,
     AdvanceKind, Attribute, CaseMode, CenterPageMode, ColumnType, CompareGranularity,
     CompareOptions, CounterAction, CounterPacketDef, CrossRefKind, DefList, DefToa, DefToc, Document,
     DocumentSummary, ExportMetadata, ExportOptions, FindOptions, FontEmbedMode, FootnoteOptions,
@@ -58,6 +58,18 @@ impl Default for TableSpanArg {
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutlineFamilyAction {
+    Hide,
+    Show,
+    Up,
+    Down,
+    BodyText,
+    Levels,
+}
+
 
 /// JSON command protocol accepted by `wp-cli json` (one JSON object per line).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -321,6 +333,12 @@ pub enum Command {
         pages: Option<String>,
         #[serde(default)]
         reverse: bool,
+        /// Two pages beside each other on a sheet, in the order for folding.
+        #[serde(default)]
+        booklet: bool,
+        /// Pages by the numbers they carry, as in Print > Multiple Pages.
+        #[serde(default)]
+        range: Option<wp_core::PrintRange>,
         #[serde(default)]
         title: Option<String>,
         #[serde(default)]
@@ -334,6 +352,12 @@ pub enum Command {
         pages: Option<String>,
         #[serde(default)]
         reverse: bool,
+        /// Two pages beside each other on a sheet, in the order for folding.
+        #[serde(default)]
+        booklet: bool,
+        /// Pages by the numbers they carry, as in Print > Multiple Pages.
+        #[serde(default)]
+        range: Option<wp_core::PrintRange>,
         #[serde(default)]
         title: Option<String>,
         #[serde(default)]
@@ -350,6 +374,9 @@ pub enum Command {
         path: Option<PathBuf>,
         #[serde(default)]
         source: Option<String>,
+        /// Answers for the dialogs the macro shows, in their order.
+        #[serde(default)]
+        answers: Vec<wp_core::macro_dialogs::DialogAnswer>,
     },
     FindReplace {
         find: String,
@@ -457,6 +484,11 @@ pub enum Command {
         kind: String,
         amount_wpu: i32,
     },
+    /// Format > Typesetting > Overstrike: the characters printed over each other.
+    InsertOverstrike {
+        #[serde(alias = "text")]
+        chars: String,
+    },
     InsertDelayCodes {
         pages: u16,
         #[serde(default)]
@@ -494,6 +526,51 @@ pub enum Command {
     SetPartText {
         token_index: usize,
         text: String,
+    },
+    /// The chart in a box, WP's or ours.
+    GetChart {
+        token_index: usize,
+    },
+    /// Put a chart in the place of the one in a box.
+    SetChart {
+        token_index: usize,
+        chart: wp_core::ChartSpec,
+    },
+    /// Format > Monospaced or Custom HTML in a page of the Web, for what is typed next.
+    SetWebStyle {
+        #[serde(default)]
+        custom_html: bool,
+    },
+    /// Title, base address and background of a page of the Web.
+    SetWebPageProperties {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        base: String,
+        #[serde(default)]
+        background: Option<[u8; 3]>,
+    },
+    /// Table > SpeedFormat: one of WP's 40 looks by its place in the list.
+    SpeedFormat {
+        look: usize,
+        #[serde(default)]
+        clear: bool,
+    },
+    /// QuickSum: the sum of the numbers above the cell, or to its left.
+    QuickSum,
+    /// Hide, show or move the family of the outline item at the cursor. `levels` is for `action` `levels`.
+    OutlineFamily {
+        action: OutlineFamilyAction,
+        #[serde(default)]
+        levels: u8,
+    },
+    /// The drawing in a box as shapes.
+    GetDrawing {
+        token_index: usize,
+    },
+    SetDrawing {
+        token_index: usize,
+        drawing: wp_core::VectorScene,
     },
     /// Move and resize the graphics box at `token_index`; offsets are from where it is aligned.
     ChangeBox {
@@ -674,7 +751,14 @@ pub enum Command {
         #[serde(default = "default_true")]
         combine: bool,
     },
-    Generate,
+    /// Write all lists, tables and references. `links`: the page numbers become links; `save_subdocuments`:
+    /// subdocuments stay expanded.
+    Generate {
+        #[serde(default)]
+        save_subdocuments: bool,
+        #[serde(default)]
+        links: bool,
+    },
     InsertSubdocLink {
         path: String,
     },
@@ -896,6 +980,17 @@ pub enum Command {
         keep_blank_lines: bool,
         #[serde(default)]
         delimiter: Option<String>,
+        /// What WP's Select Records chooses: `range`, `marked`, `fields`, `conditions`.
+        #[serde(default)]
+        selection: Option<wp_core::merge_select::RecordSelection>,
+        #[serde(default)]
+        copies: Option<usize>,
+        /// `false` writes all records after one another without page breaks.
+        #[serde(default)]
+        separate_pages: Option<bool>,
+        /// Play the macros of the form; they are looked for in this folder.
+        #[serde(default)]
+        macro_folder: Option<PathBuf>,
     },
     CreateEnvelope {
         #[serde(default)]
@@ -917,6 +1012,8 @@ pub enum Command {
     },
     /// Bring automatic dates up to date, as WP does when it opens a document.
     RefreshDates,
+    /// Give every paragraph the codes of its style as the style is now, as WP does on opening.
+    RefreshStyles,
     /// Put labels on the pages from the current one; no preset ends them. With `file`, `preset` is
     /// the name of a label in that label file (`.lab`) of WP 8.1.
     InsertLabels {
@@ -983,6 +1080,46 @@ pub enum Command {
     DumpRevealCodes,
     DumpLayout,
     GetState,
+    /// Commands of the Format menu, read by [`Command::parse`].
+    #[serde(skip)]
+    Format(crate::format_commands::FormatCommand),
+    /// Commands of the File menu and of linked spreadsheets.
+    #[serde(skip)]
+    File(crate::file_commands::FileCommand),
+    /// Commands of the Tools menu, read by [`Command::parse`].
+    #[serde(skip)]
+    Tools(crate::tools_commands::ToolsCommand),
+    /// Commands for cells, rectangles and tabular columns, read by [`Command::parse`].
+    #[serde(skip)]
+    Edit(crate::edit_commands::EditCommand),
+    /// Commands for graphics, read by [`Command::parse`].
+    #[serde(skip)]
+    Graphics(crate::graphics_commands::GraphicsCommand),
+}
+
+impl Command {
+    /// Read one line of JSON. The error is that of the command the line names.
+    pub fn parse(json: &str) -> Result<Self, serde_json::Error> {
+        fn other<T: serde::de::DeserializeOwned>(json: &str) -> Option<Result<T, serde_json::Error>> {
+            let read = serde_json::from_str(json);
+            (!matches!(&read, Err(e) if e.to_string().starts_with("unknown variant"))).then_some(read)
+        }
+        serde_json::from_str(json).or_else(|err| {
+            if let Some(command) = other(json) {
+                return command.map(Self::Format);
+            }
+            if let Some(command) = other(json) {
+                return command.map(Self::File);
+            }
+            if let Some(command) = other(json) {
+                return command.map(Self::Edit);
+            }
+            if let Some(command) = other(json) {
+                return command.map(Self::Graphics);
+            }
+            other(json).map_or(Err(err), |command| command.map(Self::Tools))
+        })
+    }
 }
 
 fn default_one_usize() -> usize {
@@ -1025,9 +1162,23 @@ struct SessionMacroHost<'a> {
     doc_password: &'a mut Option<String>,
     clipboard: &'a mut String,
     messages: &'a mut Vec<String>,
+    layout: wp_core::MacroLayout<'a>,
+    answers: std::collections::VecDeque<wp_core::macro_dialogs::DialogAnswer>,
 }
 
 impl MacroHost for SessionMacroHost<'_> {
+    fn show_dialog(&mut self, dialog: &mut wp_core::macro_dialogs::MacroDialog) -> Option<String> {
+        self.answers.pop_front().map(|answer| dialog.apply(&answer))
+    }
+    fn get_string(&mut self, _prompt: &str, _title: &str) -> Option<String> {
+        self.answers.pop_front().map(|answer| answer.button)
+    }
+    fn laid_out(&self) -> Option<std::sync::Arc<wp_core::DocumentLayout>> {
+        Some(self.layout.of(self.doc))
+    }
+    fn laid_out_for_print(&self) -> Option<wp_core::DocumentLayout> {
+        Some(self.layout.printed(self.doc))
+    }
     fn document(&self) -> &Document {
         self.doc
     }
@@ -1100,6 +1251,8 @@ pub struct JsonSession {
     pub preferences: Preferences,
     pub macro_recorder: MacroRecorder,
     pub clipboard: String,
+    /// Cells or parts of lines, if the last cut or copy took those.
+    pub block_clip: Option<crate::edit_commands::BlockClip>,
     pub macro_messages: Vec<String>,
     pub doc_path: Option<String>,
     /// Password of the file at `doc_path`, so that a macro's `FileSave` keeps it.
@@ -1123,6 +1276,7 @@ impl JsonSession {
             preferences: Preferences::default(),
             macro_recorder: MacroRecorder::new(),
             clipboard: String::new(),
+            block_clip: None,
             macro_messages: Vec::new(),
             doc_path: None,
             doc_password: None,
@@ -1156,6 +1310,7 @@ impl JsonSession {
 
     fn sync_render_selection(&mut self) {
         self.config.selection = self.normalized_selection();
+        self.config.selection_shape = wp_core::SelectShape::Text;
     }
 
     fn ensure_parent_dir(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -1224,15 +1379,36 @@ impl JsonSession {
         }
     }
 
+    /// The Tab key outside a table: a tab or an indent, depending on the line.
+    fn press_tab_key(&mut self) {
+        let layout = self.renderer.layout_document(&self.doc, self.config.enable_kerning);
+        self.doc.press_tab_key(wp_core::TabKeyPlace::of(&self.doc, &layout));
+    }
+
     fn insert_typed_text(&mut self, text: &str) {
         self.delete_active_selection();
+        let quick = self.quick_correct.options.enabled.then(|| self.quick_correct.clone());
         for ch in text.chars() {
             match ch {
-                '\n' => self.doc.insert_token(Token::HardReturn),
-                '\t' => self.doc.insert_token(Token::Tab),
+                '\n' => {
+                    if let Some(q) = &quick {
+                        q.before_return(&mut self.doc);
+                    }
+                    self.doc.insert_token(Token::HardReturn);
+                }
+                '\t' if quick.as_ref().is_some_and(|q| q.before_tab(&mut self.doc)) => {}
+                '\t' => {
+                    if let Some(q) = &quick {
+                        q.apply_to_word_before(&mut self.doc);
+                    }
+                    self.press_tab_key();
+                }
                 // Live WP 8.1 keyboard '-' emits breakable hyphen 0x84, not ASCII 0x2D.
                 '-' => self.doc.insert_token(Token::RawSingleByte(0x84)),
                 other => self.doc.insert_token(Token::Char(other)),
+            }
+            if let Some(q) = quick.as_ref().filter(|_| !matches!(ch, '\n' | '\t')) {
+                q.after_typing(&mut self.doc, ch);
             }
         }
         self.preferred_x_wpu = None;
@@ -1345,35 +1521,14 @@ impl JsonSession {
         let cmd = match lower.as_str() {
             "return" | "enter" => {
                 self.delete_active_selection();
-                self.doc.insert_token(Token::HardReturn);
+                self.doc.press_enter_key();
                 self.macro_recorder.record(RecordedAction::HardReturn);
                 self.preferred_x_wpu = None;
                 return Ok(self.state_json());
             }
             "tab" => {
                 self.delete_active_selection();
-                let min = self.doc.min_cursor();
-                let mut has_text_before = false;
-                for tok in self.doc.tokens().iter_range(min..self.doc.cursor()).rev() {
-                    if tok.is_line_break() {
-                        break;
-                    }
-                    if tok.is_tab()
-                        || matches!(tok, Token::RawVariable(v) if v.is_hard_left_indent())
-                    {
-                        continue;
-                    }
-                    if tok.to_plain_text().is_some() {
-                        has_text_before = true;
-                        break;
-                    }
-                }
-                if has_text_before {
-                    self.doc
-                        .insert_token(Token::RawVariable(RawVariableFunction::hard_left_indent()));
-                } else {
-                    self.doc.insert_token(Token::Tab);
-                }
+                self.press_tab_key();
                 self.macro_recorder.record(RecordedAction::Tab);
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
@@ -1556,6 +1711,10 @@ impl JsonSession {
                     if !pg.watermark_lines.is_empty() {
                         map.insert("watermark_line_count".into(), pg.watermark_lines.len().into());
                     }
+                    if !pg.line_numbers.is_empty() {
+                        let numbers: Vec<_> = pg.line_numbers.iter().map(serialize_line).collect();
+                        map.insert("line_numbers".into(), numbers.into());
+                    }
                     if !pg.footnote_lines.is_empty() {
                         map.insert("footnote_line_count".into(), pg.footnote_lines.len().into());
                     }
@@ -1723,6 +1882,18 @@ impl JsonSession {
         Ok(on_tokens)
     }
 
+    /// The answer of a table command: when nothing was changed, the reason goes with it.
+    fn table_outcome(&self, ok: bool, command: &str) -> serde_json::Value {
+        if ok {
+            return serde_json::json!({ "ok": true });
+        }
+        let why = match self.doc.table_context_at_cursor() {
+            None => "the cursor is not in a table; move it into a cell first",
+            Some(_) => "the table has no such cell, row or column, or the change is not possible there",
+        };
+        serde_json::json!({ "ok": false, "error": format!("{command}: {why}") })
+    }
+
     pub fn execute(&mut self, cmd: Command) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
         match cmd {
             Command::NewDoc => {
@@ -1814,7 +1985,7 @@ impl JsonSession {
             }
             Command::InsertTab => {
                 self.delete_active_selection();
-                self.doc.insert_token(Token::Tab);
+                self.press_tab_key();
                 self.macro_recorder.record(RecordedAction::Tab);
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
@@ -1850,7 +2021,7 @@ impl JsonSession {
             }
             Command::ToggleAttr { attr } => {
                 if let Some((lo, hi)) = self.normalized_selection() {
-                    self.doc.apply_attribute_to_range(attr, lo, hi);
+                    self.doc.toggle_attribute_over(attr, lo, hi);
                     self.macro_recorder.record(RecordedAction::ToggleAttr(attr));
                     self.selection_anchor = None;
                     self.sync_render_selection();
@@ -2543,6 +2714,8 @@ impl JsonSession {
                 }
                 if let Some(guides) = show_margin_guides {
                     self.config.show_margin_guides = guides;
+                    let on = guides;
+                    self.config.guides = wp_render::Guides { table: on, columns: on, header_footer: on };
                 }
                 if let Some(sc) = show_comments {
                     self.config.show_comments = sc;
@@ -2563,6 +2736,7 @@ impl JsonSession {
                         "fit_page" | "fit" => ViewMode::FitPage,
                         "draft" => ViewMode::Draft,
                         "two_page" | "twopage" => ViewMode::TwoPage,
+                        "web_page" => ViewMode::WebPage,
                         other => return Err(format!("unknown view_mode '{other}'").into()),
                     };
                 }
@@ -2677,6 +2851,8 @@ impl JsonSession {
                 embed_fonts,
                 pages,
                 reverse,
+                booklet,
+                range,
                 title,
                 author,
             } => {
@@ -2685,12 +2861,14 @@ impl JsonSession {
                     &LayoutOptions {
                         enable_kerning: self.config.enable_kerning,
                         size_ratios: self.config.size_ratios,
+                        device: wp_core::OutputDevice::PostScriptPrinter,
                         ..LayoutOptions::default()
                     },
                 );
-                let page_subset = match pages.as_deref() {
-                    Some(spec) => PageSubset::parse(spec)?,
-                    None => PageSubset::All,
+                let page_subset = match (pages.as_deref(), range) {
+                    (_, Some(range)) => PageSubset::Pages(range.choose(&self.doc, &doc_layout)?),
+                    (Some(spec), _) => PageSubset::parse(spec)?,
+                    _ => PageSubset::All,
                 };
                 let opts = ExportOptions {
                     font_embed_mode: if embed_fonts {
@@ -2700,6 +2878,7 @@ impl JsonSession {
                     },
                     page_subset,
                     reverse_order: reverse,
+                    booklet: booklet.then_some(wp_core::Booklet::FrontsFirst),
                     emit_page_labels: true,
                     metadata: ExportMetadata {
                         title,
@@ -2736,6 +2915,8 @@ impl JsonSession {
                 embed_fonts,
                 pages,
                 reverse,
+                booklet,
+                range,
                 title,
                 author,
             } => {
@@ -2744,12 +2925,14 @@ impl JsonSession {
                     &LayoutOptions {
                         enable_kerning: self.config.enable_kerning,
                         size_ratios: self.config.size_ratios,
+                        device: wp_core::OutputDevice::PostScriptPrinter,
                         ..LayoutOptions::default()
                     },
                 );
-                let page_subset = match pages.as_deref() {
-                    Some(spec) => PageSubset::parse(spec)?,
-                    None => PageSubset::All,
+                let page_subset = match (pages.as_deref(), range) {
+                    (_, Some(range)) => PageSubset::Pages(range.choose(&self.doc, &doc_layout)?),
+                    (Some(spec), _) => PageSubset::parse(spec)?,
+                    _ => PageSubset::All,
                 };
                 let opts = ExportOptions {
                     font_embed_mode: if embed_fonts {
@@ -2759,6 +2942,7 @@ impl JsonSession {
                     },
                     page_subset,
                     reverse_order: reverse,
+                    booklet: booklet.then_some(wp_core::Booklet::FrontsFirst),
                     emit_page_labels: true,
                     metadata: ExportMetadata {
                         title,
@@ -2823,7 +3007,7 @@ impl JsonSession {
                     "sha256": sha,
                 }))
             }
-            Command::PlayMacro { path, source } => {
+            Command::PlayMacro { path, source, answers } => {
                 let src = match (path, source) {
                     (Some(p), _) => {
                         let bytes = fs::read(&p)?;
@@ -2835,12 +3019,19 @@ impl JsonSession {
                     }
                 };
                 self.macro_messages.clear();
+                // The dictionary leaves the renderer, which lays out lines meanwhile.
+                let mut spell_dict = std::mem::take(self.renderer.spell_dictionary_mut());
+                let (renderer, kerning) = (&self.renderer, self.config.enable_kerning);
+                let lay_out = |doc: &Document, device| {
+                    let options = wp_core::LayoutOptions { enable_kerning: kerning, device, ..Default::default() };
+                    renderer.layout_document_with_options(doc, &options)
+                };
                 let mut host = SessionMacroHost {
                     doc: &mut self.doc,
                     selection_anchor: &mut self.selection_anchor,
                     show_reveal_codes: &mut self.config.show_reveal_codes,
                     show_spell_as_you_go: &mut self.config.show_spell_as_you_go,
-                    spell_dict: self.renderer.spell_dictionary_mut(),
+                    spell_dict: &mut spell_dict,
                     quick_correct: &mut self.quick_correct,
                     thesaurus: &self.thesaurus,
                     fixed_date: self.fixed_date.as_deref(),
@@ -2849,14 +3040,19 @@ impl JsonSession {
                     doc_password: &mut self.doc_password,
                     clipboard: &mut self.clipboard,
                     messages: &mut self.macro_messages,
+                    answers: answers.into(),
+                    layout: wp_core::MacroLayout::new(&lay_out),
                 };
-                let run = execute_macro(&src, &mut host, DEFAULT_MAX_MACRO_STEPS)?;
+                let run = execute_macro(&src, &mut host, DEFAULT_MAX_MACRO_STEPS);
+                *self.renderer.spell_dictionary_mut() = spell_dict;
+                let run = run?;
                 self.preferred_x_wpu = None;
                 self.sync_render_selection();
                 Ok(serde_json::json!({
                     "ok": true,
                     "steps_executed": run.steps_executed,
                     "commands_executed": run.commands_executed,
+                    "unknown_commands": run.unknown_commands,
                     "messages": run.messages,
                     "search_matches": run.search_matches,
                     "replacements": run.replacements,
@@ -3190,6 +3386,32 @@ impl JsonSession {
                 self.doc.insert_center_page(m);
                 Ok(serde_json::json!({ "ok": true, "mode": mode }))
             }
+            Command::File(command) => {
+                let done = command.run(self)?;
+                self.sync_render_selection();
+                Ok(done)
+            }
+            Command::Format(command) => {
+                let done = command.run(&mut self.doc)?;
+                self.sync_render_selection();
+                Ok(done)
+            }
+            Command::Tools(command) => {
+                let done = command.run(self)?;
+                self.sync_render_selection();
+                Ok(done)
+            }
+            Command::Edit(command) => Ok(self.run_edit(command)?),
+            Command::Graphics(command) => {
+                let done = command.run(&mut self.doc)?;
+                self.sync_render_selection();
+                Ok(done)
+            }
+            Command::InsertOverstrike { chars } => {
+                self.delete_active_selection();
+                self.doc.insert_overstrike(&chars);
+                Ok(serde_json::json!({ "ok": true, "chars": chars }))
+            }
             Command::InsertAdvance { kind, amount_wpu } => {
                 let k = match kind.to_ascii_lowercase().as_str() {
                     "left" => AdvanceKind::Left,
@@ -3275,6 +3497,58 @@ impl JsonSession {
                 let toks = wp_core::text_with_numbers(&text);
                 let ok = self.doc.edit_note_subdoc(pid, &toks);
                 Ok(serde_json::json!({ "ok": ok, "pid": pid }))
+            }
+            Command::GetChart { token_index } => {
+                let chart = self.doc.box_chart(token_index).ok_or("no chart at that token")?;
+                Ok(serde_json::json!({ "ok": true, "chart": chart }))
+            }
+            Command::SetChart { token_index, chart } => {
+                // What WP set and wordexact has no name for stays.
+                let old = self.doc.box_chart(token_index).ok_or("no chart at that token")?;
+                let chart = wp_core::ChartSpec { wp_settings: old.wp_settings, ..chart };
+                let ok = self.doc.set_box_picture(token_index, Some(&chart.to_wpg2_bytes()));
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::SetWebStyle { custom_html } => {
+                let at = self.doc.cursor();
+                let ok = self.doc.set_web_style(custom_html, at, at);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::SetWebPageProperties { title, base, background } => {
+                let now = self.doc.web_colors().filter(|_| self.doc.is_web_page()).ok_or("no page of the Web")?;
+                self.doc.set_web_title(title.as_deref(), &base);
+                self.doc.set_web_colors(&wp_core::web_page::WebColors { background: background.unwrap_or(now.background), ..now });
+                Ok(serde_json::json!({ "ok": true }))
+            }
+            Command::SpeedFormat { look, clear } => {
+                let look = wp_core::document::table_styles::TABLE_LOOKS.get(look).ok_or("no such look")?;
+                let ok = self.doc.set_table_look(look, clear);
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::QuickSum => {
+                let formula = self.doc.quick_sum_formula().ok_or("no numbers above or to the left")?;
+                let ok = self.doc.set_table_cell_formula(None, None, &formula, wp_core::CellNumberFormat::General);
+                Ok(serde_json::json!({ "ok": ok, "formula": formula }))
+            }
+            Command::OutlineFamily { action, levels } => {
+                use OutlineFamilyAction as A;
+                let ok = match action {
+                    A::Hide => self.doc.hide_outline_family(),
+                    A::Show => self.doc.show_outline_family(),
+                    A::Up => self.doc.move_outline_family(true),
+                    A::Down => self.doc.move_outline_family(false),
+                    A::BodyText => self.doc.toggle_outline_body_text(),
+                    A::Levels => self.doc.show_outline_levels(levels),
+                };
+                Ok(serde_json::json!({ "ok": ok }))
+            }
+            Command::GetDrawing { token_index } => {
+                let drawing = self.doc.box_drawing(token_index).ok_or("no drawing at that token")?;
+                Ok(serde_json::json!({ "ok": true, "drawing": drawing }))
+            }
+            Command::SetDrawing { token_index, drawing } => {
+                let ok = self.doc.set_box_picture(token_index, Some(&drawing.to_wpg2_bytes()));
+                Ok(serde_json::json!({ "ok": ok }))
             }
             Command::GetPartText { token_index } => {
                 let (kind, text) = self.doc.part_text(token_index).ok_or("no editable part at that token")?;
@@ -3365,11 +3639,10 @@ impl JsonSession {
                 Ok(serde_json::json!({ "ok": true, "pid": pid, "name": name }))
             }
             Command::InsertSelectedBookmark { name, start, end } => {
-                let (p_start, p_end) = self.doc.insert_selected_bookmark(&name, start, end);
+                let pid = self.doc.insert_selected_bookmark(&name, start, end);
                 Ok(serde_json::json!({
                     "ok": true,
-                    "start_pid": p_start,
-                    "end_pid": p_end,
+                    "pid": pid,
                     "name": name,
                 }))
             }
@@ -3599,14 +3872,23 @@ impl JsonSession {
                 });
                 Ok(serde_json::json!({ "ok": true }))
             }
-            Command::Generate => {
+            Command::Generate { save_subdocuments, links } => {
                 let opts = LayoutOptions {
                     enable_kerning: self.config.enable_kerning,
                     size_ratios: self.config.size_ratios,
                     ..LayoutOptions::default()
                 };
-                let report = generate_document(&mut self.doc, self.renderer.catalog(), &opts);
-                Ok(serde_json::json!({ "ok": true, "report": report }))
+                let dir = crate::tools_commands::document_directory(self);
+                let (report, missing) =
+                    wp_core::generate::generate_document_as(
+                        &mut self.doc, self.renderer.catalog(), &opts, dir.as_deref(),
+                        wp_core::generate::GenerateOptions { save_subdocuments, links },
+                    );
+                let mut done = serde_json::json!({ "ok": true, "report": report });
+                if !missing.is_empty() {
+                    done["concordance_not_found"] = missing.into();
+                }
+                Ok(done)
             }
             Command::InsertSubdocLink { path } => {
                 self.doc.insert_subdoc_link(&path);
@@ -3639,7 +3921,7 @@ impl JsonSession {
                 let rep = condense_master_document_with(
                     &mut self.doc,
                     &dir,
-                    CondenseOptions { save_subdocs, overwrite_changed, discard_unsaved },
+                    CondenseOptions { save_subdocs, overwrite_changed, discard_unsaved, ..Default::default() },
                 )?;
                 Ok(serde_json::json!({ "ok": true, "report": rep }))
             }
@@ -3773,50 +4055,50 @@ impl JsonSession {
             }
             Command::TableInsertRow { above } => {
                 let ok = self.doc.insert_table_row(above);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_insert_row"))
             }
             Command::TableDeleteRow => {
                 let ok = self.doc.delete_table_row();
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_delete_row"))
             }
             Command::TableInsertCol { left } => {
                 let ok = self.doc.insert_table_col(left);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_insert_col"))
             }
             Command::TableDeleteCol => {
                 let ok = self.doc.delete_table_col();
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_delete_col"))
             }
             Command::TableMergeCells { r0, c0, r1, c1 } => {
                 let ok = self.doc.merge_table_cells(r0, c0, r1, c1);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_merge_cells"))
             }
             Command::TableSplitCell {
                 split_cols,
                 split_rows,
             } => {
                 let ok = self.doc.split_table_cell(split_cols, split_rows);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_split_cell"))
             }
             Command::TableSetProMeta { meta } => {
                 let ok = self.doc.set_table_pro_meta(meta);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_set_pro_meta"))
             }
             Command::TableSetRowHeader { is_header } => {
                 let ok = self.doc.set_table_row_header(is_header);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_set_row_header"))
             }
             Command::TableSetFormat { format } => {
                 let ok = self.doc.set_table_format(&format);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_set_format"))
             }
             Command::TableSetRowFormat { row, format } => {
                 let ok = self.doc.set_table_row_format(row, &format);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_set_row_format"))
             }
             Command::TableSetColumnFormat { col, format } => {
                 let ok = self.doc.set_table_column_format(col, &format);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_set_column_format"))
             }
             Command::TableGetFormat => Ok(serde_json::json!({
                 "ok": self.doc.is_in_table(),
@@ -3826,7 +4108,7 @@ impl JsonSession {
             })),
             Command::TableSetCellStyle { row, col, style } => {
                 let ok = self.doc.set_table_cell_style(row, col, style);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_set_cell_style"))
             }
             Command::TableSetCellFormula {
                 row,
@@ -3837,7 +4119,7 @@ impl JsonSession {
                 let ok = self
                     .doc
                     .set_table_cell_formula(row, col, &formula, num_format);
-                Ok(serde_json::json!({ "ok": ok }))
+                Ok(self.table_outcome(ok, "table_set_cell_formula"))
             }
             Command::InsertFloatingCell {
                 name,
@@ -3975,6 +4257,10 @@ impl JsonSession {
                 fixed_date,
                 keep_blank_lines,
                 delimiter,
+                selection,
+                copies,
+                separate_pages,
+                macro_folder,
             } => {
                 let bytes = fs::read(&data_path)?;
                 let mut conv_prefs = self.preferences.convert.clone();
@@ -3985,9 +4271,18 @@ impl JsonSession {
                 let opts = wp_core::MergeOptions {
                     remove_blank_lines_from_empty_fields: !keep_blank_lines,
                     fixed_date: fixed_date.or_else(|| self.fixed_date.clone()),
+                    selection,
+                    copies_per_record: copies.unwrap_or(1).clamp(1, 999),
+                    separate_pages: separate_pages.unwrap_or(true),
                     ..wp_core::MergeOptions::default()
                 };
-                let (merged, report) = wp_core::execute_mail_merge(&self.doc, &ds, &opts)?;
+                let (merged, report) = match macro_folder {
+                    Some(folder) => {
+                        let mut host = wp_core::merge_engine::MacroMergeHost(wp_core::merge_engine::FolderMergeHost(folder));
+                        wp_core::execute_mail_merge_with_host(&self.doc, &ds, &opts, &mut host)?
+                    }
+                    None => wp_core::execute_mail_merge(&self.doc, &ds, &opts)?,
+                };
                 let wpd_bytes = merged.to_wpd_bytes_laid_out();
                 let sha = sha256_hex(&wpd_bytes);
                 if let Some(op) = out_path {
@@ -4016,7 +4311,7 @@ impl JsonSession {
                     return_address,
                     mailing_address,
                     include_postnet,
-                    postnet_zip: None,
+                    ..wp_core::EnvelopeSpec::default()
                 };
                 if append {
                     wp_core::append_envelope_to_document(&mut self.doc, &spec);
@@ -4040,6 +4335,10 @@ impl JsonSession {
             }
             Command::RefreshDates => {
                 let changed = self.doc.refresh_dates(&self.now());
+                Ok(serde_json::json!({ "ok": true, "changed": changed }))
+            }
+            Command::RefreshStyles => {
+                let changed = self.doc.refresh_styles();
                 Ok(serde_json::json!({ "ok": true, "changed": changed }))
             }
             Command::ListLabelFile { path } => {
@@ -4176,7 +4475,7 @@ impl JsonSession {
             } => {
                 let dl = self
                     .renderer
-                    .layout_document(&self.doc, self.config.enable_kerning);
+                    .layout_for_print(&self.doc, self.config.enable_kerning);
                 let payload_format = match format.as_deref().unwrap_or("ps").to_ascii_lowercase().as_str() {
                     "pdf" => wp_core::PrintPayloadFormat::Pdf,
                     _ => wp_core::PrintPayloadFormat::PostScript,
@@ -4230,6 +4529,7 @@ fn parse_number_kind(part: &str) -> Result<InlineNumberKind, Box<dyn std::error:
     use wp_core::PartNumber;
     Ok(match part {
         "page" => InlineNumberKind::PageNumber,
+        "formatted_page" => InlineNumberKind::FormattedPage,
         "secondary_page" => InlineNumberKind::Part(PartNumber::SecondaryPage),
         "chapter" => InlineNumberKind::Part(PartNumber::Chapter),
         "volume" => InlineNumberKind::Part(PartNumber::Volume),

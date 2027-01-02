@@ -1,0 +1,3 @@
+# The same bytes on every platform. Help pages, tables and the manual page are built into the
+# programs, and Git for Windows would otherwise check them out with CRLF line ends.
+* -text

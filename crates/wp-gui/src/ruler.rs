@@ -12,11 +12,11 @@ use fltk::prelude::*;
 use fltk::widget::Widget;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use wp_core::{MeasureUnit, TabAlign, TabSetDef, TabStop, Wpu};
+use wp_core::{MeasureUnit, TabAlign, TabSetDef, TabStop};
 use wp_render::ScaleRatio;
 
 /// Height of the horizontal Motif Ruler Bar in pixels.
-pub const RULER_H: i32 = 24;
+pub const RULER_H: i32 = 46;
 
 /// Snap increment for dragged margin triangles and tab stops (`150 WPU` = `1/8"`).
 const SNAP_WPU: i32 = 150;
@@ -46,7 +46,7 @@ enum DragState {
 
 /// Convert a paper-relative WPU coordinate to a ruler-local X pixel coordinate.
 pub fn wpu_to_ruler_x(sheet_x: i32, wpu: i32, dpi: u32, scale: ScaleRatio) -> i32 {
-    sheet_x + scale.scale_i32(Wpu(wpu).to_pixels(dpi.max(1)))
+    sheet_x + scale.wpu_to_px(wpu, dpi.max(1))
 }
 
 /// Convert a ruler-local X pixel coordinate to a snapped paper-relative WPU value (`1/8"` = `150 WPU`).
@@ -117,53 +117,36 @@ pub fn is_tab_drag_delete(local_y: i32, bar_y: i32, bar_h: i32) -> bool {
     local_y < bar_y - 6 || local_y > bar_y + bar_h + 6
 }
 
-fn draw_margin_triangle(cx: i32, y_bot: i32, facing_right: bool, active: bool) {
-    let fill = if active {
-        Color::from_rgb(0, 0, 192)
-    } else {
-        Color::from_rgb(64, 64, 96)
-    };
-    draw::set_draw_color(fill);
-    if facing_right {
-        // Classic left-margin right-pointing half-chevron bracket / triangle.
-        draw::draw_polygon(cx, y_bot - 1, cx - 5, y_bot - 1, cx, y_bot - 9);
-        draw::set_draw_color(Color::Black);
-        draw::draw_loop(cx, y_bot - 1, cx - 5, y_bot - 1, cx, y_bot - 9);
-    } else {
-        draw::draw_polygon(cx, y_bot - 1, cx + 5, y_bot - 1, cx, y_bot - 9);
-        draw::set_draw_color(Color::Black);
-        draw::draw_loop(cx, y_bot - 1, cx + 5, y_bot - 1, cx, y_bot - 9);
-    }
+/// The bar above the numbers: its top and height.
+const BAND: (i32, i32) = (7, 11);
+/// The line under the numbers, from the top.
+const SCALE_Y: i32 = 31;
+
+/// WP's sign for a margin: a thick line and a triangle beside it, pointing into the text.
+fn draw_margin_sign(x: i32, top: i32, facing_right: bool, active: bool) {
+    draw::set_draw_color(if active { Color::from_rgb(0, 0, 192) } else { Color::Black });
+    let (way, h) = (if facing_right { 1 } else { -1 }, BAND.1);
+    draw::draw_rectf(if facing_right { x } else { x - 1 }, top, 2, h);
+    draw::draw_polygon(x + 3 * way, top + 1, x + 8 * way, top + h / 2, x + 3 * way, top + h - 2);
 }
 
-fn draw_tab_marker(tx: i32, ty: i32, align: TabAlign, dot_leader: bool, active: bool) {
-    let col = if active {
-        Color::from_rgb(0, 0, 192)
-    } else {
-        Color::from_rgb(32, 32, 64)
-    };
-    draw::set_draw_color(col);
+/// The triangles WP draws for tab stops, under the line of the scale.
+fn draw_tab_marker(x: i32, y: i32, align: TabAlign, dot_leader: bool, active: bool) {
+    draw::set_draw_color(if active { Color::from_rgb(0, 0, 192) } else { Color::Black });
     match align {
-        TabAlign::Left => {
-            draw::draw_yxline(tx, ty - 5, ty);
-            draw::draw_xyline(tx, ty, tx + 4);
-        }
-        TabAlign::Right => {
-            draw::draw_yxline(tx, ty - 5, ty);
-            draw::draw_xyline(tx - 4, ty, tx);
-        }
-        TabAlign::Center => {
-            draw::draw_yxline(tx, ty - 5, ty);
-            draw::draw_xyline(tx - 3, ty, tx + 3);
-        }
-        TabAlign::Decimal => {
-            draw::draw_yxline(tx, ty - 5, ty);
-            draw::draw_xyline(tx - 3, ty, tx + 3);
-            draw::draw_point(tx + 2, ty - 2);
-        }
+        TabAlign::Left => draw::draw_polygon(x, y, x, y + 6, x + 6, y + 6),
+        TabAlign::Right => draw::draw_polygon(x, y, x, y + 6, x - 6, y + 6),
+        TabAlign::Center | TabAlign::Decimal => draw::draw_polygon(x, y, x - 5, y + 6, x + 5, y + 6),
+    }
+    if align == TabAlign::Decimal {
+        draw::set_draw_color(Color::White);
+        draw::draw_rectf(x, y + 3, 2, 2);
+        draw::set_draw_color(Color::Black);
     }
     if dot_leader {
-        draw::draw_point(tx - 2, ty - 2);
+        for i in -2..=2 {
+            draw::draw_point(x + 2 * i, y + 8);
+        }
     }
 }
 
@@ -202,11 +185,10 @@ impl RulerBar {
                     return;
                 }
 
-                // Motif grey bar backdrop + crisp dark bottom border.
-                draw::draw_rect_fill(wx, wy, ww, wh, Color::from_rgb(211, 211, 211));
-                draw::set_draw_color(Color::from_rgb(255, 255, 255));
-                draw::draw_xyline(wx, wy, wx + ww - 1);
+                draw::draw_rect_fill(wx, wy, ww, wh, Color::White);
                 draw::set_draw_color(Color::from_rgb(116, 116, 116));
+                draw::draw_xyline(wx, wy, wx + ww - 1);
+                draw::set_draw_color(Color::Black);
                 draw::draw_xyline(wx, wy + wh - 1, wx + ww - 1);
 
                 let Ok(st) = draw_state.try_borrow() else {
@@ -240,60 +222,42 @@ impl RulerBar {
 
                 draw::push_clip(wx, wy, ww, wh - 1);
 
-                // Shaded margin bands + white printable column region.
-                let track_y = wy + 3;
-                let track_h = wh - 6;
-                draw::draw_rect_fill(sheet_x, track_y, paper_w, track_h, Color::from_rgb(193, 193, 193));
-                if right_x > left_x {
-                    draw::draw_rect_fill(left_x, track_y, right_x - left_x, track_h, Color::White);
-                }
-                draw::draw_rect_with_color(sheet_x, track_y, paper_w, track_h, Color::from_rgb(128, 128, 128));
-
-                // Ruler ticks & labels in inches (default) or centimeters.
-                draw::set_font(Font::Helvetica, 9);
+                // The margins are dotted, the text between them white.
+                let (track_y, track_h) = (wy + BAND.0, BAND.1);
                 draw::set_draw_color(Color::Black);
-                let is_metric = matches!(unit, MeasureUnit::Centimeters | MeasureUnit::Millimeters);
-                if is_metric {
-                    let total_mm = ((i64::from(page_w_wpu.max(0)) * 254) / 12_000) as i32;
-                    for mm in (0..=total_mm).step_by(5) {
-                        let wpu = ((i64::from(mm) * 12_000 + 127) / 254) as i32;
-                        let tx = wpu_to_ruler_x(sheet_x, wpu, dpi, scale);
-                        if mm % 10 == 0 {
-                            let cm = mm / 10;
-                            draw::draw_yxline(tx, track_y + 1, track_y + track_h - 6);
-                            if cm > 0 && cm * 10 < total_mm {
-                                let lbl = cm.to_string();
-                                draw::draw_text2(&lbl, tx - 4, track_y, 12, track_h - 4, fltk::enums::Align::Left | fltk::enums::Align::Inside);
-                            }
-                        } else {
-                            draw::draw_yxline(tx, track_y + track_h - 8, track_y + track_h - 5);
+                for (from, to) in [(sheet_x, left_x), (right_x, sheet_x + paper_w)] {
+                    for y in track_y..track_y + track_h {
+                        for x in ((from + (from + y) % 2)..to).step_by(2) {
+                            draw::draw_point(x, y);
                         }
                     }
-                } else {
-                    let total_eighths = page_w_wpu / 150;
-                    for e in 0..=total_eighths {
-                        let wpu = e * 150;
-                        let tx = wpu_to_ruler_x(sheet_x, wpu, dpi, scale);
-                        let rem = e % 8;
-                        if rem == 0 {
-                            let inch = e / 8;
-                            draw::draw_yxline(tx, track_y + 1, track_y + track_h - 5);
-                            if inch > 0 && e < total_eighths {
-                                let lbl = inch.to_string();
-                                draw::draw_text2(&lbl, tx + 2, track_y, 12, track_h - 5, fltk::enums::Align::Left | fltk::enums::Align::Inside);
-                            }
-                        } else if rem == 4 {
-                            draw::draw_yxline(tx, track_y + track_h - 9, track_y + track_h - 4);
-                        } else if rem == 2 || rem == 6 {
-                            draw::draw_yxline(tx, track_y + track_h - 7, track_y + track_h - 4);
-                        } else {
-                            draw::draw_yxline(tx, track_y + track_h - 5, track_y + track_h - 4);
-                        }
+                }
+                draw::draw_rect_with_color(sheet_x, track_y, paper_w, track_h, Color::Black);
+
+                // Ruler ticks & labels in inches (default) or centimeters.
+                draw::set_font(Font::Helvetica, 11);
+                draw::set_draw_color(Color::Black);
+                let scale_y = wy + SCALE_Y;
+                draw::draw_xyline(sheet_x, scale_y, sheet_x + paper_w);
+                let is_metric = matches!(unit, MeasureUnit::Centimeters | MeasureUnit::Millimeters);
+                // Ticks: how many make a number, and their height.
+                let parts = if is_metric { 2 } else { 8 };
+                let place = |n: i32| if is_metric { ((i64::from(n) * 12_000 * 5 + 127) / 254) as i32 } else { n * 150 };
+                for n in (0..).take_while(|n| place(*n) <= page_w_wpu) {
+                    let x = wpu_to_ruler_x(sheet_x, place(n), dpi, scale);
+                    let h = match n % parts {
+                        0 => 10,
+                        r if 2 * r == parts => 6,
+                        _ => 4,
+                    };
+                    draw::draw_yxline(x, scale_y - h, scale_y);
+                    if n % parts == 0 {
+                        draw::draw_text(&(n / parts).to_string(), x + 2, scale_y - 4);
                     }
                 }
 
                 // Active TabSetDef markers (L/C/R/D + dot leader indicator).
-                let ty = track_y + track_h - 2;
+                let ty = scale_y + 4;
                 for (idx, &stop) in tab_set.stops.iter().enumerate() {
                     let (draw_stop, active) = match drag_state {
                         Some(DragState::Tab {
@@ -321,9 +285,8 @@ impl RulerBar {
                     }
                 }
 
-                // Left and right draggable margin triangles.
-                draw_margin_triangle(left_x, wy + wh - 2, true, drag_margin == Some(MarginHandle::Left));
-                draw_margin_triangle(right_x, wy + wh - 2, false, drag_margin == Some(MarginHandle::Right));
+                draw_margin_sign(left_x, track_y, true, drag_margin == Some(MarginHandle::Left));
+                draw_margin_sign(right_x, track_y, false, drag_margin == Some(MarginHandle::Right));
 
                 draw::pop_clip();
             });
@@ -384,7 +347,7 @@ impl RulerBar {
                             let sheet_x = wid.x() + CANVAS_BEZEL_PX + rv.sheet_x_px;
                             let lx = wpu_to_ruler_x(sheet_x, ml, dpi, scale);
                             let rx = wpu_to_ruler_x(sheet_x, pw - mr, dpi, scale);
-                            if let Some(h) = hit_test_margin_handle(local_x, lx, rx) {
+                            if let Some(h) = hit_test_margin_handle(local_x, lx, rx).filter(|_| local_y < wid.y() + SCALE_Y) {
                                 let cur = match h {
                                     MarginHandle::Left => ml,
                                     MarginHandle::Right => mr,
@@ -402,7 +365,7 @@ impl RulerBar {
                                 }));
                             }
                             // Click in lower ruler track adds a new Left tab stop at snapped WPU.
-                            if local_y >= wid.y() + wid.h() - 10 && local_x > lx + 4 && local_x < rx - 4
+                            if local_y >= wid.y() + SCALE_Y && local_x > lx + 4 && local_x < rx - 4
                             {
                                 let abs_wpu = ruler_x_to_snapped_wpu(sheet_x, local_x, dpi, scale);
                                 let pos_wpu = abs_wpu_to_tab_pos(&ts, abs_wpu, ml);

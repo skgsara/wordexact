@@ -10,7 +10,7 @@ use crate::SCROLL_W;
 use fltk::app;
 use fltk::button::Button;
 use fltk::draw;
-use fltk::enums::{Align, Color, Damage, Event, Font, FrameType};
+use fltk::enums::{Align, Color, ColorDepth, Damage, Event, Font, FrameType};
 use fltk::frame::Frame;
 use fltk::group::{Flex, Group};
 use fltk::prelude::*;
@@ -228,6 +228,80 @@ pub fn compute_cascade_frames(
         })
         .collect()
 }
+
+/// The frames of the documents for an arrangement of the Window menu. The active frame comes
+/// last (it is drawn on top and holds the live canvas), except in `Minimized`, where no
+/// document is shown and the frames are the titles in document order.
+pub fn compute_frames(
+    mode: MdiMode,
+    area_w: i32,
+    area_h: i32,
+    count: usize,
+    active: usize,
+) -> Vec<CascadeFrameRect> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let active = active.min(count - 1);
+    let frame = |doc_index: usize, x: i32, y: i32, w: i32, h: i32, is_active: bool| {
+        let (w, h) = (w.max(1), h.max(1));
+        let inner_w = (w - CASCADE_BEVEL * 2).max(1);
+        let inner_h = (h - CASCADE_BEVEL * 2).max(1);
+        let title_h = CASCADE_TITLE_H.min(inner_h);
+        CascadeFrameRect {
+            doc_index,
+            rect: Rect { x, y, w, h },
+            title_rect: Rect {
+                x: x + CASCADE_BEVEL,
+                y: y + CASCADE_BEVEL,
+                w: inner_w,
+                h: title_h,
+            },
+            body_rect: Rect {
+                x: x + CASCADE_BEVEL,
+                y: y + CASCADE_BEVEL + title_h,
+                w: inner_w,
+                h: (inner_h - title_h).max(1),
+            },
+            active: is_active,
+        }
+    };
+    let n = count as i32;
+    let mut frames: Vec<CascadeFrameRect> = match mode {
+        MdiMode::Maximized | MdiMode::Cascaded => {
+            return compute_cascade_frames(area_w, area_h, count, active)
+        }
+        // The last frame takes the pixels the division leaves over.
+        MdiMode::TiledRows => (0..count)
+            .map(|i| {
+                let (top, bottom) = (area_h * i as i32 / n, area_h * (i as i32 + 1) / n);
+                frame(i, 0, top, area_w, bottom - top, i == active)
+            })
+            .collect(),
+        MdiMode::TiledColumns => (0..count)
+            .map(|i| {
+                let (left, right) = (area_w * i as i32 / n, area_w * (i as i32 + 1) / n);
+                frame(i, left, 0, right - left, area_h, i == active)
+            })
+            .collect(),
+        MdiMode::Minimized => {
+            let (icon_w, icon_h) = (MINIMIZED_W, CASCADE_TITLE_H + CASCADE_BEVEL * 2);
+            let per_row = (area_w / icon_w).max(1) as usize;
+            return (0..count)
+                .map(|i| {
+                    let (col, row) = ((i % per_row) as i32, (i / per_row) as i32);
+                    frame(i, col * icon_w, area_h - (row + 1) * icon_h, icon_w, icon_h, false)
+                })
+                .collect();
+        }
+    };
+    let top = frames.remove(active);
+    frames.push(top);
+    frames
+}
+
+/// Width of the title a minimized document is shown as.
+pub const MINIMIZED_W: i32 = 160;
 
 /// Classic Motif document tab strip (hidden at `0 px` when only one document is open).
 #[derive(Clone)]
@@ -472,6 +546,9 @@ impl MdiWorkspace {
             let mut tl = title_label.clone();
             let mut bmax = btn_max.clone();
             let mut bclose = btn_close.clone();
+            // Pictures of the documents in the frames that are not the active one.
+            type Preview = ((usize, Option<(u64, u64, i32, i32)>, i32, i32), Vec<u8>);
+            let previews: Rc<RefCell<Vec<Preview>>> = Rc::new(RefCell::new(Vec::new()));
             group.draw(move |grp| {
                 let (mode, count, active, labels) = match st_rc.try_borrow() {
                     Ok(st) => (
@@ -494,7 +571,7 @@ impl MdiWorkspace {
                 let gw = grp.w();
                 let gh = grp.h();
                 draw::draw_rect_fill(gx, gy, gw, gh, MOTIF_BACKDROP);
-                let frames = compute_cascade_frames(gw, gh, count, active);
+                let frames = compute_frames(mode, gw, gh, count, active);
                 for f in &frames {
                     let fx = gx + f.rect.x;
                     let fy = gy + f.rect.y;
@@ -522,15 +599,38 @@ impl MdiWorkspace {
                             Align::Left | Align::Inside,
                         );
                         draw::pop_clip();
-                        // White interior preview for inactive cascaded window.
-                        draw::draw_rect_fill(
-                            gx + f.body_rect.x,
-                            gy + f.body_rect.y,
-                            f.body_rect.w,
-                            f.body_rect.h,
-                            Color::White,
-                        );
+                        // The frame's own document, drawn by wp-render and kept until it changes.
+                        if mode != MdiMode::Minimized {
+                            let (bx, by) = (gx + f.body_rect.x, gy + f.body_rect.y);
+                            let (bw, bh) = (f.body_rect.w.max(1), f.body_rect.h.max(1));
+                            let stamp = st_rc.try_borrow().ok().and_then(|st| st.document_stamp(f.doc_index));
+                            let key = (f.doc_index, stamp, bw, bh);
+                            let mut cache = previews.borrow_mut();
+                            if !cache.iter().any(|(k, _)| *k == key) {
+                                cache.retain(|(k, _)| k.0 != f.doc_index);
+                                let drawn = st_rc
+                                    .try_borrow()
+                                    .ok()
+                                    .and_then(|st| st.render_inactive_view(f.doc_index, bw as u32, bh as u32));
+                                if let Some(buf) = drawn {
+                                    cache.push((key, buf.as_bytes().to_vec()));
+                                }
+                                // No more pictures than frames.
+                                let extra = cache.len().saturating_sub(count.max(1));
+                                cache.drain(..extra);
+                            }
+                            match cache.iter().find(|(k, _)| *k == key) {
+                                Some((_, rgba)) => {
+                                    let _ = draw::draw_image(rgba, bx, by, bw, bh, ColorDepth::Rgba8);
+                                }
+                                None => draw::draw_rect_fill(bx, by, bw, bh, Color::White),
+                            }
+                        }
                     }
+                }
+                if mode == MdiMode::Minimized {
+                    // No document is shown: only the titles drawn above.
+                    return;
                 }
                 // Keep active children positioned and titlebar label updated inside active frame.
                 if let Some(af) = frames.last() {
@@ -611,12 +711,22 @@ impl MdiWorkspace {
                         Ok(st) => (st.mdi_mode(), st.document_count(), st.active_document_index()),
                         Err(_) => return false,
                     };
-                    if mode != MdiMode::Cascaded {
+                    if mode == MdiMode::Maximized {
                         return false;
                     }
                     let lx = app::event_x() - grp.x();
                     let ly = app::event_y() - grp.y();
-                    let frames = compute_cascade_frames(grp.w(), grp.h(), count, active);
+                    let frames = compute_frames(mode, grp.w(), grp.h(), count, active);
+                    if mode == MdiMode::Minimized {
+                        // A click on a title brings that document back.
+                        return match frames.iter().find(|f| f.rect.contains(lx, ly)) {
+                            Some(f) => {
+                                d(UiAction::RestoreDocument(f.doc_index));
+                                true
+                            }
+                            None => false,
+                        };
+                    }
                     if let Some(af) = frames.last() {
                         if af.rect.contains(lx, ly) {
                             return false;
@@ -701,6 +811,13 @@ fn position_children(
     hscroll_row: &mut Flex,
 ) {
     match mode {
+        MdiMode::Minimized => {
+            // No document is shown. The canvas keeps its place in the widget tree with no
+            // height: hiding it here would move the focus while the caller holds the state.
+            title_bar.hide();
+            mid_row.resize(gx, gy + gh, gw.max(1), 0);
+            hscroll_row.resize(gx, gy + gh, gw.max(1), 0);
+        }
         MdiMode::Maximized => {
             title_bar.hide();
             let mid_h = (gh - SCROLL_W).max(1);
@@ -709,8 +826,8 @@ fn position_children(
             hscroll_row.resize(gx, gy + mid_h, gw.max(1), SCROLL_W.min(gh.max(1)));
             hscroll_row.layout();
         }
-        MdiMode::Cascaded => {
-            let frames = compute_cascade_frames(gw, gh, count, active);
+        MdiMode::Cascaded | MdiMode::TiledRows | MdiMode::TiledColumns => {
+            let frames = compute_frames(mode, gw, gh, count, active);
             if let Some(af) = frames.last() {
                 title_label.set_label(labels.get(af.doc_index).map(String::as_str).unwrap_or(""));
                 title_bar.show();
@@ -747,6 +864,42 @@ fn position_children(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiling_gives_every_document_a_frame_and_covers_the_workspace() {
+        for (mode, across) in [(MdiMode::TiledRows, false), (MdiMode::TiledColumns, true)] {
+            let frames = compute_frames(mode, 866, 584, 3, 1);
+            assert_eq!(frames.len(), 3);
+            assert_eq!(frames.last().map(|f| (f.doc_index, f.active)), Some((1, true)));
+            let mut by_doc = frames.clone();
+            by_doc.sort_by_key(|f| f.doc_index);
+            let mut at = 0;
+            for f in &by_doc {
+                let (start, len, other, full) = if across {
+                    (f.rect.x, f.rect.w, f.rect.h, 584)
+                } else {
+                    (f.rect.y, f.rect.h, f.rect.w, 866)
+                };
+                assert_eq!((start, other), (at, full), "{mode:?}: frames touch and span the area");
+                at += len;
+                assert!(f.body_rect.h > 100 && f.body_rect.w > 100);
+            }
+            assert_eq!(at, if across { 866 } else { 584 }, "{mode:?}: nothing is left over");
+        }
+    }
+
+    #[test]
+    fn minimized_documents_are_titles_at_the_bottom() {
+        let frames = compute_frames(MdiMode::Minimized, 400, 300, 3, 2);
+        assert_eq!(frames.iter().map(|f| f.doc_index).collect::<Vec<_>>(), [0, 1, 2]);
+        assert!(frames.iter().all(|f| !f.active && f.rect.w == MINIMIZED_W));
+        let h = CASCADE_TITLE_H + CASCADE_BEVEL * 2;
+        // Two fit next to each other in 400 px; the third starts a row above.
+        assert_eq!((frames[0].rect.x, frames[0].rect.y), (0, 300 - h));
+        assert_eq!((frames[1].rect.x, frames[1].rect.y), (MINIMIZED_W, 300 - h));
+        assert_eq!((frames[2].rect.x, frames[2].rect.y), (0, 300 - 2 * h));
+        assert_eq!(compute_frames(MdiMode::Cascaded, 866, 584, 3, 1).len(), 3);
+    }
 
     #[test]
     fn tab_rects_and_hit_testing_work_without_x11() {

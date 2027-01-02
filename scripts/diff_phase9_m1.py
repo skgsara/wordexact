@@ -9,7 +9,7 @@ Supports:
 - `--live-oracle`: cross-open `tests/fixtures/phase9_m1_typography.wpd` inside live WP 8.1 (`xwp`)
   under Docker `--tmpfs` + `Xvfb`, capture Page 1 screenshot, and measure visual parity.
 - `--gui-xvfb`: launch `wp-gui` under `Xvfb` verifying `--draft`, `--two-page`, `Ctrl+W` WP Characters
-  dialog opening, and clean `Ctrl+Q` exit `0`.
+  dialog opening, and clean `Shift+Ctrl+F4` exit `0`.
 """
 
 from __future__ import annotations
@@ -420,7 +420,7 @@ def run_gui_xvfb(wp_gui: Path, fixture: Path, out_dir: Path, font_dirs: list[Pat
             "rgba_sha256": payload.get("rgba_sha256"),
         }
 
-    # Interactive check: launch wp-gui, press Ctrl+W to open Symbols dialog, capture, close Escape, Ctrl+Q exit 0.
+    # Interactive check: launch wp-gui, press Ctrl+W to open Symbols dialog, capture, close Escape, Shift+Ctrl+F4 exit 0.
     disp = ":95"
     xvfb = subprocess.Popen(
         ["Xvfb", disp, "-screen", "0", "1024x768x24"],
@@ -443,10 +443,10 @@ def run_gui_xvfb(wp_gui: Path, fixture: Path, out_dir: Path, font_dirs: list[Pat
         subprocess.run(["xdotool", "key", "ctrl+w"], env=env, check=True)
         time.sleep(0.8)
         subprocess.run(["import", "-display", disp, "-window", "root", str(after_png)], check=True)
-        # Close modal dialog with Escape, then quit main window with Ctrl+q.
+        # Close modal dialog with Escape, then quit main window with Shift+Ctrl+F4.
         subprocess.run(["xdotool", "key", "Escape"], env=env, check=True)
         time.sleep(0.4)
-        subprocess.run(["xdotool", "key", "ctrl+q"], env=env, check=True)
+        subprocess.run(["xdotool", "key", "ctrl+shift+F4"], env=env, check=True)
         try:
             rc = gui_proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:

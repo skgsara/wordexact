@@ -2,8 +2,8 @@
 //! as wide as the column, all at the foot of the row of columns. See `docs/re/27-line-breaking.md`.
 
 use super::{
-    fit_footnotes, footnote_block_add, footnote_block_height_wpu, shift_lines_y, BlockNotes, LayoutLine, LayoutRule, NoteSpace, PageFit,
-    RegionLayoutOutput, NOTE_LINE_THICKNESS_WPU,
+    fit_footnotes, footnote_block_add, footnote_block_height_wpu, separator_rules, shift_lines_y, BlockNotes, LayoutLine,
+    LayoutRule, Messages, NoteSpace, PageFit, RegionLayoutOutput,
 };
 use crate::codes::NoteKind;
 use std::ops::Range;
@@ -46,8 +46,9 @@ impl ColumnNotes {
         fill: impl Fn(PageFit) -> RegionLayoutOutput,
     ) -> RegionLayoutOutput {
         let options = &notes.page_state.footnote_options;
-        let space = NoteSpace::of(options);
-        let bottom = fit.bottom_wpu();
+        let space = NoteSpace::of(options, notes.doc);
+        // The leading adjustment of the last line of text may reach into the notes.
+        let bottom = fit.bottom_wpu() + notes.page_state.leading_wpu.max(0);
         let mut out = fill(fit);
         let mut found = notes.in_column(&out.lines, (x, width));
         let needed = footnote_block_height_wpu(&found, space);
@@ -65,7 +66,7 @@ impl ColumnNotes {
                 block = with_new;
             }
             let limit = limit.min(bottom - block);
-            let less = fill(PageFit { footnotes_h_wpu: fit.max_y_wpu - limit, ..fit });
+            let less = fill(PageFit { footnotes_h_wpu: (fit.max_y_wpu - limit).max(0), ..fit });
             if !less.lines.is_empty() {
                 found = notes.in_column(&less.lines, (x, width));
                 out = less;
@@ -74,24 +75,23 @@ impl ColumnNotes {
         if found.is_empty() {
             return out;
         }
-        let (placed, rest) = fit_footnotes(found, space, bottom - out.end_y_wpu, false);
+        let messages = Messages {
+            doc: notes.doc,
+            state: &notes.page_state,
+            font: (notes.initial_font_family, notes.initial_size_50pt),
+            metrics: notes.metrics,
+            options: notes.options,
+        };
+        let messages = Some(&messages).filter(|_| options.continued_message);
+        let (placed, rest) = fit_footnotes(found, space, bottom - out.end_y_wpu, false, messages);
         self.rest.extend(rest);
         if placed.is_empty() {
             return out;
         }
+        let text_end = (out.end_y_wpu - notes.page_state.leading_wpu.max(0)).max(0);
         let (first_line, first_rule) = (self.lines.len(), self.rules.len());
-        let rule_y = out.end_y_wpu + options.space_above_separator_wpu;
-        if options.separator_width_wpu > 0 {
-            self.rules.push(LayoutRule {
-                x0_wpu: x,
-                y0_wpu: rule_y,
-                x1_wpu: x + options.separator_width_wpu.min(width),
-                y1_wpu: rule_y,
-                thickness_wpu: NOTE_LINE_THICKNESS_WPU,
-                rgb: [0; 3],
-            });
-        }
-        let mut y = out.end_y_wpu + space.head;
+        self.rules.extend(separator_rules(notes.doc, options, (x, x + width), text_end));
+        let mut y = text_end + space.head;
         for mut lines in placed {
             let height = super::note_height_wpu(&lines);
             shift_lines_y(&mut lines, y);
@@ -99,7 +99,9 @@ impl ColumnNotes {
             y = y.saturating_add(height).saturating_add(space.between);
         }
         out.end_y_wpu = y - space.between;
-        self.row.push((first_line..self.lines.len(), first_rule..self.rules.len(), out.end_y_wpu));
+        if !options.below_text {
+            self.row.push((first_line..self.lines.len(), first_rule..self.rules.len(), out.end_y_wpu));
+        }
         out
     }
 }

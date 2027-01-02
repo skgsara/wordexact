@@ -143,7 +143,7 @@ def run_offline_suite(wp_cli: Path, out_dir: Path, font_dirs: list[Path]) -> tup
         ],
         font_dirs,
     )
-    m1_expected_text = "WordExact Phase 5 M4\nBold Italic Underline\nCentered Line\t\nSecond Page"
+    m1_expected_text = "WordExact Phase 5 M4\nBold Italic Underline\nCentered Line\nSecond Page"  # Tab behind text writes an indent, as in WP
     m1_text = m1_res[1]["plain_text"]
     m1_pages = m1_res[2]["page_count"]
     checks["macro_01_deterministic"] = m1_a_sha == m1_b_sha

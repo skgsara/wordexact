@@ -1,0 +1,183 @@
+# How far WordPerfect 8.1 raises superscript, and the edges of its printed em dash, in 1/1000 em.
+#
+# Measured by the project from WP 8.1's own PostScript at 19 sizes from 8 to 48 point:
+# scripts/measure_print_faces.py --only marks. See docs/re/09-postscript-pdf-export.md, section 1.6.
+
+face Roman-WP
+raise 390
+dash -6 900
+
+face Roman-WP Bold
+raise 399
+dash -2 756
+
+face Roman-WP Italic
+raise 386
+dash 6 930
+
+face Roman-WP BoldItalic
+raise 387
+dash -10 765
+
+face Helve-WP
+raise 458
+dash -2 756
+
+face Helve-WP Bold
+raise 460
+dash -2 744
+
+face Helve-WP Italic
+raise 458
+dash 42 807
+
+face Helve-WP BoldItalic
+raise 460
+dash 42 795
+
+face Courier-WP
+raise 380
+
+face Courier-WP Bold
+raise 398
+
+face Courier-WP Italic
+raise 380
+
+face Courier-WP BoldItalic
+raise 398
+
+face Bitstream Arrus
+raise 408
+dash -10 993
+
+face Bitstream Arrus Bold
+raise 414
+dash -10 993
+
+face Bitstream Arrus Italic
+raise 413
+dash -40 990
+
+face Bitstream Arrus Bold Italic
+raise 427
+dash -40 990
+
+face Humanist 521 Condensed
+raise 395
+dash -2 990
+
+face Humanist 521 Bold Condensed
+raise 405
+dash -2 990
+
+face Humanist 521 Light
+raise 395
+dash -2 990
+
+face Zurich
+raise 439
+dash -2 990
+
+face Zurich Bold
+raise 439
+dash -2 990
+
+face Zurich Bold Italic
+raise 439
+dash -42 984
+
+face University Roman
+raise 365
+dash -2 990
+
+face Bitstream Oz Handicraft
+raise 496
+dash -10 993
+
+face Elegant Garamond
+raise 342
+dash -2 990
+
+face Classical Garamond Bold Italic
+raise 399
+dash -26 978
+
+face American Garamond Bold
+raise 337
+dash -2 990
+
+face Baker Signet
+raise 448
+dash -20 1014
+
+face Bernhard Modern
+raise 311
+dash -2 990
+
+face Bernhard Modern Bold
+raise 311
+dash -2 990
+
+face Caslon Openface
+raise 276
+dash -26 1029
+
+face Brush 738
+raise 412
+dash -2 990
+
+face Onyx
+raise 454
+dash -2 990
+
+face Ribbon 131 Bold
+raise 193
+dash -4 879
+
+face Engravers' Gothic
+raise 365
+dash -2 990
+
+face Park Avenue
+raise 263
+dash -50 954
+
+face Bank Gothic Medium
+raise 370
+dash -2 990
+
+face Aachen
+raise 478
+dash -2 990
+
+face Letter Gothic 12 Pitch
+raise 430
+
+face Century-WP
+raise 403
+dash -6 702
+
+face Bodoni-WP Bold
+raise 362
+dash -2 975
+
+face Dutch 766
+raise 379
+dash -2 990
+
+face Humanist 521
+raise 395
+dash -2 990
+
+face Humanist 521 Bold
+raise 405
+dash -2 990
+
+face Humanist 521 Italic
+raise 395
+dash -20 984
+
+face Humanist 521 Bold Italic
+raise 405
+dash -14 987

@@ -22,6 +22,7 @@ OUT_DIR = REPO_ROOT / "reference" / "phase3_verify"
 WP_GUI = REPO_ROOT / "target" / "debug" / "wp-gui"
 WP_CLI = REPO_ROOT / "target" / "debug" / "wp-cli"
 GATE_WPD = REPO_ROOT / "tests" / "fixtures" / "phase2_gate.wpd"
+MULTIPAGE_WPD = REPO_ROOT / "tests" / "fixtures" / "phase5_multipage.wpd"
 
 # Must match crates/wp-gui/src/main.rs and canvas.rs.
 MENU_H = 26
@@ -62,8 +63,16 @@ def count_diff_pixels(a: bytes, b: bytes) -> int:
     return diff
 
 
+def no_proofreading() -> Path:
+    """Preferences without the marks of the proofreader, which a plain rendering does not have."""
+    ini = OUT_DIR / "no_marks.ini"
+    ini.write_text("[proofing]\nspell_as_you_go = false\ngrammar_as_you_go = false\n")
+    return ini
+
+
 def wait_for_window(env: dict[str, str], timeout: float = 10.0) -> str:
     deadline = time.monotonic() + timeout
+    seen = ""  # found twice: the window of a program that has just ended may still be listed
     while time.monotonic() < deadline:
         res = subprocess.run(
             ["xdotool", "search", "--name", "wordexact"],
@@ -72,10 +81,18 @@ def wait_for_window(env: dict[str, str], timeout: float = 10.0) -> str:
             text=True,
         )
         ids = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-        if ids:
-            return ids[-1]
+        if ids and ids[-1] == seen:
+            return seen
+        seen = ids[-1] if ids else ""
         time.sleep(0.15)
     raise RuntimeError("Timed out waiting for wordexact FLTK window in Xvfb")
+
+
+def press_exit(wid: str, env: dict[str, str]) -> None:
+    """Shift+Ctrl+F4. The program may be gone before xdotool has let go of the keys, and the X
+    server would go on repeating them to the next program."""
+    for what in (("key", "--window", wid, "ctrl+shift+F4"), ("keyup", "F4", "shift", "ctrl")):
+        subprocess.run(["xdotool", *what], env=env, check=False, stderr=subprocess.DEVNULL)
 
 
 def window_geom(wid: str, env: dict[str, str]) -> dict[str, int]:
@@ -100,6 +117,81 @@ def count_color_pixels(rgb: bytes, target: tuple[int, int, int]) -> int:
         if rgb[i] == r and rgb[i + 1] == g and rgb[i + 2] == b:
             n += 1
     return n
+
+
+# Down arrow of the vertical scroll bar in the window, as in scripts/bench_vs_xwp.py.
+SCROLL_ARROW = ("861", "616")
+# A window laid over the text of the canvas for the covered case: place and size on the screen.
+COVER = (60, 210, 220, 150)
+
+
+def scroll_check(env: dict[str, str], case: str, covered: bool) -> None:
+    """Scroll with the wheel and the arrow, then compare the screen with the program's picture."""
+    dump = OUT_DIR / f"06_scroll_{case}_picture.png"
+    proc = subprocess.Popen(
+        [
+            str(WP_GUI),
+            "--canvas-size", f"{CANVAS_W}x{CANVAS_H}",
+            "--hide-cursor",
+            "--smoke-exit-ms", "6000",
+            "--smoke-dump-canvas", str(dump),
+            str(MULTIPAGE_WPD),
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    cover = None
+    try:
+        wid = wait_for_window(env)
+        time.sleep(0.8)
+        if covered:
+            x, y, w, h = COVER
+            cover = subprocess.Popen(["xclock", "-geometry", f"{w}x{h}+{x}+{y}"], env=env)
+            time.sleep(0.8)
+        xdo = lambda *a: subprocess.run(["xdotool", *a], env=env, check=True)
+        xdo("mousemove", "--window", wid, "500", "150")
+        # Wheel down and up: 36 pixels a step. Each step is drawn before the next.
+        for button, times in (("5", 6), ("4", 2), ("5", 3)):
+            for _ in range(times):
+                xdo("click", button)
+                time.sleep(0.06)
+        xdo("mousemove", "--window", wid, *SCROLL_ARROW)
+        for _ in range(5):
+            xdo("click", "1")
+            time.sleep(0.06)
+        time.sleep(0.5)
+        shot = OUT_DIR / f"06_scroll_{case}_screen.png"
+        subprocess.run(["import", "-window", "root", str(shot)], env=env, check=True)
+        geom = window_geom(wid, env)
+        out, _ = proc.communicate(timeout=10)
+    finally:
+        if cover is not None:
+            cover.kill()
+            cover.wait(timeout=5)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+    meta = json.loads(out.strip().splitlines()[-1])
+    assert meta["frames_moved"] >= 14, f"{case}: only {meta['frames_moved']} of 16 scroll steps moved rows in the window"
+    ox, oy = geom["X"] + CANVAS_OFF_X, geom["Y"] + CANVAS_OFF_Y
+    _, _, live = rgb_bytes(shot, f"{CANVAS_W}x{CANVAS_H}+{ox}+{oy}")
+    _, _, want = rgb_bytes(dump)
+    # Not the part under the other window, which the screen shows instead.
+    hidden = (0, 0, 0, 0)
+    if covered:
+        x, y, w, h = COVER
+        hidden = (x - ox - 2, y - oy - 2, x - ox + w + 2, y - oy + h + 2)
+    diff = 0
+    for row in range(CANVAS_H):
+        for col in range(CANVAS_W):
+            if hidden[0] <= col < hidden[2] and hidden[1] <= row < hidden[3]:
+                continue
+            i = (row * CANVAS_W + col) * 3
+            if live[i:i + 3] != want[i:i + 3]:
+                diff += 1
+    print(f"      {case}: frames_moved={meta['frames_moved']} diff_pixels={diff}")
+    assert diff == 0, f"{case}: {diff} pixels of the screen are not the program's picture (see {shot} and {dump})"
 
 
 def main() -> int:
@@ -130,12 +222,12 @@ def main() -> int:
     ).strip()
     dump_meta = json.loads(dump_out)
     assert dump_meta["ok"] is True
-    print(f"[1/4] Headless dump: {dump_meta['width']}x{dump_meta['height']} sha256={dump_meta['rgba_sha256'][:16]}...")
+    print(f"[1/5] Headless dump: {dump_meta['width']}x{dump_meta['height']} sha256={dump_meta['rgba_sha256'][:16]}...")
 
     display_num = args.display
     xvfb_log = open(OUT_DIR / "xvfb.log", "w")
     xvfb = subprocess.Popen(
-        ["Xvfb", f":{display_num}", "-screen", "0", "1024x768x24", "-ac"],
+        ["Xvfb", f":{display_num}", "-screen", "0", "1024x768x24", "-ac", "-noreset"],
         stdout=xvfb_log,
         stderr=subprocess.STDOUT,
     )
@@ -147,6 +239,7 @@ def main() -> int:
         proc = subprocess.Popen(
             [
                 str(WP_GUI),
+                "--prefs", str(no_proofreading()),
                 "--canvas-size", f"{CANVAS_W}x{CANVAS_H}",
                 "--reveal-codes",
                 "--hide-cursor",
@@ -168,7 +261,7 @@ def main() -> int:
             _, _, exp_rgb = rgb_bytes(dump_png)
             diff_px = count_diff_pixels(live_rgb, exp_rgb)
             print(
-                f"[2/4] Live X11 blit parity: window={geom.get('WIDTH')}x{geom.get('HEIGHT')} "
+                f"[2/5] Live X11 blit parity: window={geom.get('WIDTH')}x{geom.get('HEIGHT')} "
                 f"crop={crop_spec} diff_pixels={diff_px}"
             )
             if diff_px != 0:
@@ -181,9 +274,9 @@ def main() -> int:
                     f"Expected 0 differing pixels from fl_draw_image() blit, got {diff_px} (see {diff_png})"
                 )
 
-            subprocess.run(["xdotool", "key", "--window", wid, "ctrl+q"], env=env, check=False, stderr=subprocess.DEVNULL)
+            press_exit(wid, env)
             rc1 = proc.wait(timeout=5)
-            assert rc1 == 0, f"Expected clean exit 0 after Ctrl+Q, got {rc1}"
+            assert rc1 == 0, f"Expected clean exit 0 after Shift+Ctrl+F4, got {rc1}"
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -194,6 +287,7 @@ def main() -> int:
         smoke_out = subprocess.check_output(
             [
                 str(WP_GUI),
+                "--prefs", str(no_proofreading()),
                 "--canvas-size", f"{CANVAS_W}x{CANVAS_H}",
                 "--reveal-codes",
                 "--hide-cursor",
@@ -209,7 +303,7 @@ def main() -> int:
         assert smoke_meta["rgba_sha256"] == dump_meta["rgba_sha256"], (
             f"Smoke SHA mismatch: {smoke_meta['rgba_sha256']} vs {dump_meta['rgba_sha256']}"
         )
-        print(f"[3/4] Smoke mode: gui_drawn={smoke_meta['gui_drawn']} draws={smoke_meta['draw_count']} sha256 match=OK")
+        print(f"[3/5] Smoke mode: gui_drawn={smoke_meta['gui_drawn']} draws={smoke_meta['draw_count']} sha256 match=OK")
 
         # 4. Interactive test: Alt+F3 toggle, bold typing, mouse drag selection, Ctrl+S save.
         scratch_wpd = OUT_DIR / "scratch.wpd"
@@ -224,6 +318,7 @@ def main() -> int:
         proc2 = subprocess.Popen(
             [
                 str(WP_GUI),
+                "--prefs", str(no_proofreading()),
                 "--canvas-size", f"{CANVAS_W}x{CANVAS_H}",
                 "--reveal-codes",
                 str(scratch_wpd),
@@ -277,6 +372,9 @@ def main() -> int:
             shot_typed = OUT_DIR / "04_typed.png"
             subprocess.run(["import", "-window", wid, str(shot_typed)], env=env, check=True)
 
+            shot_unselected = OUT_DIR / "05_unselected.png"
+            subprocess.run(["import", "-window", wid, str(shot_unselected)], env=env, check=True)
+
             # Mouse drag across "Selection" on line 2 (~canvas y=128 -> win y=184, x=102..195).
             drag_y = CANVAS_OFF_Y + 128
             drag_x0 = CANVAS_OFF_X + 102
@@ -301,18 +399,19 @@ def main() -> int:
             black_px = count_color_pixels(sel_rgb, (0, 0, 0))
             assert black_px > 400, f"Expected black selection highlight pixels, got {black_px}"
 
-            # Check Reveal Codes [Select] crimson border appeared too.
+            # Reveal Codes shows [Select] too, in the gray of the other codes as WP does: one more code.
             reveal_band = f"{CANVAS_W}x160+{CANVAS_OFF_X}+{CANVAS_OFF_Y + CANVAS_H - 160}"
             _, _, rev_rgb = rgb_bytes(shot_sel, reveal_band)
-            crimson_px = count_color_pixels(rev_rgb, (176, 0, 0))
-            assert crimson_px > 30, f"Expected crimson [Select] marker in Reveal Codes, got {crimson_px}"
+            _, _, before_rgb = rgb_bytes(shot_unselected, reveal_band)
+            more = count_color_pixels(rev_rgb, (193, 193, 193)) - count_color_pixels(before_rgb, (193, 193, 193))
+            assert 300 < more < 1500, f"Expected a [Select] code in Reveal Codes, got {more} more gray pixels"
 
-            # Save via Ctrl+S and quit cleanly via Ctrl+Q.
+            # Save via Ctrl+S and quit cleanly via Shift+Ctrl+F4.
             subprocess.run(["xdotool", "key", "--window", wid, "ctrl+s"], env=env, check=True)
             time.sleep(0.4)
-            subprocess.run(["xdotool", "key", "--window", wid, "ctrl+q"], env=env, check=False, stderr=subprocess.DEVNULL)
+            press_exit(wid, env)
             rc = proc2.wait(timeout=5)
-            assert rc == 0, f"Expected clean exit 0 after Ctrl+Q, got {rc}"
+            assert rc == 0, f"Expected clean exit 0 after Shift+Ctrl+F4, got {rc}"
         finally:
             if proc2.poll() is None:
                 proc2.kill()
@@ -328,10 +427,16 @@ def main() -> int:
                 f"Expected {expected_snippet!r} in saved Reveal Codes, got {inspect_json['reveal_codes']!r}"
             )
         print(
-            f"[4/4] Interactive test: Alt+F3 diff={toggle_diff}px, "
-            f"selection black_px={black_px}, [Select] crimson_px={crimson_px}, "
+            f"[4/5] Interactive test: Alt+F3 diff={toggle_diff}px, "
+            f"selection black_px={black_px}, [Select] more gray px={more}, "
             f"saved WPD={expected_snippet!r} -> OK"
         )
+        # 5. Scrolling: the window moves the rows it shows (fl_scroll) and is sent only the strip
+        #    that comes in. What is on the screen must be the program's own picture, also where
+        #    another window covers a part of the rows that move.
+        for case, covered in (("plain", False), ("covered", True)):
+            scroll_check(env, case, covered)
+        print("[5/5] Scrolling: the screen shows the program's picture after rows were moved in the window -> OK")
     finally:
         xvfb.send_signal(signal.SIGTERM)
         try:

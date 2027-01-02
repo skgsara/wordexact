@@ -11,7 +11,7 @@ Verified directly against native `xwp` probe captures (`p_wmk2.wpd`, `p_ftn2.wpd
 | **Footnote On / Off** | `0xD7 0x00` / `0xD7 0x01` | `18 B` (`83 01 <pid_le> 00×7`) → `0x08` subdoc | Paired wrapper around inline ref; off closes note |
 | **Endnote On / Off** | `0xD7 0x02` / `0xD7 0x03` | `13 B` (`83 01 <pid_le> 00 00`) → `0x08` subdoc | Paired wrapper around inline ref |
 | **Inline Note Number** | `0xDA 0x0E`/`0x0F` (FN), `0x10`/`0x11` (EN) | `InlineNumberKind::{FootnoteNumber, EndnoteNumber}` | Displayed superscript/inline ref inside note wrapper |
-| **Endnote Placement** | `0xD3 0x14` / `0xD3 0x15` | `22 B` (restart flag `body[4]`) + `14 B` | Flushes pending endnotes at marker |
+| **Endnote Placement** | `0xD3 0x14` / `0xD3 0x15` | `22 B` (no flag for a restart: WP writes `D8 08` behind it, note 39) + `14 B` | Flushes pending endnotes at marker |
 | **Watermark A / B** | `0xD6 0x04` / `0xD6 0x05` | `21 B` framing → `0x08` subdoc (`0` = discontinue) | `HeaderFooterOccurrence` (`Every`/`Odd`/`Even`) |
 | **Text Shading** | `0xD4 0x19` | Shading percentage byte | `25%` → RGB `[191, 191, 191]`; black without the code, see [23](23-native-graphics.md) |
 | **Page Suppress Mask** | `0xD1 0x08` (`Suppress`) | `SUPPRESS_WATERMARK_A = 0x40` (64), `SUPPRESS_WATERMARK_B = 0x80` (128) | Empirically verified on Page 2 (`p_wmk2.wpd`) |

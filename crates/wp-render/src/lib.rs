@@ -1,5 +1,6 @@
 //! Pure-Rust software rendering and FreeType Type 1 font loading for `wordexact`.
 
+mod baseline;
 pub mod buffer;
 mod bundled_fonts;
 mod metrics_table;
@@ -8,8 +9,17 @@ pub mod font;
 mod ft_ffi;
 pub mod local_time;
 pub mod renderer;
+mod rules;
+mod reveal;
 mod sheet;
+mod link_icons;
+mod guides;
+mod select;
+pub mod show_symbols;
+mod symbols;
+pub mod t1;
 
+pub use guides::Guides;
 pub use buffer::PixelBuffer;
 pub use fallback_glyphs::is_box_drawing_char;
 pub use font::{
@@ -18,9 +28,10 @@ pub use font::{
     GRAY_LOAD_FLAGS, MONO_LOAD_FLAGS,
 };
 pub use ft_ffi::FtError;
+pub use sheet::page_tops_px;
 pub use renderer::{
     reveal_codes_split_y, CanvasHit, DirtyRect, PageRenderer, PageScreenRect, RenderConfig,
-    RenderedView, RevealHitBox, ScaleRatio, ViewMode, INTER_PAGE_GAP_PX,
+    RenderedView, RevealHitBox, RowsMoved, ScaleRatio, ViewMode, INTER_PAGE_GAP_PX,
 };
 
 use thiserror::Error;
@@ -152,18 +163,21 @@ mod tests {
         assert!(sel.show_reveal_codes);
         assert_eq!(sel.divider_height_px, 12);
 
-        // Reveal Codes pane must contain the crimson [Select] marker border (176, 0, 0, 255)
-        // and slate-blue selection backdrop (184, 204, 228, 255).
-        assert!(sel
-            .buffer
-            .as_bytes()
-            .chunks_exact(4)
-            .any(|px| px == [176, 0, 0, 255]));
-        assert!(sel
-            .buffer
-            .as_bytes()
-            .chunks_exact(4)
-            .any(|px| px == [184, 204, 228, 255]));
+        // As in WP's window: the page is reversed where it is selected, and the pane shows [Select] in the
+        // colors of the other codes, without a ground behind the letters.
+        let split = (sel.split_y_px * 850 * 4) as usize;
+        let dark = |r: &RenderedView, pane: bool| {
+            let (page, rest) = r.buffer.as_bytes().split_at(split);
+            let part = if pane { rest } else { page };
+            part.chunks_exact(4).filter(|p| p[..3] == [0; 3]).count()
+        };
+        assert!(dark(&sel, false) > dark(&unsel, false) + 300);
+        assert!(dark(&sel, true) > dark(&unsel, true));
+        let colors = |r: &RenderedView| {
+            let pane = r.buffer.as_bytes()[split..].chunks_exact(4).map(|p| p.to_vec());
+            pane.collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(colors(&sel), colors(&unsel));
 
         // Hit-testing divider returns SplitDivider.
         assert_eq!(
@@ -220,20 +234,19 @@ mod tests {
         assert_eq!(view_gap.page_rects.len(), 2);
         assert_eq!(view_gap.total_content_h_px, 1100 * 2 + INTER_PAGE_GAP_PX);
 
-        // At viewport y = 50 (content y = 1100), verify the 9 px gap (5 black + 3 #C1C1C1 + 1 black).
+        // At viewport y = 50 (content y = 1100), verify the 9 px gap (5 black + 4 #C1C1C1) and the black first row of page 2.
         let sample_x = (view_gap.page_rects[0].x + 20) as u32;
         for row in 0..5 {
             assert_eq!(view_gap.buffer.get_pixel(sample_x, 50 + row), [0, 0, 0, 255]);
         }
-        for row in 5..8 {
+        for row in 5..9 {
             assert_eq!(
                 view_gap.buffer.get_pixel(sample_x, 50 + row),
                 [193, 193, 193, 255]
             );
         }
-        assert_eq!(view_gap.buffer.get_pixel(sample_x, 58), [0, 0, 0, 255]);
-        // First pixel of Page 2 at y = 59 is white paper.
-        assert_eq!(view_gap.buffer.get_pixel(sample_x, 59), [255, 255, 255, 255]);
+        assert_eq!(view_gap.buffer.get_pixel(sample_x, 59), [0, 0, 0, 255]);
+        assert_eq!(view_gap.buffer.get_pixel(sample_x, 60), [255, 255, 255, 255]);
 
         // Page 2 targeting in PageDirect puts Page 2 top at viewport y=0.
         let cfg_p2 = RenderConfig {
@@ -248,9 +261,10 @@ mod tests {
         assert_eq!(view_p2.page_rects[1].y, 0);
         // Header separator line (#CCCCCC) present below Page 2 header.
         let sep_wpu = view_p2.layout.header_separator_y_wpu.unwrap();
-        let sep_px = wp_core::Wpu(sep_wpu).to_pixels(100) as u32;
+        // In the last row of the header's room, from margin to margin.
+        let sep_px = wp_core::Wpu(sep_wpu).to_pixels(100) as u32 - 1;
         assert_eq!(
-            view_p2.buffer.get_pixel(20, sep_px),
+            view_p2.buffer.get_pixel(120, sep_px),
             [204, 204, 204, 255]
         );
         // Hit-testing Page 2 line 0 glyph 0 hits token index of 'S' in "Second".
@@ -326,7 +340,7 @@ mod tests {
             &doc,
             &RenderConfig {
                 width_px: 850,
-                height_px: 568,
+                height_px: 1100,
                 dpi: 100,
                 show_reveal_codes: true,
                 show_cursor: false,
@@ -412,6 +426,7 @@ mod tests {
             font_embed_mode: wp_core::FontEmbedMode::EmbedType1,
             page_subset: wp_core::PageSubset::All,
             reverse_order: false,
+            booklet: None,
             emit_page_labels: true,
             metadata: wp_core::ExportMetadata {
                 title: Some("Embed Test".to_string()),
@@ -504,7 +519,11 @@ mod tests {
             show_reveal_codes: true,
             ..RenderConfig::default()
         };
-        applied_default.apply_preferences(&wp_core::Preferences::default());
+        let mut plain = wp_core::Preferences::default();
+        // A rendering on its own has no marks of the proofreader; the window has them, as in WP.
+        plain.proofing.spell_as_you_go = false;
+        plain.proofing.grammar_as_you_go = false;
+        applied_default.apply_preferences(&plain);
         assert_eq!(def_cfg, applied_default);
         let base_buf = renderer.render(&doc, &def_cfg);
 
@@ -730,6 +749,16 @@ mod tests {
         assert_eq!(ScaleRatio::new(150, 100), ScaleRatio { num: 3, den: 2 });
         assert_eq!(ScaleRatio::from_percent(25), ScaleRatio { num: 1, den: 4 });
         assert_eq!(ScaleRatio::from_percent(400), ScaleRatio { num: 4, den: 1 });
+        // WP 8.1's zoom steps (note 29, section 6.1): a whole number of WPU per pixel.
+        for (pct, q, r) in [(100u16, 12u32, 100u32), (75, 16, 75), (150, 8, 150), (110, 11, 109), (130, 9, 133), (180, 7, 171), (70, 17, 70), (50, 24, 50), (200, 6, 200), (250, 5, 240)] {
+            assert_eq!(ScaleRatio::wpu_per_pixel(pct), q, "{pct} %");
+            assert_eq!(ScaleRatio::from_percent(pct), ScaleRatio::new(12, q), "{pct} %");
+            assert_eq!(ScaleRatio::from_percent(pct).text_dpi(100), r, "{pct} %");
+        }
+        // 115, 120 and 125 % look the same.
+        assert_eq!(ScaleRatio::from_percent(115), ScaleRatio::from_percent(125));
+        assert_eq!(ScaleRatio::from_percent(115), ScaleRatio::from_percent(120));
+        assert_eq!(ScaleRatio::ONE.text_dpi(100), 100);
         assert_eq!(ScaleRatio::new(1, 2).scale_i32(1), 1);
         assert_eq!(ScaleRatio::new(1, 2).scale_i32(-1), -1);
         assert_eq!(ScaleRatio::new(3, 2).scale_i32(3), 5);
@@ -747,17 +776,39 @@ mod tests {
         assert_eq!(reveal_codes_split_y(600, 2800), 432);
         assert_eq!(reveal_codes_split_y(568, 2800), 409);
 
-        // Reveal chip tip inset is symmetric about h / 2.
-        for h in 6..=32 {
-            let tip_w = h / 3;
-            assert_eq!(buffer::reveal_chip_tip_inset(h / 2, h, tip_w), 0);
-            assert_eq!(buffer::reveal_chip_tip_inset(0, h, tip_w), tip_w);
-            for k in 1..(h / 2) {
-                assert_eq!(
-                    buffer::reveal_chip_tip_inset(h / 2 - k, h, tip_w),
-                    buffer::reveal_chip_tip_inset(h / 2 + k, h, tip_w),
-                );
-            }
+        // The slopes of a pointed code, from WP 8.1's window: one column a row, 6 at the corners.
+        let inset: Vec<i32> = (0..18).map(|row| buffer::reveal_chip_tip_inset(row, 18)).collect();
+        assert_eq!(inset, [6, 5, 4, 3, 2, 1, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    /// WP shows each line of the text as one row, with `SRt` in place of the space at its end, and does not
+    /// wrap rows at the window.
+    #[test]
+    fn rows_of_reveal_codes_are_the_lines_of_the_text() {
+        let renderer = PageRenderer::new();
+        let mut doc = Document::new();
+        doc.insert_str(&"several words that fill some lines ".repeat(8));
+        doc.insert_str("\nlast");
+        doc.set_cursor(doc.min_cursor());
+        let cfg = RenderConfig {
+            width_px: 400,
+            height_px: 900,
+            show_reveal_codes: true,
+            reveal_codes_ratio_bps: 5000,
+            ..RenderConfig::default()
+        };
+        let view = renderer.render_with_metrics(&doc, &cfg);
+        let lines = &view.document_layout.pages[0].lines;
+        assert!(lines.len() > 3);
+        for (k, pair) in lines.windows(2).enumerate() {
+            let row_of = |tok: usize| {
+                let hit = view.reveal_hits.iter().find(|h| h.token_index == tok).expect("shown");
+                (hit.y, hit.x)
+            };
+            let (y, x) = row_of(pair[1].start_token);
+            assert_eq!((y - row_of(pair[0].start_token).0, x), (19, 0), "line {k}");
+            // The return at the end of the line stands in its row.
+            assert!(row_of(pair[0].end_token - 1).0 < y, "line {k}");
         }
     }
 
@@ -877,17 +928,13 @@ mod tests {
         assert_eq!(view.layout.comments.len(), 1);
         assert_eq!(view.layout.hyperlinks.len(), 1);
 
-        // Verify #FFFFC8 Motif comment bubble pixel exists and comment_at_px hits it.
-        assert!(view
-            .buffer
-            .as_bytes()
-            .chunks_exact(4)
-            .any(|px| px == [255, 255, 200, 255]));
+        // The icon of the comment stands at the left edge of the paper, in the middle of the line, where it can
+        // be clicked.
         let cm = &view.layout.comments[0];
         let rect = &view.page_rects[0];
-        let ml_x = rect.x + wp_core::Wpu(view.layout.margin_left_wpu).to_pixels(100);
-        let bx = (ml_x - 24).max(rect.x + 2) + 4;
-        let by = rect.y + wp_core::Wpu(cm.y_top_wpu).to_pixels(100) + 4;
+        let (bx, by) = (rect.x + 6, rect.y + wp_core::Wpu(cm.y_top_wpu).to_pixels(100) + 7);
+        let blue = |v: &RenderedView| (0..20).any(|dx| v.buffer.get_pixel((rect.x + dx) as u32, by as u32) == [0, 0, 200, 255]);
+        assert!(blue(&view));
         let hit_cm = view.comment_at_px(bx, by).expect("expected comment bubble hit");
         assert_eq!(hit_cm.comment_pid, cm.comment_pid);
 
@@ -897,11 +944,7 @@ mod tests {
             ..cfg
         };
         let view_nocm = renderer.render_with_metrics(&doc, &cfg_nocm);
-        assert!(!view_nocm
-            .buffer
-            .as_bytes()
-            .chunks_exact(4)
-            .any(|px| px == [255, 255, 200, 255]));
+        assert!(!blue(&view_nocm));
         assert!(view_nocm.comment_at_px(bx, by).is_none());
 
         // Verify hyperlink button hit-testing and raised bevel presence.
@@ -960,6 +1003,7 @@ mod tests {
                 fill_rgb: Some([196, 74, 54]),
                 stroke_rgb: Some([0, 0, 0]),
                 stroke_wpu: 18,
+                dash: 0,
             }],
         };
         doc.insert_vector_box(
@@ -1025,6 +1069,7 @@ mod tests {
             dpi: 100,
             show_reveal_codes: true,
             show_spell_as_you_go: false,
+            show_symbols: false,
             ..RenderConfig::default()
         };
         let count_spell_red = |view: &RenderedView| -> usize {

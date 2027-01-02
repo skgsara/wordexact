@@ -61,9 +61,13 @@ def word_bytes(document: bytes) -> bytes:
 def only_word_inserted(old: bytes, new: bytes) -> bool:
     word = word_bytes(old)
     size = len(word)
+    area = u32(old, 4)
+    at = new.find(word, area)
+    if at >= 0 and len(new) < len(old) + size:
+        old = old[:area] + without_stored_text(old[area:], at - area)
+        old = old[:20] + len(old).to_bytes(4, "little") + old[24:]
     if len(new) != len(old) + size or u32(new, 20) != u32(old, 20) + size:
         return False
-    area = u32(old, 4)
     if new[:20] != old[:20] or new[24:area] != old[24:area]:
         return False
     a, b = old[area:], new[area:]
@@ -75,7 +79,38 @@ def only_word_inserted(old: bytes, new: bytes) -> bool:
     return False
 
 
+def without_stored_text(area: bytes, at: int) -> bytes:
+    """`area` without the text that the table cell before `at` repeats in its own code.
+
+    A cell holds its text or value once more, behind gate 81, and the number in it behind gate 89.
+    WP 8.1 takes both out when somebody types in the cell, and so does wordexact (checked with
+    `kalend_b.wpt` in live WP, docs/re/41).
+    """
+    start = max(area.rfind(b"\xd0\x0a", 0, at), area.rfind(b"\xd0\x0b", 0, at))
+    if area[max(0, start - 5) : start - 3] == b"\xf1\x00":  # deleted, and kept for Undo
+        start = max(area.rfind(b"\xd0\x0a", 0, start), area.rfind(b"\xd0\x0b", 0, start))
+    if start < 0:
+        return area
+    size = int.from_bytes(area[start + 2 : start + 4], "little")
+    code = area[start : start + size]
+    a, b = code.find(b"\x81", 20), code.find(b"\x89", 20)
+    if a < 0 or b < 0:
+        return area
+    text = int.from_bytes(code[a + 1 : a + 3], "little")
+    if text < 2 or code[a + text - 1 : a + text] != b"\x81" or code[b + 10 : b + 11] != b"\x89":
+        return area
+    gone = text + 11
+    new = bytearray(code[:a] + code[a + text : b] + code[b + 11 :])
+    # The size stands at both ends, and that of the inner part behind the packet numbers.
+    inner = 6 + 2 * code[5] if code[4] & 0x80 else 5
+    for o in (2, inner, len(new) - 3):
+        new[o : o + 2] = (int.from_bytes(new[o : o + 2], "little") - gone).to_bytes(2, "little")
+    return area[:start] + bytes(new) + area[start + size :]
+
+
 def check(cli: pathlib.Path, path: pathlib.Path, work: pathlib.Path) -> list[str]:
+    if not is_document(path):
+        return ["not a finished WP 6-8 document"]
     old = path.read_bytes()
     out = {k: work / f"{k}.wpd" for k in ("same", "undone", "word")}
     opened = {"cmd": "open_wpd", "path": str(path)}
@@ -85,7 +120,10 @@ def check(cli: pathlib.Path, path: pathlib.Path, work: pathlib.Path) -> list[str
         session(cli, [opened, {"cmd": "save_wpd", "path": str(out["same"])}, middle,
                       {"cmd": "insert_text", "text": "x"}, {"cmd": "delete_backward"},
                       {"cmd": "save_wpd", "path": str(out["undone"])},
-                      {"cmd": "insert_text", "text": WORD}, {"cmd": "save_wpd", "path": str(out["word"])}])
+                      # A file saved straight after a letter lacks the end mark of centred text, as
+                      # WP's does; the next cursor key brings it back (docs/re/18).
+                      {"cmd": "insert_text", "text": WORD}, {"cmd": "move_cursor", "direction": "left"},
+                      {"cmd": "save_wpd", "path": str(out["word"])}])
     except (RuntimeError, KeyError, subprocess.TimeoutExpired) as e:
         return [f"error: {e}"]
     problems = [f"{k}: bytes differ" for k in ("same", "undone") if out[k].read_bytes() != old]

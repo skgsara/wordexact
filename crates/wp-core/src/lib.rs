@@ -4,48 +4,115 @@
 //! token stream, document model, and `.wpd` binary parser/writer.
 //! Strictly free of GUI, FreeType, X11, and OS-specific rendering dependencies.
 
+pub mod address_book;
 pub mod afm;
 pub mod atomic_file;
+pub mod bar_code;
+pub mod border_styles;
+pub mod bullets;
 pub mod chart;
+pub mod chart_look;
+mod code_place;
 pub mod codes;
 pub mod compare;
 pub mod convert;
 pub mod dates;
 pub mod document;
+pub mod document_settings;
+pub mod draw_object;
+pub mod drawing;
+pub mod drop_cap;
 pub mod equation;
+pub mod exchange;
 pub mod export;
+pub mod filename;
+pub mod find_codes;
+pub mod find_format;
+mod formula_eval;
+pub mod fit;
+pub mod format_codes;
 pub mod font_choice;
 pub mod gap_buffer;
+pub mod token_buffer;
 pub mod generate;
+pub mod grammar;
 pub mod graphics;
+pub mod graphics_styles;
 pub mod hash;
 pub mod hyphen;
+pub mod language;
 pub mod layout;
+pub mod line_number;
+pub mod line_styles;
 mod lexicon;
+pub mod macro_commands;
+pub mod macro_dialogs;
 pub mod macro_engine;
+pub mod macro_files;
+mod macro_format;
 mod macro_graphics;
+mod macro_layout;
+pub mod macro_measure;
+mod macro_more;
+mod macro_params;
+mod macro_print;
+mod macro_undo;
+mod macro_wider;
+pub mod macro_record;
+mod macro_record_codes;
+mod macro_nest;
+mod macro_styles;
+mod style_properties;
+mod macro_parts;
+mod macro_refs;
+mod as_you_go;
+mod macro_select;
 mod macro_tables;
+mod macro_variables;
 pub mod merge;
 pub mod merge_codes;
 pub mod merge_engine;
+pub mod merge_data;
+pub mod merge_select;
 pub mod native_formula;
 pub mod native_graphics;
 pub mod native_table;
+pub mod note_options;
 pub mod outline;
+pub mod overstrike;
+pub mod paper;
+pub mod picture_change;
 mod portable_math;
 pub mod part_text;
 pub mod prefs;
 pub mod print;
+pub mod print_range;
 pub mod proofing;
+pub mod reference_tools;
 pub mod refs;
+pub mod selection;
+pub mod web_page;
 mod table_edit;
+pub mod greek_marks;
+mod icon_signs;
+pub mod stroke_signs;
+pub mod style_contents;
+mod system_styles;
 pub mod table_formula;
 pub mod sheet;
+pub mod sheet_link;
+pub mod spreadsheet;
+pub mod templates;
+pub mod versions;
+pub mod two_sided;
+pub mod typesetting;
 pub mod undo;
 pub mod units;
 pub mod fill;
 mod wmf;
 mod wp5_import;
+pub use wp5_import::set_import_date;
+mod wp_chart;
 mod wpg2;
 pub mod wp_charsets;
 pub mod wpd;
@@ -55,6 +122,7 @@ pub use afm::{
     WP81_AUTO_LEADING_WPU,
 };
 pub use atomic_file::{atomic_write, atomic_write_private, backup_original};
+pub use chart_look::{ChartLegend, ChartLook, SeriesPlaces};
 pub use chart::{
     ChartSeries, ChartSpec, ChartType, VectorScene, VectorShape, DEFAULT_CHART_PALETTE,
 };
@@ -89,8 +157,8 @@ pub use graphics::{
 };
 pub use native_table::{CellJustify, ColumnFormat, RowFormat, TableFormat, TablePosition};
 pub use table_formula::{
-    eval_formula, format_cell_number, parse_numeric_cell_text, shift_formula_refs, CalcTable,
-    CellNumberFormat, FormulaEnv, RecalcReport,
+    eval_formula, eval_formula_value, format_cell_number, parse_numeric_cell_text, shift_formula_refs, CalcTable,
+    CellNumberFormat, FormulaClock, FormulaEnv, FormulaValue, RecalcReport,
 };
 pub use compare::{
     compare_documents, remove_compare_markings, CompareGranularity, CompareOptions, CompareSummary,
@@ -109,13 +177,19 @@ pub use wp_charsets::{
     unicode_to_wp_extended_char, wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode,
     WpCharsetInfo, WP_CHARSET_COUNT,
 };
+pub use document::table_styles as table_looks;
 pub use document::{
-    CaseMode, CopiedText, DirtyRange, Document, FindOptions, PageGeometry, TableCursorContext,
-    DEFAULT_HIGHLIGHT,
+    CaseMode, CellBlock, CellCopy, CopiedCells, DeleteTable, CopiedText, DirtyRange, Document, FindOptions, PageGeometry, TableCursorContext,
+    TabKeyPlace, DEFAULT_HIGHLIGHT,
 };
 pub use gap_buffer::GapBuffer;
+pub use selection::{delete_words, space_pasted_words, SelectKind, SelectShape};
+pub use macro_layout::{move_by_character, step_to_letter, LayoutMemory, MacroLayout};
+pub use token_buffer::TokenBuffer;
+pub use style_properties::{StyleEnter, StyleProperties};
 pub use undo::{PrefixDelta, TokenPatch, UndoEntry, UndoLog};
 pub use export::{
+    Booklet,
     base14_font_name, char_to_winansi, export_pdf, export_pdf_document, export_pdf_with_options,
     export_postscript, export_postscript_document, export_postscript_with_options, fmt_centipt,
     parse_pfb_segments, pfb_to_pfa, winansi_to_unicode, EmbeddedType1Font, ExportError,
@@ -127,7 +201,7 @@ pub use layout::{
     CrossRefTargetValue, DocumentCursor, DocumentLayout, FallbackMetrics, FontLineMetrics,
     FontMetricsProvider, FontName, FontStyle, IndexMarkEntry, Justification, LayoutBoxContent,
     LayoutComment, LayoutCursor, LayoutGraphicsBox, LayoutHyperlink, LayoutIndexData, LayoutLine,
-    LayoutOptions, LayoutRect, LayoutRule, LineBreakKind, PageLayout, PagedLayout, PositionedGlyph,
+    LayoutOptions, LayoutRect, LayoutRule, RulePart, dashes, LineBreakKind, OutputDevice, PageLayout, PagedLayout, PositionedGlyph,
     SelectionRectWpu, ToaMarkEntry, TocIndexEntry, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE_50PT,
     DEFAULT_HEADER_FOOTER_DISTANCE_WPU, DEFAULT_TAB_INTERVAL_WPU,
 };
@@ -138,7 +212,7 @@ pub use macro_engine::{
 };
 pub use merge::{
     append_envelope_to_document, build_envelope_document, build_labels_document, labels_document,
-    detect_mailing_address, encode_postnet_wpg2, execute_mail_merge, execute_mail_merge_with_host,
+    detect_mailing_address, execute_mail_merge, execute_mail_merge_with_host,
     extract_zip_digits,
     sort_document, EnvelopeSize, EnvelopeSpec, LabelPreset, LabelSpec, MergeDataSource,
     MergeError, MergeOptions, MergeRecord, MergeReport, SortKey, SortKeyType, SortOptions,
@@ -150,13 +224,14 @@ pub use prefs::{
     MeasureUnit, Preferences, PrefsError, PrintPrefs, ProofingPrefs, RedlineMethod,
     SaveWorkspacePref, SizeAttributeRatios, SummaryPrefs,
 };
+pub use print_range::PrintRange;
 pub use print::{
     list_printers, parse_lpstat_output, parse_windows_printer_csv, plan_print_command,
     print_document_layout, DuplexMode, PrintCommandPlan, PrintError, PrintJobOptions,
-    PrintJobReport, PrintPayloadFormat, PrintTargetOs, PrinterInfo,
+    PrintJobReport, PrintPayloadFormat, PrintQuality, PrintTargetOs, PrinterInfo,
 };
 pub use proofing::{
-    scan_document_words, QuickCorrectEngine, QuickCorrectEvent, QuickCorrectOptions,
+    scan_document_words, QuickCorrectEngine, QuickCorrectEvent, QuickCorrectOptions, SentenceSpaces,
     SpellCheckOptions, SpellDictionary, SpellIssue, SpellIssueKind, Thesaurus, ThesaurusEntry,
 };
 pub use units::{
@@ -404,19 +479,21 @@ mod tests {
         // Toggle italic, split span, and delete forward on [Italic On].
         loaded.move_cursor_doc_end();
         loaded.toggle_attribute(Attribute::Italic);
-        loaded.insert_str("ab");
+        // At the start of a word; inside one WP 8.1 toggles the whole word (docs/re/18).
+        loaded.insert_str("a b");
         loaded.move_cursor_left();
         loaded.toggle_attribute(Attribute::Italic);
         loaded.insert_char('X');
         assert_eq!(
             loaded
                 .tokens()
-                .iter_range(loaded.tokens().len() - 7..loaded.tokens().len())
+                .iter_range(loaded.tokens().len() - 8..loaded.tokens().len())
                 .cloned()
                 .collect::<Vec<_>>(),
             vec![
                 Token::AttrOn(Attribute::Italic),
                 Token::Char('a'),
+                Token::Char(' '),
                 Token::AttrOff(Attribute::Italic),
                 Token::Char('X'),
                 Token::AttrOn(Attribute::Italic),
@@ -1020,7 +1097,9 @@ EndFontMetrics
         assert_eq!(PageNumberMethod::Arabic.format_number(12), "12");
         assert_eq!(PageNumberMethod::LowerAlpha.format_number(1), "a");
         assert_eq!(PageNumberMethod::LowerAlpha.format_number(27), "aa");
-        assert_eq!(PageNumberMethod::UpperAlpha.format_number(28), "ab".to_uppercase());
+        assert_eq!(PageNumberMethod::UpperAlpha.format_number(28), "BB");
+        // WP 8.1 writes page 80 as four letters.
+        assert_eq!(PageNumberMethod::UpperAlpha.format_number(80), "BBBB");
         assert_eq!(PageNumberMethod::LowerRoman.format_number(5), "v");
         assert_eq!(PageNumberMethod::LowerRoman.format_number(14), "xiv");
         assert_eq!(PageNumberMethod::UpperRoman.format_number(1999), "MCMXCIX");

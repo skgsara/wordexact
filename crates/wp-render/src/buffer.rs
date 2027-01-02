@@ -298,6 +298,44 @@ impl PixelBuffer {
         }
     }
 
+    /// Draws a glyph as WP 8.1 does: its whole box is copied, so that it takes away what the glyph
+    /// before it left there. The background comes back in the color found in the box.
+    pub(crate) fn blit_glyph_over_neighbor(
+        &mut self,
+        x: i32,
+        y: i32,
+        glyph: &CachedGlyph,
+        rgba: [u8; 4],
+        clip: [i32; 4],
+    ) {
+        if matches!(glyph.pixels, GlyphPixels::Mono1Bit { .. }) {
+            let (x0, y0) = (x.max(clip[0]).max(0), y.max(clip[1]).max(0));
+            let x1 = (x + i32::from(glyph.width)).min(clip[2]).min(self.width as i32);
+            let y1 = (y + i32::from(glyph.height)).min(clip[3]).min(self.height as i32);
+            if x0 < x1 && y0 < y1 {
+                let at = |px: i32, py: i32| ((py as usize) * (self.width as usize) + px as usize) * 4;
+                // What is left of the glyph before stands at the left side of the box.
+                let mut taken = Vec::new();
+                for py in y0..y1 {
+                    let row = &self.data[at(x0, py)..at(x1 - 1, py) + 4];
+                    taken.extend(row.chunks_exact(4).enumerate().filter(|(_, p)| **p == rgba).map(|(i, _)| (x0 + i as i32, py)));
+                }
+                if !taken.is_empty() {
+                    let ground = (y0..y1)
+                        .flat_map(|py| (x0..x1).rev().map(move |px| (px, py)))
+                        .map(|(px, py)| self.get_pixel(px as u32, py as u32))
+                        .find(|p| *p != rgba);
+                    if let Some(ground) = ground {
+                        for (px, py) in taken {
+                            self.blend_pixel(px, py, ground, 255);
+                        }
+                    }
+                }
+            }
+        }
+        self.blit_cached_glyph(x, y, glyph, rgba, Some(clip));
+    }
+
     /// Fill an axis-aligned rectangle clipped to buffer bounds.
     pub fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, rgba: [u8; 4]) {
         let x0 = x.min(self.width);
@@ -308,14 +346,38 @@ impl PixelBuffer {
             .checked_mul(4)
             .expect("buffer stride overflow");
 
-        for py in y0..y1 {
-            let row_start = (py as usize)
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        // The first row pixel by pixel, the others as copies of it.
+        let (from, to) = ((x0 as usize) * 4, (x1 as usize) * 4);
+        let first = (y0 as usize)
+            .checked_mul(stride)
+            .expect("buffer offset overflow");
+        for px in self.data[first + from..first + to].chunks_exact_mut(4) {
+            px.copy_from_slice(&rgba);
+        }
+        for py in y0 + 1..y1 {
+            let row = (py as usize)
                 .checked_mul(stride)
                 .expect("buffer offset overflow");
-            for px in x0..x1 {
-                let idx = row_start + (px as usize) * 4;
-                self.data[idx..idx + 4].copy_from_slice(&rgba);
-            }
+            self.data.copy_within(first + from..first + to, row + from);
+        }
+    }
+
+    /// Move the rows `y0..y1` down by `dy` rows (up if negative) within that band. The rows that
+    /// nothing moves into keep what they held.
+    pub fn scroll_rows(&mut self, y0: u32, y1: u32, dy: i32) {
+        let (y0, y1) = (y0.min(self.height) as usize, y1.min(self.height) as usize);
+        let by = dy.unsigned_abs() as usize;
+        if by == 0 || y1 <= y0 || by >= y1 - y0 {
+            return;
+        }
+        let stride = self.width as usize * 4;
+        if dy > 0 {
+            self.data.copy_within(y0 * stride..(y1 - by) * stride, (y0 + by) * stride);
+        } else {
+            self.data.copy_within((y0 + by) * stride..y1 * stride, y0 * stride);
         }
     }
 
@@ -406,71 +468,54 @@ impl PixelBuffer {
         let face = [193, 193, 193, 255];
         let shadow = [127, 127, 127, 255];
 
-        let tip_w = (h / 3).min(w / 2);
-
         for row in 0..h {
             let py = y + row;
             if py < clip[1] || py >= clip[3] {
                 continue;
             }
-
-            // Narrow polygon row only on the pointed side(s).
-            // WP 8.1 chips keep full height near the body and taper smoothly over the tip rows.
-            let tip_inset = reveal_chip_tip_inset(row, h, tip_w);
-            let row_l = if left_pointed {
-                x + tip_inset
-            } else {
-                x
-            };
-            let row_r = if right_pointed {
-                x + w - 1 - tip_inset
-            } else {
-                x + w - 1
-            };
-
-            // Compute left/right edges for outer border and fill.
-            let is_top = row == 0;
-            let is_bottom = row == h - 1;
-            if is_top || is_bottom {
-                let color = border;
-                self.fill_rect_clipped(row_l, py, row_r - row_l + 1, 1, color, clip);
+            let inset = reveal_chip_tip_inset(row, h).min(w / 2);
+            let row_l = if left_pointed { x + inset } else { x };
+            let row_r = x + w - 1 - if right_pointed { inset } else { 0 };
+            self.fill_rect_clipped(row_l, py, row_r - row_l + 1, 1, border, clip);
+            if row == 0 || row == h - 1 {
                 continue;
             }
-
-            // Inner fill first, then bevel edges, then outer black outline.
-            self.fill_rect_clipped(row_l + 1, py, row_r - row_l - 1, 1, face, clip);
-            if row == 1 {
-                self.fill_rect_clipped(row_l + 1, py, row_r - row_l - 1, 1, hi, clip);
-            } else if row == h - 2 {
-                self.fill_rect_clipped(row_l + 1, py, row_r - row_l - 1, 1, shadow, clip);
+            let (from, width) = (row_l + 1, row_r - row_l - 1);
+            let inside = if row == 1 { hi } else if row == h - 2 { shadow } else { face };
+            self.fill_rect_clipped(from, py, width, 1, inside, clip);
+            if row == 1 && !left_pointed && !right_pointed {
+                self.fill_rect_clipped(from, py, 1, 1, face, clip);
             }
-
-            if row_l + 1 < row_r {
-                self.fill_rect_clipped(row_l + 1, py, 1, 1, hi, clip);
-                self.fill_rect_clipped(row_r - 1, py, 1, 1, shadow, clip);
+            if row == h - 2 && !left_pointed {
+                self.fill_rect_clipped(from, py, 1, 1, hi, clip);
             }
+            if row == 1 || row == h - 2 {
+                continue;
+            }
+            // Light falls on the slopes that look up.
+            let (upper, lower) = (inset > 0 && row < h / 2, row > h / 2 + 1);
+            self.fill_rect_clipped(from, py, 1, 1, if left_pointed && lower { shadow } else { hi }, clip);
+            self.fill_rect_clipped(row_r - 1, py, 1, 1, if right_pointed && upper || !left_pointed && !right_pointed && row == 2 { hi } else { shadow }, clip);
+        }
+    }
 
-            // Outer black vertical/sloped edges.
-            self.fill_rect_clipped(row_l, py, 1, 1, border, clip);
-            self.fill_rect_clipped(row_r, py, 1, 1, border, clip);
-
-            // Seal diagonal step gaps on pointed tips with outer black pixels.
-            let prev_inset = reveal_chip_tip_inset((row - 1).max(0), h, tip_w);
-            if left_pointed {
-                let prev_l = x + prev_inset;
-                let lo = row_l.min(prev_l);
-                let hi_x = row_l.max(prev_l);
-                if hi_x > lo {
-                    self.fill_rect_clipped(lo, py, hi_x - lo + 1, 1, border, clip);
+    /// Reverse the colors inside `rects` (left, top, right, bottom), once where they overlap.
+    pub(crate) fn reverse_rects(&mut self, rects: &[[i32; 4]], clip: [i32; 4]) {
+        let clip = [clip[0].max(0), clip[1].max(0), clip[2].min(self.width as i32), clip[3].min(self.height as i32)];
+        let top = rects.iter().map(|r| r[1]).min().unwrap_or(0).max(clip[1]);
+        let bottom = rects.iter().map(|r| r[3]).max().unwrap_or(0).min(clip[3]);
+        let mut spans = Vec::new();
+        for y in top..bottom {
+            spans.clear();
+            spans.extend(rects.iter().filter(|r| r[1] <= y && y < r[3]).map(|r| (r[0].max(clip[0]), r[2].min(clip[2]))));
+            spans.sort_unstable();
+            let mut done = clip[0];
+            for &(from, to) in &spans {
+                for x in from.max(done)..to {
+                    let at = (y as usize * self.width as usize + x as usize) * 4;
+                    self.data[at..at + 3].iter_mut().for_each(|v| *v = 255 - *v);
                 }
-            }
-            if right_pointed {
-                let prev_r = x + w - 1 - prev_inset;
-                let lo = row_r.min(prev_r);
-                let hi_x = row_r.max(prev_r);
-                if hi_x > lo {
-                    self.fill_rect_clipped(lo, py, hi_x - lo + 1, 1, border, clip);
-                }
+                done = done.max(to);
             }
         }
     }
@@ -523,15 +568,16 @@ impl PixelBuffer {
         if cx1 <= cx0 || cy1 <= cy0 {
             return;
         }
+        // As WP does it, a pixel of the picture begins at its place rounded down (note 29, section 9.15).
         let sw = src_w as i64;
         let sh = src_h as i64;
         let dwi = dw as i64;
         let dhi = dh as i64;
         for py in cy0..cy1 {
-            let sy = ((((py - dy) as i64) * sh) / dhi).clamp(0, sh - 1) as usize;
+            let sy = ((((py - dy + 1) as i64) * sh - 1) / dhi).clamp(0, sh - 1) as usize;
             let row_off = sy * (src_w as usize);
             for px in cx0..cx1 {
-                let sx = ((((px - dx) as i64) * sw) / dwi).clamp(0, sw - 1) as usize;
+                let sx = ((((px - dx + 1) as i64) * sw - 1) / dwi).clamp(0, sw - 1) as usize;
                 let idx = (row_off + sx) * 4;
                 let a = src_rgba[idx + 3];
                 if a > 0 {
@@ -556,47 +602,48 @@ impl PixelBuffer {
         y1: i32,
         thickness: i32,
         rgba: [u8; 4],
-        dashed: bool,
+        open_end: bool,
         clip: [i32; 4],
     ) {
         let th = thickness.max(1);
         let half_lo = (th - 1) / 2;
-        let mut cx = x0;
-        let mut cy = y0;
-        let dx = (x1 - x0).abs();
-        let dy = -(y1 - y0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
-        let sy = if y0 < y1 { 1 } else { -1 };
-        let mut err = dx + dy;
-        let mut step = 0i32;
-        let mut guard = (dx.saturating_add(dy.abs()).saturating_add(4)).min(65_536);
-
-        loop {
-            let draw_here = !dashed || (step % 10) < 6;
-            if draw_here {
-                if th == 1 {
-                    if cx >= clip[0] && cx < clip[2] && cy >= clip[1] && cy < clip[3] {
-                        self.blend_pixel(cx, cy, rgba, rgba[3]);
-                    }
-                } else {
-                    self.fill_rect_clipped(cx - half_lo, cy - half_lo, th, th, rgba, clip);
+        // As WP's window does it: one pixel for each step of the longer way, halves go away from the start.
+        let (dx, dy) = (i64::from(x1) - i64::from(x0), i64::from(y1) - i64::from(y0));
+        let steps = dx.abs().max(dy.abs()).min(65_536);
+        let at = |from: i32, d: i64, i: i64| {
+            from.saturating_add(((2 * d.abs() * i + steps) / (2 * steps.max(1)) * d.signum()) as i32)
+        };
+        let last = if open_end && steps > 0 { steps - 1 } else { steps };
+        for i in 0..=last {
+            let (cx, cy) = (at(x0, dx, i), at(y0, dy, i));
+            if th == 1 {
+                if cx >= clip[0] && cx < clip[2] && cy >= clip[1] && cy < clip[3] {
+                    self.blend_pixel(cx, cy, rgba, rgba[3]);
                 }
+            } else {
+                self.fill_rect_clipped(cx - half_lo, cy - half_lo, th, th, rgba, clip);
             }
-            if (cx == x1 && cy == y1) || guard <= 0 {
-                break;
-            }
-            guard -= 1;
-            let e2 = err.saturating_mul(2);
-            if e2 >= dy {
-                err += dy;
-                cx += sx;
-            }
-            if e2 <= dx {
-                err += dx;
-                cy += sy;
-            }
-            step = step.wrapping_add(1);
         }
+    }
+
+    /// A thick line that ends flat at its two points, as WP draws one.
+    pub fn draw_flat_line_clipped(&mut self, from: [i32; 2], to: [i32; 2], thickness: i32, rgba: [u8; 4], clip: [i32; 4]) {
+        let (dx, dy) = (i64::from(to[0] - from[0]), i64::from(to[1] - from[1]));
+        let length = ((dx * dx + dy * dy) as u64).isqrt() as i64;
+        if thickness < 2 || length == 0 {
+            return self.draw_line_thick_clipped(from[0], from[1], to[0], to[1], thickness, rgba, false, clip);
+        }
+        let t = i64::from(thickness);
+        // Half the thickness beside the line, rounded to the left and to the right of it.
+        let beside = |d: i64, low: i64| (d * (t + low) / (2 * length)) as i32;
+        let (lx, ly, hx, hy) = (beside(-dy, 0), beside(dx, 0), beside(dy, 1), beside(-dx, 1));
+        let points = [
+            [from[0] + lx, from[1] + ly],
+            [to[0] + lx, to[1] + ly],
+            [to[0] + hx, to[1] + hy],
+            [from[0] + hx, from[1] + hy],
+        ];
+        self.fill_polygon_clipped(&points, rgba, clip);
     }
 
     /// Stroke an open or closed polyline using pure-integer thick Bresenham segments.
@@ -633,6 +680,24 @@ impl PixelBuffer {
         rgba: [u8; 4],
         clip: [i32; 4],
     ) {
+        self.polygon_runs(points, clip, |buf, x, y, w| buf.fill_rect_clipped(x, y, w, 1, rgba, clip));
+    }
+
+    /// Like [`fill_polygon_clipped`](Self::fill_polygon_clipped), with a color for each pixel.
+    pub fn paint_polygon_clipped(
+        &mut self,
+        points: &[[i32; 2]],
+        clip: [i32; 4],
+        color: impl Fn(i32, i32) -> [u8; 4],
+    ) {
+        self.polygon_runs(points, clip, |buf, x, y, w| {
+            for x in x..x + w {
+                buf.fill_rect_clipped(x, y, 1, 1, color(x, y), clip);
+            }
+        });
+    }
+
+    fn polygon_runs(&mut self, points: &[[i32; 2]], clip: [i32; 4], mut run: impl FnMut(&mut Self, i32, i32, i32)) {
         if points.len() < 3 {
             return;
         }
@@ -673,45 +738,10 @@ impl PixelBuffer {
                 let x_start = pair[0].max(clip[0]).max(0);
                 let x_end = pair[1].min(clip[2]).min(self.width as i32);
                 if x_end > x_start {
-                    self.fill_rect_clipped(x_start, py, x_end - x_start, 1, rgba, clip);
+                    run(self, x_start, py, x_end - x_start);
                 }
             }
         }
-    }
-
-    /// Pure-integer filled ellipse clipped to `clip`.
-    pub fn fill_ellipse_clipped(
-        &mut self,
-        cx: i32,
-        cy: i32,
-        rx: i32,
-        ry: i32,
-        rgba: [u8; 4],
-        clip: [i32; 4],
-    ) {
-        if rx <= 0 || ry <= 0 {
-            return;
-        }
-        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, 36);
-        self.fill_polygon_clipped(&pts, rgba, clip);
-    }
-
-    /// Pure-integer stroked ellipse clipped to `clip`.
-    pub fn stroke_ellipse_clipped(
-        &mut self,
-        cx: i32,
-        cy: i32,
-        rx: i32,
-        ry: i32,
-        thickness: i32,
-        rgba: [u8; 4],
-        clip: [i32; 4],
-    ) {
-        if rx <= 0 || ry <= 0 {
-            return;
-        }
-        let pts = wp_core::ellipse_polygon_points(cx, cy, rx, ry, 36);
-        self.stroke_polyline_clipped(&pts, true, thickness, rgba, false, clip);
     }
 }
 
@@ -726,14 +756,64 @@ fn checked_rgba_len(width: u32, height: u32) -> Option<usize> {
     Some(len)
 }
 
+/// How far the pointed side of a chip of `h` rows is drawn in at `row`: 6 at the first and last row, one
+/// less for each row towards the middle (WP 8.1, 18 rows).
 #[inline]
-pub(crate) fn reveal_chip_tip_inset(row: i32, h: i32, tip_w: i32) -> i32 {
-    let d100 = (i64::from((row - h / 2).abs()) * 100 - i64::from(h) * 12).max(0);
-    let denom = i64::from(h) * 38;
-    if denom <= 0 {
-        return 0;
+pub(crate) fn reveal_chip_tip_inset(row: i32, h: i32) -> i32 {
+    (h / 3 - row.min(h - 1 - row)).max(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_move_within_their_band_only() {
+        let row = |b: &PixelBuffer, y: u32| b.get_pixel(1, y)[0];
+        for dy in [-9, -3, -1, 0, 1, 4, 9, 30] {
+            let mut b = PixelBuffer::new(3, 12);
+            for y in 0..12 {
+                b.fill_rect(0, y, 3, 1, [y as u8, 0, 0, 255]);
+            }
+            b.scroll_rows(2, 10, dy);
+            for y in 0..12i32 {
+                let from = y - dy;
+                let moved = (2..10).contains(&y) && (2..10).contains(&from) && dy.abs() < 8;
+                let want = if moved { from } else { y };
+                assert_eq!(i32::from(row(&b, y as u32)), want, "row {y} moved by {dy}");
+            }
+        }
     }
-    let clamped = d100.min(denom);
-    // denom = h * 38 is always even, so (clamped * tip_w + denom / 2) / denom is exact half-away-from-zero.
-    ((clamped * i64::from(tip_w) + denom / 2) / denom) as i32
+
+    #[test]
+    fn a_filled_rectangle_is_the_same_pixels_as_one_set_pixel_by_pixel() {
+        let rects = [
+            (0, 0, 40, 30),
+            (3, 5, 9, 1),
+            (7, 2, 1, 20),
+            (38, 28, 10, 10),
+            (0, 29, 40, 1),
+            (39, 0, 1, 30),
+            (5, 5, 0, 9),
+            (5, 5, 9, 0),
+            (60, 3, 4, 4),
+            (3, 60, 4, 4),
+            (u32::MAX, u32::MAX, 2, 2),
+            (2, 2, u32::MAX, u32::MAX),
+        ];
+        for (i, (x, y, w, h)) in rects.into_iter().enumerate() {
+            let colour = [i as u8 + 1, 200, 7 * i as u8, 255];
+            let mut filled = PixelBuffer::new(40, 30);
+            let mut set = PixelBuffer::new(40, 30);
+            filled.clear([9, 9, 9, 255]);
+            set.clear([9, 9, 9, 255]);
+            filled.fill_rect(x, y, w, h, colour);
+            for py in y.min(30)..y.saturating_add(h).min(30) {
+                for px in x.min(40)..x.saturating_add(w).min(40) {
+                    set.set_pixel(px, py, colour);
+                }
+            }
+            assert!(filled.as_bytes() == set.as_bytes(), "rectangle {i}");
+        }
+    }
 }

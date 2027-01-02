@@ -8,7 +8,7 @@ Verifies the authentic WP 8.1 Motif desktop shell:
 4. Vertical scrollbar Next/Previous Page jump buttons (Page 1 -> Page 2 -> Page 1)
 5. Alt+Shift+F3 Ruler Bar collapse and restore
 6. 10-icon illustrated Preferences Hub modal dialog
-7. Right-click Document QuickMenu popup and clean Ctrl+Q exit
+7. Right-click Document QuickMenu popup and clean Shift+Ctrl+F4 exit
 
 All screenshots and scratch files live strictly inside gitignored reference/phase6_verify/.
 """
@@ -34,7 +34,7 @@ FIXTURE_WPD = REPO_ROOT / "tests" / "fixtures" / "phase5_m3_export_layout.wpd"
 MENU_H = 26
 TOOLBAR_H = 30
 PROPBAR_H = 28
-RULER_H = 24
+RULER_H = 46
 CANVAS_BEZEL_PX = 2
 CANVAS_W = 850
 CANVAS_H = 568
@@ -45,8 +45,8 @@ CANVAS_OFF_X = CANVAS_BEZEL_PX
 CANVAS_OFF_Y = MENU_H + TOOLBAR_H + PROPBAR_H + RULER_H + CANVAS_BEZEL_PX
 
 # Toolbar btn_prefs center computed from main.rs layout:
-# tx: 4 + 26*3 + 28 + 6 + 26*2 + 28 + 6 + 26 + 28 + 6 + 26*2 = 314 (width 24 -> center 326)
-PREFS_BTN_X = 326
+# tx: 4 + 26*8 + 28 + 6 + 26*3 + 28 + 6 + 26 + 28 + 6 + 26 + 28 + 18 + 26*2 = 614 (width 24 -> center 626); the sum is that of main.rs
+PREFS_BTN_X = 626
 PREFS_BTN_Y = MENU_H + TOOLBAR_H // 2
 
 # Scrollbar page-jump button centers (inside mid_row starting at y=108, h=572 -> bottom 680).
@@ -102,8 +102,16 @@ def count_color(rgb: bytes, predicate) -> int:
     return n
 
 
+def no_proofreading() -> Path:
+    """Preferences without the marks of the proofreader, which a plain rendering does not have."""
+    ini = OUT_DIR / "no_marks.ini"
+    ini.write_text("[proofing]\nspell_as_you_go = false\ngrammar_as_you_go = false\n")
+    return ini
+
+
 def wait_for_window(env: dict[str, str], pattern: str, timeout: float = 10.0) -> str:
     deadline = time.monotonic() + timeout
+    seen = ""  # found twice: the window of a program that has just ended may still be listed
     while time.monotonic() < deadline:
         res = subprocess.run(
             ["xdotool", "search", "--name", pattern],
@@ -112,8 +120,9 @@ def wait_for_window(env: dict[str, str], pattern: str, timeout: float = 10.0) ->
             text=True,
         )
         ids = [line.strip() for line in res.stdout.splitlines() if line.strip()]
-        if ids:
-            return ids[-1]
+        if ids and ids[-1] == seen:
+            return seen
+        seen = ids[-1] if ids else ""
         time.sleep(0.15)
     raise RuntimeError(f"Timed out waiting for window matching {pattern!r} in Xvfb")
 
@@ -162,7 +171,7 @@ def main() -> int:
     display_num = args.display
     xvfb_log = open(OUT_DIR / "xvfb.log", "w")
     xvfb = subprocess.Popen(
-        ["Xvfb", f":{display_num}", "-screen", "0", "1024x768x24", "-ac"],
+        ["Xvfb", f":{display_num}", "-screen", "0", "1024x768x24", "-ac", "-noreset"],
         stdout=xvfb_log,
         stderr=subprocess.STDOUT,
     )
@@ -173,6 +182,7 @@ def main() -> int:
         proc = subprocess.Popen(
             [
                 str(WP_GUI),
+                "--prefs", str(no_proofreading()),
                 "--canvas-size", f"{CANVAS_W}x{CANVAS_H}",
                 "--reveal-codes",
                 "--hide-cursor",
@@ -281,7 +291,7 @@ def main() -> int:
             assert not still_open.stdout.strip(), f"Expected Preferences dialog to close on Escape, still open: {still_open.stdout}"
             print(f"[4/5] Ruler toggle diff={ruler_toggle_diff} px, Preferences Hub colors={len(pref_colors)} -> OK")
 
-            # Check 5: Right-click Document QuickMenu popup & clean Ctrl+Q exit.
+            # Check 5: Right-click Document QuickMenu popup & clean Shift+Ctrl+F4 exit.
             subprocess.run(["xdotool", "windowfocus", "--sync", wid], env=env, check=False)
             pre_menu = OUT_DIR / "05_pre_menu.png"
             subprocess.run(["import", "-window", "root", str(pre_menu)], env=env, check=True)
@@ -296,10 +306,10 @@ def main() -> int:
             subprocess.run(["xdotool", "key", "Escape"], env=env, check=True)
             time.sleep(0.3)
 
-            subprocess.run(["xdotool", "key", "--window", wid, "ctrl+q"], env=env, check=False, stderr=subprocess.DEVNULL)
+            subprocess.run(["xdotool", "key", "--window", wid, "ctrl+shift+F4"], env=env, check=False, stderr=subprocess.DEVNULL)
             rc = proc.wait(timeout=5)
-            assert rc == 0, f"Expected clean exit 0 after Ctrl+Q, got {rc}"
-            print(f"[5/5] QuickMenu popup captured (diff={menu_diff} px) & dismissed, Ctrl+Q clean exit=0 -> OK")
+            assert rc == 0, f"Expected clean exit 0 after Shift+Ctrl+F4, got {rc}"
+            print(f"[5/5] QuickMenu popup captured (diff={menu_diff} px) & dismissed, Shift+Ctrl+F4 clean exit=0 -> OK")
         finally:
             if proc.poll() is None:
                 proc.kill()

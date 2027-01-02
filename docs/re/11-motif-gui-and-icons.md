@@ -68,8 +68,9 @@ Total window size for the default `850×568` canvas is `870×696` with the Ruler
   - **Reveal Codes QuickMenu:** `Delete Forward`, `Delete Backward`, `Select All`, `Hide Reveal Codes`, `Preferences...`.
 - **10-Icon Preferences Hub ([`crates/wp-gui/src/dialogs.rs`](../../crates/wp-gui/src/dialogs.rs)):**
   - `540×305` modal window displaying a `5×2` grid of `96×80` raised Motif buttons (`Align::Inside`), each paired with a `24×24` `IconId::Pref*` icon and tooltip (`Display`, `Environment`, `Files`, `Summary`, `Font`, `Convert`, `App Bar`, `Keyboard`, `Colors`, `Print`), plus `Load INI...`, `Save INI...`, `Reset Defaults`, `OK`, and `Cancel` at `y = 256`.
-- **Editing what is there:** boxes, headers, footers, notes and watermarks can be opened again for
-  editing, and boxes moved and resized with the mouse (see [23](23-native-graphics.md)).
+- **Editing what is there:** headers, footers, watermarks, notes and comments are edited in
+  windows of their own ([33](33-editing-parts.md)); boxes in the Edit Box dialog, and moved and
+  resized with the mouse (see [23](23-native-graphics.md)).
 - As in WP, OK in Preferences saves at once. The Macro Editor asks before Close, Escape or Play drops
   changed text. A closed dialog gives the keyboard back to the document.
 - **View Bar Toggles & Reset:** `View` menu toggles Toolbar, Property Bar, Ruler Bar (`Alt+Shift+F3`, checked before `Alt+F3`), and Application Bar; `Window -> Reset Layout` (`UiAction::ResetView`) restores `(true, true, false, true)` and `zoom_percent = 100`.
@@ -95,6 +96,122 @@ Total window size for the default `850×568` canvas is `870×696` with the Ruler
   2. Blit parity & bars: `diff_px=0`, `toolbar_colors=8`, `propbar_white=7566`, `ruler_white=10799`, `ruler_dark=423`, `bevel_dark=(0,0)`
   3. Scrollbar page jump: `p1->p2 diff=61455 px`, `p2->p1 diff=0 px`
   4. `Alt+Shift+F3` Ruler toggle & Preferences Hub: `ruler_toggle_diff=10797 px`, `pref_colors=9`, clean `Escape` dismissal confirmed
-  5. Right-click Document QuickMenu & exit: `menu_diff=22990 px`, clean `Ctrl+Q` exit `0`
+  5. Right-click Document QuickMenu & exit: `menu_diff=22990 px`, clean exit `0` (`Ctrl+Q` then; `Shift+Ctrl+F4` since the keyboard became WP's)
 - **Visual inspection:** `01_main_with_ruler.png`, `01_bars_zoom.png`, `03_ruler_off.png`, `04_prefs_hub.png`, and `05_context_menu.png` inspected directly — `"Times New Roman Regular"` fits cleanly in `ch_font=184px`, all 30 Toolbar & Property Bar icons (22 Toolbar including etched disabled variants + 8 Property Bar) sit centered inside their Motif button bevels, all 10 Preferences Hub `24×24` icons render crisply with no clipping or overlap, and the QuickMenu popup renders cleanly at the pointer.
 - **Core/Renderer & CI parity preservation:** `crates/wp-core` and `crates/wp-render` have zero diffs, preserving the existing offline CI bit-exact parity baseline (**58/58 `[MATCH]`** across Linux and Windows in GitHub Actions).
+
+## Keyboard (2026-12-31)
+
+The default keyboard (`KeyboardProfile::Xwp8`) is now the one of WP 8.1 for Linux. Every key was
+pressed in the live program first; the full list of what each key did there is in
+[30-menu-inventory.md](30-menu-inventory.md). The code is `xwp8_keydown` in
+`crates/wp-gui/src/canvas.rs`, with one test row per key.
+
+| Key | Command | Before |
+|---|---|---|
+| F1 | Help (the list of keys, for now) | nothing |
+| F2, Ctrl+F2, Ctrl+F | Find and Replace | F2 only on the DOS keyboard |
+| F3 | Save As | nothing |
+| Shift+F3, F10 | Save | nothing |
+| F4 | Open | Indent |
+| Shift+F4, Ctrl+N, Ctrl+T | New | Ctrl+N |
+| Shift+Ctrl+F4 | Exit | nothing (Exit was Ctrl+Q) |
+| F5 | Print | nothing (Print was Ctrl+P) |
+| Shift+F5 | Full page, and back | nothing |
+| Ctrl+F5 | Draft view | Keep Text Together |
+| Alt+F5, Shift+Ctrl+F5 | Page view | Center Page; nothing |
+| F6 | Bold | the same |
+| Shift+F6, Shift+F7 | Center line | Shift+F7 only |
+| Alt+F6, Shift+Ctrl+F6, Alt+F7, Shift+Ctrl+F7 | Flush Right | Alt+F7 only; Shift+Ctrl+F7 was Double Indent |
+| F7 | Indent | Italic |
+| Ctrl+F7 | Hanging Indent | the same |
+| Alt+Shift+F7 | Decimal tab | nothing |
+| F8 | Select mode: cursor keys extend the selection until F8 or Esc | Underline |
+| Ctrl+F8 | Margins | nothing |
+| Alt+F8, Shift+Ctrl+F8 | Styles | Shift+Ctrl+F8 only |
+| F9 | Font | the same |
+| Shift+F9 | Merge | the same |
+| Ctrl+F9 | Generate | nothing |
+| Alt+F9, Shift+Ctrl+F9 | Sort | Alt+F9 only |
+| Shift+F10, Alt+F10, Shift+Ctrl+F10 | Play Macro | the last two |
+| Ctrl+F10 | Record Macro | the same |
+| F11 | Image from file | nothing |
+| Shift+F11 | Edit Box | nothing |
+| Ctrl+F11 | Horizontal line | the same |
+| Alt+F11, Shift+Ctrl+F11 | Text Box | Shift+Ctrl+F11 was Vertical Line |
+| F12 | Table | the same |
+| Ctrl+F1 | Spell Check | the same |
+| Alt+F1, Shift+Ctrl+F1 | Thesaurus | Alt+F1; Shift+Ctrl+F1 was QuickCorrect |
+| Alt+F3, Shift+Ctrl+F3 | Reveal Codes | the same |
+| Alt+Shift+F3 | Ruler | the same |
+| Ctrl+L, Ctrl+R, Ctrl+E, Ctrl+J | Justification Left, Right, Center, Full | nothing |
+| Ctrl+D | the date as text | the Date/Time dialog |
+| Ctrl+P | page number code | Print |
+| Ctrl+Q, Shift+Ctrl+Q | Find QuickMark, Set QuickMark | Exit; nothing |
+| Shift+Ctrl+R | Redo | nothing (Redo was Ctrl+Y and Shift+Ctrl+Z) |
+| Shift+Ctrl+S | Save All | Save As |
+| Ctrl+O, Ctrl+Y | not bound, as in WP | Open, Redo |
+
+Unchanged and the same in WP: Ctrl+A, Ctrl+B, Ctrl+I, Ctrl+U, Ctrl+G, Ctrl+S, Ctrl+W, Ctrl+X, Ctrl+C,
+Ctrl+V, Ctrl+Z, Ctrl+F4.
+
+Changed on 2027-01-01, each after the key was pressed in live WP:
+
+| Key | Command | Before |
+|---|---|---|
+| Ctrl+F6 | Other Codes (WP's dialog) | next document |
+| Ctrl+Tab | what Tab writes in WP: a tab (`E0 11`) in a line that has no text yet, an indent code (`E0 30`, `[Hd Left Ind]`) behind text; inside a table a tab, as before | next document |
+| Shift+Ctrl+Z | Undelete: WP's bar with Restore, Next, Previous, Cancel; the deleted text stands selected at the cursor while it is open | nothing |
+| Shift+Ctrl+B | a bullet paragraph | nothing |
+| Ctrl+H | an outline item | nothing |
+
+Documents are changed from the Window menu (Next Document, Previous Document and the list), as
+in WP, which has no key for it either. Undelete keeps the last three deletions made with
+Backspace or Delete (a run of them is one deletion) or by deleting a selection; text taken out
+by Cut or by typing over a selection is not kept, and WP's rule for what ends a run was not
+studied.
+
+Keys that still differ from WP:
+
+- Alt+Shift+F1 is Grammatik in WP; wordexact has none, so the key does nothing.
+- Ctrl+K does nothing, as in WP.
+- Ctrl+H and Shift+Ctrl+B insert wordexact's outline item at the cursor; in WP the whole paragraph
+  becomes the item. Not compared further.
+- F1 shows the list of keys; there is no help text yet.
+
+The profiles `WpWin8` and `Wp60Dos` keep the keys wordexact had before (`legacy_keydown`). They were
+never compared with those programs.
+
+Select mode shows "Select" in the application bar, as WP does. Any command other than a cursor move
+ends it and keeps the selection.
+
+## Bars in WP's order (2026-12-31)
+
+Read from live WP 8.1 by holding the mouse over each button and capturing its QuickTip.
+
+**Toolbar of WP 8.1:** New, Open, Save, Print, Cut, Copy, Paste, Undo, Redo (no gap between them),
+then QuickFormat, Draw Picture, Clipart, Draw object (with a drop arrow), Text Box, Highlight (drop
+arrow), then Columns, Table (drop arrow), then Spell Check, Zoom, Web/Page view, PerfectExpert.
+
+**Property bar of WP 8.1 (text):** font face, font size, Bold, Italic, Underline, one Justification
+drop button, the style box (`<None>`), Find Previous, Find Next, QuickFonts (drop arrow), Font
+Color, Symbols, and the Prompt-As-You-Go box.
+
+**Application bar of WP 8.1:** two buttons (shadow cursor, printer), the mode (`Insert`), then the
+position as `Pg 1 Ln 1" Pos 1"`, all from the left.
+
+wordexact now follows that order as far as it has the commands:
+
+| Bar | wordexact | Not there |
+|---|---|---|
+| Toolbar | New to Redo without a gap; Draw Picture, Image from File, Text Box, Highlight; Columns, Table; Spell Check, Zoom | QuickFormat, Draw object, Web/Page view, PerfectExpert; no drop arrows |
+| Property bar | face, size, Bold, Italic, Underline, four justification buttons, style box (`<None>`), Font & Color, Symbols | one justification drop button instead of four; Find Previous, Find Next, QuickFonts, Prompt-As-You-Go |
+| Application bar | mode (`Insert`, `Typeover`, `Select`), position as `Pg 1 Ln 1" Pos 1.37"` | the two buttons in front |
+
+wordexact's own buttons follow after a wider gap: Find, Summary, Preferences, Header/Footer, Page
+Numbering, Page View, Full Page, Ruler, Reveal Codes, Play Macro and Record Macro on the toolbar;
+line spacing and zoom lists on the property bar; a message well and the font well on the application
+bar. The seven new icons (Draw Picture, Image, Text Box, Highlight, Spell Check, Zoom, Symbols) are
+own 16x16 drawings in `icons.rs`, not copies of WP's.
+
+The position no longer shows trailing zeros (`1"`, `1.5"`, `1.19"`), as in WP.

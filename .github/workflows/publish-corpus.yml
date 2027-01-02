@@ -243,7 +243,9 @@ jobs:
 
               ## Provenance & Exclusions
 
-              `govdocs1` shards scanned: `{shards}` (U.S. federal `.gov` works, public domain under 17 U.S.C. § 105).
+              `govdocs1` shards scanned: `{shards}` (U.S. federal `.gov` works, public domain under 17 U.S.C. § 105, except the circulars below).
+
+              **Other copyright:** `318893.wp`, `044846.wp`, `318904.wp`, `321055.wp` and `466804.wp` are circulars of the International Maritime Organization (IMO). They are copyright International Maritime Organization, not US-government works, and not in the public domain.
 
               {source_rows}
 

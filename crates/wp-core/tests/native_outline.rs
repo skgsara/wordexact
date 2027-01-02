@@ -91,9 +91,9 @@ fn outline_items_are_native_paragraph_numbers() {
 #[test]
 fn numbering_continues_across_definitions_until_reset() {
     let mut doc = Document::new();
+    doc.insert_outline_define(OutlinePreset::Paragraph, None);
     doc.insert_outline_item(1, false, "");
     doc.insert_str("a\n");
-    // Without a definition WP's Paragraph outline is defined first.
     let body = RawVariableFunction::para_number_set_code(&[4, 0, 0, 0, 0, 0, 0, 0])
         .body
         .clone();
@@ -143,7 +143,7 @@ fn bullets_are_paragraph_styles() {
         doc.insert_bullet_item(1);
         doc.insert_str(text);
     }
-    doc.set_cursor(doc.tokens().len() - 1);
+    doc.set_cursor(find(&doc, "Two").1);
     assert!(doc.demote_outline_at_cursor());
     let mut promoted = doc.clone();
     assert!(promoted.promote_outline_at_cursor());
@@ -152,7 +152,9 @@ fn bullets_are_paragraph_styles() {
     doc.set_cursor(doc.tokens().len());
     doc.insert_str("Tail");
     let rt = reload(&doc);
-    assert_eq!(lines(&rt), ["•One", "◦Two", "Tail"]);
+    // Return goes on with the bullet, as WP 8.1 does.
+    // WP's 4,1, the larger hollow bullet; the small one is 4,45.
+    assert_eq!(lines(&rt), ["•One", "⚬Two", "•Tail"]);
     assert_no_private_codes(&rt);
     let names: Vec<String> = rt.styles().into_iter().map(|s| s.name).collect();
     assert!(names.contains(&"Bullet 1".to_string()) && names.contains(&"Bullet 2".to_string()));
@@ -233,7 +235,9 @@ fn footnote_options_are_native_codes() {
             }
         }
     }
-    assert_eq!(got, opts);
+    // The code names the packet of its line style.
+    assert!(got.separator_style.is_some_and(|pid| pid != 0));
+    assert_eq!(got, FootnoteOptions { separator_style: got.separator_style, ..opts });
 }
 
 fn sample() -> Document {
@@ -241,6 +245,7 @@ fn sample() -> Document {
     doc.insert_str("Intro\n");
     doc.insert_bullet_item(1);
     doc.insert_str("b\n");
+    doc.delete_backward(); // the next bullet
     doc.insert_outline_define(OutlinePreset::Legal, None);
     doc.insert_outline_item(2, false, "");
     doc.insert_str("n");
@@ -273,9 +278,12 @@ fn no_edit_can_save_half_a_code_pair() {
         back.set_cursor(pos + 1);
         fwd.set_cursor(pos);
         let (before, after) = (back.delete_backward(), fwd.delete_forward());
-        if style_ends.iter().any(|r| r.contains(&pos)) && pos < heading_end {
-            // It also steps over the end codes of the bullet.
-            assert_eq!((before, after), (Some(Token::Char('b')), Some(Token::HardReturn)));
+        if let Some(codes) = style_ends.iter().find(|r| r.contains(&pos) && pos < heading_end) {
+            // It also steps over the end codes of the bullet, or deletes the Hard Return in them.
+            let ret = codes.clone().find(|&i| doc.tokens()[i] == Token::HardReturn).unwrap();
+            let back = if pos < ret { Token::Char('b') } else { Token::HardReturn };
+            let ahead = if pos <= ret { ret } else { codes.end() + 1 };
+            assert_eq!((before, after), (Some(back), doc.tokens().get(ahead).cloned()));
         } else if pos < heading_end {
             assert_eq!(before.as_ref(), doc.tokens().get(pos));
             assert_eq!(after.as_ref(), doc.tokens().get(pos));
@@ -508,7 +516,8 @@ fn pasting_brings_the_packets_along() {
     let entry = dst.finish_undo_capture(None, None).unwrap();
     let pasted = dst.to_wpd_bytes();
     let mut rt = reload(&dst);
-    assert_eq!(note_texts(&rt), [" own note", " citation"]);
+    // Each note starts with its number, as in WP's own files.
+    assert_eq!(note_texts(&rt), ["1 own note", "2 citation"]);
     assert_eq!(lines(&rt), ["hello1", "•Clause22"]);
     assert_references_match(&rt);
 
@@ -611,7 +620,8 @@ fn styled(doc: &Document) -> Vec<(String, String)> {
                     para.0 = doc.style_name_by_pid(v.prefix_ids()[0]).unwrap();
                     open += 1;
                 }
-                (0xDD, 9) => open -= 1,
+                // The Hard Return of the paragraph stands in the codes that begin here.
+                (0xDD, 8) => open -= 1,
                 _ => {}
             }
         }
@@ -625,7 +635,9 @@ fn styled(doc: &Document) -> Vec<(String, String)> {
 fn a_heading_over_a_selection_styles_each_paragraph() {
     let mut doc = Document::new();
     doc.insert_bullet_item(1);
-    doc.insert_str("Alpha\n\nBeta two\nGamma\nlast");
+    doc.insert_str("Alpha\n");
+    doc.delete_backward(); // the next bullet
+    doc.insert_str("\nBeta two\nGamma\nlast");
     let pid = doc.ensure_builtin_heading_style(1);
     // From inside the bullet's paragraph up to the very start of "Gamma".
     let (lo, hi) = (find(&doc, "pha").0, find(&doc, "Gamma").0);
@@ -646,6 +658,7 @@ fn a_heading_over_a_selection_styles_each_paragraph() {
     // An outline definition stays in front of the style; WP 8.1 loses text otherwise.
     let mut doc = Document::new();
     doc.insert_token(Token::AttrOn(wp_core::Attribute::Italic));
+    doc.insert_outline_define(OutlinePreset::Paragraph, None);
     doc.insert_outline_item(1, false, "");
     doc.insert_str("Gamma");
     let pid = doc.ensure_builtin_heading_style(1);
@@ -674,12 +687,6 @@ fn a_heading_replaces_a_style_as_wp_writes_it() {
     let mut doc = Document::new();
     doc.insert_bullet_item(1);
     doc.insert_str("Alpha\nBeta");
-    let bullet = doc.wpd_prefix().unwrap().clone().ensure_bullet_style(1);
-    let hrt = doc.tokens().iter().position(Token::is_paragraph_end).unwrap();
-    doc.set_cursor(hrt);
-    doc.insert_token(Token::RawVariable(RawVariableFunction::style_para_end_on(bullet.pid, bullet.hash)));
-    doc.set_cursor(hrt + 2);
-    doc.insert_token(Token::RawVariable(RawVariableFunction::style_para_end_off()));
     let wp_like = doc.clone();
     let pid = doc.ensure_builtin_heading_style(1);
 
@@ -698,7 +705,7 @@ fn a_heading_replaces_a_style_as_wp_writes_it() {
     let mut split = wp_like;
     split.set_cursor(find(&split, "pha").0);
     split.insert_str("\n");
-    assert_eq!(lines(&reload(&split)), ["•Al", "pha", "Beta"]);
+    assert_eq!(lines(&reload(&split)), ["•Al", "•pha", "•Beta"]);
 }
 
 /// Paragraph ends in text that WP keeps for its own undo do not split a paragraph.
@@ -721,8 +728,9 @@ fn a_heading_leaves_wp_undo_text_alone() {
     let pos = |g, s| t.iter().position(|t| matches!(t, Token::RawVariable(v) if (v.group, v.subgroup) == (g, s)));
     let end = pos(0xDD, 9).unwrap();
     assert!(pos(0xDD, 4).unwrap() < at + 1);
-    assert_eq!(t[end + 1], Token::HardReturn);
-    assert_eq!(doc.plain_text_range(end + 1, t.len()), "\nplain");
+    // The codes that end the style hold the Hard Return.
+    assert!(t[pos(0xDD, 8).unwrap()..end].contains(&Token::HardReturn));
+    assert_eq!(doc.plain_text_range(end + 1, t.len()), "plain");
 }
 
 /// Pressing Enter inside a heading made WP 8.1 hang on the saved file.
@@ -741,7 +749,7 @@ fn a_style_stretched_by_enter_is_saved_per_paragraph() {
     };
     let (_, one) = find(&doc, "One");
     let (_, two) = find(&doc, "two");
-    assert_eq!(split(one, "\n\n"), ["Heading 1:One", ":", "Heading 1: two", ":plain"]);
+    assert_eq!(split(one, "\n\n"), ["Heading 1:One", ":", ": two", ":plain"]);
     assert_eq!(split(two, "\n"), ["Heading 1:One two", ":", ":plain"]);
 
     let mut doc = Document::new();
@@ -751,8 +759,7 @@ fn a_style_stretched_by_enter_is_saved_per_paragraph() {
     doc.set_cursor(find(&doc, "One").1);
     doc.insert_str("\n");
     let rt = reload(&doc);
-    assert_eq!(lines(&rt), ["•One", " two"]);
-    assert_eq!(styled(&rt)[1].0, "");
+    assert_eq!(lines(&rt), ["•One", "• two"]);
 }
 
 /// The first heading of a new document was placed two tokens too early.
@@ -791,4 +798,128 @@ fn find_and_replace_skips_generated_numbers() {
         lines(&reload(&doc)),
         ["1.First item", "2.Second item, one page", "see2below"]
     );
+}
+
+/// The numbers written between the number codes of the notes of `kind`: in the references, and
+/// at the start of the notes themselves.
+fn note_numbers(doc: &Document, kind: NoteKind) -> (Vec<String>, Vec<String>) {
+    let (on, off) = match kind {
+        NoteKind::Footnote => (0x0E, 0x0F),
+        NoteKind::Endnote => (0x10, 0x11),
+    };
+    let between = |tokens: &[Token]| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut open: Option<String> = None;
+        for t in tokens {
+            match t {
+                Token::RawVariable(v) if (v.group, v.subgroup) == (0xDA, on) => open = Some(String::new()),
+                Token::RawVariable(v) if (v.group, v.subgroup) == (0xDA, off) => out.extend(open.take()),
+                Token::Char(c) => {
+                    if let Some(text) = open.as_mut() {
+                        text.push(*c);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    };
+    let main: Vec<Token> = doc.tokens().iter().cloned().collect();
+    let bodies = doc
+        .list_notes(Some(kind))
+        .into_iter()
+        .flat_map(|(_, _, pid, _)| between(&doc.subdocument_tokens(pid).unwrap()))
+        .collect();
+    (between(&main), bodies)
+}
+
+/// WP 8.1 writes the number of a note as text between `DA 0E` and `DA 0F`, in the reference and
+/// in the note (620 references in the corpus; its own save of a wordexact file added "1", "2").
+/// A file without them changes its text the first time WP saves it.
+#[test]
+fn note_numbers_are_written_between_their_codes() {
+    let mut doc = Document::new();
+    doc.insert_str("one");
+    doc.insert_footnote(&[Token::Char('a')]);
+    doc.insert_str(" two");
+    doc.insert_footnote(&[Token::Char('b')]);
+    doc.insert_str(" three");
+    doc.insert_endnote(&[Token::Char('c')]);
+    let numbers = |doc: &Document| (note_numbers(doc, NoteKind::Footnote), note_numbers(doc, NoteKind::Endnote));
+    let strings = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let expected = ((strings(&["1", "2"]), strings(&["1", "2"])), (strings(&["1"]), strings(&["1"])));
+    assert_eq!(numbers(&doc), expected);
+    // The form of the code and the digit behind it, as in WP's own files.
+    let bytes = doc.to_wpd_bytes();
+    let wp_form = [0xDA, 0x0E, 0x0B, 0x00, 0x03, 0x01, 0x00, 0x00, 0x0B, 0x00, 0xDA, b'2', 0xDA, 0x0F];
+    assert!(bytes.windows(wp_form.len()).any(|w| w == wp_form));
+    let again = reload(&doc);
+    assert_eq!(numbers(&again), expected);
+    assert_eq!(again.to_wpd_bytes(), bytes);
+
+    // A note in front of the others moves their numbers on; deleting it moves them back.
+    let mut doc = again;
+    doc.set_cursor(doc.min_cursor());
+    doc.insert_footnote(&[Token::Char('z')]);
+    assert_eq!(note_numbers(&doc, NoteKind::Footnote).0, strings(&["1", "2", "3"]));
+    assert_eq!(note_numbers(&doc, NoteKind::Footnote).1, strings(&["1", "2", "3"]));
+    assert!(doc.delete_backward().is_some());
+    assert_eq!(numbers(&doc), expected);
+    assert_eq!(numbers(&reload(&doc)), expected);
+}
+
+#[test]
+fn note_numbers_follow_the_numbering_codes() {
+    let mut doc = Document::new();
+    doc.set_note_method(NoteKind::Footnote, PageNumberMethod::LowerRoman);
+    doc.set_note_number(NoteKind::Footnote, 3);
+    doc.insert_str("x");
+    doc.insert_footnote(&[Token::Char('a')]);
+    doc.insert_footnote(&[Token::Char('b')]);
+    assert_eq!(note_numbers(&doc, NoteKind::Footnote).0, ["iii", "iv"]);
+    assert_eq!(note_numbers(&reload(&doc), NoteKind::Footnote).1, ["iii", "iv"]);
+}
+
+/// Numbers that are in a file are not touched by edits that have nothing to do with notes: WP
+/// may have written a number this count would not give, as with numbers that restart on a page.
+#[test]
+fn typing_leaves_the_numbers_of_a_file_alone() {
+    let mut doc = Document::new();
+    doc.insert_str("one");
+    doc.insert_footnote(&[Token::Char('a')]);
+    let mut tokens: Vec<Token> = doc.tokens().iter().cloned().collect();
+    let digit = tokens.iter().position(|t| *t == Token::Char('1')).unwrap();
+    tokens[digit] = Token::Char('7');
+    doc.replace_body_tokens_preserving_prefix(tokens);
+    let mut doc = reload(&doc);
+    doc.move_cursor_doc_end();
+    doc.insert_str(" more");
+    assert_eq!(note_numbers(&doc, NoteKind::Footnote).0, ["7"]);
+}
+
+/// Live WP 8.1 (`OutlineOn`, Type, HardReturn): items in the style `Level 1`, and no definition is written.
+#[test]
+fn an_item_without_an_outline_is_one_of_wps_paragraph() {
+    let mut doc = Document::new();
+    doc.insert_outline_item(1, false, "");
+    doc.insert_str("one");
+    doc.press_enter_key();
+    doc.insert_str("two");
+    for doc in [&doc, &reload(&doc)] {
+        assert!(!codes(doc).contains(&(0xD3, 0x0E)));
+        assert_eq!(codes(doc).iter().filter(|c| **c == (0xD4, 0x32)).count(), 2);
+        assert_eq!(styled(doc).iter().map(|s| s.0.as_str()).collect::<Vec<_>>(), ["Level 1", "Level 1"]);
+    }
+}
+
+/// Live WP 8.1 (`OutlineStyleSelect (BulletsOutlnStyle!)`): the definition goes to the start of the paragraph.
+#[test]
+fn an_outline_is_chosen_at_the_start_of_the_paragraph() {
+    let mut doc = Document::new();
+    doc.insert_str("aa");
+    let pid = doc.select_outline(OutlinePreset::Bullets);
+    doc.insert_str("b");
+    assert_eq!(codes(&doc)[2..], [(0xD3, 0x0E)]);
+    assert_eq!(doc.plain_text(), "aab");
+    assert_eq!(doc.select_outline(OutlinePreset::Bullets), pid, "one definition for each name");
 }

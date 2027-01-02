@@ -8,7 +8,7 @@ Supports:
   all 7 graphic codecs via `wp-cli inspect-graphic`, 3-page layout checks incl. repeated Table 1
   header row & Floating Cells, Page 1/2/3 PNG digests, deterministic PS/PDF export, PDF `/XObject`
   `/Image` checks, `pdftotext -enc UTF-8`, and `0`-px Ghostscript PS<->PDF parity).
-- `--gui-xvfb`: smoke-dump canvas + interactive `Xvfb` open and clean `Ctrl+Q` exit `0`.
+- `--gui-xvfb`: smoke-dump canvas + interactive `Xvfb` open and clean `Shift+Ctrl+F4` exit `0`.
 - `--live-oracle`: cross-open in live WP 8.1 (`xwp`) Docker session if `reference/wp81` is populated.
 """
 
@@ -836,7 +836,7 @@ def run_gui_xvfb(wp_gui: Path, fixture: Path, out_dir: Path, font_dirs: list[Pat
         time.sleep(1.5)
         shot = gui_dir / "gui_interactive.png"
         subprocess.run(["import", "-display", disp, "-window", "root", str(shot)], check=True)
-        subprocess.run(["xdotool", "key", "ctrl+q"], env=env, check=True)
+        subprocess.run(["xdotool", "key", "ctrl+shift+F4"], env=env, check=True)
         try:
             rc = gui_proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:

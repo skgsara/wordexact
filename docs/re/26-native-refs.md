@@ -40,10 +40,13 @@ Packet `0B`:
 
 | Kind | Data |
 |---|---|
-| Contents | `levels+1:u16, style PID per level, page format PID (0), 0, mode per level, wrap last level, 0, 0` |
-| List | `03 00, style, 0, 0, 01, mode, 0, name` |
-| Index | `04 00, style 1, style 2, 0, 0, 02, mode, flags (2 = combine pages), 0, 0` |
-| Authorities | `02 00, style, 0, 0, 03, mode, flags (1 = keep underlining, 2 = combine), section` |
+| Contents | `levels+1:u16, style PID per level, page format PID, 0, mode per level, wrap last level, 0, 0` |
+| List | `03 00, style, page format PID, counter PID, 01, mode, 0, name` |
+| Index | `04 00, style 1, style 2, concordance PID, page format PID, 02, mode, flags (2 = combine pages), 0, 0` |
+| Authorities | `02 00, style, page format PID, 0, 03, mode, flags (1 = keep underlining, 2 = combine), section` |
+
+The PIDs are 0 where nothing was chosen. A page format is a packet `62`, the counter of captions a
+packet `11`, a concordance a packet `07` with its path ([note 40](40-tools-menu.md)).
 
 Modes: 0 no page number, 1 follows, 2 in parentheses, 3 flush right, 4 flush right with dots.
 
@@ -75,8 +78,8 @@ Both programs write the same text for the same file:
   in every section.
 - A paragraph reference has the numbers of all levels without punctuation: `1.b.i`.
 - Text between `F1 00` and `F1 01` is deleted (kept for WP's Undo). Its marks do not count.
-- An empty line stands after the generated text. WP adds another one on each run if text follows;
-  wordexact does not.
+- No empty line is added after the generated text. An earlier version of this note said that one is;
+  files made for note 40 show that it was there before. Each run replaces only the generated text.
 
 Differences that remain: when several headings are merged, WP mostly shows the first, but once took
 `résumé` from `resume, résumé, Resume`; its sort is not stable. A hard return inside a mark is a space

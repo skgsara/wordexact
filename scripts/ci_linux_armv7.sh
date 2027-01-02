@@ -52,6 +52,10 @@ export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER=qemu-arm-static
 export PKG_CONFIG_ALLOW_CROSS=1
 export PKG_CONFIG_LIBDIR=/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
 
+# Under QEMU the tests, not the compiler, take the time. Light optimization makes them several times
+# faster; overflow checks and debug assertions stay on.
+export CARGO_PROFILE_DEV_OPT_LEVEL=1 CARGO_PROFILE_DEV_DEBUG=line-tables-only
+
 echo "=== Running workspace unit tests on ${TARGET} via qemu-arm-static ==="
 cargo test --workspace --target "${TARGET}" --exclude wp-gui
 cargo test -p wp-gui --features no-pango --target "${TARGET}"
@@ -86,7 +90,7 @@ exec qemu-arm-static "${CLI_BIN}" "\$@"
 EOF
 chmod +x /tmp/bin/wp-gui /tmp/bin/wp-cli
 
-echo "=== Running 58-digest parity suite on linux-armv7 via qemu-arm-static ==="
+echo "=== Running 82-digest parity suite on linux-armv7 via qemu-arm-static ==="
 python3 scripts/run_ci_parity.py \
   --platform linux-armv7 \
   --target "${TARGET}" \

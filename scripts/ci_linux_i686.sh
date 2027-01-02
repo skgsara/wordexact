@@ -51,7 +51,7 @@ if nm -D "${GUI_BIN}" | grep -E ' [TW] FT_'; then
 fi
 echo "OK: zero dynamic FT_* exports in wp-gui"
 
-echo "=== Running 58-digest parity suite on linux-i686 ==="
+echo "=== Running 82-digest parity suite on linux-i686 ==="
 python3 scripts/run_ci_parity.py \
   --platform linux-i686 \
   --target "${TARGET}" \

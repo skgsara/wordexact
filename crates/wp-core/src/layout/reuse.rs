@@ -17,7 +17,11 @@ struct LineEnd {
     /// End of everything before the aligned tab that is still open.
     before_sub: i64,
     /// Target, alignment and decimal character of the open tab.
-    tab: Option<(TabTarget, crate::codes::TabAlign, char)>,
+    tab: Option<(TabTarget, crate::codes::TabAlign, char, i64)>,
+    /// A Flush Right was seen: what follows is flush right whatever tabs come.
+    flush: bool,
+    /// How much text after the open tab stays on the line, if that is known (`center_tab.rs`).
+    room_sub: Option<i64>,
     /// Width of the text after the open tab, and of its part before the decimal character.
     text_sub: i64,
     decimal_sub: Option<i64>,
@@ -27,7 +31,7 @@ impl LineEnd {
     fn add(&mut self, it: &PendingItem) {
         use crate::codes::TabAlign;
         if it.kind != PendingKind::Tab {
-            if let (None, Some((_, _, dec)), Some((ch, _, _))) =
+            if let (None, Some((_, _, dec, _)), Some((ch, _, _))) =
                 (self.decimal_sub, self.tab, it.glyph.as_ref())
             {
                 if *ch == dec {
@@ -40,8 +44,10 @@ impl LineEnd {
         let end = self.end();
         self.before_sub = end;
         self.tab = None;
+        self.room_sub = None;
         self.text_sub = 0;
         self.decimal_sub = None;
+        self.flush = it.tab_meta.as_ref().is_some_and(|tm| tm.target == TabTarget::MarginRight);
         let Some(tm) = &it.tab_meta else {
             self.before_sub += it.sub_wpu_width;
             return;
@@ -49,7 +55,8 @@ impl LineEnd {
         let target = resolve_tab_target_sub(tm.target, self.avail_sub);
         if tm.align != TabAlign::Left {
             self.aligned = true;
-            self.tab = Some((tm.target, tm.align, tm.decimal_align_char));
+            self.tab = Some((tm.target, tm.align, tm.decimal_align_char, tm.floor_sub()));
+            self.room_sub = tm.room_sub;
         } else if matches!(tm.target, TabTarget::FixedWpu(_)) && self.aligned {
             self.before_sub += (target - end).max(0);
         } else {
@@ -59,7 +66,7 @@ impl LineEnd {
 
     fn end(&self) -> i64 {
         use crate::codes::TabAlign;
-        let start = self.tab.map_or(self.before_sub, |(target, align, _)| {
+        let start = self.tab.map_or(self.before_sub, |(target, align, _, floor)| {
             let left_of_target = match align {
                 TabAlign::Left => 0,
                 TabAlign::Center => self.text_sub / 2,
@@ -67,11 +74,19 @@ impl LineEnd {
                 TabAlign::Decimal => self.decimal_sub.unwrap_or(self.text_sub),
             };
             let start = resolve_tab_target_sub(target, self.avail_sub) - left_of_target;
-            target.aligned_start_sub(start, self.before_sub)
+            target.aligned_start_sub(start, self.before_sub, floor)
         });
-        start + self.text_sub
+        let end = start + self.text_sub;
+        match self.room_sub {
+            Some(room) if self.text_sub <= room => end.min(self.avail_sub),
+            Some(_) => end.max(self.avail_sub + 1),
+            None => end,
+        }
     }
 }
+
+/// Items a new line has room for: a line of 12-point text between one-inch margins has about 90.
+const LINE_ITEMS: usize = 96;
 
 /// The items of the line being filled.
 #[derive(Debug, Clone, Default)]
@@ -104,8 +119,18 @@ impl PendingLine {
         }
     }
 
+    /// The items of a line that is complete: changes are not taken into its measures.
+    pub(super) fn items_mut(&mut self) -> &mut [PendingItem] {
+        &mut self.items
+    }
+
     pub(super) fn push(&mut self, item: PendingItem) {
         self.end.add(&item);
+        // Room for a line of text at once: every line starts as an empty list, and growing it
+        // step by step copies the items six or seven times.
+        if self.items.capacity() == 0 {
+            self.items.reserve(LINE_ITEMS);
+        }
         self.items.push(item);
     }
 
@@ -116,13 +141,21 @@ impl PendingLine {
         item
     }
 
+    /// Whether `item` is a tab, an indent or an alignment code behind flush-right text, which
+    /// WP 8.1 passes over. Only `0x89`, a tab without width, ends such text.
+    pub(super) fn ignores(&self, item: &PendingItem) -> bool {
+        self.end.flush && item.kind == PendingKind::Tab && (item.tab_meta.is_some() || item.sub_wpu_width != 0)
+    }
+
     pub(super) fn insert(&mut self, at: usize, item: PendingItem) {
         self.items.insert(at, item);
         self.measure(self.end.avail_sub);
     }
 
     pub(super) fn split_off(&mut self, at: usize) -> Self {
-        let tail = self.items.split_off(at);
+        // The tail is the start of the next line, so it gets the room of a line too.
+        let mut tail = Vec::with_capacity(LINE_ITEMS.max(self.items.len().saturating_sub(at)));
+        tail.extend(self.items.drain(at..));
         self.measure(self.end.avail_sub);
         tail.into()
     }
@@ -250,6 +283,10 @@ pub(super) struct LayoutScratch {
     table_flow: RefCell<Option<TableFlow>>,
     regions: RefCell<BTreeMap<RegionKey, Region>>,
     watermarks: RefCell<Vec<Watermark>>,
+    /// Line ends of plain paragraphs from earlier layouts, lent by `PagedLayout` for one page.
+    pub(super) kept: RefCell<Option<kept_lines::KeptLines>>,
+    /// The page is wanted for its size and its end only, so kept lines may be placed without glyphs.
+    pub(super) sparse: std::cell::Cell<bool>,
 }
 
 impl LayoutScratch {
@@ -257,7 +294,7 @@ impl LayoutScratch {
     pub(super) fn table(
         &self,
         doc: &Document,
-        tokens: &GapBuffer<Token>,
+        tokens: &TokenBuffer,
         start: usize,
         content_w: i32,
     ) -> Rc<ParsedTable> {
@@ -725,7 +762,7 @@ mod tests {
                 item.glyph = None;
                 item.tab_meta = (rnd(3) > 0).then(|| {
                     let target = match rnd(5) {
-                        0 => TabTarget::MarginCenter,
+                        0 => TabTarget::MarginCenter { behind_margin: 0 },
                         1 => TabTarget::MarginRight,
                         2 => TabTarget::CellDecimal(pos as i32),
                         _ => TabTarget::FixedWpu(pos as i32),

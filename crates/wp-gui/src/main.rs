@@ -5,22 +5,77 @@
 //! `wp-render`'s deterministic pure-Rust RGBA8 pixel buffer onto `DocumentCanvas`
 //! via `fltk::draw::draw_image()`.
 
+// A window program on Windows: no console opens beside it (see `console`).
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
+mod address_forms;
 mod backup;
+mod block_format;
+mod border_forms;
 mod box_edit;
 mod canvas;
+mod chart_editor;
+mod chart_options;
+mod console;
 mod dialogs;
+mod edit_actions;
+mod document_actions;
+mod document_forms;
+mod draw_editor;
+mod equation_editor;
+mod expert;
+mod file_lock;
+mod envelope_forms;
+mod find_forms;
+mod fit_text;
+mod list_forms;
+mod pictures;
+mod pref_forms;
+mod speller;
+mod style_forms;
+mod file_actions;
+mod file_dialog;
+mod file_forms;
+mod file_tools;
+mod format_actions;
+mod format_dialogs;
+mod format_forms;
+mod graphics_actions;
+mod graphics_forms;
+mod help;
 mod icons;
 mod mdi;
+mod menus;
+mod note_forms;
 mod ruler;
 #[cfg(test)]
 mod paint_fuzz;
+mod number_forms;
+mod page_actions;
+mod page_forms;
+mod paper_forms;
+mod part_dialogs;
+mod macro_forms;
+mod merge_actions;
+mod merge_forms;
+mod proof_forms;
+mod quick_correct;
+mod reference_forms;
 mod state;
+mod tool_bar;
+mod tools_actions;
+mod outline_definitions;
 mod table_dialogs;
+mod toolbars;
+mod widget_dump;
+mod web_forms;
+mod windows;
+mod wp_dialogs;
 
 use canvas::{DocumentCanvas, UiAction, CANVAS_BEZEL_PX};
 use fltk::app;
 use fltk::button::{Button, ToggleButton};
-use fltk::enums::{Align, Color, Event, Font, FrameType, Key, Shortcut};
+use fltk::enums::{Align, Color, Event, Font, FrameType, Shortcut};
 use fltk::frame::Frame;
 use fltk::group::{Flex, Group};
 use fltk::menu::{Choice, MenuBar, MenuFlag};
@@ -37,7 +92,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 use wp_core::{
-    Attribute, CondenseOptions, Document, InlineNumberKind, Justification, PartNumber, Token,
+    Attribute, Document, Justification, Token,
 };
 use wp_render::{PageRenderer, RenderConfig, ViewMode};
 
@@ -89,7 +144,8 @@ struct CliOptions {
     dpi: u32,
     canvas_w: u32,
     canvas_h: u32,
-    show_reveal_codes: bool,
+    /// `None`: as the preferences say.
+    show_reveal_codes: Option<bool>,
     show_ruler: bool,
     show_tabs: bool,
     cascade: bool,
@@ -114,7 +170,7 @@ impl Default for CliOptions {
             dpi: 100,
             canvas_w: DEFAULT_CANVAS_W,
             canvas_h: DEFAULT_CANVAS_H,
-            show_reveal_codes: true,
+            show_reveal_codes: None,
             show_ruler: false,
             show_tabs: false,
             cascade: false,
@@ -131,6 +187,14 @@ impl Default for CliOptions {
     }
 }
 
+/// The name the program was started by: packages install it as `wordexact`.
+fn program_name() -> String {
+    std::env::args_os()
+        .next()
+        .and_then(|a| Path::new(&a).file_stem().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "wp-gui".into())
+}
+
 fn parse_cli_args() -> Result<CliOptions, String> {
     let mut opts = CliOptions::default();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -138,9 +202,15 @@ fn parse_cli_args() -> Result<CliOptions, String> {
     while i < args.len() {
         let arg = &args[i];
         match arg.as_str() {
+            "--version" | "-V" => {
+                console::attach();
+                println!("wordexact {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "--help" | "-h" => {
+                console::attach();
                 println!(
-                    "Usage: wp-gui [OPTIONS] [FILE.wpd ...]\n\n\
+                    "Usage: {} [OPTIONS] [FILE.wpd ...]\n\n\
                      Options:\n\
                        --font-dir <DIR>             Add Type 1 (.pfb/.afm) font directory (repeatable)\n\
                        --prefs <FILE.ini>           Load preferences INI file explicitly\n\
@@ -160,7 +230,9 @@ fn parse_cli_args() -> Result<CliOptions, String> {
                        --hide-cursor                Suppress document caret for deterministic captures\n\
                        --dump-canvas <OUT.png>      Render headlessly without X11/GUI and emit JSON SHA-256\n\
                        --smoke-exit-ms <MS>         Launch native window, paint, emit JSON, exit after MS\n\
-                       --smoke-dump-canvas <PNG>    Save framebuffer PNG when --smoke-exit-ms fires"
+                       --smoke-dump-canvas <PNG>    Save framebuffer PNG when --smoke-exit-ms fires\n\
+                       --version                    Print the version and exit",
+                    program_name()
                 );
                 std::process::exit(0);
             }
@@ -203,8 +275,8 @@ fn parse_cli_args() -> Result<CliOptions, String> {
                     .map_err(|_| format!("invalid canvas height: {hs}"))?
                     .max(100);
             }
-            "--reveal-codes" => opts.show_reveal_codes = true,
-            "--no-reveal-codes" => opts.show_reveal_codes = false,
+            "--reveal-codes" => opts.show_reveal_codes = Some(true),
+            "--no-reveal-codes" => opts.show_reveal_codes = Some(false),
             "--ruler" => opts.show_ruler = true,
             "--tabs" => opts.show_tabs = true,
             "--cascade" => opts.cascade = true,
@@ -248,20 +320,9 @@ fn parse_cli_args() -> Result<CliOptions, String> {
     Ok(opts)
 }
 
+/// The document of a start without a file: blank, as in WP.
 fn seed_document() -> Document {
-    let mut doc = Document::new();
-    doc.insert_token(Token::AttrOn(Attribute::Bold));
-    doc.insert_str("wordexact");
-    doc.insert_token(Token::AttrOff(Attribute::Bold));
-    doc.insert_str(" — WordPerfect 8.1 Hybrid Desktop Shell");
-    doc.insert_char('\n');
-    doc.insert_char('\n');
-    doc.insert_str(
-        "Type directly on the page, drag to select text, or press Alt+F3 to toggle Reveal Codes.",
-    );
-    doc.insert_char('\n');
-    doc.insert_str("Shortcuts: F6 Bold, F7 Italic, F8 Underline, Ctrl+S Save, Ctrl+O Open.");
-    doc
+    Document::new()
 }
 
 fn json_escape(s: &str) -> String {
@@ -279,8 +340,32 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-/// Also returns a warning to show once the window is open.
-fn build_initial_state(opts: &CliOptions) -> Result<(AppState, Option<String>), String> {
+type FirstFile = (PathBuf, wp_core::DocumentFormat);
+
+fn read_first_file(path: &Path) -> Result<(Document, FirstFile), String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    let (mut doc, format) = wp_core::import_document(&bytes, None, Some(path), None)
+        .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
+    wp_core::note_subdocument_files(&mut doc, path.parent().unwrap_or(Path::new("")));
+    Ok((doc, (path.to_path_buf(), format)))
+}
+
+struct Startup {
+    state: AppState,
+    /// To show once the window is open.
+    warning: Option<String>,
+    /// Files that could not be opened without the window: they need a password, or an error
+    /// message that is seen.
+    to_ask: Vec<PathBuf>,
+}
+
+fn build_initial_state(opts: &CliOptions) -> Result<Startup, String> {
+    windows::join();
+    // A test option or a macro must not run on without its file.
+    let may_ask =
+        opts.dump_canvas.is_none() && opts.smoke_exit_ms.is_none() && opts.macro_path.is_none();
+    let mut to_ask = Vec::new();
     let renderer = if opts.font_dirs.is_empty() {
         PageRenderer::new()
     } else {
@@ -288,22 +373,25 @@ fn build_initial_state(opts: &CliOptions) -> Result<(AppState, Option<String>), 
     };
     let mut first_file = None;
     let doc = match opts.file_paths.first() {
-        Some(path) => {
-            let bytes = std::fs::read(path)
-                .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
-            let (mut doc, format) = wp_core::import_document(&bytes, None, Some(path), None)
-                .map_err(|e| format!("Failed to parse {}: {e}", path.display()))?;
-            wp_core::note_subdocument_files(&mut doc, path.parent().unwrap_or(Path::new("")));
-            first_file = Some((path.clone(), format, wp_core::sha256_hex(&bytes)));
-            doc
-        }
+        Some(path) => match read_first_file(path) {
+            Ok((doc, file)) => {
+                first_file = Some(file);
+                doc
+            }
+            Err(_) if may_ask => {
+                to_ask.push(path.clone());
+                seed_document()
+            }
+            Err(e) => return Err(e),
+        },
         None => seed_document(),
     };
     let config = RenderConfig {
         dpi: opts.dpi,
         width_px: opts.canvas_w,
         height_px: opts.canvas_h,
-        show_reveal_codes: opts.show_reveal_codes,
+        // Captures without a word about it keep showing them.
+        show_reveal_codes: opts.show_reveal_codes.unwrap_or(!may_ask),
         view_mode: if opts.two_page {
             ViewMode::TwoPage
         } else if opts.draft {
@@ -314,21 +402,36 @@ fn build_initial_state(opts: &CliOptions) -> Result<(AppState, Option<String>), 
             ViewMode::PageDirect
         },
         show_margin_guides: opts.show_margin_guides,
+        guides: wp_render::Guides {
+            table: opts.show_margin_guides,
+            columns: opts.show_margin_guides,
+            header_footer: opts.show_margin_guides,
+        },
         show_spell_as_you_go: opts.show_spell_as_you_go,
         show_cursor: !opts.hide_cursor,
         ..RenderConfig::default()
     };
     let mut state = AppState::with_renderer(doc, config, renderer);
-    if let Some((path, format, digest)) = first_file {
-        state.set_opened_file(path, format, digest);
+    if let Some((path, format)) = first_file {
+        state.set_opened_file(path, format);
     }
     let mut warning = None;
     if let Some(prefs_path) = &opts.prefs_path {
         state.load_preferences_file(prefs_path)?;
         state.prefs_path = Some(prefs_path.clone());
+        state.load_user_words();
+        state.use_default_style();
     } else if opts.dump_canvas.is_none() && opts.smoke_exit_ms.is_none() {
         // Captures and smoke tests must not depend on who runs them.
-        warning = state.load_default_preferences(&AppState::default_prefs_path());
+        let path = AppState::default_prefs_path();
+        warning = state.load_default_preferences(&path);
+        state.use_word_lists(path.parent());
+        // Settings of the writing tools are kept there from the moment they are changed.
+        if warning.is_none() {
+            state.prefs_path = Some(path);
+        }
+        state.load_user_words();
+        state.use_default_style();
         // Options on the command line win over the saved preferences.
         if opts.two_page || opts.draft || opts.fit_page {
             state.set_view_mode(config.view_mode);
@@ -337,17 +440,24 @@ fn build_initial_state(opts: &CliOptions) -> Result<(AppState, Option<String>), 
             state.toggle_margin_guides();
         }
     }
+    if opts.show_reveal_codes.is_none() && may_ask && state.preferences().display.show_reveal_codes_on_new != state.config().show_reveal_codes {
+        state.toggle_reveal_codes();
+    }
+    if may_ask && state.preferences().display.show_symbols {
+        state.toggle_show_symbols();
+    }
     if opts.show_spell_as_you_go && !state.show_spell_as_you_go() {
         state.toggle_spell_as_you_go();
     }
     if opts.file_paths.len() > 1 {
         for path in &opts.file_paths[1..] {
-            state
-                .open_document_file(path, true, None)
-                .map_err(|e| match e {
-                    state::OpenDocError::NeedPassword(msg)
-                    | state::OpenDocError::Message(msg) => msg,
-                })?;
+            match state.open_document_file(path, true, None) {
+                Ok(_) => {}
+                Err(_) if may_ask => to_ask.push(path.clone()),
+                Err(
+                    state::OpenDocError::NeedPassword(msg) | state::OpenDocError::Message(msg),
+                ) => return Err(msg),
+            }
         }
         state.switch_document(0);
     }
@@ -361,7 +471,31 @@ fn build_initial_state(opts: &CliOptions) -> Result<(AppState, Option<String>), 
         state.play_macro_file(macro_path)?;
         warning = warning.or(state.take_save_warning());
     }
-    Ok((state, warning))
+    Ok(Startup { state, warning, to_ask })
+}
+
+/// Open a file as File > Open does, asking for a password or showing why it cannot be opened.
+/// Tells whether the window shows something new.
+fn open_asking(st_rc: &Rc<RefCell<AppState>>, path: &Path) -> bool {
+    let replace_empty = st_rc.borrow().is_single_empty_untitled();
+    let mut password: Option<String> = None;
+    loop {
+        let res =
+            st_rc.borrow_mut().open_document_file(path, !replace_empty, password.as_deref());
+        match res {
+            Ok(_) => return true,
+            Err(state::OpenDocError::NeedPassword(msg)) => {
+                match dialogs::show_password_dialog("Open Password-Protected Document", &msg) {
+                    Some(pw) => password = Some(pw),
+                    None => return false,
+                }
+            }
+            Err(state::OpenDocError::Message(err)) => {
+                dialogs::show_error_dialog(&err);
+                return false;
+            }
+        }
+    }
 }
 
 /// Show the result of an export or print, warning when some text lies off the paper.
@@ -386,8 +520,27 @@ fn save_png_creating_parent(state: &AppState, out: &Path) -> Result<(), String> 
         .map_err(|e| format!("Failed to write {}: {e}", out.display()))
 }
 
+/// Put the commands of `entries` into a bar: those of Help, or all others.
+fn fill_menus(bar: &mut MenuBar, entries: Vec<menus::MenuEntry>, help: bool, dispatch: &Rc<dyn Fn(UiAction)>) {
+    for entry in entries.into_iter().filter(|e| e.path.starts_with("&Help/") == help) {
+        // The Ctrl of WP's menus is the Command key on a Mac.
+        let key = if cfg!(target_os = "macos") && entry.key.contains(Shortcut::Ctrl) {
+            (entry.key ^ Shortcut::Ctrl) | Shortcut::Command
+        } else {
+            entry.key
+        };
+        let (d, action) = (Rc::clone(dispatch), entry.action);
+        bar.add(entry.path, key, entry.flags, move |_| d(action.clone()));
+    }
+}
+
+/// FLTK finds a menu item only by its path as it was added, `&` marks included.
+fn find_menu_item(menu: &MenuBar, path: &str) -> Option<fltk::menu::MenuItem> {
+    menu.find_item(&menus::real_path(path))
+}
+
 fn set_menu_checked(menu: &mut MenuBar, path: &str, checked: bool) {
-    if let Some(mut item) = menu.find_item(path) {
+    if let Some(mut item) = find_menu_item(menu, path) {
         if checked {
             item.set();
         } else {
@@ -397,7 +550,7 @@ fn set_menu_checked(menu: &mut MenuBar, path: &str, checked: bool) {
 }
 
 fn set_menu_active(menu: &mut MenuBar, path: &str, active: bool) {
-    if let Some(mut item) = menu.find_item(path) {
+    if let Some(mut item) = find_menu_item(menu, path) {
         if active {
             item.activate();
         } else {
@@ -454,7 +607,10 @@ struct ChromeHandles {
     root_col: Flex,
     menu: MenuBar,
     toolbar: Group,
+    /// The other bars of View > Toolbars.
+    more_bars: toolbars::Rows,
     propbar: Group,
+    tool_bar: tool_bar::ToolBar,
     ruler_bar: RulerBar,
     doc_tabs: MdiTabBar,
     workspace: MdiWorkspace,
@@ -489,10 +645,14 @@ struct ChromeHandles {
     ch_spacing: Choice,
     ch_style: Choice,
     ch_zoom: Choice,
+    prompt: fltk::menu::MenuButton,
+    graphics_bar: graphics_actions::GraphicsBar,
     bar_vis: Rc<Cell<(bool, bool, bool, bool)>>,
     syncing_chrome: Rc<Cell<bool>>,
     last_styles_sig: Rc<RefCell<Vec<String>>>,
     last_window_menu_sig: Rc<RefCell<Vec<String>>>,
+    /// The menus are those of a page of the Web.
+    web_menus: Rc<Cell<bool>>,
     last_tabs_shown: Rc<Cell<bool>>,
     last_mdi_mode: Rc<Cell<MdiMode>>,
     dispatch: Rc<dyn Fn(UiAction)>,
@@ -518,11 +678,11 @@ fn schedule_frame(st: &Rc<RefCell<AppState>>, chrome: &Rc<RefCell<Option<ChromeH
     }
     let (last, cost) = LAST_FRAME.get();
     let since = last.map_or(1.0, |t| t.elapsed().as_secs_f64());
-    let wait = ((cost * 3.0).clamp(0.015, 0.25) - since).max(0.0);
+    let wait = frame_wait(cost, since);
     let (st, chrome) = (Rc::clone(st), Rc::clone(chrome));
     app::add_timeout3(wait, move |_| {
         FRAME.set(false);
-        let start = Instant::now();
+        let start = WorkClock::now();
         if st.try_borrow_mut().is_ok_and(|mut s| s.flush_render()) {
             let handles = chrome.borrow().clone();
             if let Some(mut h) = handles {
@@ -532,9 +692,45 @@ fn schedule_frame(st: &Rc<RefCell<AppState>>, chrome: &Rc<RefCell<Option<ChromeH
                 app::flush();
             }
         }
-        LAST_FRAME.set((Some(Instant::now()), start.elapsed().as_secs_f64()));
+        LAST_FRAME.set((Some(Instant::now()), start.elapsed_secs()));
         schedule_background(&st, &chrome);
     });
+}
+
+/// Seconds to wait before the next frame, `since` seconds after the last one, which took `cost`
+/// seconds of work: three times its cost between frames, at least 15 ms and at most 250 ms.
+fn frame_wait(cost: f64, since: f64) -> f64 {
+    ((cost * 3.0).clamp(0.015, 0.25) - since).max(0.0)
+}
+
+/// Measures the work of a frame: the time this thread has run, where the system tells it, and
+/// not the time that has passed. A program that is given a tenth of a processor (a container,
+/// a busy machine) is stopped for 90 ms now and then; a frame that was stopped once would
+/// otherwise count as a slow frame and hold the next one back by a quarter of a second.
+struct WorkClock {
+    started: Instant,
+    ran_ns: Option<u64>,
+}
+
+impl WorkClock {
+    /// Nanoseconds this thread has run (Linux; the first number of its `schedstat`).
+    fn thread_ran_ns() -> Option<u64> {
+        let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+        stat.split_whitespace().next()?.parse().ok()
+    }
+
+    fn now() -> Self {
+        Self { started: Instant::now(), ran_ns: Self::thread_ran_ns() }
+    }
+
+    fn elapsed_secs(&self) -> f64 {
+        let passed = self.started.elapsed().as_secs_f64();
+        match (self.ran_ns, Self::thread_ran_ns()) {
+            // Never more than the time that has passed.
+            (Some(a), Some(b)) => (b.saturating_sub(a) as f64 / 1e9).min(passed),
+            _ => passed,
+        }
+    }
 }
 
 /// Finish the layout of the rest of the document while the user is not typing.
@@ -583,6 +779,50 @@ fn set_active(button: &mut Button, on: bool) {
 }
 
 impl ChromeHandles {
+    /// Prompt-As-You-Go: look the word at the caret up once the keys have been still for a moment.
+    fn follow_prompt(&mut self, shared: &Rc<RefCell<AppState>>) {
+        type Place = (u64, u64, usize, bool);
+        thread_local! {
+            static PLACE: Cell<Place> = const { Cell::new((0, 0, 0, false)) };
+            static WAITING: Cell<bool> = const { Cell::new(false) };
+        }
+        fn place(st: &AppState) -> Place {
+            let doc = st.document();
+            (doc.doc_id(), doc.revision(), doc.cursor(), st.preferences().proofing.prompt_as_you_go)
+        }
+        let Ok(now) = shared.try_borrow().map(|s| place(&s)) else { return };
+        if now.3 != self.prompt.visible() {
+            if now.3 { self.prompt.show() } else { self.prompt.hide() }
+        }
+        if PLACE.get() == now || !now.3 || WAITING.replace(true) {
+            return;
+        }
+        let (shared, mut field, dispatch) = (Rc::clone(shared), self.prompt.clone(), Rc::clone(&self.dispatch));
+        app::add_timeout3(0.3, move |timer| {
+            let Ok(st) = shared.try_borrow() else {
+                app::repeat_timeout3(0.3, timer);
+                return;
+            };
+            // An open menu, perhaps that of the field itself, must not change.
+            if st.idle_for().as_millis() < 250 || app::grab().is_some() {
+                app::repeat_timeout3(0.3, timer);
+                return;
+            }
+            WAITING.set(false);
+            PLACE.set(place(&st));
+            let prompt = st.prompt_as_you_go();
+            let of = (st.document().doc_id(), st.document().revision());
+            proof_forms::show_prompt(&mut field, prompt.as_ref());
+            let dispatch = Rc::clone(&dispatch);
+            field.set_callback(move |m| {
+                let Some(p) = &prompt else { return };
+                if let Some(text) = usize::try_from(m.value()).ok().and_then(|i| p.offers.get(i)) {
+                    dispatch(UiAction::Tools(tools_actions::ToolsAction::TakePrompt { of, start: p.span.0, end: p.span.1, text: text.clone() }));
+                }
+            });
+        });
+    }
+
     /// Draw the ruler again if it shows something else.
     fn redraw_ruler(&mut self, st: &Rc<RefCell<AppState>>) {
         if !self.ruler_bar.visible() {
@@ -608,6 +848,15 @@ impl ChromeHandles {
     }
 
     fn sync(&mut self, shared_state: &Rc<RefCell<AppState>>) {
+        if self.more_bars.has_table_buttons() {
+            let in_table = shared_state.try_borrow().is_ok_and(|st| st.document().is_in_table());
+            self.more_bars.sync(in_table);
+        }
+        if let Ok(st) = shared_state.try_borrow() {
+            let (face, size, ..) = st.font_and_layout_at_cursor();
+            self.more_bars.show_font(&face, size);
+            self.graphics_bar.sync(&st);
+        }
         let snapshot = shared_state.try_borrow().ok().map(|st| {
             let doc = st.document();
             let cfg = st.config();
@@ -716,7 +965,21 @@ impl ChromeHandles {
             return;
         };
 
-        let (vis_tb, vis_pb, vis_rl, vis_ab) = self.bar_vis.get();
+        self.follow_prompt(shared_state);
+        let (_, _, vis_rl, _) = self.bar_vis.get();
+        let bar = shared_state.try_borrow_mut().ok().map(|mut st| st.tool_bar());
+        if let Some(bar) = bar {
+            let before = self.tool_bar.is_shown();
+            if self.tool_bar.show(bar) && before != self.tool_bar.is_shown() {
+                let h = if before { 0 } else { tool_bar::TOOL_BAR_H };
+                self.root_col.fixed(&self.tool_bar.group, h);
+                self.root_col.layout();
+                if let Ok(st) = shared_state.try_borrow() {
+                    self.workspace.layout_children(&st);
+                }
+                self.window.redraw();
+            }
+        }
 
         let scroll_sig = [
             scroll.max_y,
@@ -736,8 +999,18 @@ impl ChromeHandles {
         }
         set_active(&mut self.btn_prev_page, cur_page > 0);
         set_active(&mut self.btn_next_page, cur_page + 1 < total_pages);
-        let (spell_ayg, show_comments) = shared_state.try_borrow().map_or((false, true), |s| {
-            (s.show_spell_as_you_go(), s.config().show_comments)
+        let views = shared_state.try_borrow().map_or([true, false, false, true, true], |s| {
+            let c = s.config();
+            [
+                c.show_graphics,
+                c.table_gridlines,
+                s.document().shows_hidden_text(),
+                c.show_highlight,
+                s.shadow_cursor(),
+            ]
+        });
+        let (proofread, show_comments, show_symbols) = shared_state.try_borrow().map_or(((0, false), true, false), |s| {
+            ((s.proofread(), s.preferences().proofing.prompt_as_you_go), s.config().show_comments, s.config().show_symbols)
         });
 
         // Everything else on the bars and menus. Nothing below runs unless one of these changed.
@@ -750,8 +1023,10 @@ impl ChromeHandles {
                     show_guides,
                     view_mode,
                     zoom_pct,
-                    spell_ayg,
-                    show_comments
+                    proofread,
+                    show_comments,
+                    show_symbols,
+                    views
                 ),
                 (&cur_fam, cur_sz, cur_just, cur_spacing, &custom_styles),
                 (bold, italic, underline, dbl_und, strike, redline, sm_caps, sup, sub),
@@ -865,8 +1140,7 @@ impl ChromeHandles {
             }
         }
         if found_idx.is_none() && !cur_fam.trim().is_empty() {
-            self.ch_font.add_choice(&escape_fltk_choice(&cur_fam));
-            found_idx = Some(self.ch_font.size() - 1);
+            found_idx = Some(self.ch_font.add_choice(&escape_fltk_choice(&cur_fam)));
         }
         if let Some(idx) = found_idx {
             self.ch_font.set_value(idx);
@@ -906,7 +1180,7 @@ impl ChromeHandles {
             let prev_sel = self.ch_style.value();
             self.ch_style.clear();
             for built_in in [
-                "Normal",
+                "<None>",
                 "Heading 1",
                 "Heading 2",
                 "Heading 3",
@@ -943,39 +1217,56 @@ impl ChromeHandles {
         set_menu_active(&mut self.menu, "Edit/Redo", can_redo);
         set_menu_active(&mut self.menu, "Tools/Macro/Pause", macro_recording);
         set_menu_checked(&mut self.menu, "Tools/Macro/Pause", macro_paused);
-        set_menu_checked(&mut self.menu, "Tools/Spell-As-You-Go", spell_ayg);
-        set_menu_checked(&mut self.menu, "View/Toolbar", vis_tb);
-        set_menu_checked(&mut self.menu, "View/Property Bar", vis_pb);
-        set_menu_checked(&mut self.menu, "View/Ruler Bar", vis_rl);
-        set_menu_checked(&mut self.menu, "View/Document Tabs", tabs_override || tabs_vis);
-        set_menu_checked(&mut self.menu, "View/Application Bar", vis_ab);
+        for (i, name) in ["Off", "Spell-As-You-Go", "Grammar-As-You-Go"].into_iter().enumerate() {
+            set_menu_checked(&mut self.menu, &format!("Tools/Proofread/{name}"), proofread.0 as usize == i);
+        }
+        set_menu_checked(&mut self.menu, "Tools/Proofread/Prompt-As-You-Go", proofread.1);
+        set_menu_checked(&mut self.menu, "View/Ruler", vis_rl);
+        set_menu_checked(&mut self.menu, "Window/Document Tabs", tabs_override || tabs_vis);
         set_menu_checked(&mut self.menu, "View/Reveal Codes", show_reveal);
-        set_menu_checked(&mut self.menu, "View/Margin Guides", show_guides);
+        for (path, on) in ["View/Graphics", "View/Table Gridlines", "View/Hidden Text", "Tools/Highlight/Print\\/Show", "View/Shadow Cursor"]
+            .into_iter()
+            .zip(views)
+        {
+            set_menu_checked(&mut self.menu, path, on);
+        }
         set_menu_checked(&mut self.menu, "View/Show Comments", show_comments);
+        set_menu_checked(&mut self.menu, "View/Show \u{b6}", show_symbols);
+        // A page of the Web has menus of its own, as in WP. Not while one of them is open or runs its command.
+        let web = view_mode == ViewMode::WebPage;
+        if self.web_menus.get() != web {
+            self.web_menus.set(web);
+            let (mut menu, dispatch, listed) = (self.menu.clone(), Rc::clone(&self.dispatch), Rc::clone(&self.last_window_menu_sig));
+            app::add_timeout3(0.0, move |_| {
+                menu.clear();
+                let entries = if web { menus::web_menu_entries() } else { menus::menu_entries() };
+                fill_menus(&mut menu, entries, false, &dispatch);
+                listed.borrow_mut().clear();
+                CHROME_SIG.with(|s| s.borrow_mut().clear());
+                menu.redraw();
+                dispatch(UiAction::Refresh);
+            });
+        }
         set_menu_checked(
             &mut self.menu,
-            "View/Page View",
-            view_mode == ViewMode::PageDirect,
+            "View/Page",
+            matches!(view_mode, ViewMode::PageDirect | ViewMode::FitPage),
         );
         set_menu_checked(
             &mut self.menu,
             "View/Draft",
             view_mode == ViewMode::Draft,
         );
+        set_menu_checked(&mut self.menu, "View/Web Page", view_mode == ViewMode::WebPage);
         set_menu_checked(
             &mut self.menu,
-            "View/Fit Page",
-            view_mode == ViewMode::FitPage,
-        );
-        set_menu_checked(
-            &mut self.menu,
-            "View/Two Page",
+            "View/Two Pages",
             view_mode == ViewMode::TwoPage,
         );
         set_menu_checked(&mut self.menu, "Window/Cascade", mdi_mode == MdiMode::Cascaded);
         set_menu_checked(
             &mut self.menu,
-            "Window/Maximize \\/ Tabs",
+            "Window/Maximize",
             mdi_mode == MdiMode::Maximized,
         );
         set_menu_active(&mut self.menu, "Window/Next Document", tab_labels.len() > 1);
@@ -984,16 +1275,6 @@ impl ChromeHandles {
             "Window/Previous Document",
             tab_labels.len() > 1,
         );
-        set_menu_checked(&mut self.menu, "Format/Bold", bold);
-        set_menu_checked(&mut self.menu, "Format/Italic", italic);
-        set_menu_checked(&mut self.menu, "Format/Underline", underline);
-        set_menu_checked(&mut self.menu, "Format/Double Underline", dbl_und);
-        set_menu_checked(&mut self.menu, "Format/Strikeout", strike);
-        set_menu_checked(&mut self.menu, "Format/Redline", redline);
-        set_menu_checked(&mut self.menu, "Format/Small Caps", sm_caps);
-        set_menu_checked(&mut self.menu, "Format/Superscript", sup);
-        set_menu_checked(&mut self.menu, "Format/Subscript", sub);
-
         // Rebuild dynamic numbered Window/1 <name> document list when labels or active doc change.
         let mut win_sig = tab_labels.clone();
         win_sig.push(format!("#{active_doc_idx}"));
@@ -1002,7 +1283,7 @@ impl ChromeHandles {
             for old_i in 0..self.last_window_menu_sig.borrow().len() {
                 if let Some(prev) = self.last_window_menu_sig.borrow().get(old_i) {
                     if !prev.starts_with('#') {
-                        let path = format!("Window/{} {}", old_i + 1, escape_fltk_choice(prev));
+                        let path = format!("&Window/{} {}", old_i + 1, escape_fltk_choice(prev));
                         let idx = self.menu.find_index(&path);
                         if idx >= 0 {
                             self.menu.remove(idx);
@@ -1019,7 +1300,7 @@ impl ChromeHandles {
                 });
                 set_menu_checked(
                     &mut self.menu,
-                    &format!("Window/{} {}", i + 1, escape_fltk_choice(lbl)),
+                    &format!("&Window/{} {}", i + 1, escape_fltk_choice(lbl)),
                     i == active_doc_idx,
                 );
             }
@@ -1040,7 +1321,7 @@ impl ChromeHandles {
             }
             self.root_col.layout();
         }
-        if tabs_changed || mode_changed || (mdi_mode == MdiMode::Cascaded && docs_changed) {
+        if tabs_changed || mode_changed || (mdi_mode != MdiMode::Maximized && docs_changed) {
             self.last_mdi_mode.set(mdi_mode);
             if let Ok(st) = shared_state.try_borrow() {
                 self.workspace.layout_children(&st);
@@ -1080,6 +1361,14 @@ impl ChromeHandles {
             self.toolbar.hide();
             self.root_col.fixed(&self.toolbar, 0);
         }
+        let names = shared_state.try_borrow().map(|st| st.preferences().display.toolbars.clone()).unwrap_or_default();
+        let height = self.more_bars.show(&names, &PRESET_FONT_FAMILIES, &PRESET_FONT_SIZES);
+        if height > 0 {
+            self.more_bars.group.show();
+        } else {
+            self.more_bars.group.hide();
+        }
+        self.root_col.fixed(&self.more_bars.group, height);
         if vis_pb {
             self.propbar.show();
             self.root_col.fixed(&self.propbar, PROPBAR_H);
@@ -1125,25 +1414,39 @@ impl ChromeHandles {
     }
 }
 
+/// Ask before letters become question marks. `None`: do not save. `Some(true)`: another name or format is wanted.
+fn ask_about_letters(state: &Rc<RefCell<AppState>>, format: Option<wp_core::DocumentFormat>) -> Option<bool> {
+    let (lost, name) = {
+        let st = state.borrow();
+        (st.letters_to_lose(format), st.document_display_name(st.active_document_index()))
+    };
+    let Some((count, first)) = lost else { return Some(false) };
+    let answer = dialogs::show_lost_letters_dialog(&name, count, &first)?;
+    if answer == dialogs::LostLetters::Save {
+        state.borrow_mut().agree_to_lose_letters(count);
+    }
+    Some(answer == dialogs::LostLetters::SaveAs)
+}
+
 fn try_save_current(state: &Rc<RefCell<AppState>>, force_save_as: bool) -> bool {
-    let mut need = if force_save_as {
+    let active = state.borrow().active_document_index();
+    if state.borrow().is_macro_window(active) {
+        return tools_actions::save_macro(state, force_save_as);
+    }
+    let need = if force_save_as {
         SaveNeed::FileName
     } else {
         state.borrow().save_need()
     };
-    if need != SaveNeed::FileName && state.borrow().file_changed_on_disk() {
-        let name = {
-            let st = state.borrow();
-            st.document_display_name(st.active_document_index())
-        };
-        match dialogs::show_changed_file_dialog(&name) {
-            dialogs::ChangedFileChoice::SaveAs => need = SaveNeed::FileName,
-            dialogs::ChangedFileChoice::Overwrite => {}
-            dialogs::ChangedFileChoice::Cancel => return false,
-        }
-    }
     let res = match need {
-        SaveNeed::Nothing => state.borrow_mut().save_in_place(None),
+        SaveNeed::Nothing => match ask_about_letters(state, None) {
+            Some(false) => state.borrow_mut().save_in_place(None),
+            Some(true) => match save_as(state) {
+                Some(r) => r,
+                None => return false,
+            },
+            None => return false,
+        },
         SaveNeed::FileName => match save_as(state) {
             Some(r) => r,
             None => return false,
@@ -1164,7 +1467,14 @@ fn try_save_current(state: &Rc<RefCell<AppState>>, force_save_as: bool) -> bool 
                     } else {
                         wp_core::DocumentFormat::Wpd68
                     };
-                    state.borrow_mut().save_in_place(Some(format))
+                    match ask_about_letters(state, Some(format)) {
+                        Some(false) => state.borrow_mut().save_in_place(Some(format)),
+                        Some(true) => match save_as(state) {
+                            Some(r) => r,
+                            None => return false,
+                        },
+                        None => return false,
+                    }
                 }
                 Some(dialogs::SaveFormatChoice::Original) => {
                     state.borrow_mut().save_in_place(None)
@@ -1178,6 +1488,23 @@ fn try_save_current(state: &Rc<RefCell<AppState>>, force_save_as: bool) -> bool 
         }
     };
     finish_save(state, res)
+}
+
+/// Save every changed document, asking for a name where one is missing. Stops at the first
+/// document whose save is cancelled or fails.
+fn save_all(state: &Rc<RefCell<AppState>>) -> bool {
+    let back = state.borrow().active_document_index();
+    let dirty = state.borrow().dirty_document_indices();
+    let mut all = true;
+    for index in dirty {
+        state.borrow_mut().switch_document(index);
+        if !try_save_current(state, false) {
+            all = false;
+            break;
+        }
+    }
+    state.borrow_mut().switch_document(back);
+    all
 }
 
 /// Report the outcome of a save. Only a successful one may let a document close.
@@ -1207,11 +1534,22 @@ fn save_as(state: &Rc<RefCell<AppState>>) -> Option<Result<usize, String>> {
             st.document_display_name(st.active_document_index()),
         )
     };
-    let target = dialogs::save_file_dialog(suggested.as_deref())?;
-    let ext_format = target
-        .extension()
-        .and_then(|e| e.to_str())
-        .and_then(wp_core::DocumentFormat::from_name);
+    let target = file_actions::ask_save_as(state, suggested.as_deref())?;
+    let (chosen, with_password, target) = (target.format, target.password, target.path);
+    let ext_format = chosen.or_else(|| wp_core::DocumentFormat::to_write_as(&target));
+    let format = if with_password { Some(wp_core::DocumentFormat::WpdEncrypted) } else { ext_format };
+    if ask_about_letters(state, format)? {
+        return save_as(state);
+    }
+    if with_password {
+        let pw = dialogs::show_password_dialog("Password Protection", "Password for this file:")?;
+        let res = state.borrow_mut().save_document_file(
+            &target,
+            Some(wp_core::DocumentFormat::WpdEncrypted),
+            Some(&pw),
+        );
+        return Some(res);
+    }
     // Only the WordPerfect 6/7/8 writer can encrypt.
     let keep = match password {
         Some(pw) if matches!(ext_format, None | Some(wp_core::DocumentFormat::Wpd68)) => {
@@ -1228,7 +1566,7 @@ fn save_as(state: &Rc<RefCell<AppState>>) -> Option<Result<usize, String>> {
     };
     let res = state
         .borrow_mut()
-        .save_document_file(&target, None, keep.as_deref());
+        .save_document_file(&target, chosen, keep.as_deref());
     Some(res)
 }
 
@@ -1257,21 +1595,6 @@ fn report_macro_problems(state: &Rc<RefCell<AppState>>, error: Option<String>) {
     let warning = state.borrow_mut().take_save_warning();
     for msg in [warning, error].into_iter().flatten() {
         dialogs::show_error_dialog(&msg);
-    }
-}
-
-/// What a dialog wants to create, after carrying out a request to edit something instead.
-fn created<T>(
-    st: &Rc<RefCell<AppState>>,
-    answer: Option<dialogs::Created<T>>,
-    need_redraw: &mut bool,
-) -> Option<T> {
-    match answer? {
-        dialogs::Created::New(res) => Some(res),
-        dialogs::Created::Edit(part) => {
-            *need_redraw |= box_edit::edit_part(st, part);
-            None
-        }
     }
 }
 
@@ -1360,61 +1683,28 @@ fn confirm_exit_all(state: &Rc<RefCell<AppState>>) -> bool {
     true
 }
 
-/// Do what the Merge dialog asked for.
-fn run_merge_request(st_rc: &Rc<RefCell<AppState>>, request: dialogs::MailMergeDialogResult) {
-    use dialogs::MailMergeDialogResult as Request;
-    match request {
-        Request::InsertCommand { command, params } => {
-            st_rc.borrow_mut().insert_merge_command(command, &params);
-        }
-        Request::Display(display) => st_rc.borrow_mut().set_merge_display(display),
-        Request::RunMerge { data_path, remove_blank_lines } => {
-            let options = wp_core::MergeOptions {
-                remove_blank_lines_from_empty_fields: remove_blank_lines,
-                ..wp_core::MergeOptions::default()
-            };
-            // The merge can ask questions, so the state must not stay borrowed.
-            let form = st_rc.borrow().document().clone();
-            let folder = st_rc.borrow().file_path().and_then(|p| p.parent().map(PathBuf::from));
-            let folder = folder.or_else(|| data_path.parent().map(PathBuf::from));
-            let mut host =
-                dialogs::DialogMergeHost(wp_core::merge_engine::FolderMergeHost(folder.unwrap_or_default()));
-            let merged = std::fs::read(&data_path).map_err(|e| e.to_string()).and_then(|bytes| {
-                let prefs = st_rc.borrow().preferences().convert.clone();
-                let data = wp_core::MergeDataSource::from_file_bytes(&bytes, Some(&data_path), &prefs);
-                wp_core::execute_mail_merge_with_host(&form, &data, &options, &mut host)
-                    .map_err(|e| e.to_string())
-            });
-            match merged {
-                Ok((merged, report)) => {
-                    st_rc.borrow_mut().open_merged_document(merged, &report);
-                    if !report.warnings.is_empty() {
-                        dialogs::show_error_dialog(&report.warnings.join("\n"));
-                    }
-                }
-                Err(err) => dialogs::show_error_dialog(&err),
-            }
-        }
-    }
-}
-
 fn main() {
     wp_render::local_time::use_local_time();
     let opts = match parse_cli_args() {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("error: {e}");
+            console::fatal(&e);
             std::process::exit(2);
         }
     };
 
-    let (initial_state, startup_warning) = match build_initial_state(&opts) {
+    if opts.dump_canvas.is_some() || opts.smoke_exit_ms.is_some() {
+        console::attach();
+    }
+    let startup = match build_initial_state(&opts) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("error: {e}");
+            console::fatal(&e);
             std::process::exit(1);
         }
     };
+
+    let (initial_state, startup_warning, to_ask) = (startup.state, startup.warning, startup.to_ask);
 
     // Pure headless render mode (no X11/display initialization).
     if let Some(out_path) = &opts.dump_canvas {
@@ -1456,7 +1746,8 @@ fn main() {
     Tooltip::set_color(Color::from_rgb(255, 255, 224));
     Tooltip::set_text_color(Color::Black);
 
-    let initial_ruler_h = if opts.show_ruler { RULER_H } else { 0 };
+    let show_ruler = opts.show_ruler || (opts.smoke_exit_ms.is_none() && opts.dump_canvas.is_none() && initial_state.preferences().display.show_ruler);
+    let initial_ruler_h = if show_ruler { RULER_H } else { 0 };
     let initial_tabs_shown = initial_state.tab_bar_visible();
     let initial_tabs_h = if initial_tabs_shown { DOC_TAB_H } else { 0 };
     let initial_mdi_mode = initial_state.mdi_mode();
@@ -1474,7 +1765,7 @@ fn main() {
     let shared_state = Rc::new(RefCell::new(initial_state));
     let draw_counter = Rc::new(Cell::new(0u64));
     let chrome_cell: Rc<RefCell<Option<ChromeHandles>>> = Rc::new(RefCell::new(None));
-    let bar_vis = Rc::new(Cell::new((true, true, opts.show_ruler, true)));
+    let bar_vis = Rc::new(Cell::new((true, true, show_ruler, true)));
     let syncing_chrome = Rc::new(Cell::new(false));
     let last_styles_sig: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let last_window_menu_sig: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1513,18 +1804,7 @@ fn main() {
                     | UiAction::MovePageDown(_)
                     | UiAction::SyncChrome
             );
-            // These need the picture only once they are done. Many of them may wait in the queue.
-            let stepping = matches!(
-                action,
-                UiAction::MoveLeft(_)
-                    | UiAction::MoveRight(_)
-                    | UiAction::MoveWordLeft(_)
-                    | UiAction::MoveWordRight(_)
-                    | UiAction::MoveUp(_)
-                    | UiAction::MoveDown(_)
-                    | UiAction::MoveDocStart(_)
-                    | UiAction::MoveDocEnd(_)
-            );
+            let stepping = action.waits_for_frame();
             if !typing && !stepping {
                 st_rc.borrow_mut().flush_render();
             }
@@ -1532,42 +1812,103 @@ fn main() {
                 // A click on a button, list or check mark changes it, whatever the command does.
                 CHROME_SIG.set(String::new());
             }
+            // Paste Special waits for the text of the clipboard; any other command ends the wait.
+            if !matches!(action, UiAction::PasteText(_) | UiAction::ShowPasteSpecialDialog) {
+                st_rc.borrow_mut().forget_unformatted_paste();
+            }
+            // Select mode (F8): a typed character or Enter extends the selection through the
+            // next such character, as in WP.
+            if st_rc.borrow().select_mode() {
+                let through = match &action {
+                    UiAction::InsertText(t) if t.chars().count() == 1 => t.chars().next(),
+                    UiAction::InsertHardReturn => Some('\n'),
+                    _ => None,
+                };
+                if let Some(ch) = through {
+                    st_rc.borrow_mut().extend_selection_through(ch);
+                    if let Some(mut handles) = chrome_rc.borrow().clone() {
+                        handles.sync(&st_rc);
+                        handles.canvas.redraw();
+                    }
+                    return;
+                }
+            }
+            if !moving && !matches!(action, UiAction::ToggleSelectMode) {
+                st_rc.borrow_mut().end_select_mode();
+            }
             let mut need_redraw = false;
             let mut need_full_redraw = false;
+            // What editing windows hold goes into their documents before those are saved,
+            // printed, left or closed.
+            let of_whole_document = match &action {
+                UiAction::File(action) => action.is_for_whole_document(),
+                UiAction::Tools(action) => action.is_for_whole_document(),
+                _ => false,
+            };
+            if of_whole_document || matches!(
+                action,
+                UiAction::SaveDoc
+                    | UiAction::SaveDocAs
+                    | UiAction::SaveAll
+                    | UiAction::SaveDocEncrypted
+                    | UiAction::ExitApp
+                    | UiAction::CloseWindow
+                    | UiAction::CloseAll
+                    | UiAction::CloseDoc
+                    | UiAction::CloseDocumentAt(_)
+                    | UiAction::ExportPdf
+                    | UiAction::ExportPostScript
+                    | UiAction::SwitchDocument(_)
+                    | UiAction::NextDocument
+                    | UiAction::PrevDocument
+                    | UiAction::ShowPrintExportDialog
+            ) {
+                let problem = st_rc.borrow_mut().store_part_views();
+                if let Some(problem) = problem {
+                    dialogs::show_error_dialog(&problem);
+                }
+            }
+            // A part is never printed or exported by itself: the document it belongs to is.
+            if of_whole_document || matches!(
+                action,
+                UiAction::ExportPdf
+                    | UiAction::ExportPostScript
+                    | UiAction::ShowPrintExportDialog
+                    | UiAction::SaveDocEncrypted
+                    | UiAction::SaveAll
+                    | UiAction::ExitApp
+                    | UiAction::CloseWindow
+            ) {
+                need_full_redraw |= st_rc.borrow_mut().show_whole_document();
+            }
             match action {
+                UiAction::CloseDoc if st_rc.borrow().on_page() => {
+                    need_full_redraw = st_rc.borrow_mut().leave_part();
+                }
                 UiAction::NewDoc => {
                     st_rc.borrow_mut().new_document_tab();
                     need_full_redraw = true;
                 }
                 UiAction::OpenDoc => {
-                    if let Some(path) = dialogs::open_file_dialog() {
-                        let replace_empty = st_rc.borrow().is_single_empty_untitled();
-                        let mut password: Option<String> = None;
-                        loop {
-                            let res = st_rc.borrow_mut().open_document_file(
-                                &path,
-                                !replace_empty,
-                                password.as_deref(),
-                            );
-                            match res {
-                                Ok(_) => {
-                                    need_full_redraw = true;
-                                    break;
-                                }
-                                Err(state::OpenDocError::NeedPassword(msg)) => {
-                                    match dialogs::show_password_dialog(
-                                        "Open Password-Protected Document",
-                                        &msg,
-                                    ) {
-                                        Some(pw) => password = Some(pw),
-                                        None => break,
-                                    }
-                                }
-                                Err(state::OpenDocError::Message(err)) => {
-                                    dialogs::show_error_dialog(&err);
-                                    break;
-                                }
-                            }
+                    need_full_redraw |= file_actions::open(&st_rc, false);
+                }
+                UiAction::Edit(edit_actions::EditAction::NewWindow) => {
+                    if let Err(e) = windows::open(&st_rc.borrow(), None) {
+                        dialogs::show_error_dialog(&e);
+                    }
+                }
+                UiAction::Edit(edit_actions::EditAction::SwitchWebView) => {
+                    let web = st_rc.borrow().config().view_mode == ViewMode::WebPage;
+                    let next = if web { UiAction::SetPageDirectView } else { UiAction::SetWebPageView };
+                    if let Some(run) = chrome_rc.borrow().as_ref().map(|c| Rc::clone(&c.dispatch)) {
+                        app::add_timeout3(0.0, move |_| run(next.clone()));
+                    }
+                }
+                UiAction::Edit(edit_actions::EditAction::OpenWindow) => {
+                    let doc_dir = st_rc.borrow().file_path().and_then(Path::parent).map(Path::to_path_buf);
+                    if let Some(path) = file_dialog::open_in_window(doc_dir.as_deref()) {
+                        if let Err(e) = windows::open(&st_rc.borrow(), Some(&path)) {
+                            dialogs::show_error_dialog(&e);
                         }
                     }
                 }
@@ -1599,6 +1940,33 @@ fn main() {
                         need_full_redraw = true;
                     }
                 }
+                UiAction::TileWindows(side_by_side) => {
+                    st_rc.borrow_mut().set_mdi_mode(if side_by_side {
+                        MdiMode::TiledColumns
+                    } else {
+                        MdiMode::TiledRows
+                    });
+                    need_full_redraw = true;
+                }
+                UiAction::MinimizeAll => {
+                    st_rc.borrow_mut().set_mdi_mode(MdiMode::Minimized);
+                    need_full_redraw = true;
+                }
+                UiAction::RestoreDocument(idx) => {
+                    st_rc.borrow_mut().restore_document(idx);
+                    need_full_redraw = true;
+                }
+                UiAction::CloseAll => {
+                    // Ask about every changed document first; nothing closes if one is cancelled.
+                    if confirm_exit_all(&st_rc) {
+                        let mut st = st_rc.borrow_mut();
+                        while st.document_count() > 1 {
+                            st.close_document_at(0);
+                        }
+                        st.close_document_at(0);
+                    }
+                    need_full_redraw = true;
+                }
                 UiAction::SetMdiCascade => {
                     st_rc.borrow_mut().set_mdi_mode(MdiMode::Cascaded);
                     need_full_redraw = true;
@@ -1616,6 +1984,27 @@ fn main() {
                     }
                     return;
                 }
+                UiAction::SaveDoc | UiAction::SaveDocAs if st_rc.borrow().on_page() => {
+                    let place = st_rc.borrow_mut().suspend_part();
+                    let _ = try_save_current(&st_rc, matches!(action, UiAction::SaveDocAs));
+                    if let Some(place) = place {
+                        st_rc.borrow_mut().resume_part(place);
+                    }
+                    need_full_redraw = true;
+                }
+                UiAction::SaveDoc | UiAction::SaveDocAs if st_rc.borrow().in_part_view() => {
+                    // Save in an editing window saves the document it belongs to, as in WP.
+                    let (back, parent) = {
+                        let st = st_rc.borrow();
+                        (st.active_document_index(), st.part_parent_index(st.active_document_index()))
+                    };
+                    if let Some(parent) = parent {
+                        st_rc.borrow_mut().switch_document(parent);
+                        let _ = try_save_current(&st_rc, matches!(action, UiAction::SaveDocAs));
+                        st_rc.borrow_mut().switch_document(back);
+                    }
+                    need_full_redraw = true;
+                }
                 UiAction::SaveDoc => {
                     let _ = try_save_current(&st_rc, false);
                     need_redraw = true;
@@ -1624,77 +2013,89 @@ fn main() {
                     let _ = try_save_current(&st_rc, true);
                     need_redraw = true;
                 }
+                UiAction::SaveAll => {
+                    save_all(&st_rc);
+                    need_full_redraw = true;
+                }
+                UiAction::ToggleSelectMode => {
+                    st_rc.borrow_mut().toggle_select_mode();
+                    need_redraw = true;
+                }
+                UiAction::ToggleFullPageZoom => {
+                    st_rc.borrow_mut().toggle_full_page_zoom();
+                    need_full_redraw = true;
+                }
+                UiAction::InsertDateText => {
+                    st_rc.borrow_mut().insert_date_text();
+                    need_redraw = true;
+                }
+                UiAction::ShowHelpContents
+                | UiAction::SearchHelp
+                | UiAction::ShowMacroHelp
+                | UiAction::OnlineHelp
+                | UiAction::TogglePerfectExpert => {
+                    let handles = chrome_rc.borrow().clone();
+                    // Afterwards: the end of this function gives the keyboard back to the page,
+                    // which would put its window in front.
+                    app::add_timeout3(0.0, move |_| match &action {
+                        UiAction::SearchHelp => help::search(),
+                        UiAction::ShowMacroHelp => help::show(help::MACROS),
+                        UiAction::OnlineHelp => help::online_help(),
+                        UiAction::TogglePerfectExpert => {
+                            if let Some(h) = &handles {
+                                expert::toggle(&h.window, Rc::clone(&h.dispatch));
+                            }
+                        }
+                        _ => help::show(help::CONTENTS),
+                    });
+                }
                 UiAction::ShowPrintExportDialog => {
                     st_rc.borrow_mut().finish_layout();
-                    let (cur_pg, total_pg, base_name) = {
+                    let (cur_pg, base_name) = {
                         let st = st_rc.borrow();
-                        let total = st.rendered().document_layout.page_count();
-                        let cur = st
-                            .rendered()
-                            .document_layout
-                            .cursor
-                            .map(|c| c.page_index + 1)
-                            .unwrap_or(1);
+                        let (cur, _) = st.printed_page();
                         let stem = st
                             .file_path()
                             .and_then(|p| p.file_stem())
                             .and_then(|n| n.to_str())
                             .unwrap_or("document")
                             .to_string();
-                        (cur, total, stem)
+                        (cur, stem)
                     };
-                    if let Some(req) = dialogs::show_print_export_dialog(cur_pg, total_pg) {
-                        match req.format {
-                            dialogs::ExportFormatChoice::Pdf => {
-                                let preset = format!("{base_name}.pdf");
-                                if let Some(path) = dialogs::save_pdf_file_dialog(Some(&preset)) {
-                                    let res = st_rc.borrow().export_pdf_file(&path, &req.options);
-                                    match res {
-                                        Ok(n) => report_output_done(&st_rc, format!(
-                                            "Exported PDF ({n} bytes)"
-                                        )),
-                                        Err(e) => dialogs::show_error_dialog(&e),
-                                    }
-                                    need_redraw = true;
-                                }
-                            }
-                            dialogs::ExportFormatChoice::PostScript => {
-                                let preset = format!("{base_name}.ps");
-                                if let Some(path) = dialogs::save_ps_file_dialog(Some(&preset)) {
-                                    let res = st_rc.borrow().export_ps_file(&path, &req.options);
-                                    match res {
-                                        Ok(n) => report_output_done(&st_rc, format!(
-                                            "Exported PostScript ({n} bytes)"
-                                        )),
-                                        Err(e) => dialogs::show_error_dialog(&e),
-                                    }
-                                    need_redraw = true;
-                                }
-                            }
-                            dialogs::ExportFormatChoice::NativePrinter => {
-                                let opts = wp_core::PrintJobOptions {
-                                    printer_name: req.printer_name,
-                                    copies: req.copies,
-                                    collate: req.collate,
-                                    duplex: req.duplex,
-                                    job_title: base_name.clone(),
-                                    payload_format: wp_core::PrintPayloadFormat::PostScript,
-                                    export_options: req.options,
-                                    dry_run: false,
-                                    spool_to_file: req.spool_to_file,
-                                };
-                                let res = st_rc.borrow().print_active_document(&opts);
-                                match res {
-                                    Ok(rep) => report_output_done(&st_rc, format!(
-                                        "Printed ({} bytes, {})",
-                                        rep.payload_bytes,
-                                        &rep.payload_sha256[..rep.payload_sha256.len().min(8)]
-                                    )),
-                                    Err(e) => dialogs::show_error_dialog(&e),
-                                }
-                                need_redraw = true;
-                            }
+                    let (has_summary, has_selection) = {
+                        let st = st_rc.borrow();
+                        (st.document().document_summary().is_some(), st.normalized_selection().is_some())
+                    };
+                    if let Some(req) =
+                        wp_dialogs::show_print_dialog(cur_pg, has_summary, has_selection)
+                    {
+                        let opts = wp_core::PrintJobOptions {
+                            printer_name: req.printer_name,
+                            copies: req.copies,
+                            collate: req.collate,
+                            // The dialog decides; left off, the document does.
+                            duplex: match req.duplex {
+                                wp_core::DuplexMode::Simplex => st_rc.borrow().document().duplex(),
+                                chosen => chosen,
+                            },
+                            quality: req.quality,
+                            black_only: req.black_only,
+                            job_title: base_name.clone(),
+                            payload_format: wp_core::PrintPayloadFormat::PostScript,
+                            export_options: req.options,
+                            dry_run: false,
+                            spool_to_file: req.spool_to_file,
+                        };
+                        let res = file_actions::print_as_asked(&st_rc, &req.what, req.range.as_ref(), req.no_graphics, req.with_summary, &opts);
+                        match res {
+                            Ok(rep) => report_output_done(&st_rc, format!(
+                                "Printed ({} bytes, {})",
+                                rep.payload_bytes,
+                                &rep.payload_sha256[..rep.payload_sha256.len().min(8)]
+                            )),
+                            Err(e) => dialogs::show_error_dialog(&e),
                         }
+                        need_redraw = true;
                     }
                 }
                 UiAction::ExportPdf => {
@@ -1739,8 +2140,11 @@ fn main() {
                         need_redraw = true;
                     }
                 }
-                UiAction::ExitApp => {
+                UiAction::ExitApp | UiAction::CloseWindow => {
                     if confirm_exit_all(&st_rc) {
+                        if matches!(action, UiAction::ExitApp) {
+                            windows::ask_to_exit();
+                        }
                         st_rc.borrow_mut().close_backups();
                         app::quit();
                         return;
@@ -1755,13 +2159,13 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::Cut => {
-                    if let Some(text) = st_rc.borrow_mut().cut() {
+                    if let Some(text) = edit_actions::cut_or_copy(&st_rc, true) {
                         app::copy(&text);
-                        need_redraw = true;
                     }
+                    need_redraw = true;
                 }
                 UiAction::Copy => {
-                    if let Some(text) = st_rc.borrow_mut().copy() {
+                    if let Some(text) = edit_actions::cut_or_copy(&st_rc, false) {
                         app::copy(&text);
                     }
                 }
@@ -1776,54 +2180,63 @@ fn main() {
                     st_rc.borrow_mut().paste(&text);
                     need_redraw = true;
                 }
+                UiAction::SelectSentence => {
+                    st_rc.borrow_mut().select_sentence();
+                    need_redraw = true;
+                }
+                UiAction::SelectParagraph => {
+                    st_rc.borrow_mut().select_paragraph();
+                    need_redraw = true;
+                }
+                UiAction::SelectPage => {
+                    st_rc.borrow_mut().select_page();
+                    need_redraw = true;
+                }
+                UiAction::AppendToClipboard => {
+                    if let Some(text) = st_rc.borrow_mut().append_to_clipboard() {
+                        app::copy(&text);
+                        need_redraw = true;
+                    }
+                }
+                UiAction::ShowPasteSpecialDialog => {
+                    if let Some(unformatted) = dialogs::show_paste_special_dialog() {
+                        if unformatted {
+                            st_rc.borrow_mut().paste_unformatted_next();
+                        }
+                        let maybe_canvas = chrome_rc.borrow().as_ref().map(|c| c.canvas.clone());
+                        if let Some(canvas_w) = maybe_canvas {
+                            app::paste_text(&*canvas_w);
+                        }
+                    }
+                    return;
+                }
+                UiAction::ShowUndoHistoryDialog => {
+                    let chrome = Rc::clone(&chrome_rc);
+                    let st = Rc::clone(&st_rc);
+                    list_forms::undo_history(&st_rc, &move || {
+                        if let Some(mut handles) = chrome.borrow().clone() {
+                            handles.sync(&st);
+                            handles.canvas.redraw();
+                        }
+                        app::flush();
+                    });
+                    need_full_redraw = true;
+                }
                 UiAction::SelectAll => {
                     st_rc.borrow_mut().select_all();
                     need_redraw = true;
                 }
                 UiAction::ClearSelection => {
-                    need_redraw = st_rc.borrow_mut().clear_selection();
+                    let stopped = st_rc.borrow_mut().stop_quick_format();
+                    need_redraw = st_rc.borrow_mut().clear_selection() || stopped;
                 }
                 UiAction::ToggleRevealCodes => {
                     st_rc.borrow_mut().toggle_reveal_codes();
                     need_redraw = true;
                 }
-                UiAction::ToggleMarginGuides => {
-                    st_rc.borrow_mut().toggle_margin_guides();
-                    need_redraw = true;
-                }
-                UiAction::ToggleToolbar => {
-                    let (mut tb, pb, rl, ab) = bar_vis_cb.get();
-                    tb = !tb;
-                    bar_vis_cb.set((tb, pb, rl, ab));
-                    if let Some(mut handles) = chrome_rc.borrow().clone() {
-                        handles.apply_bar_visibility(&st_rc);
-                        handles.sync(&st_rc);
-                    }
-                    return;
-                }
-                UiAction::TogglePropertyBar => {
-                    let (tb, mut pb, rl, ab) = bar_vis_cb.get();
-                    pb = !pb;
-                    bar_vis_cb.set((tb, pb, rl, ab));
-                    if let Some(mut handles) = chrome_rc.borrow().clone() {
-                        handles.apply_bar_visibility(&st_rc);
-                        handles.sync(&st_rc);
-                    }
-                    return;
-                }
                 UiAction::ToggleRulerBar => {
                     let (tb, pb, mut rl, ab) = bar_vis_cb.get();
                     rl = !rl;
-                    bar_vis_cb.set((tb, pb, rl, ab));
-                    if let Some(mut handles) = chrome_rc.borrow().clone() {
-                        handles.apply_bar_visibility(&st_rc);
-                        handles.sync(&st_rc);
-                    }
-                    return;
-                }
-                UiAction::ToggleAppBar => {
-                    let (tb, pb, rl, mut ab) = bar_vis_cb.get();
-                    ab = !ab;
                     bar_vis_cb.set((tb, pb, rl, ab));
                     if let Some(mut handles) = chrome_rc.borrow().clone() {
                         handles.apply_bar_visibility(&st_rc);
@@ -1843,12 +2256,33 @@ fn main() {
                     st_rc.borrow_mut().set_view_mode(ViewMode::Draft);
                     need_full_redraw = true;
                 }
+                UiAction::SetWebPageView => {
+                    let warns = {
+                        let st = st_rc.borrow();
+                        st.preferences().display.web_page_warning && !st.document().is_web_page()
+                    };
+                    match if warns { format_forms::web_page_warning() } else { Some(false) } {
+                        Some(no_more) => {
+                            let mut st = st_rc.borrow_mut();
+                            if no_more {
+                                st.stop_web_page_warning();
+                            }
+                            st.set_view_mode(ViewMode::WebPage);
+                        }
+                        None => return,
+                    }
+                    need_full_redraw = true;
+                }
                 UiAction::SetTwoPageView => {
                     st_rc.borrow_mut().set_view_mode(ViewMode::TwoPage);
                     need_full_redraw = true;
                 }
                 UiAction::InsertTabAction(act) => {
                     st_rc.borrow_mut().insert_tab_action(act);
+                    need_redraw = true;
+                }
+                UiAction::InsertTabOrIndent => {
+                    st_rc.borrow_mut().insert_tab_or_indent();
                     need_redraw = true;
                 }
                 UiAction::InsertHangingIndent => {
@@ -1859,17 +2293,64 @@ fn main() {
                     st_rc.borrow_mut().insert_soft_hyphen();
                     need_redraw = true;
                 }
-                UiAction::InsertHardHyphen => {
-                    st_rc.borrow_mut().insert_hard_hyphen();
+                UiAction::Undelete => {
+                    use format_dialogs::UndeleteButton as B;
+                    let count = st_rc.borrow().undelete_count();
+                    if count == 0 {
+                        st_rc.borrow_mut().set_status_message("Nothing to undelete");
+                    } else {
+                        // The deletion stands selected at the cursor while the bar is open.
+                        let canvas = chrome_rc.borrow().as_ref().map(|h| h.canvas.clone());
+                        let show = |n: usize| {
+                            st_rc.borrow_mut().undelete_show(n);
+                            if let Some(mut c) = canvas.clone() {
+                                c.redraw();
+                            }
+                        };
+                        let shown = Cell::new(0usize);
+                        show(0);
+                        let closed = format_dialogs::show_undelete_bar(|b| {
+                            st_rc.borrow_mut().undelete_hide();
+                            let step = if b == B::Next { 1 } else { count - 1 };
+                            shown.set((shown.get() + step) % count);
+                            show(shown.get());
+                        });
+                        match closed {
+                            B::Restore => st_rc.borrow_mut().undelete_keep(),
+                            _ => st_rc.borrow_mut().undelete_hide(),
+                        }
+                    }
+                    need_full_redraw = true;
+                }
+                UiAction::InsertOutlineItem { bullet } => {
+                    st_rc.borrow_mut().insert_outline_item(1, bullet, "");
                     need_redraw = true;
                 }
-                UiAction::InsertHyphSoftReturn => {
-                    st_rc.borrow_mut().insert_hyphenation_soft_return();
-                    need_redraw = true;
-                }
-                UiAction::InsertCancelHyph => {
-                    st_rc.borrow_mut().insert_cancel_hyphenation();
-                    need_redraw = true;
+                UiAction::ShowOtherCodesDialog => {
+                    use format_dialogs::OtherCode as C;
+                    if let Some(code) = format_dialogs::show_other_codes_dialog() {
+                        let mut st = st_rc.borrow_mut();
+                        match code {
+                            C::HardTab(0, false) => st.insert_hard_left_tab(),
+                            C::HardTab(kind, dot_leader) => st.insert_tab_action(match kind {
+                                0 => wp_core::TabAction::LeftTab { dot_leader },
+                                1 => wp_core::TabAction::CenterTab { dot_leader },
+                                2 => wp_core::TabAction::RightTab { dot_leader },
+                                _ => wp_core::TabAction::DecimalTab { dot_leader },
+                            }),
+                            C::Hyphen => st.insert_hard_hyphen(),
+                            C::HyphenCharacter => st.insert_token(Token::Char('-')),
+                            C::SoftHyphen => st.insert_soft_hyphen(),
+                            C::HyphenationSoftReturn => st.insert_hyphenation_soft_return(),
+                            C::CancelHyphenation => st.insert_cancel_hyphenation(),
+                            C::HardSpace => st.insert_token(Token::HardSpace),
+                            C::EndAlignment => {
+                                st.insert_token(Token::RawSingleByte(wp_core::codes::END_CENTER_ALIGN));
+                            }
+                            C::ThousandsSeparator(ch) => st.insert_thousands_separator(ch),
+                        }
+                        need_redraw = true;
+                    }
                 }
                 UiAction::ApplyTabSet(def) => {
                     st_rc.borrow_mut().insert_tab_set(&def);
@@ -1878,7 +2359,7 @@ fn main() {
                 UiAction::ShowWpCharsDialog => {
                     let st_ins = Rc::clone(&st_rc);
                     let ch_ins = Rc::clone(&chrome_rc);
-                    dialogs::show_wp_chars_dialog(Rc::new(move |set, char_num| {
+                    list_forms::symbols(Rc::new(move |set, char_num| {
                         st_ins.borrow_mut().insert_wp_char(set, char_num);
                         if let Some(mut handles) = ch_ins.borrow().clone() {
                             handles.sync(&st_ins);
@@ -1888,176 +2369,100 @@ fn main() {
                     }));
                     need_redraw = true;
                 }
-                UiAction::ShowTabSetDialog => {
-                    let current = st_rc.borrow().active_tab_set_at_cursor();
-                    if let Some(res) = dialogs::show_tab_set_dialog(&current) {
-                        let mut st = st_rc.borrow_mut();
-                        st.insert_tab_set(&res.tab_set);
-                        if let Some(dc) = res.decimal_char {
-                            if dc != '.' {
-                                st.insert_decimal_align_char(dc);
+                UiAction::ShowTabSetDialog => need_full_redraw |= page_actions::tab_set(&st_rc),
+                UiAction::ShowHyphenationDialog => need_full_redraw |= page_actions::hyphenation(&st_rc),
+                UiAction::ShowKeepTogetherDialog => need_full_redraw |= page_actions::keep_together(&st_rc),
+                UiAction::ShowCenterPageDialog => need_full_redraw |= page_actions::center_page(&st_rc),
+                UiAction::ShowAdvanceDialog => need_full_redraw |= page_actions::advance(&st_rc),
+                UiAction::ShowDelayCodesDialog => need_full_redraw |= page_actions::delay_codes(&st_rc),
+                UiAction::ShowFootnoteDialog | UiAction::ShowEndnoteDialog => {
+                    // As in WP: the note is made empty and its text typed in the editing window.
+                    let mut st = st_rc.borrow_mut();
+                    if matches!(action, UiAction::ShowFootnoteDialog) {
+                        st.insert_footnote("");
+                    } else {
+                        st.insert_endnote("");
+                    }
+                    st.open_part_before_cursor();
+                    need_full_redraw = true;
+                }
+                UiAction::EditNoteDialog(kind) => {
+                    let (count, next) = {
+                        let st = st_rc.borrow();
+                        let notes = st.document().list_notes(Some(kind));
+                        let next = notes.iter().position(|n| n.0 >= st.document().cursor());
+                        (notes.len(), next.unwrap_or(notes.len().saturating_sub(1)) + 1)
+                    };
+                    if let Some(number) = part_dialogs::show_edit_note_dialog(kind, next as u16) {
+                        let at = {
+                            let st = st_rc.borrow();
+                            let notes = st.document().list_notes(Some(kind));
+                            usize::from(number).checked_sub(1).and_then(|i| notes.get(i).map(|n| n.0))
+                        };
+                        match at {
+                            Some(at) => {
+                                st_rc.borrow_mut().open_part_view(at, false);
+                                need_full_redraw = true;
                             }
+                            None => dialogs::show_error_dialog(&format!(
+                                "Note {number} does not exist. The document has {count}."
+                            )),
                         }
-                        if let Some((lc, sp)) = res.dot_leader {
-                            if lc != '.' || sp != 0 {
-                                st.insert_dot_leader(lc, sp);
-                            }
-                        }
-                        need_redraw = true;
                     }
-                }
-                UiAction::ShowHyphenationDialog => {
-                    if let Some(res) = dialogs::show_hyphenation_dialog() {
-                        let mut st = st_rc.borrow_mut();
-                        st.insert_hyphenation(res.enabled);
-                        st.insert_hzone(res.left_pct, res.right_pct);
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowKeepTogetherDialog => {
-                    if let Some(res) = dialogs::show_keep_together_dialog() {
-                        let mut st = st_rc.borrow_mut();
-                        if let Some(wo) = res.widow_orphan {
-                            st.insert_widow_orphan(wo);
-                        }
-                        if let Some(lines) = res.cond_eop_lines {
-                            st.insert_cond_eop(lines);
-                        }
-                        if let Some(bp) = res.block_protect {
-                            st.insert_block_protect(bp);
-                        }
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowCenterPageDialog => {
-                    if let Some(mode) = dialogs::show_center_page_dialog() {
-                        st_rc.borrow_mut().insert_center_page(mode);
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowAdvanceDialog => {
-                    if let Some(res) = dialogs::show_advance_dialog() {
-                        st_rc.borrow_mut().insert_advance(res.kind, res.amount_wpu);
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowDelayCodesDialog => {
-                    if let Some(res) = dialogs::show_delay_codes_dialog() {
-                        st_rc
-                            .borrow_mut()
-                            .insert_delay_codes(res.pages, &res.deferred_tokens);
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowFootnoteDialog => {
-                    let res = dialogs::show_footnote_endnote_dialog(wp_core::NoteKind::Footnote);
-                    if let Some(res) = created(&st_rc, res, &mut need_redraw) {
-                        let mut st = st_rc.borrow_mut();
-                        if let Some(opts) = res.footnote_options {
-                            st.set_footnote_options(opts);
-                        }
-                        if let Some(method) = res.method {
-                            st.set_note_method(wp_core::NoteKind::Footnote, method);
-                        }
-                        if let Some(val) = res.set_number {
-                            st.set_note_number(wp_core::NoteKind::Footnote, val);
-                        }
-                        if let Some(body) = res.body_text {
-                            st.insert_footnote(&body);
-                        }
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowEndnoteDialog => {
-                    let res = dialogs::show_footnote_endnote_dialog(wp_core::NoteKind::Endnote);
-                    if let Some(res) = created(&st_rc, res, &mut need_redraw) {
-                        let mut st = st_rc.borrow_mut();
-                        if let Some(method) = res.method {
-                            st.set_note_method(wp_core::NoteKind::Endnote, method);
-                        }
-                        if let Some(val) = res.set_number {
-                            st.set_note_number(wp_core::NoteKind::Endnote, val);
-                        }
-                        if let Some(body) = res.body_text {
-                            st.insert_endnote(&body);
-                        }
-                        need_redraw = true;
-                    }
-                }
-                UiAction::InsertEndnotePlacement => {
-                    st_rc.borrow_mut().insert_endnote_placement(false);
-                    need_redraw = true;
                 }
                 UiAction::ShowWatermarkDialog => {
-                    let res = dialogs::show_watermark_dialog();
-                    if let Some(res) = created(&st_rc, res, &mut need_redraw) {
-                        let mut st = st_rc.borrow_mut();
-                        if res.occurrence == wp_core::HeaderFooterOccurrence::Discontinue {
-                            st.discontinue_watermark(res.kind);
-                        } else {
-                            st.insert_watermark(
-                                res.kind,
-                                res.occurrence,
-                                &res.text,
-                                Some(res.shading_pct),
-                            );
+                    let names = ["Watermark A", "Watermark B"];
+                    if let Some(ans) = part_dialogs::show_select_part_dialog("Watermark", &names, true) {
+                        let kind = match ans.which {
+                            1 => wp_core::WatermarkKind::WatermarkB,
+                            _ => wp_core::WatermarkKind::WatermarkA,
+                        };
+                        match ans.choice {
+                            part_dialogs::PartChoice::Create => {
+                                let mut st = st_rc.borrow_mut();
+                                st.insert_watermark(kind, ans.occurrence, "", Some(ans.shading_pct));
+                                st.open_part_before_cursor();
+                            }
+                            part_dialogs::PartChoice::Edit => {
+                                box_edit::edit_part(&st_rc, box_edit::EditPart::Header(4 + ans.which as u8));
+                            }
+                            part_dialogs::PartChoice::Discontinue => {
+                                st_rc.borrow_mut().discontinue_watermark(kind);
+                            }
                         }
-                        need_redraw = true;
+                        need_full_redraw = true;
                     }
                 }
                 UiAction::ShowCommentDialog => {
-                    if let Some(dialogs::CommentDialogResult::Save(txt)) =
-                        dialogs::show_comment_dialog(None)
-                    {
-                        st_rc.borrow_mut().insert_comment(&txt);
-                        need_redraw = true;
-                    }
+                    // As in WP: an empty comment, typed in its own window.
+                    let mut st = st_rc.borrow_mut();
+                    st.insert_comment("");
+                    st.open_part_before_cursor();
+                    need_full_redraw = true;
                 }
                 UiAction::EditCommentAt(tok_idx) => {
-                    let info = {
-                        let st = st_rc.borrow();
-                        st.document()
-                            .comments()
-                            .into_iter()
-                            .find(|(idx, _, _)| *idx == tok_idx)
-                    };
-                    if let Some((idx, pid, text)) = info {
-                        match dialogs::show_comment_dialog(Some(&text)) {
-                            Some(dialogs::CommentDialogResult::Save(new_txt)) => {
-                                st_rc.borrow_mut().edit_comment(pid, &new_txt);
-                                need_redraw = true;
-                            }
-                            Some(dialogs::CommentDialogResult::ConvertToText) => {
-                                st_rc.borrow_mut().convert_comment_to_text(idx);
-                                need_redraw = true;
-                            }
-                            None => {}
-                        }
+                    if st_rc.borrow_mut().open_part_view(tok_idx, false) {
+                        need_full_redraw = true;
                     }
                 }
-                UiAction::ShowBookmarkDialog => {
-                    let existing: Vec<String> = st_rc
-                        .borrow()
-                        .document()
-                        .bookmarks()
-                        .into_iter()
-                        .filter(|(_, _, bm)| !bm.is_quickmark && !bm.is_selected_end)
-                        .map(|(_, _, bm)| bm.name)
-                        .collect();
-                    match dialogs::show_bookmark_dialog(&existing) {
-                        Some(dialogs::BookmarkDialogResult::Create(name)) => {
-                            st_rc.borrow_mut().insert_bookmark(&name);
+                UiAction::EditCommentNear | UiAction::ConvertCommentNear => {
+                    let found = {
+                        let st = st_rc.borrow();
+                        let cursor = st.document().cursor();
+                        let all = st.document().comments();
+                        let before = all.iter().rev().find(|c| c.0 < cursor).map(|c| c.0);
+                        before.or(all.first().map(|c| c.0))
+                    };
+                    match found {
+                        None => dialogs::show_error_dialog("The document has no comment."),
+                        Some(at) if matches!(action, UiAction::EditCommentNear) => {
+                            st_rc.borrow_mut().open_part_view(at, false);
+                            need_full_redraw = true;
+                        }
+                        Some(at) => {
+                            st_rc.borrow_mut().convert_comment_to_text(at);
                             need_redraw = true;
                         }
-                        Some(dialogs::BookmarkDialogResult::GoTo(name)) => {
-                            st_rc.borrow_mut().goto_bookmark(&name);
-                            need_redraw = true;
-                        }
-                        Some(dialogs::BookmarkDialogResult::Delete(name)) => {
-                            st_rc.borrow_mut().delete_bookmark(&name);
-                            need_redraw = true;
-                        }
-                        None => {}
                     }
                 }
                 UiAction::SetQuickMark => {
@@ -2069,29 +2474,19 @@ fn main() {
                         need_redraw = true;
                     }
                 }
-                UiAction::ShowHyperlinkDialog => {
-                    let existing: Vec<String> = st_rc
-                        .borrow()
-                        .document()
-                        .bookmarks()
-                        .into_iter()
-                        .filter(|(_, _, bm)| !bm.is_quickmark && !bm.is_selected_end)
-                        .map(|(_, _, bm)| bm.name)
-                        .collect();
-                    match dialogs::show_hyperlink_dialog(&existing) {
-                        Some(dialogs::HyperlinkDialogResult::Apply { def, label }) => {
-                            st_rc.borrow_mut().insert_or_apply_hyperlink(&def, &label);
-                            need_redraw = true;
-                        }
-                        Some(dialogs::HyperlinkDialogResult::Remove) => {
-                            st_rc.borrow_mut().remove_hyperlink_at_cursor();
-                            need_redraw = true;
-                        }
-                        None => {}
-                    }
-                }
                 UiAction::FollowHyperlink(hl) => {
-                    if hl.target.is_empty() && !hl.bookmark.is_empty() {
+                    if let Some(name) = document_actions::macro_of_link(&hl.target) {
+                        let path = st_rc.borrow().macro_path(name);
+                        // A document from somewhere else may hold the link: a click alone runs nothing.
+                        let shared = cfg!(windows) && path.to_string_lossy().replace('/', "\\").starts_with("\\\\");
+                        let question = format!("This link plays the macro\n{}\nPlay it?", path.display());
+                        if shared || dialogs::button_dialog("Hyperlink", &question, ["&Yes", "&No"]) != Some(0) {
+                            return;
+                        }
+                        let res = st_rc.borrow_mut().play_macro_file(&path);
+                        report_macro_problems(&st_rc, res.err());
+                        need_full_redraw = true;
+                    } else if hl.target.is_empty() && !hl.bookmark.is_empty() {
                         st_rc.borrow_mut().goto_bookmark(&hl.bookmark);
                         need_redraw = true;
                     } else if hl.target.to_ascii_lowercase().ends_with(".wpd") {
@@ -2130,30 +2525,16 @@ fn main() {
                         } else {
                             format!("Hyperlink: {}#{}", hl.target, hl.bookmark)
                         };
+                        let lower = hl.target.to_ascii_lowercase();
+                        let web = ["http://", "https://", "ftp://", "mailto:", "www."];
+                        if web.iter().any(|s| lower.starts_with(s)) {
+                            let scheme = if lower.starts_with("www.") { "http://" } else { "" };
+                            let place = if hl.bookmark.is_empty() { String::new() } else { format!("#{}", hl.bookmark) };
+                            if let Err(e) = help::open_in_browser(&format!("{scheme}{}{place}", hl.target)) {
+                                dialogs::show_error_dialog(&format!("The browser does not start: {e}"));
+                            }
+                        }
                         st_rc.borrow_mut().set_status_message(msg);
-                    }
-                }
-                UiAction::ShowOutlineBulletsDialog => {
-                    match dialogs::show_outline_bullets_dialog() {
-                        Some(dialogs::OutlineBulletsDialogResult::Define(preset)) => {
-                            st_rc.borrow_mut().insert_outline_define(preset, None);
-                            need_redraw = true;
-                        }
-                        Some(dialogs::OutlineBulletsDialogResult::InsertItem {
-                            level,
-                            is_bullet,
-                        }) => {
-                            let marker = if is_bullet {
-                                wp_core::OutlinePreset::bullet_for_level(level).to_string()
-                            } else {
-                                "1.".to_string()
-                            };
-                            st_rc
-                                .borrow_mut()
-                                .insert_outline_item(level, is_bullet, &marker);
-                            need_redraw = true;
-                        }
-                        None => {}
                     }
                 }
                 UiAction::PromoteOutline => {
@@ -2166,125 +2547,15 @@ fn main() {
                         need_redraw = true;
                     }
                 }
-                UiAction::ShowCounterDialog => match dialogs::show_counter_dialog() {
-                    Some(dialogs::CounterDialogResult::Define(def)) => {
-                        st_rc.borrow_mut().define_counter(&def);
-                        need_redraw = true;
-                    }
-                    Some(dialogs::CounterDialogResult::Op {
-                        name,
-                        level,
-                        action,
-                    }) => {
-                        st_rc.borrow_mut().insert_counter_op(&name, level, action);
-                        need_redraw = true;
-                    }
-                    None => {}
-                },
-                UiAction::ShowMarkTextDialog => {
-                    if let Some(res) = dialogs::show_mark_text_dialog() {
-                        let mut st = st_rc.borrow_mut();
-                        match res {
-                            dialogs::MarkTextDialogResult::MarkToc { level } => {
-                                st.mark_toc_selection(level);
-                            }
-                            dialogs::MarkTextDialogResult::MarkIndex {
-                                heading,
-                                subheading,
-                            } => st.insert_index_mark(&heading, &subheading),
-                            dialogs::MarkTextDialogResult::MarkToaFull {
-                                section,
-                                short_form,
-                                full_text,
-                            } => st.insert_toa_full(&section, &short_form, &full_text),
-                            dialogs::MarkTextDialogResult::MarkToaShort { short_form } => {
-                                st.insert_toa_short(&short_form);
-                            }
-                            dialogs::MarkTextDialogResult::CrossRefTarget(name) => {
-                                st.insert_cross_ref_target(&name);
-                            }
-                            dialogs::MarkTextDialogResult::CrossRef { kind, target } => {
-                                st.insert_cross_ref(&kind, &target);
-                            }
-                            dialogs::MarkTextDialogResult::MarkList { name } => {
-                                st.mark_list_selection(&name);
-                            }
-                            dialogs::MarkTextDialogResult::DefList(def) => st.insert_def_list(&def),
-                            dialogs::MarkTextDialogResult::DefToc(def) => st.insert_def_toc(&def),
-                            dialogs::MarkTextDialogResult::DefIndex(fmt) => {
-                                st.insert_def_index(fmt);
-                            }
-                            dialogs::MarkTextDialogResult::DefToa(def) => st.insert_def_toa(&def),
-                        }
-                        need_redraw = true;
-                    }
-                }
-                UiAction::RunGenerate => {
-                    st_rc.borrow_mut().generate_all();
-                    need_full_redraw = true;
-                }
-                UiAction::ShowMasterDocDialog => {
-                    if let Some(res) = dialogs::show_master_doc_dialog() {
-                        match res {
-                            dialogs::MasterDocDialogResult::InsertLink(path) => {
-                                st_rc.borrow_mut().insert_subdoc_link(&path);
-                                need_redraw = true;
-                            }
-                            dialogs::MasterDocDialogResult::Expand => {
-                                if let Err(err) = st_rc.borrow_mut().expand_master() {
-                                    dialogs::show_error_dialog(&err);
-                                } else {
-                                    need_full_redraw = true;
-                                }
-                            }
-                            dialogs::MasterDocDialogResult::Condense { save_subdocs } => {
-                                let mut options = CondenseOptions { save_subdocs, ..Default::default() };
-                                let mut res = st_rc.borrow_mut().condense_master(options);
-                                let mut keep = false;
-                                let unsaved = res.as_ref().map_or(&[][..], |r| &r.unsaved_paths);
-                                if !unsaved.is_empty() {
-                                    match dialogs::show_unsaved_subdocuments_dialog(unsaved) {
-                                        dialogs::UnsavedSubdocs::Save => options.save_subdocs = true,
-                                        dialogs::UnsavedSubdocs::Discard => options.discard_unsaved = true,
-                                        dialogs::UnsavedSubdocs::Keep => keep = true,
-                                    }
-                                    if !keep {
-                                        res = st_rc.borrow_mut().condense_master(options);
-                                    }
-                                }
-                                let changed = res.as_ref().map_or(&[][..], |r| &r.changed_paths);
-                                if !changed.is_empty()
-                                    && dialogs::show_changed_subdocuments_dialog(changed)
-                                {
-                                    options.overwrite_changed = true;
-                                    res = st_rc.borrow_mut().condense_master(options);
-                                }
-                                match res {
-                                    Ok(rep) if !rep.problems.is_empty() && !keep => {
-                                        dialogs::show_error_dialog(&format!(
-                                            "Subdocument(s) left expanded:\n{}",
-                                            rep.problems.join("\n")
-                                        ));
-                                    }
-                                    Ok(_) => {}
-                                    Err(err) => dialogs::show_error_dialog(&err),
-                                }
-                                need_full_redraw = true;
-                            }
+                UiAction::ShowCounterDialog => need_full_redraw |= style_forms::counters(&st_rc),
+                UiAction::Tools(tools_actions::ToolsAction::ChooseCounter) => {
+                    if let Some(name) = tools_actions::choose_counter(&st_rc) {
+                        if let Some(handles) = chrome_rc.borrow_mut().as_mut() {
+                            handles.tool_bar.use_counter(&name);
                         }
                     }
                 }
-                UiAction::ShowCompareDialog => {
-                    if let Some(res) = dialogs::show_document_compare_dialog() {
-                        match st_rc
-                            .borrow_mut()
-                            .compare_with_file(&res.original_path, res.options)
-                        {
-                            Ok(_) => need_full_redraw = true,
-                            Err(err) => dialogs::show_error_dialog(&err),
-                        }
-                    }
-                }
+                UiAction::Tools(action) => need_full_redraw |= tools_actions::run(action, &st_rc),
                 UiAction::RemoveCompareMarkings(mode) => {
                     st_rc.borrow_mut().remove_compare_markings(mode);
                     need_full_redraw = true;
@@ -2293,87 +2564,44 @@ fn main() {
                     st_rc.borrow_mut().toggle_show_comments();
                     need_redraw = true;
                 }
+                UiAction::ToggleShowSymbols => {
+                    st_rc.borrow_mut().toggle_show_symbols();
+                    need_redraw = true;
+                }
                 UiAction::ShowInsertImageBoxDialog => {
-                    if let Some(res) = dialogs::show_insert_image_box_dialog() {
-                        if let Err(err) = st_rc.borrow_mut().insert_image_box(
-                            &res.bytes,
-                            res.def,
-                            res.caption.as_deref(),
-                        ) {
-                            dialogs::show_error_dialog(&err);
-                        } else {
-                            need_full_redraw = true;
-                        }
-                    }
+                    need_full_redraw |= graphics_actions::insert_image(&st_rc);
                 }
                 UiAction::ShowTextBoxDialog => {
-                    if let Some(res) = dialogs::show_text_box_dialog() {
-                        st_rc.borrow_mut().insert_text_box(
-                            &res.body,
-                            res.def,
-                            res.caption.as_deref(),
-                        );
-                        need_full_redraw = true;
-                    }
+                    st_rc.borrow_mut().create_text_box();
+                    need_full_redraw = true;
                 }
                 UiAction::InsertGraphicsLine(vertical) => {
                     st_rc.borrow_mut().insert_graphics_line(vertical);
                     need_full_redraw = true;
                 }
                 UiAction::EditBox(at) => {
-                    need_full_redraw |= box_edit::edit_box(&st_rc, at);
+                    use graphics_actions::{BoxCommand, GraphicsAction};
+                    if at.is_some() {
+                        st_rc.borrow_mut().select_box(at);
+                    }
+                    let edit = at.is_some() || st_rc.borrow().selected_box().is_some();
+                    let action = if edit { GraphicsAction::Box(BoxCommand::Edit) } else { GraphicsAction::FindBox };
+                    need_full_redraw |= graphics_actions::run(action, &st_rc);
+                }
+                UiAction::Refresh => need_redraw = true,
+                UiAction::Web(action) => {
+                    need_full_redraw = web_forms::run(action, &st_rc);
+                }
+                UiAction::Graphics(action) => {
+                    need_full_redraw |= graphics_actions::run(action, &st_rc);
                 }
                 UiAction::DeleteSelectedBox => {
                     st_rc.borrow_mut().delete_selected_box();
                     need_full_redraw = true;
                 }
-                UiAction::ShowVectorDrawDialog => {
-                    let st_p = st_rc.clone();
-                    let render_cb = Rc::new(move |d: &wp_core::Document, w: u32, h: u32| {
-                        let st = st_p.borrow();
-                        dialogs::render_box_preview_rgba(st.renderer(), d, w, h)
-                    });
-                    if let Some(res) = dialogs::show_vector_draw_dialog(render_cb) {
-                        st_rc.borrow_mut().insert_vector_box(
-                            &res.scene,
-                            res.def,
-                            res.caption.as_deref(),
-                        );
-                        need_full_redraw = true;
-                    }
-                }
-                UiAction::ShowChartDialog => {
-                    let table_grid = st_rc.borrow().document().current_table_grid_text();
-                    let st_p = st_rc.clone();
-                    let render_cb = Rc::new(move |d: &wp_core::Document, w: u32, h: u32| {
-                        let st = st_p.borrow();
-                        dialogs::render_box_preview_rgba(st.renderer(), d, w, h)
-                    });
-                    if let Some(res) = dialogs::show_chart_dialog(render_cb, table_grid) {
-                        st_rc.borrow_mut().insert_chart_box(
-                            &res.chart,
-                            res.def,
-                            res.caption.as_deref(),
-                        );
-                        need_full_redraw = true;
-                    }
-                }
-                UiAction::ShowEquationDialog => {
-                    let st_p = st_rc.clone();
-                    let render_cb = Rc::new(move |d: &wp_core::Document, w: u32, h: u32| {
-                        let st = st_p.borrow();
-                        dialogs::render_box_preview_rgba(st.renderer(), d, w, h)
-                    });
-                    if let Some(res) = dialogs::show_equation_dialog(render_cb) {
-                        st_rc.borrow_mut().insert_equation_box(
-                            &res.source,
-                            res.def,
-                            res.inline,
-                            res.caption.as_deref(),
-                        );
-                        need_full_redraw = true;
-                    }
-                }
+                UiAction::ShowVectorDrawDialog => need_full_redraw |= draw_editor::insert(&st_rc),
+                UiAction::ShowChartDialog => need_full_redraw |= chart_editor::insert(&st_rc),
+                UiAction::ShowEquationDialog => need_full_redraw |= equation_editor::insert(&st_rc),
                 UiAction::TableNextCell => {
                     st_rc.borrow_mut().table_next_cell();
                     need_full_redraw = true;
@@ -2447,6 +2675,60 @@ fn main() {
                     st_rc.borrow_mut().recalculate_tables();
                     need_full_redraw = true;
                 }
+                UiAction::InsertFilename(with_path) => {
+                    st_rc.borrow_mut().insert_filename(with_path);
+                    need_redraw = true;
+                }
+                UiAction::InsertFile => {
+                    if let Some(path) = file_actions::pick(&st_rc) {
+                        let res = st_rc.borrow_mut().insert_file(&path);
+                        if let Err(e) = res {
+                            dialogs::show_error_dialog(&e);
+                        }
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowLineHeightDialog => {
+                    let now = st_rc.borrow().document().line_height_at_cursor();
+                    if let Some(height) = page_forms::line_height(now) {
+                        st_rc.borrow_mut().set_line_height(height);
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowForcePageDialog => {
+                    if let Some(Some(force)) = page_forms::force_page() {
+                        st_rc.borrow_mut().insert_force_page(force);
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowMakeItFitDialog => {
+                    st_rc.borrow_mut().finish_layout();
+                    let pages = st_rc.borrow().rendered().document_layout.page_count();
+                    if let Some((desired, items)) = format_dialogs::show_make_it_fit_dialog(pages) {
+                        let res = st_rc.borrow_mut().make_it_fit(desired, &items);
+                        if let Err(msg) = res {
+                            dialogs::show_error_dialog(&msg);
+                        }
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::Edit(action) => need_full_redraw |= edit_actions::run(action, &st_rc),
+                UiAction::Format(action) => need_full_redraw |= format_actions::run(action, &st_rc),
+                UiAction::File(action) => need_full_redraw |= file_actions::run(action, &st_rc),
+                UiAction::ShowParagraphFormatDialog => {
+                    let now = st_rc.borrow().document().paragraph_format_at_cursor();
+                    if let Some(spec) = page_forms::paragraph_format(&now) {
+                        st_rc.borrow_mut().set_paragraph_format(&spec);
+                        need_full_redraw = true;
+                    }
+                }
+                UiAction::ShowZoomDialog => {
+                    let now = st_rc.borrow().zoom_choice();
+                    if let Some(choice) = dialogs::show_zoom_dialog(now) {
+                        st_rc.borrow_mut().apply_zoom_choice(choice);
+                        need_full_redraw = true;
+                    }
+                }
                 UiAction::SetZoomPercent(pct) => {
                     st_rc.borrow_mut().set_zoom_percent(pct);
                     need_full_redraw = true;
@@ -2488,7 +2770,7 @@ fn main() {
                         "Heading 3" => st_rc.borrow_mut().apply_builtin_heading(3),
                         "Heading 4" => st_rc.borrow_mut().apply_builtin_heading(4),
                         "Heading 5" => st_rc.borrow_mut().apply_builtin_heading(5),
-                        "Normal" => st_rc.borrow_mut().set_status_message("Style: Normal"),
+                        "<None>" => st_rc.borrow_mut().take_paragraph_style(),
                         other => {
                             let pid = st_rc
                                 .borrow()
@@ -2535,11 +2817,11 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::DeleteBackward => {
-                    st_rc.borrow_mut().delete_backward();
+                    edit_actions::delete(&st_rc, false);
                     need_redraw = true;
                 }
                 UiAction::DeleteForward => {
-                    st_rc.borrow_mut().delete_forward();
+                    edit_actions::delete(&st_rc, true);
                     need_redraw = true;
                 }
                 UiAction::MoveLeft(ext) => {
@@ -2606,7 +2888,7 @@ fn main() {
                 }
                 UiAction::ShowHighlightColorDialog => {
                     let current = st_rc.borrow().highlight_color;
-                    if let Some(color) = dialogs::show_highlight_color_dialog(current) {
+                    if let Some(color) = border_forms::highlight_color(current) {
                         st_rc.borrow_mut().highlight_color = color;
                     }
                 }
@@ -2616,9 +2898,27 @@ fn main() {
                         let (f, s, r) = st.active_font_info();
                         (f, s, r, st.document().active_attributes())
                     };
-                    if let Some(res) =
-                        dialogs::show_font_dialog(&family, size_50pt, resolved.as_deref(), &active_attrs)
-                    {
+                    let _ = resolved;
+                    let faces = st_rc.borrow().font_faces();
+                    let text = {
+                        let st = st_rc.borrow();
+                        let (initial, size) = st.initial_font();
+                        wp_dialogs::FontOfText { hidden: st.in_hidden_text(), underlined: st.underline_options(), initial: (initial, size) }
+                    };
+                    if let Some(mut res) = wp_dialogs::show_font_dialog_with(&faces, &family, size_50pt, &active_attrs, Some(&text)) {
+                        if let Some((initial, pt)) = res.initial.take() {
+                            // Text that had the old initial font, and was given no other, has the new one.
+                            let untouched = res.family == family && (res.size_pt * 50.0).round() as u32 == size_50pt;
+                            st_rc.borrow_mut().set_default_font(&initial, pt);
+                            if untouched {
+                                let (family, size, _) = st_rc.borrow().active_font_info();
+                                (res.family, res.size_pt) = (family, f64::from(size) / 50.0);
+                            }
+                        }
+                        if res.hidden != text.hidden {
+                            st_rc.borrow_mut().toggle_hidden_text();
+                        }
+                        st_rc.borrow_mut().set_underline_options(res.underlined);
                         st_rc.borrow_mut().apply_font_selection(
                             &res.family,
                             res.size_pt,
@@ -2628,17 +2928,18 @@ fn main() {
                         need_redraw = true;
                     }
                 }
-                UiAction::ShowDocumentSummaryDialog => {
-                    let cur = st_rc.borrow().document_summary().unwrap_or_default();
-                    if let Some(next) = dialogs::show_document_summary_dialog(&cur) {
-                        st_rc.borrow_mut().set_document_summary(&next);
-                        need_redraw = true;
-                    }
-                }
                 UiAction::ShowPreferencesDialog => {
                     let cur = st_rc.borrow().preferences().clone();
                     let def_path = st_rc.borrow().prefs_path.clone().unwrap_or_else(AppState::default_prefs_path);
-                    if let Some(next) = dialogs::show_preferences_hub_dialog(&cur, &def_path) {
+                    if let Some(next) = pref_forms::hub(&cur, &def_path) {
+                        let ruler = next.display.show_ruler;
+                        if ruler != cur.display.show_ruler {
+                            let (tb, pb, _, ab) = bar_vis_cb.get();
+                            bar_vis_cb.set((tb, pb, ruler, ab));
+                            if let Some(mut handles) = chrome_rc.borrow().clone() {
+                                handles.apply_bar_visibility(&st_rc);
+                            }
+                        }
                         let mut st = st_rc.borrow_mut();
                         st.set_preferences(next);
                         // WP keeps preferences from the moment they are set.
@@ -2651,70 +2952,22 @@ fn main() {
                     }
                 }
                 UiAction::ShowFindReplaceDialog => {
-                    let (def_f, def_r) = {
-                        let st = st_rc.borrow();
-                        (st.last_find().to_string(), st.last_replace().to_string())
-                    };
-                    if let Some(res) = dialogs::show_find_replace_dialog(&def_f, &def_r) {
-                        let mut st = st_rc.borrow_mut();
-                        match res.action {
-                            dialogs::FindReplaceAction::FindNext
-                            | dialogs::FindReplaceAction::FindPrev => {
-                                st.find_next(&res.find, res.opts);
-                            }
-                            dialogs::FindReplaceAction::Replace => {
-                                st.replace_current(&res.find, &res.replace, res.opts);
-                            }
-                            dialogs::FindReplaceAction::ReplaceAll => {
-                                st.replace_all(&res.find, &res.replace, res.opts);
-                            }
+                    let (chrome, st) = (Rc::clone(&chrome_rc), Rc::clone(&st_rc));
+                    find_forms::show(&st_rc, Rc::new(move || {
+                        if let Some(mut handles) = chrome.borrow().clone() {
+                            handles.sync(&st);
+                            handles.canvas.redraw();
                         }
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowGoToDialog => {
-                    st_rc.borrow_mut().finish_layout();
-                    let (cur_pg, total_pg, bookmarks) = {
-                        let st = st_rc.borrow();
-                        let dl = &st.rendered().document_layout;
-                        let bms: Vec<String> = st
-                            .document()
-                            .bookmarks()
-                            .into_iter()
-                            .filter(|(_, _, bm)| !bm.is_quickmark && !bm.is_selected_end)
-                            .map(|(_, _, bm)| bm.name)
-                            .collect();
-                        (
-                            dl.cursor.map(|c| c.displayed_page_number).unwrap_or(1),
-                            dl.page_count(),
-                            bms,
-                        )
-                    };
-                    match dialogs::show_go_to_dialog(cur_pg as usize, total_pg, &bookmarks) {
-                        Some(dialogs::GoToDialogResult::Page(pg)) => {
-                            if st_rc.borrow_mut().go_to_page(pg) {
-                                need_redraw = true;
-                            }
-                        }
-                        Some(dialogs::GoToDialogResult::Bookmark(name)) => {
-                            if st_rc.borrow_mut().goto_bookmark(&name) {
-                                need_redraw = true;
-                            }
-                        }
-                        None => {}
-                    }
+                        app::flush();
+                    }));
+                    need_redraw = true;
                 }
                 UiAction::ConvertCase(mode) => {
                     if st_rc.borrow_mut().convert_case(mode) {
                         need_redraw = true;
                     }
                 }
-                UiAction::ShowLineSpacingDialog => {
-                    if let Some(sp) = dialogs::show_line_spacing_dialog(1.0) {
-                        st_rc.borrow_mut().insert_line_spacing(sp);
-                        need_redraw = true;
-                    }
-                }
+                UiAction::ShowLineSpacingDialog => need_full_redraw |= page_actions::line_spacing(&st_rc),
                 UiAction::SetLineSpacing(sp) => {
                     st_rc.borrow_mut().insert_line_spacing(sp);
                     need_redraw = true;
@@ -2724,9 +2977,9 @@ fn main() {
                     need_redraw = true;
                 }
                 UiAction::ShowMacroPlayDialog => {
-                    let dir = st_rc.borrow().preferences().files.macros_dir.clone();
-                    if let Some(path) = dialogs::show_macro_play_dialog(&dir) {
-                        let res = st_rc.borrow_mut().play_macro_file(&path);
+                    let folder = st_rc.borrow().macro_folder();
+                    if let Some(path) = macro_forms::choose_macro("Play Macro", "Play", &folder) {
+                        let res = state::macro_play::play_file_with_dialogs(&st_rc, &path);
                         report_macro_problems(&st_rc, res.err());
                         need_full_redraw = true;
                     }
@@ -2735,11 +2988,20 @@ fn main() {
                     let recording = st_rc.borrow().is_macro_recording();
                     if recording {
                         finish_macro_recording(&st_rc);
+                        // Edit After Recording Macro.
+                        let edit = st_rc.borrow_mut().take_macro_to_edit();
+                        if let Some(path) = edit {
+                            let opened = st_rc.borrow_mut().open_macro_window(&path);
+                            report_macro_problems(&st_rc, opened.err());
+                            need_full_redraw = true;
+                        }
                         need_redraw = true;
                     } else {
-                        let dir = st_rc.borrow().preferences().files.macros_dir.clone();
-                        if let Some(path) = dialogs::show_macro_record_dialog(&dir) {
-                            st_rc.borrow_mut().start_macro_recording(Some(path));
+                        let folder = st_rc.borrow().macro_folder();
+                        if let Some((path, edit)) = macro_forms::record_macro(&folder) {
+                            let mut st = st_rc.borrow_mut();
+                            st.start_macro_recording(Some(path.clone()));
+                            st.edit_after_recording(edit.then_some(path));
                             need_redraw = true;
                         }
                     }
@@ -2748,86 +3010,49 @@ fn main() {
                     st_rc.borrow_mut().toggle_macro_pause();
                     need_redraw = true;
                 }
-                UiAction::ShowMacroEditorDialog => {
-                    let (last_path, initial_src, loaded) = {
-                        let st = st_rc.borrow();
-                        let p = st.last_macro_path().map(|x| x.to_path_buf());
-                        let file = p
-                            .as_deref()
-                            .and_then(|path| std::fs::read(path).ok())
-                            .and_then(|b| Some((wp_core::decode_wcm_source(&b).ok()?, b)));
-                        match file {
-                            Some((src, bytes)) => (p, src, Some(bytes)),
-                            None => (p, "Application (A1; \"WordPerfect\"; Default; \"US\")\nType ({Text: \"Hello from macro\"})\n".to_string(), None),
-                        }
-                    };
-                    if let Some(action) =
-                        dialogs::show_macro_editor_dialog(&initial_src, last_path.as_deref(), loaded)
-                    {
-                        match action {
-                            dialogs::MacroEditorAction::Play(src) => {
-                                let res = st_rc.borrow_mut().play_macro_source(&src);
-                                report_macro_problems(&st_rc, res.err());
-                                need_full_redraw = true;
-                            }
-                            dialogs::MacroEditorAction::Saved { path, bytes } => {
-                                st_rc.borrow_mut().set_status_message(format!(
-                                    "Saved macro {} ({bytes} bytes)",
-                                    path.display()
-                                ));
-                                need_redraw = true;
-                            }
-                        }
-                    }
-                }
-                UiAction::ShowMarginsDialog => {
-                    let page = *st_rc.borrow().document().page();
-                    if let Some((l, r, t, b)) = dialogs::show_margins_dialog(
-                        page.margin_left.to_inches(),
-                        page.margin_right.to_inches(),
-                        page.margin_top.to_inches(),
-                        page.margin_bottom.to_inches(),
-                    ) {
-                        st_rc.borrow_mut().insert_margins(l, r, t, b);
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowPageSizeDialog => {
-                    let page = *st_rc.borrow().document().page();
-                    if let Some((w_wpu, h_wpu)) = dialogs::show_page_size_dialog(
-                        page.width.to_inches(),
-                        page.height.to_inches(),
-                    ) {
-                        st_rc
-                            .borrow_mut()
-                            .insert_paper_size(wp_core::Wpu(w_wpu), wp_core::Wpu(h_wpu));
-                        need_redraw = true;
-                    }
-                }
+                UiAction::ShowDocumentSummaryDialog
+                | UiAction::ShowDocumentInfo
+                | UiAction::ShowCompareDialog
+                | UiAction::ShowRemoveCompareDialog
+                | UiAction::ShowGoToDialog
+                | UiAction::ShowBookmarkDialog
+                | UiAction::ShowHyperlinkDialog
+                | UiAction::ShowDateDialog
+                | UiAction::ShowOutlineBulletsDialog
+                | UiAction::InsertLastBullet
+                | UiAction::ShowCreateTableDialog
+                | UiAction::ShowSpeedFormat
+                | UiAction::InsertEndnotePlacement
+                | UiAction::ShowRepeatDialog
+                | UiAction::ShowSortDialog => need_full_redraw |= document_actions::run(&action, &st_rc).unwrap_or(false),
+                UiAction::ShowMarginsDialog => need_full_redraw |= page_actions::margins(&st_rc),
+                UiAction::ShowPageSizeDialog => need_full_redraw |= page_actions::page_size(&st_rc),
                 UiAction::ShowHeaderFooterDialog => {
-                    let res = dialogs::show_header_footer_dialog();
-                    if let Some(res) = created(&st_rc, res, &mut need_redraw) {
-                        if res.occurrence == wp_core::HeaderFooterOccurrence::Discontinue {
-                            st_rc.borrow_mut().discontinue_header_footer(res.kind);
-                        } else {
-                            st_rc
-                                .borrow_mut()
-                                .insert_header_footer(res.kind, res.occurrence, &res.text);
+                    let names = ["Header A", "Header B", "Footer A", "Footer B"];
+                    if let Some(ans) = part_dialogs::show_select_part_dialog("Headers/Footers", &names, false) {
+                        let kind = match ans.which {
+                            1 => wp_core::HeaderFooterKind::HeaderB,
+                            2 => wp_core::HeaderFooterKind::FooterA,
+                            3 => wp_core::HeaderFooterKind::FooterB,
+                            _ => wp_core::HeaderFooterKind::HeaderA,
+                        };
+                        match ans.choice {
+                            part_dialogs::PartChoice::Create => {
+                                let mut st = st_rc.borrow_mut();
+                                st.insert_header_footer(kind, ans.occurrence, "");
+                                st.open_part_before_cursor();
+                            }
+                            part_dialogs::PartChoice::Edit => {
+                                box_edit::edit_part(&st_rc, box_edit::EditPart::Header(ans.which as u8));
+                            }
+                            part_dialogs::PartChoice::Discontinue => {
+                                st_rc.borrow_mut().discontinue_header_footer(kind);
+                            }
                         }
-                        need_redraw = true;
+                        need_full_redraw = true;
                     }
                 }
-                UiAction::ShowPageNumberingDialog => {
-                    if let Some(res) = dialogs::show_page_numbering_dialog() {
-                        st_rc.borrow_mut().set_page_numbering(
-                            res.position,
-                            res.method,
-                            res.new_page_number,
-                            res.format.as_deref(),
-                        );
-                        need_redraw = true;
-                    }
-                }
+                UiAction::ShowPageNumberingDialog => need_full_redraw |= page_actions::page_numbering(&st_rc),
                 UiAction::ShowNumberValuesDialog => {
                     if let Some(codes) = dialogs::show_number_values_dialog() {
                         st_rc.borrow_mut().change_numbers(&codes);
@@ -2838,92 +3063,9 @@ fn main() {
                     st_rc.borrow_mut().insert_number(kind);
                     need_redraw = true;
                 }
-                UiAction::ShowSuppressDialog => {
-                    if let Some(mask) = dialogs::show_suppress_dialog() {
-                        st_rc.borrow_mut().suppress_current_page(mask);
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowCreateTableDialog => {
-                    if let Some((cols, rows)) = dialogs::show_create_table_dialog() {
-                        st_rc.borrow_mut().insert_table(cols, rows);
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowColumnsDialog => {
-                    if let Some(res) = dialogs::show_columns_dialog() {
-                        match res {
-                            dialogs::ColumnsDialogResult::Define {
-                                col_type,
-                                num_cols,
-                                gutter_in,
-                            } => st_rc.borrow_mut().set_columns(col_type, num_cols, gutter_in),
-                            dialogs::ColumnsDialogResult::Discontinue => {
-                                st_rc.borrow_mut().discontinue_columns()
-                            }
-                        }
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowStylesDialog => {
-                    let existing = st_rc.borrow().document().styles();
-                    if let Some(res) = dialogs::show_styles_dialog(&existing) {
-                        match res {
-                            dialogs::StylesDialogResult::ApplyHeading(lvl) => {
-                                st_rc.borrow_mut().apply_builtin_heading(lvl);
-                            }
-                            dialogs::StylesDialogResult::ApplyExisting(pid) => {
-                                st_rc.borrow_mut().apply_style(pid);
-                            }
-                            dialogs::StylesDialogResult::CreateAndApply {
-                                name,
-                                kind,
-                                bold,
-                                italic,
-                                underline,
-                                justification,
-                            } => {
-                                st_rc.borrow_mut().create_and_apply_style(
-                                    &name,
-                                    kind,
-                                    bold,
-                                    italic,
-                                    underline,
-                                    justification,
-                                );
-                            }
-                        }
-                        need_redraw = true;
-                    }
-                }
-                UiAction::ShowWordCount => {
-                    let stats = st_rc.borrow().word_count_stats();
-                    dialogs::show_word_count_dialog(stats);
-                }
-                UiAction::ShowDocumentInfo => {
-                    let (path, stats, wpu_info) = {
-                        let st = st_rc.borrow();
-                        let pg = st.document().page();
-                        let info = format!(
-                            "Page: {:.2}\" x {:.2}\" ({} x {} WPU)\nMargins (L/R/T/B): {:.2}\" / {:.2}\" / {:.2}\" / {:.2}\"",
-                            pg.width.to_inches(),
-                            pg.height.to_inches(),
-                            pg.width.0,
-                            pg.height.0,
-                            pg.margin_left.to_inches(),
-                            pg.margin_right.to_inches(),
-                            pg.margin_top.to_inches(),
-                            pg.margin_bottom.to_inches()
-                        );
-                        (
-                            st.file_path().map(|p| p.display().to_string()),
-                            st.word_count_stats(),
-                            info,
-                        )
-                    };
-                    dialogs::show_document_info_dialog(path.as_deref(), stats, &wpu_info);
-                }
-                UiAction::ShowShortcutsDialog => dialogs::show_shortcuts_dialog(),
+                UiAction::ShowSuppressDialog => need_full_redraw |= page_actions::suppress(&st_rc),
+                UiAction::ShowColumnsDialog => need_full_redraw |= page_actions::columns(&st_rc),
+                UiAction::ShowStylesDialog => need_full_redraw |= style_forms::styles(&st_rc),
                 UiAction::ShowAboutDialog => dialogs::show_about_dialog(),
                 UiAction::SaveDocEncrypted => {
                     if let Some(pw) = dialogs::show_password_dialog(
@@ -2931,9 +3073,9 @@ fn main() {
                         "Enter password to encrypt this .wpd file:",
                     ) {
                         let suggested = st_rc.borrow().save_as_suggestion();
-                        if let Some(path) = dialogs::save_file_dialog(suggested.as_deref()) {
+                        if let Some(target) = file_actions::ask_save_as(&st_rc, suggested.as_deref()) {
                             let res = st_rc.borrow_mut().save_document_file(
-                                &path,
+                                &target.path,
                                 Some(wp_core::DocumentFormat::WpdEncrypted),
                                 Some(&pw),
                             );
@@ -2942,9 +3084,21 @@ fn main() {
                         }
                     }
                 }
-                UiAction::ToggleSpellAsYouGo => {
-                    st_rc.borrow_mut().toggle_spell_as_you_go();
-                    need_full_redraw = true;
+                UiAction::ShowToolbarsDialog => {
+                    let (tb, pb, rl, ab) = bar_vis_cb.get();
+                    let shown = st_rc.borrow().preferences().display.toolbars.clone();
+                    let mut bars = vec![("Property Bar", pb), ("Application Bar", ab), ("WordPerfect 8", tb)];
+                    bars.extend(toolbars::BARS.iter().map(|b| (b.name, shown.iter().any(|n| n == b.name))));
+                    if let Some(on) = dialogs::show_toolbars_dialog(&bars) {
+                        bar_vis_cb.set((on[2], on[0], rl, on[1]));
+                        let names = toolbars::BARS.iter().zip(&on[3..]).filter(|(_, &on)| on).map(|(b, _)| b.name.to_string());
+                        st_rc.borrow_mut().set_toolbars(names.collect());
+                        if let Some(mut handles) = chrome_rc.borrow().clone() {
+                            handles.apply_bar_visibility(&st_rc);
+                            handles.sync(&st_rc);
+                        }
+                    }
+                    return;
                 }
                 UiAction::SpellReplace {
                     start,
@@ -2964,87 +3118,29 @@ fn main() {
                     st_rc.borrow_mut().spell_ignore_word(&w);
                     need_full_redraw = true;
                 }
-                UiAction::ShowSpellCheckerDialog => {
-                    loop {
-                        let issues = st_rc.borrow().spell_issues();
-                        let Some(act) = dialogs::show_spell_checker_dialog(&issues) else {
-                            break;
-                        };
-                        match act {
-                            dialogs::SpellDialogAction::Replace {
-                                start,
-                                end,
-                                replacement,
-                            } => {
-                                st_rc
-                                    .borrow_mut()
-                                    .spell_replace_span(start, end, &replacement);
-                            }
-                            dialogs::SpellDialogAction::AddWord(w) => {
-                                st_rc.borrow_mut().spell_add_word(&w);
-                            }
-                            dialogs::SpellDialogAction::IgnoreAll(w) => {
-                                st_rc.borrow_mut().spell_ignore_word(&w);
-                            }
-                            dialogs::SpellDialogAction::LoadHunspell { dic_path, aff_path } => {
-                                if let Err(err) = st_rc
-                                    .borrow_mut()
-                                    .spell_load_hunspell(&dic_path, aff_path.as_deref())
-                                {
-                                    dialogs::show_error_dialog(&err);
-                                }
-                            }
-                        }
-                        need_full_redraw = true;
-                    }
-                }
+                UiAction::ShowSpellCheckerDialog => need_full_redraw |= speller::spell_check(&st_rc),
                 UiAction::ShowQuickCorrectDialog => {
-                    loop {
-                        let (entries, enabled) = {
-                            let st = st_rc.borrow();
-                            let qc = st.quick_correct();
-                            (qc.entries().clone(), qc.options.enabled)
-                        };
-                        let Some(res) = dialogs::show_quick_correct_dialog(&entries, enabled)
-                        else {
-                            break;
-                        };
-                        match res {
-                            dialogs::QuickCorrectDialogResult::Add { from, to } => {
-                                st_rc.borrow_mut().quick_correct_mut().add_entry(&from, &to);
-                            }
-                            dialogs::QuickCorrectDialogResult::Delete(from) => {
-                                st_rc.borrow_mut().quick_correct_mut().remove_entry(&from);
-                            }
-                            dialogs::QuickCorrectDialogResult::ToggleEnabled(en) => {
-                                let mut prefs = st_rc.borrow().preferences().clone();
-                                prefs.proofing.quick_correct_enabled = en;
-                                let mut st = st_rc.borrow_mut();
-                                st.set_preferences(prefs);
-                                st.quick_correct_mut().options.enabled = en;
-                            }
-                            dialogs::QuickCorrectDialogResult::RunBatch => {
-                                let n = st_rc.borrow_mut().run_quick_correct_batch();
-                                st_rc
-                                    .borrow_mut()
-                                    .set_status_message(format!("QuickCorrect: {n} replacement(s)"));
-                                need_full_redraw = true;
-                                break;
-                            }
+                    let (entries, options) = {
+                        let st = st_rc.borrow();
+                        (st.quick_correct().clone(), st.preferences().proofing.quick_correct_options())
+                    };
+                    if let Some(new) = quick_correct::show(&entries, &options) {
+                        let mut st = st_rc.borrow_mut();
+                        st.set_quick_correct(entries.entries(), &new);
+                        if let Some((word, place)) = &new.insert_link {
+                            st.insert_or_apply_hyperlink(&wp_core::HyperlinkDef { target: place.clone(), bookmark: String::new() }, word);
+                        }
+                        if new.check_document {
+                            let n = st.run_quick_correct_batch();
+                            st.set_status_message(format!("QuickCorrect: {n} replacement(s)"));
                         }
                         need_full_redraw = true;
                     }
                 }
                 UiAction::ShowThesaurusDialog => {
-                    let (span, th) = {
-                        let st = st_rc.borrow();
-                        (st.current_word_span(), st.thesaurus().clone())
-                    };
-                    let initial_word = span
-                        .as_ref()
-                        .map(|(_, _, w)| w.as_str())
-                        .unwrap_or("");
-                    if let Some(rep) = dialogs::show_thesaurus_dialog(&th, initial_word) {
+                    let span = st_rc.borrow().current_word_span();
+                    let initial = span.as_ref().map_or(String::new(), |s| s.2.clone());
+                    if let Some(rep) = speller::thesaurus(&st_rc, &initial) {
                         if let Some((start, end, _)) = span {
                             st_rc.borrow_mut().replace_word_span(start, end, &rep);
                         } else {
@@ -3053,57 +3149,15 @@ fn main() {
                         need_full_redraw = true;
                     }
                 }
-                UiAction::ShowMailMergeDialog => {
-                    let display = st_rc.borrow().document().merge_display();
-                    if let Some(res) = dialogs::show_mail_merge_dialog(display) {
-                        run_merge_request(&st_rc, res);
-                        need_full_redraw = true;
-                    }
-                }
-                UiAction::ShowSubdivideDialog => {
-                    let (_, old) = st_rc.borrow().document().sheet_at_cursor();
-                    if let Some((cols, rows)) = dialogs::show_subdivide_dialog(old) {
-                        st_rc.borrow_mut().subdivide_page(cols, rows);
-                        need_full_redraw = true;
-                    }
-                }
-                UiAction::ShowDateDialog => {
-                    let format = st_rc.borrow().document().date_format_at_cursor();
-                    if let Some(req) = dialogs::show_date_dialog(&format) {
-                        st_rc.borrow_mut().insert_date(&req);
-                        need_full_redraw = true;
-                    }
-                }
-                UiAction::ShowEnvelopeDialog => {
-                    let detected = wp_core::detect_mailing_address(st_rc.borrow().document());
-                    if let Some(req) = dialogs::show_envelope_dialog(detected.as_deref()) {
-                        st_rc
-                            .borrow_mut()
-                            .create_envelope(&req.spec, req.append_to_active);
-                        need_full_redraw = true;
-                    }
-                }
-                UiAction::ShowLabelsDialog => {
-                    let req = dialogs::show_labels_dialog();
-                    if let Some(req) = &req {
-                        match &req.form {
-                            Some(form) if req.new_document => {
-                                st_rc.borrow_mut().create_labels_into_new_tab(form, &req.entries);
-                            }
-                            form => st_rc.borrow_mut().insert_labels(form.as_ref()),
-                        }
-                        need_full_redraw = true;
-                    }
-                }
-                UiAction::ShowSortDialog => {
-                    if let Some(opts) = dialogs::show_sort_dialog() {
-                        if let Err(err) = st_rc.borrow_mut().sort_active_document(&opts) {
-                            dialogs::show_error_dialog(&err);
-                        }
-                        need_full_redraw = true;
-                    }
-                }
+                UiAction::ShowSubdivideDialog => need_full_redraw |= page_actions::subdivide(&st_rc),
+                UiAction::ShowEnvelopeDialog => need_full_redraw |= envelope_forms::envelope(&st_rc),
+                UiAction::ShowLabelsDialog => need_full_redraw |= envelope_forms::labels(&st_rc),
                 UiAction::SyncChrome => {}
+            }
+
+            // What a closed note, header or box lost is said at once, not at the next save.
+            if let Some(warning) = st_rc.try_borrow_mut().ok().and_then(|mut st| st.take_part_warning()) {
+                dialogs::show_error_dialog(&warning);
             }
 
             // Dialogs, menus and toolbars give the keyboard back to the document.
@@ -3135,23 +3189,57 @@ fn main() {
             }
         })
     };
+    // Edit > Repeat Next Action holds for commands from menus and buttons too.
+    let dispatch: Rc<dyn Fn(UiAction)> = {
+        let st_rc = Rc::clone(&shared_state);
+        Rc::new(move |action: UiAction| {
+            let times = st_rc.try_borrow_mut().map_or(1, |mut st| st.take_repeat_for(&action));
+            if let UiAction::PasteText(text) = &action {
+                windows::fetch_clipboard(&mut st_rc.borrow_mut(), text);
+            }
+            for _ in 1..times {
+                dispatch(action.clone());
+            }
+            let copies = matches!(action, UiAction::Copy | UiAction::Cut | UiAction::AppendToClipboard);
+            dispatch(action);
+            if copies {
+                windows::share_clipboard(&st_rc.borrow());
+            }
+        })
+    };
+    state::macro_play::set_dispatch(Rc::clone(&dispatch));
 
     let mut wind = DoubleWindow::default()
         .with_size(win_w, win_h)
         .with_label(&shared_state.borrow().window_title());
     wind.make_resizable(true);
     wind.size_range(520, 360, 0, 0);
+    // The desktop finds the menu entry of a window, and its icon, by this name.
+    wind.set_xclass("wordexact");
+    wind.set_icon(icons::program_icon());
 
     let mut root_col = Flex::default_fill().column();
     root_col.set_margin(0);
     root_col.set_pad(0);
 
-    let mut menu = MenuBar::new(0, 0, win_w, MENU_H, "");
-    menu.set_frame(FrameType::UpBox);
+    // One bar to the eye: File to Window on the left, Help at the right edge as in WP.
+    let mut menu_row = Flex::default().row();
+    menu_row.set_frame(FrameType::UpBox);
+    menu_row.set_margins(2, 2, 2, 2);
+    menu_row.set_pad(0);
+    let mut menu = MenuBar::default();
+    menu.set_frame(FrameType::FlatBox);
     menu.set_text_size(12);
-    root_col.fixed(&menu, MENU_H);
+    let mut help_menu = MenuBar::default();
+    help_menu.set_frame(FrameType::FlatBox);
+    help_menu.set_text_size(12);
+    menu_row.fixed(&help_menu, 44);
+    menu_row.end();
+    root_col.fixed(&menu_row, MENU_H);
 
-    // Classic WP 8.1 22-icon Motif Toolbar with etched vertical separators and QuickTips.
+    // The toolbar in the order of WP 8.1's own (docs/re/30-menu-inventory.md): New to Redo without
+    // a gap, the drawing buttons, Columns and Table, Spell Check to PerfectExpert. The buttons after the wide gap
+    // are wordexact's own.
     let mut toolbar = Group::new(0, MENU_H, win_w, TOOLBAR_H, "");
     toolbar.set_frame(FrameType::UpBox);
     toolbar.set_color(Color::from_rgb(MOTIF_BG.0, MOTIF_BG.1, MOTIF_BG.2));
@@ -3160,61 +3248,81 @@ fn main() {
     let mut tx = 4;
     let mut btn_new = make_icon_btn(tx, ty, 24, th, IconId::New, "New Document (Ctrl+N)");
     tx += 26;
-    let mut btn_open = make_icon_btn(tx, ty, 24, th, IconId::Open, "Open Document (Ctrl+O)");
+    let mut btn_open = make_icon_btn(tx, ty, 24, th, IconId::Open, "Open Document (F4)");
     tx += 26;
     let mut btn_save = make_icon_btn(tx, ty, 24, th, IconId::Save, "Save Document (Ctrl+S)");
     tx += 26;
-    let mut btn_print = make_icon_btn(tx, ty, 24, th, IconId::Print, "Print / Export (Ctrl+P)");
-    tx += 28;
-    let _div1 = make_vdiv(tx, ty + 1, th - 2);
-    tx += 6;
+    let mut btn_print = make_icon_btn(tx, ty, 24, th, IconId::Print, "Print / Export (F5)");
+    tx += 26;
     let mut btn_cut = make_icon_btn(tx, ty, 24, th, IconId::Cut, "Cut (Ctrl+X)");
     tx += 26;
     let mut btn_copy = make_icon_btn(tx, ty, 24, th, IconId::Copy, "Copy (Ctrl+C)");
     tx += 26;
     let mut btn_paste = make_icon_btn(tx, ty, 24, th, IconId::Paste, "Paste (Ctrl+V)");
+    tx += 26;
+    let mut btn_undo = make_icon_btn(tx, ty, 24, th, IconId::Undo, "Undo (Ctrl+Z)");
+    tx += 26;
+    let mut btn_redo = make_icon_btn(tx, ty, 24, th, IconId::Redo, "Redo (Shift+Ctrl+R)");
+    tx += 28;
+    let _div1 = make_vdiv(tx, ty + 1, th - 2);
+    tx += 6;
+    let mut btn_quick = make_icon_btn(tx, ty, 24, th, IconId::QuickFormat, "QuickFormat: take the look of text and give it to other text");
+    tx += 26;
+    let mut btn_draw = make_icon_btn(tx, ty, 24, th, IconId::DrawPicture, "Draw Picture");
+    tx += 26;
+    let mut btn_image =
+        make_icon_btn(tx, ty, 24, th, IconId::Image, "Image from File (F11)");
+    tx += 26;
+    let mut btn_object = make_icon_btn(tx, ty, 24, th, IconId::DrawObject, "Draw an object on the document");
+    tx += 26;
+    let mut btn_text_box =
+        make_icon_btn(tx, ty, 24, th, IconId::TextBox, "Text Box (Alt+F11)");
+    tx += 26;
+    let mut btn_highlight = make_icon_btn(tx, ty, 24, th, IconId::Highlight, "Highlight");
     tx += 28;
     let _div2 = make_vdiv(tx, ty + 1, th - 2);
     tx += 6;
-    let mut btn_undo = make_icon_btn(tx, ty, 24, th, IconId::Undo, "Undo (Ctrl+Z)");
+    let mut btn_columns = make_icon_btn(tx, ty, 24, th, IconId::Columns, "Columns...");
     tx += 26;
-    let mut btn_redo = make_icon_btn(tx, ty, 24, th, IconId::Redo, "Redo (Ctrl+Y)");
+    let mut btn_table = make_icon_btn(tx, ty, 24, th, IconId::Table, "Insert Table (F12)");
     tx += 28;
     let _div3 = make_vdiv(tx, ty + 1, th - 2);
     tx += 6;
-    let mut btn_find = make_icon_btn(tx, ty, 24, th, IconId::Find, "Find and Replace (Ctrl+F2)");
+    let mut btn_spell =
+        make_icon_btn(tx, ty, 24, th, IconId::SpellCheck, "Spell Check (Ctrl+F1)");
     tx += 26;
-    let mut btn_summary = make_icon_btn(tx, ty, 24, th, IconId::Summary, "Document Summary...");
+    let mut btn_zoom = make_icon_btn(tx, ty, 24, th, IconId::Zoom, "Zoom...");
     tx += 26;
-    let mut btn_prefs = make_icon_btn(tx, ty, 24, th, IconId::Preferences, "Preferences...");
+    let mut btn_web = make_icon_btn(tx, ty, 24, th, IconId::WebView, "Switch between Web Page and Page view");
+    tx += 26;
+    let mut btn_expert = make_icon_btn(tx, ty, 24, th, IconId::Expert, "PerfectExpert");
     tx += 28;
     let _div4 = make_vdiv(tx, ty + 1, th - 2);
-    tx += 6;
-    let mut btn_table = make_icon_btn(tx, ty, 24, th, IconId::Table, "Insert Table (F12)");
+    tx += 12;
+    // wordexact's own buttons.
+    let mut btn_find = make_icon_btn(tx, ty, 24, th, IconId::Find, "Find and Replace (Ctrl+F2)");
     tx += 26;
-    let mut btn_columns = make_icon_btn(tx, ty, 24, th, IconId::Columns, "Columns...");
+    let mut btn_prefs = make_icon_btn(tx, ty, 24, th, IconId::Preferences, "Preferences...");
     tx += 26;
-    let mut btn_hf = make_icon_btn(tx, ty, 24, th, IconId::HeaderFooter, "Header / Footer...");
-    tx += 26;
-    let mut btn_pgnum = make_icon_btn(tx, ty, 24, th, IconId::PageNumber, "Page Numbering...");
-    tx += 28;
+    tx += 2;
     let _div5 = make_vdiv(tx, ty + 1, th - 2);
     tx += 6;
     let mut btn_page_view =
-        make_icon_toggle(tx, ty, 24, th, IconId::PageView, "Page View");
+        make_icon_toggle(tx, ty, 24, th, IconId::PageView, "Page View (Shift+Ctrl+F5)");
     tx += 26;
-    let mut btn_fit_view = make_icon_toggle(tx, ty, 24, th, IconId::FitPage, "Fit Page");
+    let mut btn_fit_view =
+        make_icon_toggle(tx, ty, 24, th, IconId::FitPage, "Full Page (Shift+F5)");
     tx += 26;
     let mut btn_ruler =
         make_icon_toggle(tx, ty, 24, th, IconId::Ruler, "Ruler Bar (Alt+Shift+F3)");
     tx += 26;
     let mut btn_reveal =
-        make_icon_toggle(tx, ty, 24, th, IconId::RevealCodes, "Reveal Codes (Alt+F3)");
+        make_icon_toggle(tx, ty, 24, th, IconId::RevealCodes, "Reveal Codes (Shift+Ctrl+F3)");
     tx += 28;
     let _div6 = make_vdiv(tx, ty + 1, th - 2);
     tx += 6;
     let mut btn_macro_play =
-        make_icon_btn(tx, ty, 24, th, IconId::MacroPlay, "Play Macro (Alt+F10)");
+        make_icon_btn(tx, ty, 24, th, IconId::MacroPlay, "Play Macro (Shift+Ctrl+F10)");
     tx += 26;
     let mut btn_macro_rec = make_icon_toggle(
         tx,
@@ -3226,6 +3334,8 @@ fn main() {
     );
     toolbar.end();
     root_col.fixed(&toolbar, TOOLBAR_H);
+    let more_bars = toolbars::Rows::new(0, MENU_H + TOOLBAR_H, win_w, Rc::clone(&dispatch));
+    root_col.fixed(&more_bars.group, 0);
 
     // Classic WP 8.1 context-sensitive Property Bar.
     let prop_y = MENU_H + TOOLBAR_H;
@@ -3258,10 +3368,10 @@ fn main() {
 
     let mut btn_bold = make_icon_toggle(px, py, 24, ph, IconId::Bold, "Bold (F6)");
     px += 26;
-    let mut btn_italic = make_icon_toggle(px, py, 24, ph, IconId::Italic, "Italic (F7)");
+    let mut btn_italic = make_icon_toggle(px, py, 24, ph, IconId::Italic, "Italic (Ctrl+I)");
     px += 26;
     let mut btn_underline =
-        make_icon_toggle(px, py, 24, ph, IconId::Underline, "Underline (F8)");
+        make_icon_toggle(px, py, 24, ph, IconId::Underline, "Underline (Ctrl+U)");
     px += 28;
     let _pdiv1 = make_vdiv(px, py + 1, ph - 2);
     px += 6;
@@ -3279,6 +3389,36 @@ fn main() {
         make_icon_toggle(px, py, 24, ph, IconId::AlignFull, "Full Justification");
     px += 28;
 
+    // As in WP's property bar the style box follows the justification buttons, and the font
+    // colour and Symbols buttons follow it. WP shows "<None>" where no style is in force.
+    let mut ch_style = Choice::new(px, py, 112, ph, "");
+    ch_style.set_text_size(11);
+    ch_style.visible_focus(false);
+    ch_style.set_tooltip("Styles");
+    for built_in in [
+        "<None>",
+        "Heading 1",
+        "Heading 2",
+        "Heading 3",
+        "Heading 4",
+        "Heading 5",
+    ] {
+        ch_style.add_choice(&escape_fltk_choice(built_in));
+    }
+    ch_style.set_value(0);
+    px += 116;
+    let _pdiv2 = make_vdiv(px, py + 1, ph - 2);
+    px += 6;
+
+    let mut btn_font_dlg =
+        make_icon_btn(px, py, 24, ph, IconId::FontDialog, "Font & Color (F9)");
+    px += 26;
+    let mut btn_symbols = make_icon_btn(px, py, 24, ph, IconId::Symbols, "Symbols (Ctrl+W)");
+    px += 28;
+    let _pdiv3 = make_vdiv(px, py + 1, ph - 2);
+    px += 18;
+
+    // wordexact's own: WP has these two in dialogs only.
     let mut ch_spacing = Choice::new(px, py, 54, ph, "");
     ch_spacing.set_text_size(11);
     ch_spacing.visible_focus(false);
@@ -3288,27 +3428,6 @@ fn main() {
     }
     ch_spacing.set_value(0);
     px += 58;
-    let _pdiv2 = make_vdiv(px, py + 1, ph - 2);
-    px += 6;
-
-    let mut ch_style = Choice::new(px, py, 112, ph, "");
-    ch_style.set_text_size(11);
-    ch_style.visible_focus(false);
-    ch_style.set_tooltip("QuickStyle");
-    for built_in in [
-        "Normal",
-        "Heading 1",
-        "Heading 2",
-        "Heading 3",
-        "Heading 4",
-        "Heading 5",
-    ] {
-        ch_style.add_choice(built_in);
-    }
-    ch_style.set_value(0);
-    px += 116;
-    let _pdiv3 = make_vdiv(px, py + 1, ph - 2);
-    px += 6;
 
     let mut ch_zoom = Choice::new(px, py, 76, ph, "");
     ch_zoom.set_text_size(11);
@@ -3320,10 +3439,20 @@ fn main() {
     ch_zoom.set_value(2);
     px += 80;
 
-    let mut btn_font_dlg =
-        make_icon_btn(px, py, 24, ph, IconId::FontDialog, "Font & Color (F9)");
+    // WP's Prompt-As-You-Go: other words for the one at the caret.
+    let mut prompt = fltk::menu::MenuButton::new(px, py, (win_w - px - 6).clamp(60, 116), ph, "");
+    prompt.set_label_size(11);
+    prompt.set_text_size(11);
+    prompt.set_align(Align::Left | Align::Inside | Align::Clip);
+    prompt.visible_focus(false);
+    prompt.set_tooltip("Prompt-As-You-Go");
+    let graphics_bar = graphics_actions::GraphicsBar::new(0, prop_y, win_w, PROPBAR_H, Rc::clone(&dispatch));
     propbar.end();
     root_col.fixed(&propbar, PROPBAR_H);
+
+    // The bar of a tool (Tools > Reference, a macro), shown when it is asked for.
+    let tool_bar = tool_bar::ToolBar::new(0, prop_y + PROPBAR_H, win_w, Rc::clone(&dispatch));
+    root_col.fixed(&tool_bar.group, 0);
 
     // Optional WP 8.1 horizontal Ruler Bar (hidden by default; Alt+Shift+F3 or --ruler).
     let mut ruler_bar = RulerBar::new(
@@ -3334,7 +3463,7 @@ fn main() {
         Rc::clone(&shared_state),
         Rc::clone(&dispatch),
     );
-    if !opts.show_ruler {
+    if !show_ruler {
         ruler_bar.hide();
     }
     root_col.fixed(&*ruler_bar, initial_ruler_h);
@@ -3415,1049 +3544,30 @@ fn main() {
     );
     workspace_grp.end();
 
-    // Interactive 4-well Motif Application Bar matching WordPerfect 8.1.
+    // The application bar in WP 8.1's order: the mode ("Insert"), then the position
+    // (`Pg 1 Ln 1" Pos 1"`). The message well and the font well after them are wordexact's own;
+    // WP has two buttons (shadow cursor, printer) in front that have no counterpart here.
     let mut status_row = Flex::default().row();
     status_row.set_margins(2, 2, 2, 2);
     status_row.set_pad(3);
-    let mut status_font = make_app_well("Click to open Font dialog (F9)");
-    status_row.fixed(&status_font, 220);
-
     let mut status_insert =
         make_app_well("Click or press Insert to toggle Insert/Typeover mode");
     status_row.fixed(&status_insert, 74);
 
-    let mut status_mode = make_app_well("Click to toggle Reveal Codes (Alt+F3)");
-
     let mut status_pos = make_app_well("Click to open Go To dialog (Ctrl+G)");
     status_row.fixed(&status_pos, 195);
+
+    let mut status_mode = make_app_well("Click to toggle Reveal Codes (Shift+Ctrl+F3)");
+
+    let mut status_font = make_app_well("Click to open Font dialog (F9)");
+    status_row.fixed(&status_font, 220);
     status_row.end();
     root_col.fixed(&status_row, STATUS_H);
 
     root_col.end();
 
-    // Wire classic WordPerfect 8.1 8-menu bar.
-    let accel = if cfg!(target_os = "macos") {
-        Shortcut::Command
-    } else {
-        Shortcut::Ctrl
-    };
-    let add_item = |menu: &mut MenuBar,
-                    label: &str,
-                    shortcut: Shortcut,
-                    flags: MenuFlag,
-                    action: UiAction| {
-        let d = Rc::clone(&dispatch);
-        menu.add(label, shortcut, flags, move |_| d(action.clone()));
-    };
-
-    add_item(&mut menu, "&File/&New", accel | 'n', MenuFlag::Normal, UiAction::NewDoc);
-    add_item(&mut menu, "&File/&Open...", accel | 'o', MenuFlag::Normal, UiAction::OpenDoc);
-    add_item(
-        &mut menu,
-        "&File/&Close",
-        accel | Shortcut::from_key(Key::F4),
-        MenuFlag::MenuDivider,
-        UiAction::CloseDoc,
-    );
-    add_item(&mut menu, "&File/&Save", accel | 's', MenuFlag::Normal, UiAction::SaveDoc);
-    add_item(
-        &mut menu,
-        "&File/Save &As...",
-        accel | Shortcut::Shift | 's',
-        MenuFlag::Normal,
-        UiAction::SaveDocAs,
-    );
-    add_item(
-        &mut menu,
-        "&File/Save Password-&Protected...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::SaveDocEncrypted,
-    );
-    add_item(
-        &mut menu,
-        "&File/&Print \\/ Export...",
-        accel | 'p',
-        MenuFlag::Normal,
-        UiAction::ShowPrintExportDialog,
-    );
-    add_item(
-        &mut menu,
-        "&File/Export &PDF...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ExportPdf,
-    );
-    add_item(
-        &mut menu,
-        "&File/Export Post&Script...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ExportPostScript,
-    );
-    add_item(
-        &mut menu,
-        "&File/Properties/Document &Summary...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowDocumentSummaryDialog,
-    );
-    add_item(
-        &mut menu,
-        "&File/Properties/Document &Info...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowDocumentInfo,
-    );
-    add_item(
-        &mut menu,
-        "&File/&Document/Add Compare &Markings...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowCompareDialog,
-    );
-    add_item(
-        &mut menu,
-        "&File/&Document/&Remove Compare Markings (Accept All)",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::RemoveCompareMarkings(wp_core::RemoveMarkingsMode::RemoveRedlineAndStrikeout),
-    );
-    add_item(
-        &mut menu,
-        "&File/&Document/Remove &Strikeout Only",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::RemoveCompareMarkings(wp_core::RemoveMarkingsMode::RemoveStrikeoutOnly),
-    );
-    add_item(
-        &mut menu,
-        "&File/&Document/Re&ject Compare Changes",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::RemoveCompareMarkings(wp_core::RemoveMarkingsMode::RejectChanges),
-    );
-    add_item(
-        &mut menu,
-        "&File/Pre&ferences...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ShowPreferencesDialog,
-    );
-    add_item(&mut menu, "&File/&Exit", accel | 'q', MenuFlag::Normal, UiAction::ExitApp);
-
-    add_item(&mut menu, "&Edit/&Undo", accel | 'z', MenuFlag::Normal, UiAction::Undo);
-    add_item(&mut menu, "&Edit/&Redo", accel | 'y', MenuFlag::MenuDivider, UiAction::Redo);
-    add_item(&mut menu, "&Edit/Cu&t", accel | 'x', MenuFlag::Normal, UiAction::Cut);
-    add_item(&mut menu, "&Edit/&Copy", accel | 'c', MenuFlag::Normal, UiAction::Copy);
-    add_item(
-        &mut menu,
-        "&Edit/&Paste",
-        accel | 'v',
-        MenuFlag::MenuDivider,
-        UiAction::RequestPaste,
-    );
-    add_item(
-        &mut menu,
-        "&Edit/&Find and Replace...",
-        accel | Shortcut::from_key(Key::F2),
-        MenuFlag::Normal,
-        UiAction::ShowFindReplaceDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Edit/&Go To...",
-        accel | 'g',
-        MenuFlag::Normal,
-        UiAction::ShowGoToDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Edit/Convert Case/&Uppercase",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ConvertCase(wp_core::CaseMode::Upper),
-    );
-    add_item(
-        &mut menu,
-        "&Edit/Convert Case/&Lowercase",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ConvertCase(wp_core::CaseMode::Lower),
-    );
-    add_item(
-        &mut menu,
-        "&Edit/Convert Case/&Initial Caps",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ConvertCase(wp_core::CaseMode::InitialCap),
-    );
-    add_item(
-        &mut menu,
-        "&Edit/Select &All",
-        accel | 'a',
-        MenuFlag::Normal,
-        UiAction::SelectAll,
-    );
-
-    add_item(
-        &mut menu,
-        "&View/&Toolbar",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleToolbar,
-    );
-    add_item(
-        &mut menu,
-        "&View/Propert&y Bar",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::TogglePropertyBar,
-    );
-    add_item(
-        &mut menu,
-        "&View/Ruler &Bar",
-        Shortcut::Alt | Shortcut::Shift | Shortcut::from_key(Key::F3),
-        MenuFlag::Toggle,
-        UiAction::ToggleRulerBar,
-    );
-    add_item(
-        &mut menu,
-        "&View/&Document Tabs",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleDocTabs,
-    );
-    add_item(
-        &mut menu,
-        "&View/&Application Bar",
-        Shortcut::None,
-        MenuFlag::Toggle | MenuFlag::MenuDivider,
-        UiAction::ToggleAppBar,
-    );
-    add_item(
-        &mut menu,
-        "&View/&Reveal Codes",
-        Shortcut::Alt | Shortcut::from_key(Key::F3),
-        MenuFlag::Toggle,
-        UiAction::ToggleRevealCodes,
-    );
-    add_item(
-        &mut menu,
-        "&View/&Margin Guides",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleMarginGuides,
-    );
-    add_item(
-        &mut menu,
-        "&View/Show &Comments",
-        Shortcut::None,
-        MenuFlag::Toggle | MenuFlag::MenuDivider,
-        UiAction::ToggleShowComments,
-    );
-    add_item(
-        &mut menu,
-        "&View/&Draft",
-        Shortcut::None,
-        MenuFlag::Radio,
-        UiAction::SetDraftView,
-    );
-    add_item(
-        &mut menu,
-        "&View/&Page View",
-        Shortcut::None,
-        MenuFlag::Radio,
-        UiAction::SetPageDirectView,
-    );
-    add_item(
-        &mut menu,
-        "&View/&Fit Page",
-        Shortcut::None,
-        MenuFlag::Radio,
-        UiAction::SetFitPageView,
-    );
-    add_item(
-        &mut menu,
-        "&View/T&wo Page",
-        Shortcut::None,
-        MenuFlag::Radio | MenuFlag::MenuDivider,
-        UiAction::SetTwoPageView,
-    );
-    add_item(
-        &mut menu,
-        "&View/Reset &View",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ResetView,
-    );
-
-    add_item(
-        &mut menu,
-        "&Insert/&Hard Return",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::InsertHardReturn,
-    );
-    add_item(&mut menu, "&Insert/&Tab", Shortcut::None, MenuFlag::Normal, UiAction::InsertTab);
-    add_item(
-        &mut menu,
-        "&Insert/Hard &Space",
-        accel | ' ',
-        MenuFlag::Normal,
-        UiAction::InsertHardSpace,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/Hard &Page",
-        accel | Shortcut::from_key(Key::Enter),
-        MenuFlag::MenuDivider,
-        UiAction::InsertHardPage,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/S&ymbol...",
-        accel | 'w',
-        MenuFlag::Normal,
-        UiAction::ShowWpCharsDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/Header\\/&Footer...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowHeaderFooterDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Table...",
-        Shortcut::from_key(Key::F12),
-        MenuFlag::MenuDivider,
-        UiAction::ShowCreateTableDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/Foot&note...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowFootnoteDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Endnote...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowEndnoteDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/Endnote &Placement",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::InsertEndnotePlacement,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Watermark...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowWatermarkDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Comment...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ShowCommentDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Bookmark...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowBookmarkDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/Set &QuickMark",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::SetQuickMark,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/Find Q&uickMark",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::FindQuickMark,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/Hyper&link...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ShowHyperlinkDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Outline \\/ Bullets...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowOutlineBulletsDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/Cou&nter...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ShowCounterDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Graphics/&Image from File...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowInsertImageBoxDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Graphics/&Text Box...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowTextBoxDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Graphics/&Edit Box...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::EditBox(None),
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Graphics/&Horizontal Line",
-        Shortcut::Ctrl | Key::F11,
-        MenuFlag::Normal,
-        UiAction::InsertGraphicsLine(false),
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Graphics/&Vertical Line",
-        Shortcut::Ctrl | Shortcut::Shift | Key::F11,
-        MenuFlag::MenuDivider,
-        UiAction::InsertGraphicsLine(true),
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Graphics/&Draw Vector...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowVectorDrawDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/&Graphics/&Chart...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowChartDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/E&quation...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowEquationDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/F&loating Cell...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowFloatingCellDialog,
-    );
-
-    add_item(
-        &mut menu,
-        "&Format/&Font...",
-        Shortcut::from_key(Key::F9),
-        MenuFlag::Normal,
-        UiAction::ShowFontDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Margins...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowMarginsDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Page Si&ze...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowPageSizeDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Envelope...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowEnvelopeDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Labels...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowLabelsDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/S&ubdivide Page...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ShowSubdivideDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Insert/Date &Time...",
-        Shortcut::Ctrl | 'd',
-        MenuFlag::Normal,
-        UiAction::ShowDateDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Line &Spacing...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowLineSpacingDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Line/Tab &Set...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowTabSetDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Line/&Center",
-        Shortcut::Shift | Shortcut::from_key(Key::F7),
-        MenuFlag::Normal,
-        UiAction::InsertTabAction(wp_core::TabAction::CenterOnMargins {
-            dot_leader: false,
-        }),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Line/&Flush Right",
-        Shortcut::Alt | Shortcut::from_key(Key::F7),
-        MenuFlag::MenuDivider,
-        UiAction::InsertTabAction(wp_core::TabAction::FlushRight {
-            dot_leader: false,
-        }),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Line/&Hyphenation...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowHyphenationDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Line/Breakable &Hyphen",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::InsertHardHyphen,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Line/Soft H&yphen",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::InsertSoftHyphen,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Line/Hyphenation Soft &Return",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::InsertHyphSoftReturn,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Line/Cancel Hyphenat&ion",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::InsertCancelHyph,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Paragraph/&Indent",
-        Shortcut::from_key(Key::F4),
-        MenuFlag::Normal,
-        UiAction::InsertTabAction(wp_core::TabAction::LeftIndent),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Paragraph/&Hanging Indent",
-        accel | Shortcut::from_key(Key::F7),
-        MenuFlag::Normal,
-        UiAction::InsertHangingIndent,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Paragraph/&Double Indent",
-        accel | Shortcut::Shift | Shortcut::from_key(Key::F7),
-        MenuFlag::Normal,
-        UiAction::InsertTabAction(wp_core::TabAction::DoubleIndent),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Paragraph/&Back Tab",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::InsertTabAction(wp_core::TabAction::BackTab),
-    );
-    add_item(
-        &mut menu,
-        "&Format/Pa&ge/&Center...",
-        Shortcut::Alt | Shortcut::from_key(Key::F5),
-        MenuFlag::Normal,
-        UiAction::ShowCenterPageDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Pa&ge/&Delay Codes...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowDelayCodesDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Keep Text Together...",
-        accel | Shortcut::from_key(Key::F5),
-        MenuFlag::Normal,
-        UiAction::ShowKeepTogetherDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Typesetting/&Advance...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowAdvanceDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Justification/&Left",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::InsertJustification(wp_core::Justification::Left),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Justification/&Full",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::InsertJustification(wp_core::Justification::Full),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Justification/&Center",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::InsertJustification(wp_core::Justification::Center),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Justification/&Right",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::InsertJustification(wp_core::Justification::Right),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Justification/&All",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::InsertJustification(wp_core::Justification::All),
-    );
-    add_item(
-        &mut menu,
-        "&Format/Colu&mns...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowColumnsDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Styles...",
-        accel | Shortcut::Shift | Shortcut::from_key(Key::F8),
-        MenuFlag::Normal,
-        UiAction::ShowStylesDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Page &Numbering...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowPageNumberingDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Number &Values...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowNumberValuesDialog,
-    );
-    for (label, kind) in [
-        ("&Page Number", InlineNumberKind::PageNumber),
-        ("&Secondary Number", InlineNumberKind::Part(PartNumber::SecondaryPage)),
-        ("&Chapter Number", InlineNumberKind::Part(PartNumber::Chapter)),
-        ("&Volume Number", InlineNumberKind::Part(PartNumber::Volume)),
-        ("&Total Pages", InlineNumberKind::TotalPages),
-    ] {
-        add_item(
-            &mut menu,
-            &format!("&Format/&Insert Page Number/{label}"),
-            Shortcut::None,
-            MenuFlag::Normal,
-            UiAction::InsertNumber(kind),
-        );
-    }
-    add_item(
-        &mut menu,
-        "&Format/&Suppress...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ShowSuppressDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/Insert &Row",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::TableInsertRow,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/Delete Ro&w",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::TableDeleteRow,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/Insert &Column",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::TableInsertCol,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/Delete Co&lumn",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::TableDeleteCol,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/&Merge Cells",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::TableMergeCells,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/&Split Cell",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::TableSplitCell,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/Toggle &Header Row",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::TableToggleHeaderRow,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/F&ormat...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowTableFormatDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/&Borders\\/Fill...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowTableBordersShadingDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/&Formula...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowTableFormulaDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Format/Ta&ble/&Recalculate All",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::RecalculateTables,
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Bold",
-        Shortcut::from_key(Key::F6),
-        MenuFlag::Toggle,
-        UiAction::ToggleAttr(Attribute::Bold),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Italic",
-        Shortcut::from_key(Key::F7),
-        MenuFlag::Toggle,
-        UiAction::ToggleAttr(Attribute::Italic),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Underline",
-        Shortcut::from_key(Key::F8),
-        MenuFlag::Toggle,
-        UiAction::ToggleAttr(Attribute::Underline),
-    );
-    add_item(
-        &mut menu,
-        "&Format/Double &Underline",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleAttr(Attribute::DoubleUnderline),
-    );
-    add_item(
-        &mut menu,
-        "&Format/&Strikeout",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleAttr(Attribute::Strikeout),
-    );
-    add_item(
-        &mut menu,
-        "&Format/Red&line",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleAttr(Attribute::Redline),
-    );
-    add_item(
-        &mut menu,
-        "&Format/Small &Caps",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleAttr(Attribute::SmallCaps),
-    );
-    add_item(
-        &mut menu,
-        "&Format/Super&script",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleAttr(Attribute::Superscript),
-    );
-    add_item(
-        &mut menu,
-        "&Format/Su&bscript",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleAttr(Attribute::Subscript),
-    );
-
-    add_item(
-        &mut menu,
-        "&Tools/&Spell Check...",
-        accel | Shortcut::from_key(Key::F1),
-        MenuFlag::Normal,
-        UiAction::ShowSpellCheckerDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/Spell-As-You-&Go",
-        Shortcut::None,
-        MenuFlag::Toggle,
-        UiAction::ToggleSpellAsYouGo,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&Thesaurus...",
-        Shortcut::Alt | Shortcut::from_key(Key::F1),
-        MenuFlag::Normal,
-        UiAction::ShowThesaurusDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&QuickCorrect...",
-        accel | Shortcut::Shift | Shortcut::from_key(Key::F1),
-        MenuFlag::MenuDivider,
-        UiAction::ShowQuickCorrectDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&Merge...",
-        Shortcut::Shift | Shortcut::from_key(Key::F9),
-        MenuFlag::Normal,
-        UiAction::ShowMailMergeDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/So&rt...",
-        Shortcut::Alt | Shortcut::from_key(Key::F9),
-        MenuFlag::MenuDivider,
-        UiAction::ShowSortDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&Macro/&Play...",
-        accel | Shortcut::Shift | Shortcut::from_key(Key::F10),
-        MenuFlag::Normal,
-        UiAction::ShowMacroPlayDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&Macro/&Record...",
-        accel | Shortcut::from_key(Key::F10),
-        MenuFlag::Normal,
-        UiAction::ShowMacroRecordDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&Macro/Pa&use",
-        Shortcut::None,
-        MenuFlag::Inactive,
-        UiAction::ToggleMacroPause,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&Macro/&Edit...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ShowMacroEditorDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/Outline &Promote",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::PromoteOutline,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/Outline &Demote",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::DemoteOutline,
-    );
-    for (label, action) in [
-        ("&Tools/&Highlight/&On", UiAction::Highlight),
-        ("&Tools/&Highlight/&Remove", UiAction::RemoveHighlight),
-        ("&Tools/&Highlight/&Color...", UiAction::ShowHighlightColorDialog),
-    ] {
-        add_item(&mut menu, label, Shortcut::None, MenuFlag::Normal, action);
-    }
-    add_item(
-        &mut menu,
-        "&Tools/&Reference \\/ Mark Text...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowMarkTextDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&Generate",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::RunGenerate,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/Master &Document...",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ShowMasterDocDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&Word Count...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowWordCount,
-    );
-    add_item(
-        &mut menu,
-        "&Tools/&Document Information...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowDocumentInfo,
-    );
-
-    add_item(
-        &mut menu,
-        "&Window/&Cascade",
-        Shortcut::None,
-        MenuFlag::Radio,
-        UiAction::SetMdiCascade,
-    );
-    add_item(
-        &mut menu,
-        "&Window/&Maximize \\/ Tabs",
-        Shortcut::None,
-        MenuFlag::Radio | MenuFlag::MenuDivider,
-        UiAction::SetMdiMaximized,
-    );
-    add_item(
-        &mut menu,
-        "&Window/&Next Document",
-        accel | Shortcut::from_key(Key::F6),
-        MenuFlag::Normal,
-        UiAction::NextDocument,
-    );
-    add_item(
-        &mut menu,
-        "&Window/&Previous Document",
-        accel | Shortcut::Shift | Shortcut::from_key(Key::F6),
-        MenuFlag::Normal,
-        UiAction::PrevDocument,
-    );
-    add_item(
-        &mut menu,
-        "&Window/&Close Document",
-        accel | Shortcut::from_key(Key::F4),
-        MenuFlag::MenuDivider,
-        UiAction::CloseDoc,
-    );
-    add_item(
-        &mut menu,
-        "&Window/&Reset Layout",
-        Shortcut::None,
-        MenuFlag::MenuDivider,
-        UiAction::ResetView,
-    );
-
-    add_item(
-        &mut menu,
-        "&Help/&Keyboard Shortcuts...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowShortcutsDialog,
-    );
-    add_item(
-        &mut menu,
-        "&Help/&About wordexact...",
-        Shortcut::None,
-        MenuFlag::Normal,
-        UiAction::ShowAboutDialog,
-    );
+    fill_menus(&mut menu, menus::menu_entries(), false, &dispatch);
+    fill_menus(&mut help_menu, menus::menu_entries(), true, &dispatch);
 
     // Wire toolbar callbacks.
     let bind_btn = |btn: &mut Button, action: UiAction| {
@@ -4477,13 +3587,20 @@ fn main() {
     bind_btn(&mut btn_paste, UiAction::RequestPaste);
     bind_btn(&mut btn_undo, UiAction::Undo);
     bind_btn(&mut btn_redo, UiAction::Redo);
+    bind_btn(&mut btn_quick, UiAction::Format(format_actions::FormatAction::QuickFormat));
+    bind_btn(&mut btn_object, UiAction::Edit(edit_actions::EditAction::DrawObject));
+    bind_btn(&mut btn_web, UiAction::Edit(edit_actions::EditAction::SwitchWebView));
+    bind_btn(&mut btn_expert, UiAction::TogglePerfectExpert);
+    bind_btn(&mut btn_draw, UiAction::ShowVectorDrawDialog);
+    bind_btn(&mut btn_image, UiAction::ShowInsertImageBoxDialog);
+    bind_btn(&mut btn_text_box, UiAction::ShowTextBoxDialog);
+    bind_btn(&mut btn_highlight, UiAction::Highlight);
+    bind_btn(&mut btn_spell, UiAction::ShowSpellCheckerDialog);
+    bind_btn(&mut btn_zoom, UiAction::ShowZoomDialog);
     bind_btn(&mut btn_find, UiAction::ShowFindReplaceDialog);
-    bind_btn(&mut btn_summary, UiAction::ShowDocumentSummaryDialog);
     bind_btn(&mut btn_prefs, UiAction::ShowPreferencesDialog);
     bind_btn(&mut btn_table, UiAction::ShowCreateTableDialog);
     bind_btn(&mut btn_columns, UiAction::ShowColumnsDialog);
-    bind_btn(&mut btn_hf, UiAction::ShowHeaderFooterDialog);
-    bind_btn(&mut btn_pgnum, UiAction::ShowPageNumberingDialog);
     bind_toggle(&mut btn_page_view, UiAction::SetPageDirectView);
     bind_toggle(&mut btn_fit_view, UiAction::SetFitPageView);
     bind_toggle(&mut btn_ruler, UiAction::ToggleRulerBar);
@@ -4512,6 +3629,7 @@ fn main() {
         UiAction::InsertJustification(Justification::Full),
     );
     bind_btn(&mut btn_font_dlg, UiAction::ShowFontDialog);
+    bind_btn(&mut btn_symbols, UiAction::ShowWpCharsDialog);
 
     // Wire Property Bar choice callbacks (guarded against programmatic ChromeHandles::sync updates).
     {
@@ -4599,7 +3717,8 @@ fn main() {
             if let Ok(mut guard) = st.try_borrow_mut() {
                 guard.set_scroll_y(val);
             }
-            c.redraw();
+            // The canvas moves the rows it shows and is sent only the strip that comes in.
+            c.redraw_dirty();
         });
     }
     {
@@ -4622,7 +3741,9 @@ fn main() {
         root_col: root_col.clone(),
         menu,
         toolbar,
+        more_bars,
         propbar,
+        tool_bar,
         ruler_bar,
         doc_tabs,
         workspace: workspace.clone(),
@@ -4657,10 +3778,13 @@ fn main() {
         ch_spacing,
         ch_style,
         ch_zoom,
+        prompt,
+        graphics_bar,
         bar_vis,
         syncing_chrome,
         last_styles_sig,
         last_window_menu_sig,
+        web_menus: Rc::new(Cell::new(false)),
         last_tabs_shown,
         last_mdi_mode,
         dispatch: Rc::clone(&dispatch),
@@ -4680,7 +3804,7 @@ fn main() {
         let d = Rc::clone(&dispatch);
         wind.set_callback(move |_| {
             if app::event() == Event::Close {
-                d(UiAction::ExitApp);
+                d(UiAction::CloseWindow);
             }
         });
     }
@@ -4701,9 +3825,37 @@ fn main() {
         });
     }
 
+    // What other windows did: new preferences, and File > Exit.
+    if opts.smoke_exit_ms.is_none() && opts.dump_canvas.is_none() {
+        let (state, chrome, dispatch) = (Rc::clone(&shared_state), Rc::clone(&chrome_cell), Rc::clone(&dispatch));
+        let mut seen = windows::Seen::new(&shared_state.borrow());
+        app::add_timeout3(1.0, move |handle| {
+            app::repeat_timeout3(1.0, handle);
+            // A dialog works with the settings it began with.
+            if app::modal().is_some() || app::grab().is_some() {
+                return;
+            }
+            let Ok(mut st) = state.try_borrow_mut() else { return };
+            let news = seen.look(&mut st);
+            drop(st);
+            if news.preferences {
+                let handles = chrome.borrow().clone();
+                if let Some(mut h) = handles {
+                    CHROME_SIG.set(String::new());
+                    h.sync(&state);
+                    h.canvas.redraw();
+                }
+            }
+            if news.exit {
+                dispatch(UiAction::CloseWindow);
+            }
+        });
+    }
+
     // Timed Backup: a cheap check every few seconds against the interval in the preferences.
     let interactive = opts.smoke_exit_ms.is_none();
     if interactive {
+        shared_state.borrow_mut().interactive = true;
         shared_state
             .borrow_mut()
             .enable_backups(backup::default_recovery_dir());
@@ -4729,7 +3881,15 @@ fn main() {
         let smoke_draws = Rc::clone(&draw_counter);
         let smoke_dump = opts.smoke_dump_canvas.clone();
         let delay = (exit_ms as f64 / 1000.0).max(0.05);
-        app::add_timeout3(delay, move |_| {
+        // A slow machine can need longer than that to show the window for the first time. Wait for
+        // it, up to 20 s more; a window that is never drawn is still reported as such.
+        let mut more = 200;
+        app::add_timeout3(delay, move |again| {
+            if smoke_draws.get() == 0 && more > 0 {
+                more -= 1;
+                app::repeat_timeout3(0.1, again);
+                return;
+            }
             let st = smoke_state.borrow();
             if let Some(path) = &smoke_dump {
                 if let Err(e) = save_png_creating_parent(&st, path) {
@@ -4743,9 +3903,10 @@ fn main() {
             let resolved = st.active_font_info().2.unwrap_or_default();
             let ft_ver = st.freetype_version_string();
             println!(
-                "{{\"ok\":true,\"mode\":\"smoke\",\"gui_drawn\":{},\"draw_count\":{},\"width\":{},\"height\":{},\"dpi\":{},\"resolved_font\":\"{}\",\"freetype_version\":\"{}\",\"show_reveal_codes\":{},\"rgba_sha256\":\"{}\"}}",
+                "{{\"ok\":true,\"mode\":\"smoke\",\"gui_drawn\":{},\"draw_count\":{},\"frames_moved\":{},\"width\":{},\"height\":{},\"dpi\":{},\"resolved_font\":\"{}\",\"freetype_version\":\"{}\",\"show_reveal_codes\":{},\"rgba_sha256\":\"{}\"}}",
                 draws > 0,
                 draws,
+                canvas::FRAMES_MOVED_IN_WINDOW.load(std::sync::atomic::Ordering::Relaxed),
                 fb.width(),
                 fb.height(),
                 st.config().dpi,
@@ -4763,14 +3924,25 @@ fn main() {
     wind.show();
     let _ = canvas.clone().take_focus();
 
+    help::watch_for_f1();
+    {
+        let st = Rc::clone(&shared_state);
+        help::set_printer(move |title, text| file_actions::print_help(&st, title, text));
+    }
     if let Some(w) = startup_warning {
         dialogs::show_error_dialog(&w);
     }
-    if interactive && offer_leftover_backups(&shared_state) {
+    widget_dump::start();
+    let mut opened = false;
+    for path in &to_ask {
+        opened |= open_asking(&shared_state, path);
+    }
+    let more_bars = !shared_state.borrow().preferences().display.toolbars.is_empty();
+    if (interactive && offer_leftover_backups(&shared_state)) || opened || more_bars {
         let handles = chrome_cell.borrow().clone();
         if let Some(mut h) = handles {
-            h.sync(&shared_state);
             h.apply_bar_visibility(&shared_state);
+            h.sync(&shared_state);
             h.workspace.layout_children(&shared_state.borrow());
             h.workspace.redraw();
             h.canvas.redraw();
@@ -4779,4 +3951,42 @@ fn main() {
     }
 
     app.run().expect("FLTK event loop exited with error");
+    windows::leave();
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::{frame_wait, WorkClock};
+
+    #[test]
+    fn frames_keep_three_times_their_cost_apart() {
+        assert_eq!(frame_wait(0.001, 0.0), 0.015);
+        assert_eq!(frame_wait(0.001, 0.020), 0.0);
+        assert!((frame_wait(0.020, 0.010) - 0.050).abs() < 1e-9);
+        assert_eq!(frame_wait(2.0, 0.0), 0.25);
+    }
+
+    /// A frame during which the program was stopped is not a slow frame: the time it waited
+    /// is not work. (Where the system does not tell the two apart, the time that passed counts.)
+    #[test]
+    fn a_frame_costs_the_time_the_program_ran() {
+        let clock = WorkClock::now();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let cost = clock.elapsed_secs();
+        if WorkClock::thread_ran_ns().is_some() {
+            assert!(cost < 0.06, "{cost} s for a frame that slept");
+            assert_eq!(frame_wait(cost, 0.12), 0.0);
+        } else {
+            // A sleep may end a little early by the clock that measures it (Windows).
+            assert!(cost >= 0.1, "{cost} s for a frame that slept 0.12 s");
+        }
+        // Work counts.
+        let clock = WorkClock::now();
+        let mut sum = 0u64;
+        let spin = std::time::Instant::now();
+        while spin.elapsed().as_millis() < 30 {
+            sum = sum.wrapping_mul(31).wrapping_add(7);
+        }
+        assert!(sum != 1 && clock.elapsed_secs() > 0.001, "{}", clock.elapsed_secs());
+    }
 }

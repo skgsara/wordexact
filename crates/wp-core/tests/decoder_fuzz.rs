@@ -300,3 +300,164 @@ fn ragged_tables_keep_their_text_without_multiplying_memory() {
     assert!(doc.tokens().len() < 200_000);
     assert_eq!(doc.plain_text().matches('w').count(), 500);
 }
+
+/// A copy of a .docx file with its parts stored as they are, so that changed bytes reach the XML.
+fn stored_zip(bytes: &[u8]) -> Vec<u8> {
+    use wp_core::exchange::zip::{Archive, Writer};
+    let zip = Archive::open(bytes).expect("a zip file");
+    let mut out = Writer::stored();
+    let names: Vec<String> = zip.names().map(str::to_string).collect();
+    for n in names {
+        out.add(&n, &zip.file(&n).expect("a part"));
+    }
+    out.finish()
+}
+
+#[test]
+fn mutated_word_files_and_others_never_panic() {
+    let at = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/exchange/rich.");
+    let file = |e: &str| std::fs::read(format!("{at}{e}")).expect("fixture");
+    let wordstar = b".he Title #\x0D\x0A.lm 5\x0D\x0A\x02Bol\xE4\x02 \x13tex\xF4\x13 sof\xF4\x8D\x0Alin\xE5\xA0\xA0her\xE5\x0D\x0A\
+        \x1D\x10\0\x03\x01\0\0\0Note.\x10\0\x1Dx\x1B\x82\x1C end\x0D\x0A.pa\x0D\x0A\x1A";
+    let seeds = vec![
+        ("doc", file("doc")),
+        ("docx", stored_zip(&file("docx"))),
+        ("docx-packed", file("docx")),
+        ("rtf", file("rtf")),
+        ("html", file("html")),
+        ("ws", wordstar.to_vec()),
+        ("csv", b"\"a\",\"b\"\"c\"\n1,\"two\nlines\"\n".to_vec()),
+    ];
+    run(seeds, 150, |name, bytes| {
+        let format = DocumentFormat::from_name(name.split('-').next().unwrap());
+        let Ok((doc, _)) = import_document(bytes, format, None, None) else { return false };
+        for to in ["docx", "rtf", "html", "wp51", "wp50", "wp42", "ascii", "csv"] {
+            let to = DocumentFormat::from_name(to).unwrap();
+            assert!(wp_core::export_document(&doc, to, None).is_ok(), "{to:?}");
+        }
+        true
+    });
+}
+
+/// Documents with each kind of WP's graphics.
+fn graphics_documents() -> Vec<(&'static str, Vec<u8>)> {
+    use wp_core::draw_object::ShapeKind;
+    use wp_core::graphics_styles::BoxLooks;
+    let make = |fill: fn(&mut Document)| {
+        let mut doc = Document::new();
+        doc.insert_str("Text ");
+        fill(&mut doc);
+        doc.to_wpd_bytes()
+    };
+    let shapes = make(|doc| {
+        for (i, kind) in ShapeKind::ALL.into_iter().enumerate() {
+            let y = 1300 + 800 * i as i32;
+            doc.insert_shape(kind, &[[1500, y], [2500, y + 300], [3000, y + 600]]);
+        }
+    });
+    let chart = make(|doc| {
+        let grid = [["", "a", "b"], ["x", "1", "2.5"], ["y", "-3", "40"]].map(|r| r.map(String::from).to_vec());
+        for kind in [wp_core::ChartType::Bar, wp_core::ChartType::Pie, wp_core::ChartType::Line] {
+            let at = doc.insert_box_named("Image").unwrap();
+            let chart = wp_core::ChartSpec::from_table_grid(kind, "Title", &grid);
+            doc.set_box_picture(at, Some(&chart.to_wpg2_bytes()));
+            doc.change_box(at, |b| (b.turn, b.contrast, b.caption_turns) = (30 << 16, 9000, 1));
+            doc.set_box_caption(at, "Caption");
+        }
+    });
+    let styles = make(|doc| {
+        let mut border = doc.border_style_look("Thin Thick 1").or_else(|| doc.border_style_look("Double")).unwrap();
+        (border.radius, border.shadow) = (200, (2, 90, [9, 9, 9]));
+        doc.save_border_style("Mine", &border);
+        let at = doc.insert_box_named("Text Box").unwrap();
+        doc.set_part_text(at, "Words");
+        doc.set_box_looks(at, &BoxLooks { border: Some("Mine".into()), fill: Some("Waves".into()), fill_colors: None });
+        doc.insert_bar_code("12345");
+        let at = doc.insert_box_named("Inline Equation").unwrap();
+        doc.set_part_text(at, "{a OVER b}^2 + SUM FROM i TO n LEFT ( STACK {a # b} RIGHT )");
+    });
+    vec![("shapes", shapes), ("chart", chart), ("styles", styles)]
+}
+
+/// Lay a document out, then change and delete what it has of graphics.
+fn show_and_change(bytes: &[u8]) -> bool {
+    use wp_core::graphics_styles::StyleSort;
+    let Ok(mut doc) = Document::from_wpd_bytes(bytes) else { return false };
+    let layout = layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default());
+    layout.pages.iter().take(3).for_each(|p| _ = export_pdf(p));
+    let boxes: Vec<usize> = (0..doc.tokens().len()).filter(|&i| doc.box_at(i).is_some()).collect();
+    for at in boxes {
+        let (chart, drawing) = (doc.box_chart(at), doc.box_drawing(at));
+        doc.change_box(at, |b| b.change_shape(|s| s.size.0 = s.size.0.wrapping_add(50)));
+        doc.change_box(at, |b| b.h_offset = b.h_offset.wrapping_add(100));
+        if let Some(chart) = chart {
+            doc.set_box_picture(at, Some(&chart.to_wpg2_bytes()));
+        } else if let Some(drawing) = drawing {
+            doc.set_box_picture(at, Some(&drawing.to_wpg2_bytes()));
+        }
+        doc.move_layer(at, wp_core::draw_object::LayerMove::Back);
+    }
+    for name in doc.graphics_style_names(StyleSort::Box) {
+        if let Some(look) = doc.box_style_look(&name) {
+            doc.save_box_style(&name, &look);
+        }
+    }
+    for sort in StyleSort::ALL {
+        for name in doc.graphics_style_names(sort) {
+            if doc.is_own_graphics_style(sort, &name) {
+                doc.delete_graphics_style(sort, &name);
+            }
+        }
+    }
+    layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default());
+    Document::from_wpd_bytes(&doc.to_wpd_bytes()).is_ok()
+}
+
+#[test]
+fn mutated_documents_with_graphics_can_be_shown_and_changed() {
+    run(graphics_documents(), 40, |_, bytes| show_and_change(bytes));
+}
+
+/// The same with an index that is whole, so that the damage reaches the codes and packets.
+#[test]
+fn damaged_graphics_packets_can_be_shown_and_changed() {
+    let mut rng = Rng::new(env("WE_FUZZ_SEED", 1));
+    for (name, seed) in graphics_documents() {
+        let index = usize::from(u16::from_le_bytes([seed[14], seed[15]]));
+        let packets = index + 14 * usize::from(u16::from_le_bytes([seed[index + 2], seed[index + 3]]));
+        for n in 0..env("WE_FUZZ_CASES", 60) {
+            let mut bytes = seed.clone();
+            for _ in 0..rng.below(6) + 1 {
+                let at = packets + rng.below(seed.len() - packets);
+                bytes[at] = match rng.below(4) {
+                    0 => 0,
+                    1 => 0xFF,
+                    2 => bytes[at] ^ 1 << rng.below(8),
+                    _ => rng.below(256) as u8,
+                };
+            }
+            let changed: Vec<_> = (0..seed.len()).filter(|&i| seed[i] != bytes[i]).map(|i| (i, bytes[i])).collect();
+            let done = catch_unwind(AssertUnwindSafe(|| show_and_change(&bytes)));
+            assert!(done.is_ok(), "{name} case {n} panicked; changed bytes: {changed:?}");
+        }
+    }
+}
+
+#[test]
+fn equations_of_any_words_are_set_or_refused() {
+    use wp_core::equation::{set_equation, ACCENTS, COMMANDS, LARGE};
+    let mut words: Vec<&str> = COMMANDS.to_vec();
+    words.extend(LARGE.iter().map(|l| l.0).chain(ACCENTS.iter().map(|a| a.0)));
+    words.extend(["a", "b", "12", "900", "-", "(", ")", "^", "_", "alpha", "'", "{", "}", "{", "}", "ö", "\u{2192}"]);
+    let mut rng = Rng::new(env("WE_FUZZ_SEED", 1));
+    for size_50pt in [50, 600, 36_000] {
+        for _ in 0..env("WE_FUZZ_CASES", 400) * 10 {
+            let source: Vec<&str> = (0..rng.below(40) + 1).map(|_| words[rng.below(words.len())]).collect();
+            let source = source.join(" ");
+            let style = FontStyle { size_50pt, ..FontStyle::default() };
+            if set_equation(&source, &style, &FallbackMetrics).is_ok() {
+                layout_equation_wpu(&source, &style, &FallbackMetrics);
+            }
+        }
+    }
+}

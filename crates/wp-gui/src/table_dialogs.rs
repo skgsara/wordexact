@@ -293,7 +293,7 @@ pub fn show_table_format_dialog(current: &TableFormats) -> Option<TableFormats> 
         cancel.set_callback(move |_| w.hide());
     }
     win.end();
-    win.show();
+    crate::fit_text::show(&mut win);
     while win.shown() {
         app::wait();
     }

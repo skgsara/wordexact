@@ -3,6 +3,7 @@
 //! Serializes deterministically as `LF`-only INI (`key = value`) with zero GUI/OS dependencies.
 //! Default values match `wordexact`'s existing layout and rendering defaults bit-for-bit.
 
+use std::collections::BTreeMap;
 use crate::units::Wpu;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -226,7 +227,7 @@ impl RedlineMethod {
         }
     }
 
-    fn from_ini(s: &str) -> Option<Self> {
+    pub fn from_ini(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "printer_dependent" | "printer" => Some(RedlineMethod::PrinterDependent),
             "left" | "mark_left_margin" => Some(RedlineMethod::MarkLeftMargin),
@@ -360,8 +361,22 @@ impl ColorScheme {
 pub struct DisplayPrefs {
     pub show_margin_guides: bool,
     pub show_table_gridlines: bool,
+    pub table_guides: bool,
+    pub column_guides: bool,
+    pub header_footer_guides: bool,
+    /// The place where a click in empty space would put the cursor is shown.
+    pub shadow_cursor: bool,
+    /// View > Web Page warns that formatting can be lost.
+    pub web_page_warning: bool,
+    /// Names of the toolbars shown below the usual one.
+    pub toolbars: Vec<String>,
     pub blinking_cursor: bool,
     pub show_reveal_codes_on_new: bool,
+    /// The ruler, and the signs of Show ¶, are there from the start.
+    #[serde(default)]
+    pub show_ruler: bool,
+    #[serde(default)]
+    pub show_symbols: bool,
     pub reveal_codes_ratio_pct: u8,
     pub reveal_wrap_lines: bool,
     pub reveal_show_spaces_as_diamonds: bool,
@@ -376,10 +391,18 @@ impl Default for DisplayPrefs {
         Self {
             show_margin_guides: true,
             show_table_gridlines: true,
+            table_guides: true,
+            column_guides: true,
+            header_footer_guides: true,
+            shadow_cursor: true,
+            web_page_warning: true,
+            toolbars: Vec::new(),
             blinking_cursor: true,
-            show_reveal_codes_on_new: true,
+            show_reveal_codes_on_new: false,
+            show_ruler: false,
+            show_symbols: false,
             reveal_codes_ratio_pct: 28,
-            reveal_wrap_lines: true,
+            reveal_wrap_lines: false,
             reveal_show_spaces_as_diamonds: true,
             units_of_measure: MeasureUnit::Inches,
             status_bar_units: MeasureUnit::Inches,
@@ -409,10 +432,157 @@ impl Default for EnvironmentPrefs {
             beep_on_error: false,
             beep_on_find_failure: false,
             confirm_code_delete: false,
-            select_whole_words: false,
+            select_whole_words: true,
             display_shortcut_keys: true,
             save_workspace: SaveWorkspacePref::Never,
         }
+    }
+}
+
+/// What the dialogs of the File menu and of Insert > Spreadsheet/Database remember.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileMenuPrefs {
+    /// Version Control: how many temporary versions are kept.
+    pub versions_most: u16,
+    /// All version files in one directory, or each beside its document.
+    pub versions_single: bool,
+    /// That directory; empty for one beside the settings.
+    pub versions_dir: String,
+    /// Directory of the user's own ExpressDocs templates; empty for one beside the settings.
+    pub templates_dir: String,
+    /// Read linked spreadsheets again when a document is opened.
+    pub links_on_open: bool,
+    pub link_icons: bool,
+    /// QuickList of the file dialogs: `path` or `path|description`, one in a line.
+    pub quicklist: String,
+    /// How often Repeat Next Action offers to repeat.
+    pub repeat_times: u32,
+    /// The QuickMark is set when a document is saved, and gone to when it is opened.
+    pub quickmark_on_save: bool,
+    pub quickmark_on_open: bool,
+    /// A click on a link goes to its target.
+    pub links_active: bool,
+    /// Paper sizes the user made, one in a line: see [`crate::paper::Paper::to_line`].
+    pub paper_sizes: String,
+    /// Directories with the user's own Type 1 fonts, one in a line.
+    pub font_dirs: String,
+    /// Font Map: `face=face used in print`, one in a line.
+    pub font_map: String,
+    /// Fields of the Document Summary dialog in their order, one in a line; empty for WP's ten.
+    pub summary_fields: String,
+    /// Labels the user made, one in a line.
+    pub labels: String,
+    /// The Style List shows the styles of the personal library.
+    pub style_library: bool,
+    /// How many actions Undo can take back.
+    pub undo_items: u32,
+    /// Outline Define > Options > Setup: whether definitions of the document, the personal library and WP's own are
+    /// listed, and whether new ones go to the personal library.
+    #[serde(default = "all_outlines")]
+    pub outlines_shown: [bool; 3],
+    #[serde(default)]
+    pub outlines_personal: bool,
+    /// Personal Info of ExpressDocs: name, title, company, address, city, phone, fax.
+    pub personal: [String; 7],
+}
+
+fn all_outlines() -> [bool; 3] {
+    [true; 3]
+}
+
+impl Default for FileMenuPrefs {
+    fn default() -> Self {
+        Self {
+            versions_most: 10,
+            versions_single: true,
+            versions_dir: String::new(),
+            templates_dir: String::new(),
+            links_on_open: false,
+            link_icons: true,
+            quicklist: String::new(),
+            repeat_times: 8,
+            quickmark_on_save: false,
+            quickmark_on_open: false,
+            links_active: true,
+            paper_sizes: String::new(),
+            font_dirs: String::new(),
+            font_map: String::new(),
+            summary_fields: String::new(),
+            labels: String::new(),
+            style_library: true,
+            undo_items: 256,
+            outlines_shown: [true; 3],
+            outlines_personal: false,
+            personal: Default::default(),
+        }
+    }
+}
+
+impl FileMenuPrefs {
+    const PERSONAL: [&'static str; 7] = ["name", "title", "company", "address", "city", "phone", "fax"];
+
+    fn fields(&self) -> Vec<(String, String)> {
+        let mut out = vec![
+            ("versions_most".to_string(), self.versions_most.to_string()),
+            ("versions_single".into(), self.versions_single.to_string()),
+            ("versions_dir".into(), self.versions_dir.clone()),
+            ("templates_dir".into(), self.templates_dir.clone()),
+            ("links_on_open".into(), self.links_on_open.to_string()),
+            ("link_icons".into(), self.link_icons.to_string()),
+            ("quicklist".into(), self.quicklist.clone()),
+            ("repeat_times".into(), self.repeat_times.to_string()),
+            ("quickmark_on_save".into(), self.quickmark_on_save.to_string()),
+            ("quickmark_on_open".into(), self.quickmark_on_open.to_string()),
+            ("links_active".into(), self.links_active.to_string()),
+            ("paper_sizes".into(), self.paper_sizes.clone()),
+            ("font_dirs".into(), self.font_dirs.clone()),
+            ("font_map".into(), self.font_map.clone()),
+            ("summary_fields".into(), self.summary_fields.clone()),
+            ("labels".into(), self.labels.clone()),
+            ("style_library".into(), self.style_library.to_string()),
+            ("undo_items".into(), self.undo_items.to_string()),
+            ("outlines_shown".into(), self.outlines_shown.map(|on| if on { "1" } else { "0" }).concat()),
+            ("outlines_personal".into(), self.outlines_personal.to_string()),
+        ];
+        out.extend(Self::PERSONAL.iter().zip(&self.personal).map(|(k, v)| (format!("personal_{k}"), v.clone())));
+        out
+    }
+
+    /// `None` if the value is wrong; keys of a later version are passed over.
+    fn set(&mut self, key: &str, val: &str) -> Option<()> {
+        match key {
+            "versions_most" => self.versions_most = val.parse::<u16>().ok()?.clamp(1, 999),
+            "versions_single" => self.versions_single = parse_bool_val(val)?,
+            "versions_dir" => self.versions_dir = val.into(),
+            "templates_dir" => self.templates_dir = val.into(),
+            "links_on_open" => self.links_on_open = parse_bool_val(val)?,
+            "quicklist" => self.quicklist = val.into(),
+            "repeat_times" => self.repeat_times = val.parse::<u32>().ok()?.clamp(1, 9999),
+            "quickmark_on_save" => self.quickmark_on_save = parse_bool_val(val)?,
+            "quickmark_on_open" => self.quickmark_on_open = parse_bool_val(val)?,
+            "links_active" => self.links_active = parse_bool_val(val)?,
+            "paper_sizes" => self.paper_sizes = val.into(),
+            "font_dirs" => self.font_dirs = val.into(),
+            "font_map" => self.font_map = val.into(),
+            "summary_fields" => self.summary_fields = val.into(),
+            "labels" => self.labels = val.into(),
+            "style_library" => self.style_library = parse_bool_val(val)?,
+            "undo_items" => self.undo_items = val.parse::<u32>().ok()?.clamp(1, 9999),
+            "outlines_shown" => {
+                let shown: Vec<bool> = val.chars().map(|c| c != '0').collect();
+                self.outlines_shown = shown.try_into().ok()?;
+            }
+            "outlines_personal" => self.outlines_personal = parse_bool_val(val)?,
+            "link_icons" => self.link_icons = parse_bool_val(val)?,
+            _ => {
+                let at = key.strip_prefix("personal_").and_then(|k| Self::PERSONAL.iter().position(|p| *p == k));
+                if let Some(i) = at {
+                    self.personal[i] = val.into();
+                }
+            }
+        }
+        Some(())
     }
 }
 
@@ -558,11 +728,27 @@ impl Default for ColorsPrefs {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProofingPrefs {
     pub spell_as_you_go: bool,
+    pub grammar_as_you_go: bool,
+    pub prompt_as_you_go: bool,
+    /// One of [`crate::grammar::WRITING_STYLES`].
+    pub writing_style: String,
+    /// `standard`, `formal` or `informal`.
+    pub writing_formality: String,
+    /// Rule classes of Grammatik that are switched off besides those of the style, or on (`+`).
+    pub grammar_classes: String,
     pub quick_correct_enabled: bool,
     pub quick_correct_caps_sentence: bool,
     pub quick_correct_two_caps: bool,
     pub quick_correct_smart_quotes: bool,
     pub quick_correct_double_space: bool,
+    /// Names of the other QuickCorrect choices that are switched off (`QuickCorrectOptions::named`).
+    pub quick_correct_off: Vec<String>,
+    /// `any`, `one` or `two` spaces behind a sentence.
+    pub quick_correct_sentence_spaces: String,
+    /// The double and the single quotation marks, each pair as opening and closing mark.
+    pub quick_correct_quotes: String,
+    /// The words the user added or changed, with what replaces them, and `None` for those taken out of the list.
+    pub quick_correct_words: Vec<(String, Option<String>)>,
     pub check_duplicate_words: bool,
     pub check_irregular_caps: bool,
     pub ignore_words_with_numbers: bool,
@@ -570,18 +756,129 @@ pub struct ProofingPrefs {
     pub user_dictionary_path: String,
 }
 
+impl ProofingPrefs {
+    /// What Grammatik checks: the chosen style with the person's own changes to it.
+    pub fn grammar_options(&self) -> crate::grammar::GrammarOptions {
+        use crate::grammar::{Formality, GrammarOptions, RuleClass};
+        let formality = match &self.writing_formality[..] {
+            "formal" => Formality::Formal,
+            "informal" => Formality::Informal,
+            _ => Formality::Standard,
+        };
+        let mut options = GrammarOptions::for_style(&self.writing_style, formality);
+        for word in self.grammar_classes.split(',').map(str::trim) {
+            let (on, name) = match word.strip_prefix('+') {
+                Some(name) => (true, name),
+                None => (false, word),
+            };
+            let Some(class) = RuleClass::ALL.into_iter().find(|c| c.name() == name) else { continue };
+            options.off.retain(|c| *c != class);
+            if !on {
+                options.off.push(class);
+            }
+        }
+        options
+    }
+
+    /// What the speller reports.
+    pub fn spell_options(&self) -> crate::SpellCheckOptions {
+        crate::SpellCheckOptions {
+            check_duplicate_words: self.check_duplicate_words,
+            check_irregular_caps: self.check_irregular_caps,
+            ignore_words_with_numbers: self.ignore_words_with_numbers,
+            ignore_all_caps: self.ignore_all_caps,
+        }
+    }
+
+    pub fn quick_correct_options(&self) -> crate::QuickCorrectOptions {
+        use crate::SentenceSpaces;
+        let mut options = crate::QuickCorrectOptions {
+            enabled: self.quick_correct_enabled,
+            capitalize_sentence: self.quick_correct_caps_sentence,
+            correct_two_caps: self.quick_correct_two_caps,
+            smart_quotes: self.quick_correct_smart_quotes,
+            double_space_to_single: self.quick_correct_double_space,
+            sentence_spaces: match self.quick_correct_sentence_spaces.as_str() {
+                "one" => SentenceSpaces::One,
+                "two" => SentenceSpaces::Two,
+                _ => SentenceSpaces::Any,
+            },
+            ..Default::default()
+        };
+        if let Ok([a, b, c, d]) = <[char; 4]>::try_from(self.quick_correct_quotes.chars().collect::<Vec<_>>()) {
+            (options.double_marks, options.single_marks) = ([a, b], [c, d]);
+        }
+        for (name, on) in options.named() {
+            *on = !self.quick_correct_off.iter().any(|off| off == name);
+        }
+        options
+    }
+
+    /// Keep `options` as changes to the chosen style.
+    pub fn set_grammar_classes(&mut self, options: &crate::grammar::GrammarOptions) {
+        self.grammar_classes.clear();
+        let style = self.grammar_options();
+        let changed = crate::grammar::RuleClass::ALL.into_iter().filter(|c| style.checks(*c) != options.checks(*c));
+        let words: Vec<String> = changed.map(|c| format!("{}{}", if options.checks(c) { "+" } else { "" }, c.name())).collect();
+        self.grammar_classes = words.join(",");
+    }
+
+    /// Keep the words in which the list of `engine` differs from the one the program brings along.
+    pub fn set_quick_correct_words(&mut self, engine: &crate::QuickCorrectEngine) {
+        let builtin = crate::QuickCorrectEngine::new();
+        let (now, then) = (engine.all_lists(), builtin.all_lists());
+        let gone = then.keys().filter(|w| !now.contains_key(*w)).map(|w| (w.clone(), None));
+        let new = now.iter().filter(|(w, with)| then.get(*w) != Some(with)).map(|(w, with)| (w.clone(), Some(with.clone())));
+        self.quick_correct_words = gone.chain(new).collect();
+    }
+
+    /// Put the words of the user into the list of `engine`.
+    pub fn apply_quick_correct_words(&self, engine: &mut crate::QuickCorrectEngine) {
+        for (word, with) in &self.quick_correct_words {
+            engine.change_list(word, with.as_deref());
+        }
+    }
+
+    pub fn set_quick_correct_options(&mut self, mut options: crate::QuickCorrectOptions) {
+        use crate::SentenceSpaces;
+        self.quick_correct_enabled = options.enabled;
+        self.quick_correct_caps_sentence = options.capitalize_sentence;
+        self.quick_correct_two_caps = options.correct_two_caps;
+        self.quick_correct_smart_quotes = options.smart_quotes;
+        self.quick_correct_double_space = options.double_space_to_single;
+        self.quick_correct_sentence_spaces = match options.sentence_spaces {
+            SentenceSpaces::Any => "any",
+            SentenceSpaces::One => "one",
+            SentenceSpaces::Two => "two",
+        }
+        .to_string();
+        self.quick_correct_quotes = options.double_marks.iter().chain(&options.single_marks).collect();
+        self.quick_correct_off = options.named().iter().filter(|(_, on)| !**on).map(|(n, _)| n.to_string()).collect();
+    }
+}
+
 impl Default for ProofingPrefs {
     fn default() -> Self {
         Self {
-            spell_as_you_go: false,
+            // All three are on in a fresh WP 8.1 (live, 2027-01-01).
+            spell_as_you_go: true,
+            grammar_as_you_go: true,
+            prompt_as_you_go: true,
+            writing_style: "General".to_string(),
+            writing_formality: "standard".to_string(),
+            grammar_classes: String::new(),
             quick_correct_enabled: true,
             quick_correct_caps_sentence: true,
             quick_correct_two_caps: true,
-            quick_correct_smart_quotes: false,
-            quick_correct_double_space: false,
+            quick_correct_smart_quotes: true,
+            quick_correct_double_space: true,
+            quick_correct_off: Vec::new(),
+            quick_correct_sentence_spaces: "any".to_string(),
+            quick_correct_quotes: "\u{201C}\u{201D}\u{2018}\u{2019}".to_string(),
+            quick_correct_words: Vec::new(),
             check_duplicate_words: true,
             check_irregular_caps: true,
-            ignore_words_with_numbers: true,
+            ignore_words_with_numbers: false,
             ignore_all_caps: true,
             user_dictionary_path: String::new(),
         }
@@ -623,6 +920,7 @@ pub struct Preferences {
     pub colors: ColorsPrefs,
     pub print: PrintPrefs,
     pub proofing: ProofingPrefs,
+    pub file_menu: FileMenuPrefs,
 }
 
 fn fmt_rgb_hex(rgb: [u8; 3]) -> String {
@@ -682,7 +980,15 @@ impl Preferences {
         out.push_str("[display]\n");
         out.push_str(&format!("show_margin_guides = {}\n", self.display.show_margin_guides));
         out.push_str(&format!("show_table_gridlines = {}\n", self.display.show_table_gridlines));
+        out.push_str(&format!("table_guides = {}\n", self.display.table_guides));
+        out.push_str(&format!("column_guides = {}\n", self.display.column_guides));
+        out.push_str(&format!("header_footer_guides = {}\n", self.display.header_footer_guides));
+        out.push_str(&format!("shadow_cursor = {}\n", self.display.shadow_cursor));
+        out.push_str(&format!("web_page_warning = {}\n", self.display.web_page_warning));
+        out.push_str(&format!("toolbars = {}\n", self.display.toolbars.join(", ")));
         out.push_str(&format!("blinking_cursor = {}\n", self.display.blinking_cursor));
+        out.push_str(&format!("show_ruler = {}\n", self.display.show_ruler));
+        out.push_str(&format!("show_symbols = {}\n", self.display.show_symbols));
         out.push_str(&format!(
             "show_reveal_codes_on_new = {}\n",
             self.display.show_reveal_codes_on_new
@@ -756,6 +1062,14 @@ impl Preferences {
             escape_ini_val(&self.files.supplemental_macros_dir)
         ));
         out.push_str(&format!("styles_dir = {}\n", escape_ini_val(&self.files.styles_dir)));
+
+        // Written only when something differs, so that files of older versions stay as they are.
+        if self.file_menu != FileMenuPrefs::default() {
+            out.push_str("\n[file_menu]\n");
+            for (name, value) in self.file_menu.fields() {
+                out.push_str(&format!("{name} = {}\n", escape_ini_val(&value)));
+            }
+        }
 
         out.push_str("\n[summary]\n");
         out.push_str(&format!(
@@ -884,6 +1198,11 @@ impl Preferences {
             "spell_as_you_go = {}\n",
             self.proofing.spell_as_you_go
         ));
+        out.push_str(&format!("grammar_as_you_go = {}\n", self.proofing.grammar_as_you_go));
+        out.push_str(&format!("prompt_as_you_go = {}\n", self.proofing.prompt_as_you_go));
+        out.push_str(&format!("writing_style = {}\n", escape_ini_val(&self.proofing.writing_style)));
+        out.push_str(&format!("writing_formality = {}\n", escape_ini_val(&self.proofing.writing_formality)));
+        out.push_str(&format!("grammar_classes = {}\n", escape_ini_val(&self.proofing.grammar_classes)));
         out.push_str(&format!(
             "quick_correct_enabled = {}\n",
             self.proofing.quick_correct_enabled
@@ -904,6 +1223,15 @@ impl Preferences {
             "quick_correct_double_space = {}\n",
             self.proofing.quick_correct_double_space
         ));
+        out.push_str(&format!("quick_correct_off = {}\n", self.proofing.quick_correct_off.join(", ")));
+        out.push_str(&format!("quick_correct_sentence_spaces = {}\n", self.proofing.quick_correct_sentence_spaces));
+        out.push_str(&format!("quick_correct_quotes = {}\n", self.proofing.quick_correct_quotes));
+        // One line for each word; a word that is taken out of the list has no tab behind it.
+        for (word, with) in &self.proofing.quick_correct_words {
+            let with = with.as_ref().map(|w| format!("\t{w}")).unwrap_or_default();
+            let line = format!("{word}{with}").replace(['\n', '\r'], " ");
+            out.push_str(&format!("quick_correct_word = {line}\n"));
+        }
         out.push_str(&format!(
             "check_duplicate_words = {}\n",
             self.proofing.check_duplicate_words
@@ -929,6 +1257,38 @@ impl Preferences {
     }
 
     /// Parse preferences from an INI string, validating known keys and ignoring unknown keys.
+    /// What was changed from `before` to `now`, applied to `self`: two windows can keep their preferences in
+    /// one file without undoing each other's changes.
+    pub fn with_changes(&self, before: &Self, now: &Self) -> Self {
+        /// The lines by section and key, and by word where a key has several lines.
+        fn lines(prefs: &Preferences) -> BTreeMap<(String, String), String> {
+            let text = prefs.to_ini_string();
+            let mut section = "";
+            let mut out = BTreeMap::new();
+            for line in text.lines() {
+                if line.starts_with('[') {
+                    section = line;
+                } else if let Some((key, value)) = line.split_once(" = ") {
+                    let word = value.split('\t').next().filter(|_| key == "quick_correct_word").unwrap_or("");
+                    out.insert((section.to_string(), format!("{key} {word}")), line.to_string());
+                }
+            }
+            out
+        }
+        let (mut all, before, now) = (lines(self), lines(before), lines(now));
+        all.retain(|key, _| now.contains_key(key) || !before.contains_key(key));
+        for (key, line) in now {
+            if before.get(&key) != Some(&line) {
+                all.insert(key, line);
+            }
+        }
+        let mut text = String::new();
+        for ((section, _), line) in all {
+            text.push_str(&format!("{section}\n{line}\n"));
+        }
+        Self::from_ini_str(&text).unwrap_or_else(|_| self.clone())
+    }
+
     pub fn from_ini_str(input: &str) -> Result<Self, PrefsError> {
         let mut prefs = Self::default();
         let mut section = String::new();
@@ -964,9 +1324,30 @@ impl Preferences {
                 ("display", "show_table_gridlines") => {
                     prefs.display.show_table_gridlines = parse_bool_val(val).ok_or_else(invalid)?;
                 }
+                ("display", "table_guides") => {
+                    prefs.display.table_guides = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("display", "column_guides") => {
+                    prefs.display.column_guides = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("display", "header_footer_guides") => {
+                    prefs.display.header_footer_guides = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("display", "toolbars") => {
+                    let names = val.split(',').map(str::trim).filter(|n| !n.is_empty());
+                    prefs.display.toolbars = names.map(str::to_string).collect();
+                }
+                ("display", "web_page_warning") => {
+                    prefs.display.web_page_warning = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("display", "shadow_cursor") => {
+                    prefs.display.shadow_cursor = parse_bool_val(val).ok_or_else(invalid)?;
+                }
                 ("display", "blinking_cursor") => {
                     prefs.display.blinking_cursor = parse_bool_val(val).ok_or_else(invalid)?;
                 }
+                ("display", "show_ruler") => prefs.display.show_ruler = parse_bool_val(val).ok_or_else(invalid)?,
+                ("display", "show_symbols") => prefs.display.show_symbols = parse_bool_val(val).ok_or_else(invalid)?,
                 ("display", "show_reveal_codes_on_new") => {
                     prefs.display.show_reveal_codes_on_new =
                         parse_bool_val(val).ok_or_else(invalid)?;
@@ -1042,6 +1423,11 @@ impl Preferences {
                     prefs.files.supplemental_macros_dir = unescape_ini_val(val);
                 }
                 ("files", "styles_dir") => prefs.files.styles_dir = unescape_ini_val(val),
+                ("file_menu", key) => {
+                    if prefs.file_menu.set(key, &unescape_ini_val(val)).is_none() {
+                        return Err(invalid());
+                    }
+                }
                 ("summary", "default_subject_text") => {
                     prefs.summary.default_subject_text = unescape_ini_val(val);
                 }
@@ -1153,6 +1539,15 @@ impl Preferences {
                 ("proofing", "spell_as_you_go") => {
                     prefs.proofing.spell_as_you_go = parse_bool_val(val).ok_or_else(invalid)?;
                 }
+                ("proofing", "grammar_as_you_go") => {
+                    prefs.proofing.grammar_as_you_go = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("proofing", "prompt_as_you_go") => {
+                    prefs.proofing.prompt_as_you_go = parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("proofing", "writing_style") => prefs.proofing.writing_style = unescape_ini_val(val),
+                ("proofing", "writing_formality") => prefs.proofing.writing_formality = unescape_ini_val(val),
+                ("proofing", "grammar_classes") => prefs.proofing.grammar_classes = unescape_ini_val(val),
                 ("proofing", "quick_correct_enabled") => {
                     prefs.proofing.quick_correct_enabled =
                         parse_bool_val(val).ok_or_else(invalid)?;
@@ -1172,6 +1567,20 @@ impl Preferences {
                 ("proofing", "quick_correct_double_space") => {
                     prefs.proofing.quick_correct_double_space =
                         parse_bool_val(val).ok_or_else(invalid)?;
+                }
+                ("proofing", "quick_correct_off") => {
+                    prefs.proofing.quick_correct_off =
+                        val.split(',').map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).collect();
+                }
+                ("proofing", "quick_correct_word") if !val.is_empty() => {
+                    let (word, with) = val.split_once('\t').map_or((val, None), |(a, b)| (a, Some(b.to_string())));
+                    prefs.proofing.quick_correct_words.push((word.trim().to_string(), with));
+                }
+                ("proofing", "quick_correct_sentence_spaces") => {
+                    prefs.proofing.quick_correct_sentence_spaces = val.to_string();
+                }
+                ("proofing", "quick_correct_quotes") => {
+                    prefs.proofing.quick_correct_quotes = val.to_string();
                 }
                 ("proofing", "check_duplicate_words") => {
                     prefs.proofing.check_duplicate_words =
@@ -1237,6 +1646,23 @@ mod tests {
         // Unknown keys/sections are tolerated for forward compatibility.
         let extended = format!("{ini}\n[future_section]\nnew_key = 42\n");
         assert_eq!(Preferences::from_ini_str(&extended).unwrap(), prefs);
+    }
+
+    #[test]
+    fn two_windows_keep_their_preferences_in_one_file() {
+        let word = |w: &str, with: &str| (w.to_string(), Some(with.to_string()));
+        let mut before = Preferences::default();
+        before.proofing.quick_correct_words = vec![word("a", "1"), word("b", "2")];
+        let (mut other, mut now) = (before.clone(), before.clone());
+        other.display.shadow_cursor = false;
+        other.proofing.quick_correct_words = vec![word("b", "2"), word("c", "3")];
+        now.display.toolbars = vec!["Font".into(), "Tables".into()];
+        now.proofing.quick_correct_words.push(word("d", "4"));
+        let both = other.with_changes(&before, &now);
+        assert!(!both.display.shadow_cursor);
+        assert_eq!(both.display.toolbars, now.display.toolbars);
+        assert_eq!(both.proofing.quick_correct_words, [word("b", "2"), word("c", "3"), word("d", "4")]);
+        assert_eq!(before.with_changes(&before, &before), before);
     }
 
     #[test]

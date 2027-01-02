@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.skgsara.wordexact</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>wordexact</name>
+  <summary>Write and edit WordPerfect documents</summary>
+  <developer id="io.github.skgsara">
+    <name>The wordexact contributors</name>
+  </developer>
+  <description>
+    <p>
+      wordexact is a word processor that reads and writes the files of WordPerfect 6 to 8 and
+      imports those of WordPerfect 4.2 and 5. Its menus, keys and Reveal Codes pane follow
+      WordPerfect 8.1 for Linux.
+    </p>
+    <ul>
+      <li>Reveal Codes: see and edit every formatting code in the text</li>
+      <li>Tables with formulas, columns, styles, footnotes, graphics boxes and equations</li>
+      <li>Mail merge, macros, spell checking, and contents, index and lists</li>
+      <li>Export to PDF, PostScript, RTF, HTML and plain text</li>
+    </ul>
+    <p>
+      It is an independent program, written without any code of the original, and it is not
+      finished: keep a copy of documents that matter.
+    </p>
+  </description>
+  <launchable type="desktop-id">wordexact.desktop</launchable>
+  <url type="homepage">https://github.com/skgsara/wordexact</url>
+  <url type="bugtracker">https://github.com/skgsara/wordexact/issues</url>
+  <provides>
+    <binary>wordexact</binary>
+    <binary>wordexact-cli</binary>
+    <mediatype>application/vnd.wordperfect</mediatype>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>

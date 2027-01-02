@@ -1,21 +1,13 @@
 //! Selecting, moving, resizing and editing graphics boxes, and editing the text of headers,
 //! footers, watermarks and notes.
 
-use crate::dialogs::{border_choice, choice_to_border_style, parse_rgb_hex, run_modal};
 use crate::state::AppState;
-use fltk::button::{Button, ReturnButton};
 use fltk::draw;
-use fltk::enums::{Align, Color, Cursor};
-use fltk::frame::Frame;
-use fltk::input::{FloatInput, Input, MultilineInput};
-use fltk::menu::Choice;
-use fltk::prelude::*;
-use fltk::window::Window;
+use fltk::enums::{Color, Cursor};
 use std::cell::RefCell;
 use std::rc::Rc;
 use wp_core::native_graphics::BoxSpec;
-use wp_core::part_text::PartKind;
-use wp_core::{BoxAnchor, NoteKind, Wpu};
+use wp_core::BoxAnchor;
 use wp_render::{CanvasHit, DirtyRect};
 
 const HANDLE_PX: i32 = 7;
@@ -60,14 +52,15 @@ impl Grip {
     }
 }
 
+/// Around the outline `r` of a box, where WP 8.1 has them.
 fn handles(r: DirtyRect) -> [(i32, i32, Grip); 8] {
-    let xs = [r.x - HANDLE_PX, r.x + (r.w - HANDLE_PX) / 2, r.x + r.w];
-    let ys = [r.y - HANDLE_PX, r.y + (r.h - HANDLE_PX) / 2, r.y + r.h];
+    let xs = [r.x - HANDLE_PX, r.x + (r.w + 1 - HANDLE_PX).div_euclid(2), r.x + r.w];
+    let ys = [r.y - HANDLE_PX, r.y + (r.h + 1 - HANDLE_PX).div_euclid(2), r.y + r.h];
     let places = [(0, 0), (1, 0), (2, 0), (0, 1), (2, 1), (0, 2), (1, 2), (2, 2)];
     places.map(|(i, j)| (xs[i], ys[j], Grip { left: i == 0, right: i == 2, top: j == 0, bottom: j == 2 }))
 }
 
-/// Draw the handles of a selected box, with the canvas at `(ox, oy)`.
+/// Draw the handles around the outline of a selected box, with the canvas at `(ox, oy)`.
 pub fn draw_handles(r: DirtyRect, ox: i32, oy: i32) {
     draw::set_draw_color(Color::Black);
     for (x, y, _) in handles(r) {
@@ -117,12 +110,12 @@ impl AppState {
 
     /// What the mouse would do to the selected box at this place.
     pub fn grip_at_px(&self, x: i32, y: i32) -> Option<Grip> {
-        let (_, r) = self.selected_box()?;
+        let (at, r) = self.selected_box()?;
         if !matches!(self.hit_test(x, y), CanvasHit::Document { .. }) {
             return None;
         }
         let on = |(hx, hy, _): &(i32, i32, Grip)| contains(DirtyRect { x: *hx, y: *hy, w: HANDLE_PX, h: HANDLE_PX }, x, y);
-        let handle = handles(r).into_iter().find(on).map(|h| h.2);
+        let handle = handles(self.rendered().box_outline_px(at).unwrap_or(r)).into_iter().find(on).map(|h| h.2);
         handle.or(contains(r, x, y).then(Grip::default))
     }
 
@@ -235,39 +228,15 @@ impl AppState {
         self.selected_box().map(|b| b.0).or_else(near)
     }
 
-    pub fn apply_box_settings(&mut self, at: usize, new: BoxSettings) {
-        self.box_edit("Changed box", |doc| {
-            if let Some(text) = &new.text {
-                doc.set_part_text(at, text);
-            }
-            if doc.caption_text(at).unwrap_or_default() != new.caption {
-                doc.set_box_caption(at, &new.caption);
-            }
-            doc.change_box(at, |b| *b = BoxSpec { caption_pid: b.caption_pid, text_pid: b.text_pid, ..new.spec });
-            at
-        });
-    }
-
     /// The code whose text the Edit button of a dialog changes: the header, footer or watermark in
     /// force at the cursor, or the note at or after it.
     pub fn part_to_edit(&self, part: EditPart) -> Option<usize> {
         let doc = self.document();
         match part {
             EditPart::Header(subgroup) => doc.header_code_near(doc.cursor(), subgroup),
-            EditPart::Note(kind) => {
-                let notes = doc.list_notes(Some(kind));
-                let next = notes.iter().find(|n| n.0 >= doc.cursor());
-                next.or(notes.last()).map(|n| n.0)
-            }
         }
     }
 
-    pub fn set_part_text(&mut self, at: usize, text: &str) {
-        self.apply_m1_edit("Changed text", |doc, sel| {
-            *sel = None;
-            doc.set_part_text(at, text);
-        });
-    }
 }
 
 /// What the Edit button of the header, watermark and note dialogs asks for.
@@ -275,169 +244,20 @@ impl AppState {
 pub enum EditPart {
     /// Subgroup of the `0xD6` code: header A and B, footer A and B, watermark A and B.
     Header(u8),
-    Note(NoteKind),
 }
 
-/// Ask for the new text of the part at `at` and set it. Returns `false` if nothing changed.
+/// Open the editing window of the part that `part` names. Returns `false` if there is none.
 pub fn edit_part(st: &Rc<RefCell<AppState>>, part: EditPart) -> bool {
     let found = {
         let st = st.borrow();
         st.part_to_edit(part).and_then(|at| Some((at, st.document().part_text(at)?)))
     };
     let Some((at, (kind, text))) = found else {
-        crate::dialogs::show_error_dialog("The document has none of these at the cursor. Use OK to create one.");
+        crate::dialogs::show_error_dialog("The document has none of these at the cursor. Use Create to make one.");
         return false;
     };
-    let name = match kind {
-        PartKind::Header => "Header",
-        PartKind::Footer => "Footer",
-        PartKind::Watermark => "Watermark",
-        PartKind::Endnote => "Endnote",
-        _ => "Footnote",
-    };
-    let Some(new) = show_text_dialog(&format!("Edit {name}"), &text) else { return false };
-    if new == text {
-        return false;
-    }
-    st.borrow_mut().set_part_text(at, &new);
-    true
-}
-
-fn show_text_dialog(title: &str, text: &str) -> Option<String> {
-    let mut win = Window::default().with_size(440, 230).with_label(title);
-    win.make_modal(true);
-    let mut hint = Frame::new(14, 8, 412, 20, "Codes and formatting between unchanged text are kept.");
-    hint.set_align(Align::Left | Align::Inside);
-    let mut input = MultilineInput::new(14, 32, 412, 146, "");
-    input.set_value(text);
-    let ok = ReturnButton::new(262, 190, 78, 28, "OK");
-    let cancel = Button::new(348, 190, 78, 28, "Cancel");
-    let _ = input.take_focus();
-    run_modal(win, ok, cancel).then(|| input.value())
-}
-
-/// What the Edit Box dialog returns.
-#[derive(Debug, Clone)]
-pub struct BoxSettings {
-    pub spec: BoxSpec,
-    pub text: Option<String>,
-    pub caption: String,
-}
-
-const WRAPS: [u8; 7] = [5, 1, 2, 0, 3, 6, 0x15];
-
-/// Settings of an existing box. Those the user leaves alone stay exactly as they are.
-pub fn show_edit_box_dialog(spec: &BoxSpec, text: Option<&str>, caption: &str) -> Option<BoxSettings> {
-    let inches = |v: i32| format!("{:.3}", Wpu(v).to_inches());
-    let mut win = Window::default().with_size(440, 372).with_label("Edit Box");
-    win.make_modal(true);
-
-    let mut body = MultilineInput::new(90, 14, 336, 90, "Text:");
-    match text {
-        Some(t) => body.set_value(t),
-        None => body.deactivate(),
-    }
-    let size = |x, y, label, (kind, v): (u8, u16)| {
-        let mut f = FloatInput::new(x, y, 90, 24, label);
-        f.set_value(&if kind == 0 { inches(i32::from(v)) } else { "0".to_string() });
-        f.set_tooltip("Inches; 0 for the size of the content");
-        f
-    };
-    let w_in = size(90, 114, "Width (in):", spec.width);
-    let h_in = size(336, 114, "Height (in):", spec.height);
-
-    let character = spec.anchor() == BoxAnchor::Character;
-    let choice = |x, y, w, label, items: &str, value: i32| {
-        let mut c = Choice::new(x, y, w, 24, label);
-        c.add_choice(items);
-        c.set_value(value);
-        c
-    };
-    let mut h_ch = choice(90, 148, 110, "Horizontal:", "Left|Right|Center|Full", i32::from(spec.h_flags >> 2 & 3));
-    let mut h_off = FloatInput::new(336, 148, 90, 24, "Offset (in):");
-    h_off.set_value(&inches(i32::from(spec.h_offset)));
-    let v_items = if character { "Top|Bottom|Center|Baseline" } else { "Top|Bottom|Center|Full" };
-    let mut v_ch = choice(90, 182, 110, "Vertical:", v_items, i32::from(spec.v_flags >> 2 & 3));
-    let mut v_off = FloatInput::new(336, 182, 90, 24, "Offset (in):");
-    v_off.set_value(&inches(i32::from(spec.v_offset)));
-    if character {
-        h_ch.deactivate();
-        h_off.deactivate();
-    }
-    if spec.anchor() == BoxAnchor::Paragraph {
-        v_ch.deactivate();
-    }
-
-    let wrap = WRAPS.iter().position(|&w| w == spec.wrap).map_or(-1, |i| i as i32);
-    let wraps = "Square Both|Square Left|Square Right|Square Largest|Neither Side|Through Text|Contour Both";
-    let wrap_ch = choice(90, 216, 160, "Wrap:", wraps, wrap);
-    let border_ch = choice(90, 250, 160, "Border:", "(Unchanged)|None|Single|Double|Thick|Dashed|Dotted", 0);
-    let mut fill_in = Input::new(336, 250, 90, 24, "Fill RGB:");
-    let fill = spec.fill.map_or(String::new(), |[r, g, b]| format!("#{r:02X}{g:02X}{b:02X}"));
-    fill_in.set_value(&fill);
-    let mut cap_in = Input::new(90, 286, 336, 24, "Caption:");
-    cap_in.set_value(caption);
-
-    let ok = ReturnButton::new(258, 330, 80, 28, "OK");
-    let cancel = Button::new(346, 330, 80, 28, "Cancel");
-    let before: Vec<String> = [&w_in, &h_in, &h_off, &v_off].iter().map(|f| f.value()).collect();
-    if !run_modal(win, ok, cancel) {
-        return None;
-    }
-
-    let mut new = spec.clone();
-    let changed = |f: &FloatInput, i: usize| {
-        let v = f.value();
-        (v != before[i]).then(|| v.trim().parse::<f64>().ok().map(|n| Wpu::from_inches(n).0)).flatten()
-    };
-    for (size, field, i) in [(&mut new.width, &w_in, 0), (&mut new.height, &h_in, 1)] {
-        if let Some(v) = changed(field, i) {
-            *size = if v > 0 { (0, v.clamp(MIN_SIDE_WPU, 0xFFFF) as u16) } else { (1, size.1) };
-        }
-    }
-    let align = |flags: &mut u8, c: &Choice| {
-        if c.value() != i32::from(*flags >> 2 & 3) {
-            // From the margins, as an absolute place has no sides.
-            *flags = *flags & !0x0F | (c.value().clamp(0, 3) as u8) << 2 | (*flags & 3).max(1);
-        }
-    };
-    align(&mut new.h_flags, &h_ch);
-    align(&mut new.v_flags, &v_ch);
-    for (offset, field, i) in [(&mut new.h_offset, &h_off, 2), (&mut new.v_offset, &v_off, 3)] {
-        if let Some(v) = changed(field, i) {
-            *offset = v.clamp(-32_768, 32_767) as i16;
-        }
-    }
-    if let Some(&w) = usize::try_from(wrap_ch.value()).ok().and_then(|i| WRAPS.get(i)) {
-        new.wrap = w;
-    }
-    if border_ch.value() > 0 {
-        new.set_border(border_choice(choice_to_border_style(border_ch.value() - 1)));
-    }
-    if fill_in.value() != fill {
-        new.fill = parse_rgb_hex(&fill_in.value());
-        if new.fill != spec.fill {
-            new.fill_pattern = None;
-        }
-    }
-    Some(BoxSettings { spec: new, text: text.map(|_| body.value()), caption: cap_in.value() })
-}
-
-/// Edit the box at `at`, or the selected or nearest one.
-pub fn edit_box(st: &Rc<RefCell<AppState>>, at: Option<usize>) -> bool {
-    let at = at.or_else(|| st.borrow().box_to_edit());
-    let found = at.and_then(|at| {
-        let st = st.borrow();
-        let doc = st.document();
-        Some((at, doc.box_at(at)?, doc.part_text(at).map(|p| p.1), doc.caption_text(at).unwrap_or_default()))
-    });
-    let Some((at, spec, text, caption)) = found else {
-        crate::dialogs::show_error_dialog("There is no graphics box in this document.");
-        return false;
-    };
-    let Some(new) = show_edit_box_dialog(&spec, text.as_deref(), &caption) else { return false };
-    st.borrow_mut().apply_box_settings(at, new);
-    true
+    let _ = (kind, text);
+    st.borrow_mut().open_part_view(at, false)
 }
 
 #[cfg(test)]
@@ -474,6 +294,10 @@ mod tests {
         assert_eq!(st.grip_at_px(r.x + 5, r.y + 5), Some(Grip::default()));
         let corner = Grip { right: true, bottom: true, ..Grip::default() };
         assert_eq!(st.grip_at_px(r.x + r.w + 2, r.y + r.h + 2), Some(corner));
+        // As in WP's window for a box of 175 x 104 pixels at (575, 231) with a caption of 39 more.
+        let places = handles(DirtyRect { x: 574, y: 230, w: 178, h: 146 }).map(|(x, y, _)| (x, y));
+        let wp = [(567, 223), (660, 223), (752, 223), (567, 300), (752, 300), (567, 376), (660, 376), (752, 376)];
+        assert_eq!(places, wp);
 
         st.drag_selected_box(Grip::default(), 100, 40, 0, 0);
         let (_, moved) = st.selected_box().unwrap();

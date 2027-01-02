@@ -4,10 +4,8 @@
 //! deterministic `LF`-only output with optional `fixed_date` overrides for CI parity.
 
 use crate::sheet::LabelForm;
-use crate::chart::{VectorScene, VectorShape};
 use crate::codes::{
-    AdvanceKind, BorderEdgeStyle, BoxAnchor, BoxHorizAlign, BoxVertAlign, BoxWrapType,
-    GraphicsBoxDef, GraphicsBoxKind, Token,
+    AdvanceKind, Token,
 };
 use crate::document::Document;
 use crate::merge_codes::{cmd, MergeCode};
@@ -240,6 +238,8 @@ pub struct MergeOptions {
     pub remove_blank_lines_from_empty_fields: bool,
     pub record_range: Option<(usize, usize)>,
     pub filter: Option<String>,
+    /// What WP's Select Records dialog chooses.
+    pub selection: Option<crate::merge_select::RecordSelection>,
     pub copies_per_record: usize,
     /// Optional fixed date string (e.g., `"December 30, 2026"`) for deterministic CI output.
     pub fixed_date: Option<String>,
@@ -252,10 +252,15 @@ impl Default for MergeOptions {
             remove_blank_lines_from_empty_fields: true,
             record_range: None,
             filter: None,
+            selection: None,
             copies_per_record: 1,
             fixed_date: None,
         }
     }
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// Summary statistics returned by `execute_mail_merge`.
@@ -269,6 +274,9 @@ pub struct MergeReport {
     /// What the form asked for and did not get.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// How often PRINT sent the text made so far to the printer.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub printed: usize,
 }
 
 /// Execute a WP Mail Merge combining a Form `Document` with a `MergeDataSource`.
@@ -291,6 +299,12 @@ pub fn execute_mail_merge_with_host(
         return Err(MergeError::EmptyDataSource);
     }
 
+    let selected = selected_records(data, opts)?;
+    run_merge(form, data, selected, opts, host)
+}
+
+/// The places of the records that `opts` chooses.
+pub fn selected_records(data: &MergeDataSource, opts: &MergeOptions) -> Result<Vec<usize>, MergeError> {
     let filter_ast = if let Some(ref expr) = opts.filter {
         let trimmed = expr.trim();
         if trimmed.is_empty() {
@@ -318,13 +332,17 @@ pub fn execute_mail_merge_with_host(
         selected.push(idx);
     }
 
+    if let Some(selection) = &opts.selection {
+        let chosen = selection.select(data);
+        selected.retain(|i| chosen.binary_search(i).is_ok());
+    }
+
     if let Some((start, end)) = opts.record_range {
         if selected.is_empty() {
             return Err(MergeError::EmptyRange { start, end });
         }
     }
-
-    run_merge(form, data, selected, opts, host)
+    Ok(selected)
 }
 
 /// Evaluate a boolean merge condition (`field="val"`, `num>=10`, `state!="NY"`, `city CONTAINS "San"`).
@@ -520,6 +538,31 @@ pub struct EnvelopeSpec {
     pub mailing_address: String,
     pub include_postnet: bool,
     pub postnet_zip: Option<String>,
+    /// The bar code stands below the mailing address and not above it.
+    #[serde(default)]
+    pub postnet_below: bool,
+    /// Name of the paper definition; empty for that of WP for the size.
+    #[serde(default)]
+    pub name: String,
+    /// Left edge and top of the two addresses; `None` for WP's own places.
+    #[serde(default)]
+    pub return_at: Option<(i32, i32)>,
+    #[serde(default)]
+    pub mail_at: Option<(i32, i32)>,
+    /// Font and size in fiftieths of a point, if it is not that of the document.
+    #[serde(default)]
+    pub return_font: Option<(String, u32)>,
+    #[serde(default)]
+    pub mail_font: Option<(String, u32)>,
+}
+
+impl EnvelopeSpec {
+    /// Where the return and the mailing address start. Live WP 8.1 has 0.25 and 0.29 inches, and on an envelope
+    /// COM 10 4.5 and 2.063 inches; other sizes get the same part of their width and height.
+    pub fn places(&self) -> ((i32, i32), (i32, i32)) {
+        let (w, h) = self.size.dimensions_wpu();
+        (self.return_at.unwrap_or((300, 348)), self.mail_at.unwrap_or((w * 9 / 19, h / 2)))
+    }
 }
 
 impl Default for EnvelopeSpec {
@@ -530,6 +573,12 @@ impl Default for EnvelopeSpec {
             mailing_address: String::new(),
             include_postnet: true,
             postnet_zip: None,
+            postnet_below: false,
+            name: String::new(),
+            return_at: None,
+            mail_at: None,
+            return_font: None,
+            mail_font: None,
         }
     }
 }
@@ -538,6 +587,8 @@ impl Default for EnvelopeSpec {
 pub fn detect_mailing_address(doc: &Document) -> Option<String> {
     let text = doc.plain_text();
     let lines: Vec<&str> = text.lines().collect();
+    // Without a ZIP code some lines are taken for an address only if none is a sentence.
+    let sentences = |block: &[String]| block.iter().any(|l| l.ends_with(['.', '!', '?', ':']) || l.chars().count() > 50);
     let mut best: Vec<String> = Vec::new();
     let mut cur: Vec<String> = Vec::new();
     for line in lines {
@@ -547,7 +598,7 @@ pub fn detect_mailing_address(doc: &Document) -> Option<String> {
                 if cur.iter().any(|l| extract_zip_digits(l).is_some()) {
                     return Some(cur.join("\n"));
                 }
-                if best.is_empty() {
+                if best.is_empty() && !sentences(&cur) {
                     best = cur.clone();
                 }
             }
@@ -559,7 +610,7 @@ pub fn detect_mailing_address(doc: &Document) -> Option<String> {
         }
     }
     if cur.len() >= 2 && cur.len() <= 6 {
-        if cur.iter().any(|l| extract_zip_digits(l).is_some()) || best.is_empty() {
+        if cur.iter().any(|l| extract_zip_digits(l).is_some()) || (best.is_empty() && !sentences(&cur)) {
             best = cur;
         }
     }
@@ -596,130 +647,48 @@ pub fn extract_zip_digits(text: &str) -> Option<String> {
     best
 }
 
-/// Encode a USPS POSTNET barcode into pure-integer WPG 2.0 vector bytes.
-pub fn encode_postnet_wpg2(zip_raw: &str) -> Option<Vec<u8>> {
-    let digits: Vec<u8> = zip_raw
-        .bytes()
-        .filter(|b| b.is_ascii_digit())
-        .map(|b| b - b'0')
-        .collect();
-    let payload: Vec<u8> = match digits.len() {
-        5 | 9 | 11 => digits,
-        n if n > 11 => digits[..11].to_vec(),
-        n if n >= 5 => digits[..5].to_vec(),
-        _ => return None,
-    };
-    let sum: u32 = payload.iter().map(|&d| d as u32).sum();
-    let check = ((10 - (sum % 10)) % 10) as u8;
-    let mut full = payload;
-    full.push(check);
-
-    const PATTERNS: [[u8; 5]; 10] = [
-        [1, 1, 0, 0, 0], // 0
-        [0, 0, 0, 1, 1], // 1
-        [0, 0, 1, 0, 1], // 2
-        [0, 0, 1, 1, 0], // 3
-        [0, 1, 0, 0, 1], // 4
-        [0, 1, 0, 1, 0], // 5
-        [0, 1, 1, 0, 0], // 6
-        [1, 0, 0, 0, 1], // 7
-        [1, 0, 0, 1, 0], // 8
-        [1, 0, 1, 0, 0], // 9
-    ];
-
-    let mut bars: Vec<u8> = Vec::with_capacity(full.len() * 5 + 2);
-    bars.push(1); // Start frame bar (tall)
-    for d in full {
-        bars.extend_from_slice(&PATTERNS[d as usize]);
-    }
-    bars.push(1); // Stop frame bar (tall)
-
-    // Standard USPS POSTNET dimensions in WPU (1200 WPU/in):
-    // bar width ≈ 0.020" (24 WPU), pitch ≈ 0.045" (54 WPU), tall ≈ 0.125" (150 WPU), short ≈ 0.050" (60 WPU).
-    let pitch = 54i32;
-    let bar_w = 24i32;
-    let tall_h = 150i32;
-    let short_h = 60i32;
-    let total_w = (bars.len() as i32) * pitch + bar_w;
-    let mut shapes = Vec::with_capacity(bars.len());
-    for (i, &tall) in bars.iter().enumerate() {
-        let h = if tall == 1 { tall_h } else { short_h };
-        let x = (i as i32) * pitch;
-        let y = tall_h - h;
-        shapes.push(VectorShape::Rect {
-            x,
-            y,
-            w: bar_w,
-            h,
-            radius_wpu: 0,
-            fill_rgb: Some([0, 0, 0]),
-            stroke_rgb: None,
-            stroke_wpu: 0,
-        });
-    }
-    let scene = VectorScene {
-        width_wpu: total_w,
-        height_wpu: tall_h,
-        bg_rgb: Some([255, 255, 255]),
-        shapes,
-    };
-    Some(scene.to_wpg2_bytes())
-}
-
 /// Build a standalone envelope `Document` formatted with exact paper size, advances, and optional POSTNET barcode.
 pub fn build_envelope_document(spec: &EnvelopeSpec) -> Document {
     let (w, h) = spec.size.dimensions_wpu();
+    let known = crate::paper::Paper::standard().into_iter().find(|p| p.envelope && (p.width_wpu, p.height_wpu) == (w, h));
+    let name = if spec.name.is_empty() { known.map_or("Envelope".into(), |p| p.name) } else { spec.name.clone() };
+    let (from, to) = spec.places();
     let mut doc = Document::new();
-    doc.insert_paper_size(Wpu(w), Wpu(h));
-    doc.insert_token(Token::MarginLeft(Wpu(300)));
-    doc.insert_token(Token::MarginRight(Wpu(300)));
-    doc.insert_token(Token::MarginTop(Wpu(300)));
+    // The codes of live WP 8.1 in its order: margins, paper, the return address, a left margin for the mailing
+    // address and an Advance to its place.
+    doc.insert_token(Token::MarginTop(Wpu(from.1.min(h / 2))));
     doc.insert_token(Token::MarginBottom(Wpu(300)));
-
-    if !spec.return_address.trim().is_empty() {
-        for (i, line) in spec.return_address.lines().enumerate() {
+    doc.insert_token(Token::MarginLeft(Wpu(from.0.min(w - 600))));
+    doc.insert_token(Token::MarginRight(Wpu(300)));
+    doc.insert_paper(&crate::paper::Paper::new(&name, w, h, true));
+    let write = |doc: &mut Document, text: &str, font: &Option<(String, u32)>| {
+        if let Some((family, size)) = font {
+            doc.insert_font_face(family, Some(*size));
+        }
+        for (i, line) in text.lines().enumerate() {
             if i > 0 {
                 doc.insert_token(Token::HardReturn);
             }
             doc.insert_str(line.trim_end());
         }
+    };
+    if !spec.return_address.trim().is_empty() {
+        write(&mut doc, &spec.return_address, &spec.return_font);
     }
-
-    let mail_x = (w * 42) / 100; // ~4.0" on #10 envelope
-    let mail_y = (h * 45) / 100; // ~1.85"–2.0" on #10 envelope
     doc.insert_token(Token::HardReturn);
-    doc.insert_advance(AdvanceKind::FromTopEdge, mail_y);
-    doc.insert_token(Token::MarginLeft(Wpu(mail_x)));
+    doc.insert_token(Token::MarginLeft(Wpu(to.0.min(w - 600))));
+    doc.insert_advance(AdvanceKind::FromTopEdge, to.1);
 
-    if spec.include_postnet {
-        let zip = spec
-            .postnet_zip
-            .clone()
-            .or_else(|| extract_zip_digits(&spec.mailing_address));
-        if let Some(z) = zip {
-            if let Some(wpg) = encode_postnet_wpg2(&z) {
-                let mut bdef = GraphicsBoxDef::default();
-                bdef.kind = GraphicsBoxKind::Image;
-                bdef.anchor = BoxAnchor::Paragraph;
-                bdef.horiz_align = BoxHorizAlign::Left;
-                bdef.vert_align = BoxVertAlign::Top;
-                bdef.wrap = BoxWrapType::NeitherSide;
-                bdef.width_wpu = 3400;
-                bdef.height_wpu = 190;
-                bdef.outside_space_wpu = 40;
-                bdef.inside_pad_wpu = 0;
-                bdef.border = BorderEdgeStyle::none();
-                let _ = doc.insert_image_box(&wpg, bdef, None);
-                doc.insert_token(Token::HardReturn);
-            }
-        }
-    }
-
-    for (i, line) in spec.mailing_address.lines().enumerate() {
-        if i > 0 {
+    let zip = spec.postnet_zip.clone().or_else(|| extract_zip_digits(&spec.mailing_address)).filter(|_| spec.include_postnet);
+    if let Some(z) = zip.as_ref().filter(|_| !spec.postnet_below) {
+        if doc.insert_bar_code(z) {
             doc.insert_token(Token::HardReturn);
         }
-        doc.insert_str(line.trim_end());
+    }
+    write(&mut doc, &spec.mailing_address, &spec.mail_font);
+    if let Some(z) = zip.as_ref().filter(|_| spec.postnet_below) {
+        doc.insert_token(Token::HardReturn);
+        doc.insert_bar_code(z);
     }
 
     doc.move_cursor_doc_start();
@@ -1070,6 +1039,8 @@ pub fn sort_document(doc: &mut Document, opts: &SortOptions) -> Result<usize, Me
                     cur.push(t);
                 }
             }
+            // The line end of the last line stays at the end.
+            let ends = cur.is_empty() && !records.is_empty();
             if !cur.is_empty() {
                 records.push(cur);
             }
@@ -1080,6 +1051,9 @@ pub fn sort_document(doc: &mut Document, opts: &SortOptions) -> Result<usize, Me
                     rebuilt.push(Token::HardReturn);
                 }
                 rebuilt.extend(rec);
+            }
+            if ends {
+                rebuilt.push(Token::HardReturn);
             }
             let end_len = doc.tokens().len();
             doc.replace_range_with_tokens(min_c, end_len, &rebuilt);
@@ -1107,6 +1081,11 @@ pub fn sort_document(doc: &mut Document, opts: &SortOptions) -> Result<usize, Me
                     cur.push(t);
                 }
             }
+            // Line ends behind the last paragraph stay at the end.
+            let mut behind = Vec::new();
+            while cur.last() == Some(&Token::HardReturn) {
+                behind.extend(cur.pop());
+            }
             if !cur.is_empty() {
                 records.push(cur);
             }
@@ -1119,6 +1098,7 @@ pub fn sort_document(doc: &mut Document, opts: &SortOptions) -> Result<usize, Me
                 }
                 rebuilt.extend(rec);
             }
+            rebuilt.extend(behind);
             let end_len = doc.tokens().len();
             doc.replace_range_with_tokens(min_c, end_len, &rebuilt);
             doc.move_cursor_doc_start();
@@ -1506,20 +1486,16 @@ mod tests {
 
     #[test]
     fn postnet_envelope_labels_and_sort_work() {
-        let wpg = encode_postnet_wpg2("84057-1234").expect("postnet WPG2");
-        let decoded = crate::graphics::decode_wpg2(&wpg).expect("decode postnet WPG2");
-        // Start + (9 + 1 check) * 5 + Stop = 52 bars
-        assert_eq!(decoded.primitives.len(), 52);
-
         let env = build_envelope_document(&EnvelopeSpec {
             size: EnvelopeSize::Com10,
             return_address: "wordexact Labs\nOrem, UT 84057".to_string(),
             mailing_address: "Alice Smith\n100 Main St\nBoston, MA 02110".to_string(),
             include_postnet: true,
             postnet_zip: None,
+            ..EnvelopeSpec::default()
         });
         assert_eq!(env.page().width, Wpu(11_400));
-        assert!(env.reveal_codes_string().contains("[Box]"));
+        assert!(env.reveal_codes_string().contains("[Bar Code]"));
 
         let labels = build_labels_document(
             &LabelPreset::Avery5160.spec(),

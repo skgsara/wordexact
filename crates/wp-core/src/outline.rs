@@ -75,12 +75,12 @@ impl OutlinePreset {
     pub fn bullet_for_level(level: u8) -> char {
         match level.clamp(1, 8) {
             1 => '•',
-            2 => '◦',
-            3 => '▪',
+            2 => '⚬',
+            3 => '◼',
             4 => '–',
             5 => '•',
-            6 => '◦',
-            7 => '▪',
+            6 => '⚬',
+            7 => '◼',
             _ => '–',
         }
     }
@@ -175,7 +175,31 @@ pub struct OutlineStylePacket {
     pub methods: [u8; 8],
     /// Per-level marker text with every number shown as "one", e.g. `"(a)"` or `"1.1.1"`.
     pub templates: [String; 8],
+    #[serde(default)]
+    pub description: String,
+    /// WP's flag byte: `0x04` numbers only, without paragraph styles; `0x01`, `0x02` one of WP's own.
+    #[serde(default = "plain_numbers")]
+    pub flags: u8,
+    /// Packets of the paragraph styles of the levels; 0 for WP's own `Level n`.
+    #[serde(default)]
+    pub styles: [u16; 8],
 }
+
+fn plain_numbers() -> u8 {
+    crate::codes::OUTLINE_FLAGS_PLAIN_NUMBERS
+}
+
+/// WP's small round bullet, character 3 of its set 4, in a template. The plain bullet is another
+/// character of WP with the same shape in Unicode.
+pub(crate) const SMALL_BULLET: char = '\u{2219}';
+
+/// Flag bytes of definitions of the user, as WP writes them.
+const USER_STYLES: u8 = 0x20;
+const USER_NUMBERS_ONLY: u8 = 0x24;
+/// Those of WP's own: `Numbers`, `Headings`, and a bit that `Legal` and `Legal 2` have.
+const WP_NUMBERS_ONLY: u8 = crate::codes::OUTLINE_FLAGS_PLAIN_NUMBERS;
+const HEADINGS: u8 = 0x03;
+const LEGAL: u8 = 0x40;
 
 impl OutlineStylePacket {
     /// Definition whose levels print exactly what [`format_outline_marker`] prints for `preset`.
@@ -196,7 +220,88 @@ impl OutlineStylePacket {
             templates: std::array::from_fn(|i| {
                 format_outline_marker(preset, i as u8 + 1, &[1; 8])
             }),
+            description: String::new(),
+            flags: plain_numbers(),
+            styles: [0; 8],
         }
+    }
+
+    /// One of WP's own definitions as live WP 8.1 writes it (docs/re/40-tools-menu.md).
+    pub fn of_wp(preset: OutlinePreset) -> Self {
+        use OutlinePreset as P;
+        let paragraph = ["1.", "a.", "i.", "(1)", "(a)", "(i)", "1)", "a)"].map(String::from);
+        let legal = |next: &str| std::array::from_fn(|i| format!("1{}", next.repeat(i)));
+        let (hash, flags, methods, templates) = match preset {
+            P::Paragraph => (0x6520, 0x23, [0, 1, 3, 0, 1, 3, 0, 1], paragraph),
+            P::Numbers => (0x6520, WP_NUMBERS_ONLY, [0, 1, 3, 0, 1, 3, 0, 1], paragraph),
+            P::Outline => (0x2395, 0x23, [4, 2, 0, 1, 0, 1, 3, 1], ["I.", "A.", "1.", "a.", "(1)", "(a)", "i)", "a)"].map(String::from)),
+            P::Legal => (0x4444, 0x03 | LEGAL, [0; 8], legal(".1")),
+            P::Legal2 => (0xCCCC, 0x03 | LEGAL, [0, 6, 6, 6, 6, 6, 6, 6], legal(".0")),
+            P::Bullets => (0x19EF, 0x23, [0; 8], ["\u{2022}", "\u{25E6}", "-", "\u{25AA}", "*", "+", "\u{2219}", "x"].map(String::from)),
+            P::Headings => (0xD7C8, HEADINGS, [0, 0, 0, 0, 0, 0, 1, 0], ["", "", "", "", "", "1.", "a.", "1)"].map(String::from)),
+        };
+        Self { name: preset.display_name().into(), hash, methods, templates, description: String::new(), flags, styles: [0; 8] }
+    }
+
+    /// Whether the items begin with their number at the margin, as those of Legal and Legal 2 do.
+    pub fn is_legal(&self) -> bool {
+        self.flags & LEGAL != 0
+    }
+
+    /// WP's definition Headings, whose first five levels are its heading styles.
+    pub fn is_headings(&self) -> bool {
+        self.flags == HEADINGS
+    }
+
+    /// Whether items are numbers in plain paragraphs, with nothing between number and text.
+    pub(crate) fn is_numbers_only(&self) -> bool {
+        self.flags == USER_NUMBERS_ONLY || (self.flags == WP_NUMBERS_ONLY && self.name == "Numbers")
+    }
+
+    /// A definition of the user: a template for each level, in which `1`, `a`, `A`, `i`, `I` and
+    /// `0` (two digits) stand for the number of the level (see [`Self::method_of`]).
+    pub fn custom(name: &str, description: &str, templates: &[String; 8], with_styles: bool) -> Self {
+        Self {
+            name: name.trim().chars().take(30).collect(),
+            hash: crate::wpd::compute_style_hash(name),
+            methods: std::array::from_fn(|i| Self::method_of(&templates[i])),
+            templates: std::array::from_fn(|i| templates[i].chars().take(30).collect()),
+            description: description.trim().chars().take(60).collect(),
+            flags: if with_styles { USER_STYLES } else { USER_NUMBERS_ONLY },
+            styles: [0; 8],
+        }
+    }
+
+    /// The numbering method a level template asks for: that of its last number sign.
+    pub fn method_of(template: &str) -> u8 {
+        template
+            .chars()
+            .rev()
+            .find_map(|c| match c {
+                '1' => Some(0),
+                'a' => Some(1),
+                'A' => Some(2),
+                'i' => Some(3),
+                'I' => Some(4),
+                '0' => Some(6),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+
+    /// Whether this is one of WP's own definitions.
+    pub fn is_system(&self) -> bool {
+        self.flags & 0x03 != 0
+    }
+
+    /// Whether this is one of WP's own, unchanged.
+    pub(crate) fn is_wps_own(&self) -> bool {
+        OutlinePreset::from_name(&self.name).is_some_and(|p| *self == Self::of_wp(p))
+    }
+
+    /// Whether items stand in paragraph styles.
+    pub fn uses_level_styles(&self) -> bool {
+        self.flags & 0x04 == 0
     }
 
     /// Split the template of 1-based `level` into literal text and level numbers. Numbers are
@@ -304,6 +409,7 @@ pub fn outline_item_tokens(state: &OutlineState, style: &OutlineStylePacket, lev
     ))];
     for part in style.marker_parts(level) {
         match part {
+            MarkerPart::Literal(SMALL_BULLET) => out.push(Token::ExtendedChar { set: 4, char_num: 3 }),
             MarkerPart::Literal(c) => out.push(Token::Char(c)),
             MarkerPart::Number(l) => {
                 out.push(Token::RawVariable(RawVariableFunction::para_number_display_on_code(l)));
@@ -420,7 +526,6 @@ impl CounterState {
             CounterValue::new(def.levels, def.methods, [1; MAX_COUNTER_LEVELS])
         });
         c.levels = def.levels;
-        c.methods = def.methods;
         match op {
             CounterCode::Set(first, values) => {
                 for (slot, v) in c.values.iter_mut().skip(*first).zip(values) {
@@ -429,6 +534,11 @@ impl CounterState {
             }
             CounterCode::Increase(l) => c.increment_level(*l),
             CounterCode::Decrease(l) => c.decrement_level(*l),
+            CounterCode::Methods(first, methods) => {
+                for (slot, m) in c.methods.iter_mut().skip(*first).zip(methods) {
+                    *slot = *m;
+                }
+            }
             CounterCode::Display(_) => {}
         }
     }
