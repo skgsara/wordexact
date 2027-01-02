@@ -85,3 +85,91 @@ fn footnotes_may_begin_in_the_spacing_of_the_last_line() {
         assert!(page.footnote_lines.iter().all(|l| l.y_top_wpu + l.line_height_wpu <= page.body_bottom_wpu));
     }
 }
+
+/// Text that runs by itself into the last of two newspaper columns, and a hard page behind it: the page ends there,
+/// though the first column reaches the foot of the page. With both columns full a new page comes first (live WP 8.1).
+#[test]
+fn a_hard_page_in_the_last_column_ends_the_page() {
+    let (rows, _) = full_page();
+    let pages = |text: String| {
+        let mut doc = Document::new();
+        doc.insert_columns_define(ColumnType::Newspaper, 2, 600, None, 65_536);
+        doc.insert_str(&text);
+        doc.insert_token(Token::HardPage);
+        doc.insert_str("after");
+        lay(&doc).pages.len()
+    };
+    assert_eq!(pages("line\n".repeat(rows + 5)), 2);
+    assert_eq!(pages("line\n".repeat(2 * rows - 1) + "last"), 2);
+    assert_eq!(pages("line\n".repeat(2 * rows)), 3);
+}
+
+/// A box of WP's style "Equation" has a space of 100 above and below the formula as well as beside it.
+#[test]
+fn an_equation_box_has_space_on_all_sides() {
+    let mut doc = Document::new();
+    let at = doc.insert_box_named("Equation").unwrap();
+    doc.set_box_source(at, &"x".chars().map(Token::Char).collect::<Vec<_>>(), true);
+    let page = lay(&doc).pages.remove(0);
+    let b = &page.graphics_boxes[0];
+    let LayoutBoxContent::Equation(eq) = &b.content else { panic!("no equation") };
+    assert_eq!(b.height_wpu, eq.height_wpu + 200);
+}
+
+/// WP does nothing with the vertical offset of a box that stands in the line like a letter.
+#[test]
+fn a_character_box_ignores_its_vertical_offset() {
+    let placed = |offset: i32| {
+        let mut doc = Document::new();
+        doc.insert_str("left ");
+        let def = GraphicsBoxDef {
+            anchor: BoxAnchor::Character,
+            vert_align: BoxVertAlign::Baseline,
+            y_offset_wpu: offset,
+            width_wpu: 900,
+            height_wpu: 400,
+            ..GraphicsBoxDef::default()
+        };
+        doc.insert_text_box(&[Token::Char('b')], def, None);
+        doc.insert_str(" right\nbelow");
+        let page = lay(&doc).pages.remove(0);
+        (page.graphics_boxes[0].y_wpu, page.lines.iter().map(|l| l.y_top_wpu).collect::<Vec<_>>())
+    };
+    assert_eq!(placed(119), placed(0));
+    assert_eq!(placed(-200), placed(0));
+}
+
+/// A table that is wider than its room begins at the left margin, wherever it should stand.
+#[test]
+fn a_table_wider_than_its_room_begins_at_the_margin() {
+    for position in [TablePosition::Left, TablePosition::Center, TablePosition::Right] {
+        let mut doc = Document::new();
+        doc.insert_table(2, 1, Some(&[6000, 6000]), &[], None);
+        let inside = (0..doc.tokens().len()).find(|&i| { doc.set_cursor(i); doc.set_table_format(&TableFormat::default()) });
+        assert!(inside.is_some());
+        doc.set_table_format(&TableFormat { position: Some(position), ..TableFormat::default() });
+        let page = lay(&doc).pages.remove(0);
+        assert_eq!(page.table_rules.iter().map(|r| r.x0_wpu).min(), Some(1200), "{position:?}");
+    }
+}
+
+/// The dots of two leaders in a row are one row; behind text, and behind a tab without dots, a space comes
+/// first (24 documents printed by live WP).
+#[test]
+fn two_leaders_in_a_row_have_no_gap() {
+    let dots = |text: &str, leader: bool| {
+        let mut doc = Document::new();
+        let stop = |pos_wpu, dot_leader| TabStop { pos_wpu, align: TabAlign::Left, dot_leader };
+        doc.insert_tab_set(&TabSetDef { stops: vec![stop(1840, leader), stop(6000, true)], ..TabSetDef::default() });
+        doc.insert_str(text);
+        doc.insert_str("\tend");
+        let options = LayoutOptions { device: OutputDevice::PostScriptPrinter, ..LayoutOptions::default() };
+        let layout = layout_document_pages(&doc, &FallbackMetrics, &options);
+        let dots = layout.pages[0].lines[0].glyphs.iter().filter(|g| g.ch == '.').map(|g| g.x_wpu);
+        dots.filter(|x| (2900..3400).contains(x)).collect::<Vec<_>>()
+    };
+    // Places for dots are 124 apart. The first tab ends at 3040, a dot is 50 wide and a space 50.
+    assert_eq!(dots("\t", true), [2936, 3060, 3184, 3308]);
+    assert_eq!(dots("\tx", true), [2936, 3308]);
+    assert_eq!(dots("\t", false), [3184, 3308]);
+}

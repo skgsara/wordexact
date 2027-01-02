@@ -10,9 +10,63 @@
 
 use super::prefix::{WpdPrefix, PACKET_SUBDOCUMENT};
 use crate::codes::Token;
+use std::collections::BTreeMap;
+use std::rc::Rc;
 
 /// Styles that call each other deeper than this are damaged.
 const MAX_DEPTH: u8 = 4;
+/// Most codes taken from one style with those it calls, and for a whole file. Only damaged files have more.
+const MAX_CODES_OF_STYLE: usize = 4096;
+const MAX_CODES: usize = 1 << 20;
+
+/// What the styles of a file hold, read once for each.
+#[derive(Default)]
+struct Styles {
+    read: BTreeMap<u16, Rc<Style>>,
+    /// Codes put into the text so far.
+    put_in: usize,
+}
+
+#[derive(Default)]
+struct Style {
+    /// Its start codes with those of the styles it calls, without the marks around them.
+    codes: Vec<Token>,
+    /// The end of Block Protect among its end codes.
+    protection_end: Option<Token>,
+    /// There is such a style.
+    known: bool,
+}
+
+impl Styles {
+    fn get(&mut self, prefix: &WpdPrefix, pid: u16, depth: u8) -> Rc<Style> {
+        if let Some(style) = self.read.get(&pid) {
+            return Rc::clone(style);
+        }
+        // One that calls itself finds nothing.
+        self.read.insert(pid, Rc::default());
+        let Some(style) = prefix.packet_by_id(pid).and_then(|p| p.parse_style_data()) else { return Rc::default() };
+        let codes = [style.on_part1, style.on_part2].concat();
+        let mut out = Style { known: true, ..Style::default() };
+        for (at, tok) in codes.iter().enumerate() {
+            if out.codes.len() >= MAX_CODES_OF_STYLE {
+                break;
+            }
+            if let Some(inner) = unopened(&codes, at).filter(|_| depth < MAX_DEPTH) {
+                out.codes.extend_from_slice(&self.get(prefix, inner, depth + 1).codes);
+            } else if !matches!(tok, Token::RawVariable(v) if v.is_open_style_on() || v.is_open_style_off()) {
+                out.codes.push(tok.clone());
+            }
+        }
+        out.codes.truncate(MAX_CODES_OF_STYLE);
+        out.protection_end = [style.off_part1, style.off_part2]
+            .into_iter()
+            .flatten()
+            .find(|t| matches!(t, Token::RawVariable(v) if v.block_protect() == Some(false)));
+        let out = Rc::new(out);
+        self.read.insert(pid, Rc::clone(&out));
+        out
+    }
+}
 
 /// Packet of a style that begins at `tokens[at]` and was never given its codes.
 fn unopened(tokens: &[Token], at: usize) -> Option<u16> {
@@ -23,37 +77,23 @@ fn unopened(tokens: &[Token], at: usize) -> Option<u16> {
     (on.is_open_style_on() && off.is_open_style_off() && pid != 0 && hash == 0).then_some(pid)
 }
 
-/// The codes of style `pid`, with those of the styles it calls and without the marks around them.
-fn codes_of(prefix: &WpdPrefix, pid: u16, depth: u8) -> Vec<Token> {
-    let Some(style) = prefix.packet_by_id(pid).and_then(|p| p.parse_style_data()) else { return Vec::new() };
-    let codes = [style.on_part1, style.on_part2].concat();
-    let mut out = Vec::with_capacity(codes.len());
-    for (at, tok) in codes.iter().enumerate() {
-        if let Some(inner) = unopened(&codes, at).filter(|_| depth < MAX_DEPTH) {
-            out.extend(codes_of(prefix, inner, depth + 1));
-        } else if !matches!(tok, Token::RawVariable(v) if v.is_open_style_on() || v.is_open_style_off()) {
-            out.push(tok.clone());
-        }
-    }
-    out
-}
-
 /// `tokens` with the codes of the styles that lack them, or `None` if none does.
-fn completed(prefix: &WpdPrefix, tokens: &[Token]) -> Option<Vec<Token>> {
-    let found: Vec<(usize, Vec<Token>)> = (0..tokens.len())
-        .filter_map(|at| Some((at, unopened(tokens, at)?)))
-        .map(|(at, pid)| (at, codes_of(prefix, pid, 0)))
-        .filter(|(_, codes)| !codes.is_empty())
-        .collect();
-    if found.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(tokens.len() + found.iter().map(|f| f.1.len()).sum::<usize>());
+fn completed(styles: &mut Styles, prefix: &WpdPrefix, tokens: &[Token]) -> Option<Vec<Token>> {
+    let mut out = Vec::new();
     let mut from = 0;
-    for (at, codes) in found {
+    for at in 0..tokens.len() {
+        let Some(pid) = unopened(tokens, at) else { continue };
+        let style = styles.get(prefix, pid, 0);
+        if style.codes.is_empty() || styles.put_in + style.codes.len() > MAX_CODES {
+            continue;
+        }
+        styles.put_in += style.codes.len();
         out.extend_from_slice(&tokens[from..=at]);
-        out.extend(codes);
+        out.extend_from_slice(&style.codes);
         from = at + 1;
+    }
+    if from == 0 {
+        return None;
     }
     out.extend_from_slice(&tokens[from..]);
     Some(out)
@@ -128,16 +168,16 @@ fn with_returns(tokens: Vec<Token>) -> Vec<Token> {
 
 /// `tokens` with the end of Block Protect behind `DD 02 DD 03`, where a style ends whose codes for that have it. WP puts
 /// the codes of the style's end between the two (194 of 233 places); only this one was missing for the layout.
-fn with_ends_of_protection(prefix: &WpdPrefix, tokens: Vec<Token>) -> Vec<Token> {
+fn with_ends_of_protection(styles: &mut Styles, prefix: &WpdPrefix, tokens: Vec<Token>) -> Vec<Token> {
     let code = |t: Option<&Token>, sub: u8| matches!(t, Some(Token::RawVariable(v)) if (v.group, v.subgroup) == (0xDD, sub));
-    let protection_end = |t: &Token| matches!(t, Token::RawVariable(v) if v.block_protect() == Some(false));
     let mut out = Vec::with_capacity(tokens.len());
     for (at, tok) in tokens.iter().enumerate() {
         out.push(tok.clone());
         if at > 0 && code(Some(tok), 0x03) && code(tokens.get(at - 1), 0x02) {
             let Token::RawVariable(v) = &tokens[at - 1] else { continue };
-            let style = v.prefix_ids().first().and_then(|&pid| prefix.packet_by_id(pid)).and_then(|p| p.parse_style_data());
-            out.extend(style.iter().flat_map(|s| s.off_part1.iter().chain(&s.off_part2)).find(|t| protection_end(t)).cloned());
+            if let Some(&pid) = v.prefix_ids().first() {
+                out.extend(styles.get(prefix, pid, 0).protection_end.clone());
+            }
         }
     }
     out
@@ -145,25 +185,24 @@ fn with_ends_of_protection(prefix: &WpdPrefix, tokens: Vec<Token>) -> Vec<Token>
 
 /// `tokens` with the fonts of the style itself between `DD 00` and `DD 01`, where a file repeats the codes of a style.
 /// WP goes by the style: fonts it does not have go (391 of 413 in the converted files), others take its values.
-fn with_fonts_of_styles(prefix: &WpdPrefix, tokens: Vec<Token>) -> Vec<Token> {
+fn with_fonts_of_styles(styles: &mut Styles, prefix: &WpdPrefix, tokens: Vec<Token>) -> Vec<Token> {
     let font = |t: &Token| match t {
         Token::RawVariable(v) if v.group == 0xD4 && matches!(v.subgroup, 0x1A | 0x1B) => Some(v.subgroup),
         _ => None,
     };
     let mut out = Vec::with_capacity(tokens.len());
-    let mut style: Option<Vec<Token>> = None;
+    let mut style: Option<Rc<Style>> = None;
     for tok in tokens {
         match &tok {
             Token::RawVariable(v) if (v.group, v.subgroup) == (0xDD, 0x00) => {
                 let pid = v.prefix_ids().first().copied().unwrap_or(0);
-                let known = prefix.packet_by_id(pid).and_then(|p| p.parse_style_data()).is_some();
-                style = known.then(|| codes_of(prefix, pid, 0));
+                style = Some(styles.get(prefix, pid, 0)).filter(|s| s.known);
             }
             Token::RawVariable(v) if (v.group, v.subgroup) == (0xDD, 0x01) => style = None,
             _ => {}
         }
         match style.as_ref().filter(|_| font(&tok).is_some()) {
-            Some(codes) => out.extend(codes.iter().find(|t| font(t) == font(&tok)).cloned()),
+            Some(style) => out.extend(style.codes.iter().find(|t| font(t) == font(&tok)).cloned()),
             None => out.push(tok),
         }
     }
@@ -208,17 +247,71 @@ pub(crate) fn complete_system_styles(prefix: &mut WpdPrefix, tokens: Vec<Token>)
         return tokens;
     }
     let parts: Vec<u16> = prefix.packets.iter().filter(|p| p.packet_type == PACKET_SUBDOCUMENT).map(|p| p.id).collect();
+    let mut styles = Styles::default();
+    let styles = &mut styles;
     for pid in parts {
         let Some(codes) = prefix.subdocument_tokens(pid) else { continue };
-        let opened = with_returns(with_ends_of_protection(
-            prefix,
-            with_fonts_of_styles(prefix, completed(prefix, &codes).unwrap_or_else(|| codes.clone())),
-        ));
+        let opened = completed(styles, prefix, &codes).unwrap_or_else(|| codes.clone());
+        let opened = with_fonts_of_styles(styles, prefix, opened);
+        let opened = with_returns(with_ends_of_protection(styles, prefix, opened));
         if opened != codes {
             prefix.update_subdocument_packet(pid, &opened);
         }
     }
-    let tokens = completed(prefix, &tokens).unwrap_or(tokens);
-    let tokens = with_ends_of_protection(prefix, with_fonts_of_styles(prefix, tokens));
-    with_returns(without_empty_attributes(without_old_page_ends(tokens)))
+    let tokens = completed(styles, prefix, &tokens).unwrap_or(tokens);
+    let tokens = with_fonts_of_styles(styles, prefix, tokens);
+    let tokens = with_ends_of_protection(styles, prefix, tokens);
+    let mut tokens = with_returns(without_empty_attributes(without_old_page_ends(tokens)));
+    // As WP does, say that this is done: the next time the file is opened it stays as it was saved. WP works out
+    // its own number, and makes the same of 0 and of this one, which new documents have (4 files).
+    if let Some(Token::RawVariable(v)) = tokens.first_mut() {
+        if let Some(hash) = v.body.get_mut(6) {
+            *hash = 2;
+        }
+    }
+    tokens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codes::RawVariableFunction;
+    use crate::wpd::prefix::{PrefixPacket, PACKET_STYLE_DATA};
+
+    fn call(pid: u16) -> [Token; 2] {
+        let [p0, p1] = pid.to_le_bytes();
+        let code = |sub, body: &[u8]| Token::RawVariable(RawVariableFunction::new(0xDD, sub, body.to_vec()));
+        [code(0x0A, &[0x83, 1, p0, p1, 3, 0, 0, 0, 0x21]), code(0x0B, &[3, 0, 0])]
+    }
+
+    fn style(id: u16, tokens: &[Token]) -> PrefixPacket {
+        let codes = crate::wpd::encode_document_area(tokens);
+        let mut data = vec![1, 0, 0, 0, 4, 0];
+        for v in [40, 0, codes.len() as u32, 0, 0] {
+            data.extend_from_slice(&v.to_le_bytes());
+        }
+        data.extend_from_slice(&[1, 0x22, 0, 0, 0x24, 0, 0xA1, 0, 0, 0, 0xA1, 0, 0, 0]);
+        data.extend(codes);
+        PrefixPacket { id, flags: 0x0B, packet_type: PACKET_STYLE_DATA, use_count: 1, hidden_count: 0, data }
+    }
+
+    /// Styles of a damaged file that call each other a hundred times made 100^5 codes of a few kilobytes.
+    #[test]
+    fn styles_that_call_each_other_do_not_multiply() {
+        let mut prefix = WpdPrefix::minimal_wp81().0;
+        for id in 10..20 {
+            let next = call(if id == 19 { 10 } else { id + 1 });
+            let mut codes: Vec<Token> = next.iter().cycle().take(200).cloned().collect();
+            codes.push(Token::AttrOn(crate::codes::Attribute::Bold));
+            prefix.packets.push(style(id, &codes));
+        }
+        let bytes = |tokens: &[Token]| crate::wpd::encode_document_area(tokens);
+        let text: Vec<Token> = call(10).iter().cycle().take(20_000).cloned().collect();
+        let out = complete_system_styles(&mut prefix, text.clone());
+        assert!(out.len() > text.len(), "the codes are put in");
+        assert!(out.len() <= text.len() + MAX_CODES, "{}", out.len());
+        // A file that was opened once stays as it is.
+        let again = complete_system_styles(&mut prefix, out.clone());
+        assert!(bytes(&again) == bytes(&out));
+    }
 }

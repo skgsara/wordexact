@@ -389,10 +389,10 @@ fn subdocument(doc: &Document, pid: u16) -> Vec<Token> {
     doc.subdocument_tokens(pid).unwrap_or_default()
 }
 
-/// Lay out the text of a box or a caption in the document's initial font.
 /// What rounding can take from the width of a line.
 const ROUNDED_OFF_WPU: i32 = 2;
 
+/// Lay out the text of a box or a caption in the document's initial font.
 fn box_text(at: &Place, tokens: Vec<Token>, width: i32) -> RegionLayoutOutput {
     let mut state = LayoutState::from_document(at.doc, at.options);
     state.page_width_wpu = at.state.page_width_wpu;
@@ -649,6 +649,11 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
     if s.style == STYLE_EQUATION && border.inside == [0; 4] {
         pad[0] += AUTO_INSIDE_WPU;
         pad[1] += AUTO_INSIDE_WPU;
+        // Above and below too, but not if the box has spacing of its own, as those of WP 5.x files do (live probe).
+        if !border.exact_spacing {
+            pad[2] += AUTO_INSIDE_WPU;
+            pad[3] += AUTO_INSIDE_WPU;
+        }
     }
     let (pad_w, pad_h) = (pad[0] + pad[1], pad[2] + pad[3]);
 
@@ -945,8 +950,8 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
             // The lower edge, or the middle, is on the baseline (live WP 8.1, note 38).
             (_, 1) => h,
             _ => h / 2,
-        } + reach[2] + outside[2]
-            - dy;
+            // WP does nothing with the vertical offset of such a box (live probe, 24 documents).
+        } + reach[2] + outside[2];
         let down = total_h + outside[2] + outside[3] - up;
         origin = (0, up - outside[2]);
         let mut lm = font;

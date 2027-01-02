@@ -282,14 +282,16 @@ struct Translator<'a> {
     initial_line: u16,
     /// Formatting after Document Initial Codes, which every WP 6-8 subdocument starts from.
     initial: Format,
-    /// The formatting where the last Footnote/Endnote Options code stands, if there is one.
-    note_format: Option<Format>,
+    /// The formatting where the last Footnote Options and Endnote Options codes stand, if there are any.
+    note_format: [Option<Format>; 2],
     /// Options of footnotes and of endnotes.
     notes: [notes::NoteOptions; 2],
     /// Packet of the initial style.
     initial_style: u16,
     /// System styles by number and codes.
     system_styles: BTreeMap<(u8, Vec<u8>), u16>,
+    /// Styles of paragraph numbers by the looks of their levels.
+    outlines: Vec<(Vec<u8>, u16)>,
     box_options: [graphics::BoxOptions; 5],
 }
 
@@ -315,10 +317,14 @@ struct Stream {
     number: Vec<u8>,
     /// Between `0xDB 0x00` and `0xDB 0x03`: the codes of a style, which WP 5.x repeats in the text.
     in_style: bool,
+    /// Inside the text made from the definition of a list.
+    in_list: bool,
     /// How often the end codes of the style that is ending switch each attribute off.
     ends_style: [u8; 16],
     column_def: Vec<u8>,
     in_columns: bool,
+    /// Which newspaper column the text is in, counted by the codes that end them.
+    column: u8,
     row: Option<TableRow>,
     table: TableMargins,
     /// Top and bottom margin in force.
@@ -340,9 +346,11 @@ impl Stream {
             any_off: false,
             number: Vec::new(),
             in_style: false,
+            in_list: false,
             ends_style: [0; 16],
             column_def: Vec::new(),
             in_columns: false,
+            column: 0,
             row: None,
             table: TableMargins::default(),
             top_and_bottom: [1200; 2],
@@ -379,10 +387,11 @@ pub(crate) fn translate(file: &[u8], doc_start: usize) -> (WpdPrefix, Vec<u8>) {
             tabs: half_inch_tabs(),
             attrs: [0; 16],
         },
-        note_format: None,
+        note_format: [None, None],
         notes: [notes::NoteOptions::of(NoteKind::Footnote), notes::NoteOptions::of(NoteKind::Endnote)],
         initial_style: 0,
         system_styles: BTreeMap::new(),
+        outlines: Vec::new(),
         box_options: graphics::default_options(),
     };
     let mut out = Vec::new();
@@ -716,9 +725,6 @@ impl Translator<'_> {
         self.initial_line = st.line;
         let justification = (!justified).then_some([1]);
         if has_codes {
-            for kind in [NoteKind::Footnote, NoteKind::Endnote] {
-                self.note_options(kind, &mut style);
-            }
             style.extend(first);
             if let Some(full) = justification {
                 put_nd(&mut style, 0xD3, 0x05, &full);
@@ -788,24 +794,30 @@ impl Translator<'_> {
             Part::Note(kind) => {
                 st.number = self.number_in_note(kind);
                 let spacing = self.notes[kind as usize].spacing;
+                // WP's converter repeats the formatting of the place of the options code, or the initial one. Of
+                // the place of the note it takes the tabs, and how often the attributes are on that were on
+                // there (24 documents).
+                let mut now = self.note_format[kind as usize].as_ref().unwrap_or(&self.initial).clone();
+                for (there, &here) in now.attrs.iter_mut().zip(&at.attrs) {
+                    *there = if *there > 0 { here } else { 0 };
+                }
                 if let Some(behind) = behind_bare_number(s) {
-                    // The number and the formatting stand in a system style. The formatting is that of the
-                    // options code; only the tabs are those of this place.
-                    let plain = self.note_format.as_ref().unwrap_or(&self.initial).clone();
-                    let (mut format, mut own) = (Vec::new(), Vec::new());
-                    let tabs = self.initial.tabs.clone();
-                    self.repeat_format(&Format { tabs, ..plain.clone() }, Some(spacing), &mut format);
+                    // The number and the formatting stand in a system style, without the tabs.
+                    let mut format = Vec::new();
+                    now.tabs = self.initial.tabs.clone();
+                    self.repeat_format(&now, Some(spacing), &mut format);
                     self.open_note_style(kind, &format, &mut inner);
-                    st.format = Format { tabs: at.tabs.clone(), attrs: [0; 16], ..plain };
-                    if at.tabs != self.initial.tabs {
-                        put_nd(&mut own, 0xD3, 0x04, &at.tabs);
+                    now.tabs = at.tabs.clone();
+                    if now.tabs != self.initial.tabs {
+                        put_nd(&mut inner, 0xD3, 0x04, &now.tabs);
                     }
-                    inner.extend(own);
                     text = behind;
                 } else {
+                    now.tabs = at.tabs.clone();
                     self.open_initial_style(&mut inner);
-                    self.repeat_format(at, Some(spacing), &mut inner);
+                    self.repeat_format(&now, Some(spacing), &mut inner);
                 }
+                st.format = Format { attrs: [0; 16], ..now };
             }
         }
         self.stream(text, &mut st, &mut inner);
@@ -871,7 +883,9 @@ impl Translator<'_> {
             match code {
                 Code::Byte(0x87) if st.column_def.first().is_some_and(|&kind| kind != 0) => {
                     // WP 6-8 has the empty lines between rows of parallel columns as their spacing.
-                    st.column_def[3] = end_of_columns(rest).map_or(0, |at| returns_at(&rest[at + 1..]).0);
+                    if let Some(at) = end_of_columns(rest) {
+                        st.column_def[3] = returns_at(&rest[at + 1..]).0;
+                    }
                     single_byte(0x87, st, out);
                 }
                 Code::Byte(0x88 | 0xAF | 0xB0) if st.in_columns && st.column_def[0] != 0 => {
@@ -881,15 +895,21 @@ impl Translator<'_> {
                     put_nd(out, 0xD2, 0x02, &[st.column_def[0], 0, 0, lines, 0, 1]);
                     st.in_columns = false;
                 }
-                Code::Byte(0x9B) => lists::generated_end(out),
-                Code::Byte(b) => single_byte(b, st, out),
+                Code::Byte(0x9B) if std::mem::take(&mut st.in_list) => lists::generated_end(out),
+                Code::Byte(b) => {
+                    if matches!(b, 0x0B | 0x8C) && st.in_columns {
+                        // A column that ended by itself.
+                        st.column = (st.column + 1) % st.column_def[5].max(1);
+                    }
+                    single_byte(b, st, out);
+                }
                 Code::Fixed(b, body) => fixed(b, body, st, out),
-                Code::Var(0xD7, 0x02, body) => self.list_definition(body, rest, out),
-                // Conditional End of Page in front of a return with which WP 5.x ended the page goes behind it.
-                Code::Var(0xD9, 0x01, _) if returns_at_page_end(rest) => late = Some(code),
+                Code::Var(0xD7, 0x02, body) => st.in_list = self.list_definition(body, rest, out),
+                // Conditional End of Page counts from the line behind it in WP 5.x and from its own in WP 6-8.
+                Code::Var(0xD9, 0x01, _) => late = Some(code),
                 Code::Var(group, sub, body) => self.variable(group, sub, body, st, out),
             }
-            if let (Code::Byte(0x8C), Some(Code::Var(group, sub, body))) = (code, late) {
+            if let (Code::Byte(0x0A..=0x0D | 0x8C), Some(Code::Var(group, sub, body))) = (code, late) {
                 self.variable(group, sub, body, st, out);
                 late = None;
             }
@@ -945,6 +965,7 @@ impl Translator<'_> {
                     st.format.tabs = nd;
                 }
             }
+            (0xD2, 0x02) => self.outline_definition(body, out),
             // Line numbering: the old settings in 5 bytes, then the new: bit 7 on, bit 6 from the margin, bit 5
             // a new start on each page, the rest the interval; position; first number.
             (0xD3, 0x05) => {
@@ -952,13 +973,14 @@ impl Translator<'_> {
                     let (on, interval) = (how >> 7, how & 0x1F);
                     // WP leaves the code out if it numbers no line.
                     if on == 0 || interval != 0 {
-                        let flags = 0x04 | on | (how >> 4 & 2) | (how & 0x40) << 1;
+                        let flags = on | (how >> 4 & 2) | u8::from(how & 0x40 == 0) << 2;
                         let [f0, f1] = st.format.face.to_le_bytes();
                         let [s0, s1] = st.format.size.to_le_bytes();
                         put_nd(out, 0xD8, 0x09, &[1, 0, first0, first1]);
-                        let mut nd = [0u8; 24];
-                        nd[2..13].copy_from_slice(&[1, f0, f1, s0, s1, flags, pos0, pos1, first0, first1, interval]);
-                        nd[23] = 100;
+                        let mut nd = [0u8; 25];
+                        let [n0, n1] = if on == 1 { [first0, first1] } else { [0, 0] };
+                        nd[2..13].copy_from_slice(&[1, f0, f1, s0, s1, flags, pos0, pos1, n0, n1, interval]);
+                        nd[24] = 100;
                         put_pid(out, 0xD3, 0x12, 0x80, st.format.face, &nd);
                     }
                 }
@@ -1010,8 +1032,9 @@ impl Translator<'_> {
             // Footnote and endnote options: the old ones in 78 bytes, then the new ones, which
             // start with the line spacing and the space between notes.
             (0xD2, 0x03 | 0x04) => {
-                self.note_format = Some(st.format.clone());
+                self.note_format[usize::from(sub - 3)] = Some(st.format.clone());
                 self.notes[usize::from(sub - 3)].read(body);
+                self.note_options(if sub == 3 { NoteKind::Footnote } else { NoteKind::Endnote }, out);
             }
             (0xD2, 0x0B) => {
                 st.table = self.table_def(body, out);
@@ -1071,7 +1094,6 @@ impl Translator<'_> {
                 } else {
                     (NoteKind::Endnote, 7)
                 };
-                self.note_options(kind, out);
                 let text = body.get(skip..).unwrap_or(&[]);
                 let at = st.format.clone();
                 if let Some(pid) = self.subdocument(text, &at, Part::Note(kind)) {
@@ -1081,7 +1103,8 @@ impl Translator<'_> {
             // A number for the next footnote or endnote: the old and the new number of the note before.
             (0xD3, 0x02 | 0x03) => {
                 if let Some(last) = word(body, 2) {
-                    self.notes[usize::from(sub - 2)].number_after(last);
+                    let [lo, hi] = last.saturating_add(1).to_le_bytes();
+                    put_nd(out, 0xD8, 0x07 + sub - 2, &[1, 0, lo, hi]);
                 }
             }
             // ---- Marks ----
@@ -1501,17 +1524,6 @@ impl Translator<'_> {
     }
 }
 
-/// Whether only notes of the formatter (`D4`) stand before a return at the end of a page (`8C`).
-fn returns_at_page_end(mut rest: &[u8]) -> bool {
-    while let Some((code, len)) = read_code(rest) {
-        match code {
-            Code::Var(0xD4, ..) => rest = &rest[len..],
-            code => return matches!(code, Code::Byte(0x8C)),
-        }
-    }
-    false
-}
-
 /// `[Superscript On] number [Superscript Off]` as WP displays a note number.
 fn note_number(kind: NoteKind, out: &mut Vec<u8>) {
     let num = kind.inline_number();
@@ -1641,7 +1653,15 @@ fn single_byte(b: u8, st: &mut Stream, out: &mut Vec<u8>) {
         0x0A | 0x8C => out.push(HRT),
         0x0D => out.push(SRT),
         0x02 => page_number(out),
-        0x0C if st.in_columns => put_token(out, RawVariableFunction::hard_column()),
+        // The code that ends the last newspaper column ends the page.
+        0x0C if st.in_columns && (st.column_def[0] != 0 || st.column + 1 < st.column_def[5]) => {
+            st.column += 1;
+            put_token(out, RawVariableFunction::hard_column());
+        }
+        0x0C if st.in_columns => {
+            st.column = 0;
+            out.push(0xC7);
+        }
         0x0C => out.push(0xC7),
         0x81 | 0x82 => put_nd(out, 0xD3, 0x05, &[u8::from(b == 0x81)]),
         0x83 => out.push(0x88),
@@ -1650,6 +1670,7 @@ fn single_byte(b: u8, st: &mut Stream, out: &mut Vec<u8>) {
             if !st.column_def.is_empty() {
                 put_nd(out, 0xD2, 0x02, &st.column_def);
                 st.in_columns = true;
+                st.column = 0;
             }
         }
         0x88 | 0xAF | 0xB0 => {
@@ -1910,12 +1931,15 @@ fn behind_bare_number(mut s: &[u8]) -> Option<&[u8]> {
     s.strip_prefix(&[0x8D])
 }
 
-/// Place of the code that ends the columns in force at the start of `s`.
+/// Place of the code that ends the columns in force at the start of `s`, if no others begin before it.
 fn end_of_columns(s: &[u8]) -> Option<usize> {
     let mut at = 0;
     while let Some((code, len)) = read_code(&s[at..]) {
         if matches!(code, Code::Byte(0x88 | 0xAF | 0xB0)) {
             return Some(at);
+        }
+        if matches!(code, Code::Byte(0x87)) {
+            break;
         }
         at += len;
     }
@@ -2149,13 +2173,146 @@ mod tests {
         assert_eq!(at(&translated(&define), 0x08), None);
     }
 
-    /// Conditional End of Page in front of a return at the end of a page goes behind it.
+    /// Conditional End of Page goes behind the line it stands in front of, whatever ends that (15 documents
+    /// run through WP's converter).
     #[test]
-    fn conditional_end_of_page_goes_behind_the_return_of_a_page_end() {
+    fn conditional_end_of_page_goes_behind_its_line() {
         let keep = var(0xD9, 0x01, &[4]);
-        let first = |area: &[u8]| translated(area)[..2].to_vec();
-        assert_eq!(first(&[&keep[..], &[0x8C], b"a"].concat()), [0xCC, 0xD4]);
-        assert_eq!(first(&[&keep[..], &[0x0A], b"a"].concat()), [0xD4, 0x1F]);
+        for (end, code) in [(0x0A, 0xCC), (0x8C, 0xCC), (0x0D, 0xCF), (0x0C, 0xC7)] {
+            let made = translated(&[&keep[..], b"ab", &[end], b"c"].concat());
+            assert_eq!(made[..5], [b'a', b'b', code, 0xD4, 0x1F], "{end:02x}");
+        }
+    }
+
+    /// Options of notes as WP's converter writes them: where their code stands, and only what changed.
+    #[test]
+    fn note_options_are_written_where_they_stand() {
+        let options = |how: u8, characters: &[u8], between: u16| {
+            let mut body = vec![0u8; 78];
+            body.extend(words(&[0x0100, between, 600]));
+            body.extend([how, characters.len() as u8]);
+            body.extend_from_slice(characters);
+            body.resize(156, 0);
+            var(0xD2, 0x03, &body)
+        };
+        let codes = |area: &[u8]| {
+            import(area).tokens().iter().filter_map(|t| match t {
+                Token::RawVariable(v) if matches!(v.group, 0xD1 | 0xD9) => {
+                    Some((v.group, v.subgroup, v.non_deletable_and_deletable().unwrap().0.to_vec()))
+                }
+                Token::Char(c) => Some((0, *c as u8, vec![])),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        assert_eq!(codes(&options(0x30, &[], 200)), []);
+        let area = [options(0x0D, b"*+", 100), b"a".to_vec(), options(0x30, &[], 200)].concat();
+        assert_eq!(codes(&area), [
+            (0xD1, 0x0B, vec![1]),
+            (0xD1, 0x0C, vec![1]),
+            (0xD1, 0x0D, vec![1]),
+            (0xD1, 0x0E, vec![0xC8, 0, 0xC8, 0, 0, 0x60, 9, 0, 0]),
+            (0xD1, 0x07, vec![100, 0]),
+            (0xD9, 0x07, vec![0, 5, b'*', b'+', 0, 0, 0, 0]),
+            (0, b'a', vec![]),
+            (0xD1, 0x0B, vec![0]),
+            (0xD1, 0x0C, vec![0]),
+            (0xD1, 0x0D, vec![0]),
+            (0xD1, 0x0E, vec![0xC0, 0, 0xC0, 0, 0, 0x60, 9, 0, 0]),
+            (0xD1, 0x07, vec![200, 0]),
+            (0xD9, 0x07, vec![0, 0]),
+        ]);
+    }
+
+    /// The code that ends the last of several newspaper columns is a hard page for WP's converter.
+    #[test]
+    fn the_last_newspaper_column_ends_the_page() {
+        let mut def = vec![0u8; 120];
+        def[60] = 3;
+        def[61..73].copy_from_slice(&words(&[1200, 3500, 3800, 6100, 6400, 8700]));
+        let made = |text: &[u8]| translated(&[&var(0xD2, 0x01, &def)[..], &[0x87], text].concat());
+        let pages = |text: &[u8]| made(text).iter().filter(|&&b| b == 0xC7).count();
+        assert_eq!((pages(b"a\x0Cb\x0Cc"), pages(b"a\x0Cb\x0Cc\x0Cd"), pages(b"a\x0Bb\x0Cc\x0Cd")), (0, 1, 1));
+    }
+
+    /// Definition of paragraph numbers as WP's converter writes it.
+    #[test]
+    fn paragraph_number_definitions_come_over() {
+        let mut body = vec![0u8; 136];
+        body[40..64].copy_from_slice(&[b" I. A.(1)[i]".as_slice(), &[0, 3, 4].repeat(4)].concat());
+        body[64] = 3;
+        let define = var(0xD2, 0x02, &body);
+        let (prefix, codes) = translate(&wp51(&[&define[..], &define].concat()), 26);
+        let packets: Vec<_> = prefix.packets.iter().filter(|p| p.packet_type == 0x31).collect();
+        assert_eq!(packets.len(), 1, "the same definition has one packet");
+        let data = &packets[0].data;
+        assert_eq!(data[21..29], [4, 2, 0, 3, 0, 0, 0, 0]);
+        let text = |level: usize| {
+            let at = usize::from(u16::from_le_bytes([data[31 + 2 * level], data[32 + 2 * level]]));
+            data[at..].as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).take_while(|&c| c != 0).collect::<Vec<_>>()
+        };
+        assert_eq!((text(0), text(2)), (vec![b'I'.into(), b'.'.into()], vec![b'('.into(), b'1'.into(), b')'.into()]));
+        assert_eq!(text(7), [0x0403]);
+        let at = codes.windows(2).position(|w| w == [0xD3, 0x0E]).expect("code");
+        assert_eq!(codes[at + 26..at + 37], [0, 0, 4, 2, 0, 3, 0, 0, 0, 0, 0x24]);
+        assert!(codes.windows(7).any(|w| w == [0xD8, 0x06, 28, 0, 0, 18, 0]));
+    }
+
+    /// Notes repeat the formatting of the place of their options code, and not that of their own.
+    #[test]
+    fn notes_take_the_format_of_their_options() {
+        let options = var(0xD2, 0x03, &[0u8; 156]);
+        let margins = var(0xD0, 0x01, &words(&[1200, 1200, 1500, 1600]));
+        let bold = [0xC3, 12, 0xC3];
+        let note = |sub: u8| var(0xD6, sub, &[&vec![0u8; if sub == 0 { 15 } else { 7 }][..], b"  text"].concat());
+        let inner = |area: &[&[u8]]| {
+            let doc = import(&area.concat());
+            let pid = doc.tokens().iter().find_map(|t| match t {
+                Token::RawVariable(v) if v.group == 0xD7 && matches!(v.subgroup, 0x00 | 0x02) => v.prefix_ids().last().copied(),
+                _ => None,
+            });
+            let codes = doc.subdocument_tokens(pid.expect("note")).unwrap();
+            let count = |is: fn(&Token) -> bool| codes.iter().filter(|t| is(t)).count();
+            let off = |t: &Token| matches!(t, Token::AttrOff(crate::codes::Attribute::Bold));
+            (count(|t| matches!(t, Token::MarginLeft(_) | Token::MarginRight(_))), count(off))
+        };
+        assert_eq!(inner(&[&margins, &bold, b"a", &note(0)]), (0, 0));
+        assert_eq!(inner(&[&options, &margins, &bold, b"a", &note(0)]), (0, 0));
+        assert_eq!(inner(&[&margins, &bold, &options, b"a", &note(0)]), (2, 1));
+        assert_eq!(inner(&[&margins, &bold, &options, b"a", &bold, &note(0)]), (2, 2));
+        // The options of endnotes are others.
+        assert_eq!(inner(&[&margins, &bold, &options, b"a", &note(1)]), (0, 0));
+    }
+
+    #[test]
+    fn a_table_of_authorities_keeps_its_section() {
+        let area = [&var(0xD7, 0x02, &[0x31, 3, 0, 0, 0, 0])[..], b"x\x9By"].concat();
+        let (prefix, _) = translate(&wp51(&area), 26);
+        let packet = prefix.packets.iter().find(|p| p.packet_type == 0x0B).expect("definition");
+        assert_eq!((&packet.data[..4], &packet.data[6..]), (&[2, 0, 0, 0][..], &[3, 4, 3, b'2', 0, 0, 0][..]));
+        // Without a definition in front of it the end of a generated text says nothing.
+        assert_eq!(translated(b"q\x9Br"), b"qr");
+    }
+
+    /// An imported file that is saved and opened again has the codes it was saved with. A style whose end switches
+    /// Block Protect off got one more code for that each time.
+    #[test]
+    fn imported_files_do_not_grow() {
+        let text = [&[0x0A][..], b"a", &var(0xD0, 0x06, &[0, 2]), b"b", &[0xC3, 12, 0xC3, 0xC4, 12, 0xC4], b"c"].concat();
+        let first = import(&text).to_wpd_bytes();
+        let second = Document::from_wpd_bytes(&first).unwrap();
+        assert!(second.tokens().first().is_some_and(|t| matches!(t, Token::RawVariable(v) if v.style_pid_and_hash().unwrap().1 != 0)));
+        assert_eq!(second.to_wpd_bytes(), first);
+    }
+
+    /// Every start of columns read on to the end of the file.
+    #[test]
+    fn many_starts_of_columns_do_not_take_long() {
+        let mut def = vec![0u8; 120];
+        def[60] = 0x42; // two parallel columns
+        let area = [&var(0xD2, 0x01, &def)[..], &[0x87; 300_000]].concat();
+        let start = std::time::Instant::now();
+        translated(&area);
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
     }
 
     #[test]
@@ -2186,7 +2343,7 @@ mod tests {
     }
 
     #[test]
-    fn notes_keep_their_text_and_repeat_the_margins_in_force() {
+    fn notes_keep_their_text_and_not_the_margins_in_force() {
         // One extra page: two more bytes of header before the text.
         let mut note = vec![0, 1, 0, 1];
         note.resize(17, 0x7C);
@@ -2210,8 +2367,9 @@ mod tests {
             text.ends_with("note text") && !text.contains('|'),
             "{text:?}"
         );
+        // The margins are those of the options code, of which there is none (checked with WP's converter).
         let left = inner.contains(&crate::codes::Token::MarginLeft(crate::Wpu(1800)));
-        assert!(left, "{inner:?}");
+        assert!(!left, "{inner:?}");
     }
 
     #[test]

@@ -3159,9 +3159,15 @@ fn finalize_line_core(
                         // Behind every dot there is room for a space, in front of the place where the text begins
                         // in the layout (2,100 leaders in soft fonts). The margin needs none.
                         let to_margin = tm.target == TabTarget::MarginRight && items[i + 1..vis_end].iter().all(|it| it.glyph.is_none());
-                        dot_room = tm.dot_adv_wpu + if to_margin { 0 } else { natural as i32 - 1 };
+                        // The dots of two leaders in a row are one row without a gap (live probe, 24 documents).
+                        let is_leader = |i: usize| items.get(i).and_then(|it| it.tab_meta.as_ref()).is_some_and(|m| m.dot_leader);
+                        dot_room = match is_leader(i + 1) {
+                            true => 1,
+                            false => tm.dot_adv_wpu + if to_margin { 0 } else { natural as i32 - 1 },
+                        };
                         end_gx += in_print.as_ref().and_then(|p| p.back.get(i)).map_or(0, |&back| back as i32);
-                        let (zero, gap) = (tm.dot_zero_wpu, if i == 0 { 0 } else { space as i32 });
+                        let gap = if i == 0 || is_leader(i - 1) { 0 } else { space as i32 };
+                        let zero = tm.dot_zero_wpu;
                         dx = zero + (gx + gap - zero + dot_step - 1).div_euclid(dot_step) * dot_step;
                     }
                     let lost = if in_print.is_some() { printed::lost_by_letter(&tm.dot_style, tm.dot_leader_char) } else { 0 };
@@ -3397,13 +3403,16 @@ fn word_behind_merge_code_is_too_long(
     state: &LayoutState,
     metrics: &dyn FontMetricsProvider,
     options: &LayoutOptions,
+    read: &mut usize,
 ) -> bool {
     let is_code = |it: &PendingItem| it.glyph.as_ref().is_some_and(|(_, _, dec)| dec.color_rgb == MERGE_CODE_RGB);
     let Some(at) = last_break.filter(|&at| line.get(at).is_some_and(is_code)) else { return false };
     let mut width: i64 = line[at + 1..].iter().map(|it| it.sub_wpu_width).sum();
     let mut merge = state.merge.clone();
     let wide = |ch: char| make_char_pending_item(idx, ch, state, metrics, options, None).sub_wpu_width;
-    for tok in tokens.iter_range(idx..tokens.len()) {
+    // No real word is that long; damaged files can have many codes without a width.
+    for (at, tok) in (idx..).zip(tokens.iter_range(idx..tokens.len())).take(4096) {
+        *read = (*read).max(at);
         width += match merge.show(tok) {
             MergeShown::Nothing => continue,
             MergeShown::Text(text) => text.chars().map(wide).sum(),
@@ -5410,8 +5419,8 @@ fn table_column_edges(tbl: &ParsedTable, state: &LayoutState) -> Vec<i32> {
     let stretch = tbl.look.position == TablePosition::Full && room > 0;
     let start = match tbl.look.position {
         TablePosition::Left | TablePosition::Full => left,
-        TablePosition::Right => (left + room - total).max(0),
-        // A table wider than its room begins at the left margin (`8ee3`).
+        // A table wider than its room begins at the left margin (`8ee3`; live probe for both).
+        TablePosition::Right => left + (room - total).max(0),
         TablePosition::Center => left + ((room - total) / 2).max(0),
         TablePosition::Absolute(at) => i64::from(at),
     };
@@ -6211,7 +6220,7 @@ fn layout_region_lines(
             let would_overflow = would_overflow || tab_starts_line;
             if would_overflow
                 && merge_text.is_none()
-                && word_behind_merge_code_is_too_long(&current, last_break_after, tokens, idx, max_sub, &state, metrics, options)
+                && word_behind_merge_code_is_too_long(&current, last_break_after, tokens, idx, max_sub, &state, metrics, options, &mut 0)
             {
                 last_break_after = None;
             }
@@ -8278,6 +8287,7 @@ fn layout_single_page(
                 max_inspected_tok = max_inspected_tok.max(pre_idx);
                 if let Some(end) = page_end::repeated_codes_end(tokens, pre_idx) {
                     pre_idx = end;
+                    max_inspected_tok = max_inspected_tok.max(end);
                     continue;
                 }
                 let tok = page_end::wake_at(tokens, pre_idx);
@@ -8762,6 +8772,7 @@ fn layout_single_page(
             }
             if let Some(end) = page_end::repeated_codes_end(tokens, idx) {
                 idx = end;
+                max_inspected_tok = max_inspected_tok.max(end);
                 continue;
             }
             let tok = page_end::wake_at(tokens, idx);
@@ -10065,7 +10076,10 @@ fn layout_single_page(
                 }
                 Token::HardPage => {
                     let fb = default_metrics_for(&state, metrics);
-                    if check_overflow(
+                    let in_column = state.active_columns.is_some()
+                        && current.is_empty()
+                        && page_end::fits_in_column(&lines, &column_frames, fb.line_height_wpu, chrome.body_bottom_wpu);
+                    if !in_column && check_overflow(
                         lines.is_empty(),
                         y_top_wpu,
                         &current,
@@ -10112,7 +10126,10 @@ fn layout_single_page(
                 }
                 Token::RawVariable(raw) if raw.is_hard_page() => {
                     let fb = default_metrics_for(&state, metrics);
-                    if check_overflow(
+                    let in_column = state.active_columns.is_some()
+                        && current.is_empty()
+                        && page_end::fits_in_column(&lines, &column_frames, fb.line_height_wpu, chrome.body_bottom_wpu);
+                    if !in_column && check_overflow(
                         lines.is_empty(),
                         y_top_wpu,
                         &current,
@@ -10400,13 +10417,17 @@ fn layout_single_page(
             let would_overflow = would_overflow || tab_starts_line;
             if would_overflow
                 && merge_char.is_none()
-                && word_behind_merge_code_is_too_long(&current, last_break_after, tokens, idx, max_sub, &state, metrics, options)
+                && word_behind_merge_code_is_too_long(&current, last_break_after, tokens, idx, max_sub, &state, metrics, options, &mut max_inspected_tok)
             {
                 last_break_after = None;
             }
 
             // Spaces at the right margin stay on the current line, but only two that do not fit.
-            let ends_line = spaces_end_line(&item, &mut current, max_sub, would_overflow, tokens.iter_range(idx + 1..tokens.len()));
+            let rest = (idx + 1..).zip(tokens.iter_range(idx + 1..tokens.len())).map(|(at, tok)| {
+                max_inspected_tok = max_inspected_tok.max(at);
+                tok
+            });
+            let ends_line = spaces_end_line(&item, &mut current, max_sub, would_overflow, rest);
             if ends_line {
                 last_break_after = Some(current.len());
                 last_break_state = state.clone();

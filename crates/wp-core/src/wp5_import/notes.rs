@@ -26,16 +26,25 @@ pub(super) struct NoteOptions {
     /// Codes around the number (`0x8D`) in the text and in the note.
     in_text: Vec<u8>,
     in_note: Vec<u8>,
-    /// Numbers are this character, repeated, if it is not 0.
-    character: u8,
-    /// How much of a note stays together in WPU, and whether a divided one says that it goes on.
+    /// How much of a note stays together in WPU.
     together: u16,
-    continued: bool,
-    /// As last written to the document: space, character, amount, message.
-    written: (u16, u8, u16, bool),
-    /// A number set for the next note.
-    next: Option<u16>,
+    /// Bits 0 and 1: numbers, characters or letters. `04` a new start on every page, `08` a divided note says
+    /// that it goes on, `10` the notes stand at the foot of the page. Bits 5 and 6: the line above them.
+    how: u8,
+    /// The characters that number the notes.
+    characters: Vec<u8>,
+    /// As last written to the document: space, amount, `how` and characters.
+    written: (u16, u16, u8, Vec<u8>),
 }
+
+/// The line above footnotes (`D1 0E`) by bits 5 and 6: none, two inches, from margin to margin, continued ones.
+const LINES: [[u8; 9]; 4] = [
+    [0xC8, 0, 0xC8, 0, 0, 0x60, 9, 0, 0],
+    [0xC0, 0, 0xC0, 0, 0, 0x60, 9, 0, 0],
+    [0xC0, 0, 0xC0, 0, 1, 0x60, 9, 0, 0],
+    [0xC0, 0, 0xC0, 0, 2, 0x60, 9, 0, 0],
+];
+const USUAL: u8 = 0x30;
 
 impl NoteOptions {
     pub(super) fn of(kind: NoteKind) -> Self {
@@ -44,7 +53,7 @@ impl NoteOptions {
             NoteKind::Footnote => [&[b' '; 5][..], &sup].concat(),
             NoteKind::Endnote => vec![0x8D, b'.'],
         };
-        Self { spacing: 0x0100, between: 200, in_text: sup.to_vec(), in_note, character: 0, together: 600, continued: false, written: (200, 0, 600, false), next: None }
+        Self { spacing: 0x0100, between: 200, in_text: sup.to_vec(), in_note, together: 600, how: USUAL, characters: Vec::new(), written: (200, 600, USUAL, Vec::new()) }
     }
 
     /// The current half of an options code.
@@ -60,8 +69,8 @@ impl NoteOptions {
         if let Some(together) = word(new, 4).filter(|&t| t != 0) {
             self.together = together;
         }
-        self.character = if new[6] & 0x07 == 1 { new[8] } else { 0 };
-        self.continued = new[6] & 0x08 != 0;
+        self.how = new[6];
+        self.characters = if new[6] & 3 == 1 { new[8..8 + usize::from(new[7]).min(10)].to_vec() } else { Vec::new() };
         for (to, from) in [(&mut self.in_text, text(18)), (&mut self.in_note, text(38))] {
             if from.contains(&0x8D) {
                 *to = from;
@@ -71,12 +80,7 @@ impl NoteOptions {
 
     /// Take the options as they are for written.
     pub(super) fn leave_out_changes(&mut self) {
-        self.written = (self.between, self.character, self.together, self.continued);
-    }
-
-    /// The note number is set to the one after `last`.
-    pub(super) fn number_after(&mut self, last: u16) {
-        self.next = Some(last.saturating_add(1));
+        self.written = (self.between, self.together, self.how, self.characters.clone());
     }
 }
 
@@ -174,33 +178,42 @@ impl Translator<'_> {
         self.open_style(pid, number, out);
     }
 
-    /// What changed in the options of notes since the last one, in front of a new one.
+    /// What an options code changes, written where it stands (30 variants run through WP's converter).
     pub(super) fn note_options(&mut self, kind: NoteKind, out: &mut Vec<u8>) {
         let sub = kind as u8;
         let options = &mut self.notes[kind as usize];
-        if let Some(next) = options.next.take() {
-            let [lo, hi] = next.to_le_bytes();
-            put_nd(out, 0xD8, 0x07 + sub, &[1, 0, lo, hi]);
-        }
-        if options.continued != options.written.3 && sub == 0 {
-            options.written.3 = options.continued;
-            put_nd(out, 0xD1, 0x0C, &[u8::from(options.continued)]);
-        }
-        if options.together != options.written.2 {
-            options.written.2 = options.together;
-            put_nd(out, 0xD1, 0x09 + sub, &options.together.to_le_bytes());
-        }
-        if options.between != options.written.0 {
-            options.written.0 = options.between;
-            put_nd(out, 0xD1, 0x07 + sub, &options.between.to_le_bytes());
-        }
-        if options.character != options.written.1 {
-            options.written.1 = options.character;
-            match options.character {
-                0 => put_nd(out, 0xD9, 0x07 + sub, &[0, 0]),
-                c => put_nd(out, 0xD9, 0x07 + sub, &[0, 5, c, 0, 0, 0]),
+        let (between, together, how, characters) = options.written.clone();
+        let changed = how ^ options.how;
+        let has = |bit: u8| u8::from(options.how & bit != 0);
+        if kind == NoteKind::Footnote {
+            if changed & 0x04 != 0 {
+                put_nd(out, 0xD1, 0x0B, &[has(0x04)]);
+            }
+            if changed & 0x08 != 0 {
+                put_nd(out, 0xD1, 0x0C, &[has(0x08)]);
+            }
+            if changed & 0x10 != 0 {
+                put_nd(out, 0xD1, 0x0D, &[1 - has(0x10)]);
+            }
+            if changed & 0x60 != 0 {
+                put_nd(out, 0xD1, 0x0E, &LINES[usize::from(options.how >> 5 & 3)]);
             }
         }
+        if options.between != between {
+            put_nd(out, 0xD1, 0x07 + sub, &options.between.to_le_bytes());
+        }
+        if options.together != together {
+            put_nd(out, 0xD1, 0x09 + sub, &options.together.to_le_bytes());
+        }
+        if changed & 3 != 0 || options.characters != characters {
+            let mut nd = vec![0, [0, 5, 1, 0][usize::from(options.how & 3)]];
+            if options.how & 3 == 1 {
+                nd.extend_from_slice(&options.characters);
+                nd.resize(4 + 2 * options.characters.len(), 0);
+            }
+            put_nd(out, 0xD9, 0x07 + sub, &nd);
+        }
+        options.leave_out_changes();
     }
 
     /// The reference in the text to the note with packet `pid`.

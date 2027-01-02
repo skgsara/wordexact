@@ -1,6 +1,6 @@
 //! What WP does with returns at the end of a page. See `docs/re/27-line-breaking.md`.
 
-use super::LayoutState;
+use super::{LayoutLine, LayoutState, LineBreakKind};
 use crate::codes::{ForcedPage, Token};
 use crate::token_buffer::TokenBuffer;
 
@@ -130,6 +130,16 @@ pub(super) fn must_leave(wanted: ForcedPage, number: u32, first_line: bool) -> b
         ForcedPage::Odd => number % 2 == 0,
         ForcedPage::New => !first_line,
     }
+}
+
+/// Whether a hard page right behind the text of newspaper columns, whose `lines` and `frames` are placed, still
+/// stands in one of them: on the last line of text, in the next column or with room for an empty line. It
+/// then ends this page, however far down the longest column reaches (live probe, 2027-01-02).
+pub(super) fn fits_in_column(lines: &[LayoutLine], frames: &[[i32; 4]], height: i32, bottom: i32) -> bool {
+    let (Some(line), Some(last)) = (lines.last(), frames.last()) else { return false };
+    line.ended_by != LineBreakKind::HardReturn
+        || line.margin_left_wpu < last[0]
+        || line.y_top_wpu + line.line_height_wpu + height <= bottom
 }
 
 /// Behind the codes that WP wrote at `at` where delayed codes came due (`D1 16` .. `D1 17`), at the end of a page of its

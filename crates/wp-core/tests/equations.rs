@@ -235,3 +235,21 @@ fn a_changed_equation_loses_the_formula_it_had() {
     assert!(doc.set_part_text(at, "x^2"));
     assert_eq!(doc.formula(&doc.box_at(at).unwrap()), None);
 }
+
+/// Lines with nothing but spaces are as high as a line, but have no depth below the baseline (live WP 8.1).
+#[test]
+fn empty_lines_of_a_stack_have_no_depth() {
+    let pitch = |source: &str, size: u32| {
+        let style = FontStyle { size_50pt: size, ..FontStyle::default() };
+        let set = set_equation(source, &style, &Measured).expect(source);
+        let y: Vec<i32> = set.items.iter().map(|i| i.y).collect();
+        y[0] - y[y.len() - 1]
+    };
+    for (size, line, with_empty) in [(500, 172, 309), (600, 208, 373), (700, 245, 437), (1200, 428, 759)] {
+        let near = |a: i32, b: i32| assert!((a - b).abs() <= 1, "{size}: {a}, not {b}");
+        near(pitch("stack{H # H}", size), line);
+        near(pitch("stack{H # ~ # H}", size), with_empty);
+        near(pitch("stack{H # ` # H}", size), with_empty);
+    }
+    assert_eq!(pitch("stack{H # {~} over {~} # H}", 600), 585);
+}

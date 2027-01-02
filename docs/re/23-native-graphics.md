@@ -62,6 +62,10 @@ Horizontal flags: bits 0-1 from the page edge, margins or columns; bits 2-3 left
 full. Vertical flags are alike; for a character box, bits 2-3 select top, bottom, center or
 baseline.
 
+The vertical offset of a character box does nothing (live probe, 2027-01-02: equations and text boxes, each alignment
+with offsets 0, 119 and -200; boxes of WP 5.x files have such offsets, `c9c4`).
+A box of the style Equation (-4) without spacing of its own has 100 inside on all four sides; those from WP 5.x, whose
+spacing is given, have the 100 only at the left and the right.
 WP 8.1 prints a character box without space around it, also where its border data gives outside space.
 A character box that begins a line stands beside the other boxes there, as text does.
 
@@ -239,6 +243,10 @@ Measured in live WP 8.1 with boxes 3600 high after 35, 41 and 45 lines of text:
 - A paragraph box that would reach below the text moves up until its foot is at the bottom margin,
   also above its own paragraph. The text there then runs beside it. The box goes to the next page
   only if the line with its code does.
+  Not understood yet: with a few lines left WP moves the line of the code and its box to the next page also where the
+  line still has room beside the box that moved up. With 48 lines to a page and a box 2000 high this was so for
+  `abc`, code after 47 lines; for a full line, `abc`, code after 45; for a full line, code after 46; for two full lines, code after 44
+  and 45. It was not so for a code that begins its paragraph, and not for a full line, code after 45. wordexact keeps the box.
 - Empty lines before a hard page or the end of the text stay on the page of the box, over it, when
   there is no room below it, but not over a box as high as the text (see below). When text follows, the
   lines go below the box or to the next page.

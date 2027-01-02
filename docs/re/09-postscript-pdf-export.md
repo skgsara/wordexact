@@ -94,8 +94,9 @@ its own faces as bitmaps at 300 dpi ("soft fonts") and uses the fonts of the pri
   units; a remainder below 8 WPU goes to the first space, a larger one in units to the first letters.
   Spaces grow by about 415 at most, then the letters are spread.
 - **Dot leaders**: a dot and `n` spaces a step, on a grid from the left margin without the binding offset. Dot and
-  space have the size of the text at the tab. The first dot stands at least a space after text; behind another
-  tab it needs none. Every dot needs room for itself and a space (widths in WPU) in front of the place where the
+  space have the size of the text at the tab. The first dot stands at least a space after text
+  and after a tab without dots; at the start of a line it needs none. The dots of two leaders in a row are one row without a gap
+  (24 documents printed, 2027-01-02). Every dot needs room for itself and a space (widths in WPU) in front of the place where the
   text begins in the layout; only a leader that ends at the right margin with no text behind it needs no space
   there (2,100 leaders in soft fonts and 1,600 in printer fonts, 2027-01-02). In a printer font the dots are one
   text whose exact widths add up.

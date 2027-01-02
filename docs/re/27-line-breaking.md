@@ -136,7 +136,10 @@ Code: `crates/wp-core/src/layout.rs` and the files in `crates/wp-core/src/layout
   the code. The page ends at the code, also inside a line, which is then not justified. Text that reaches only
   into the space around the box stays. Not done for pages with columns, which do not give way to page boxes here.
 - A table cell over several columns has the left and the right margin of its first column (print of 14 shipped and
-  native files). A centered table wider than the page's room begins at the left margin.
+  native files). A centered or right-aligned table wider than the page's room begins at the left margin.
+- A hard page behind text in newspaper columns ends the page if the last line of text, or an empty line behind it, has
+  room in one of the columns, however far down the longest column reaches. With all columns full a new page comes
+  first (live probe; `dcf8`).
 - Footnotes may begin in the line spacing of the last line of text: with double spacing its second half does not
   count when WP sees how much of the notes fits (9 files with double spacing, 1,600 lines).
 - Whether a line fits on the page goes by the larger of its height and the height of a line in the font in force where
