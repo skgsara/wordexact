@@ -6920,9 +6920,10 @@ mod tests {
         state.new_document_tab();
         assert_eq!(state.active_document_index(), 1);
         let ink = |b: &PixelBuffer| b.as_bytes().chunks_exact(4).filter(|p| p[..3] == [0, 0, 0]).count();
-        let first = state.render_inactive_view(0, 900, 300).unwrap();
-        let second = state.render_inactive_view(1, 900, 300).unwrap();
-        assert_eq!((first.width(), first.height()), (900, 300));
+        // As wide as the page, whose edge is black.
+        let first = state.render_inactive_view(0, 850, 300).unwrap();
+        let second = state.render_inactive_view(1, 850, 300).unwrap();
+        assert_eq!((first.width(), first.height()), (850, 300));
         assert!(ink(&first) > 50, "the text of the first document");
         assert_eq!(ink(&second), 0, "the empty second document");
         assert_ne!(state.document_stamp(0), state.document_stamp(1));

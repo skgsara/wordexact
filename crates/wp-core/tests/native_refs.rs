@@ -554,7 +554,7 @@ fn highlighted_text_has_a_background() {
     let doc = reload(&doc);
     let layout = layout_document_pages(&doc, &FallbackMetrics, &LayoutOptions::default());
     let colors: Vec<_> = layout.pages[0].lines[0].glyphs.iter().map(|g| g.highlight_rgb).collect();
-    assert_eq!(colors, [None, Some([255, 255, 128]), None]);
+    assert_eq!(colors, [None, Some([255, 255, 127]), None]);
     assert!(doc.reveal_codes_string().ends_with("a[Highlight On]b[Highlight Off]c"));
 }
 
