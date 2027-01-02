@@ -260,6 +260,14 @@ columns ([note 27](27-line-breaking.md), section 4).
 Nine boxes printed by live WP (2027-01-02): an empty line behind the last return of the text counts in an automatic
 height. An automatic width is no more than the text needs, but a box without text keeps its width.
 
+## Graphics at a set place in a header
+
+Five documents printed by live WP (2027-01-02). A box or line at a set height on the paper stands there on the page
+on which the header is set, but a box not above the top margin of that page. On later pages with another top margin
+it moves with the margin, also beyond the edge of the paper. A line as thick as the page is high (WP 5.x files draw
+the rules beside numbered lines so: 12 long and 13,200 thick) is cut to 360 from the top and the bottom edge. wordexact
+drew such a line as wide as it is thick, a black page; that is repaired.
+
 ## Captions
 
 Above or below its box, on the outside, a caption stands 22 WPU away from it, and the box takes that room

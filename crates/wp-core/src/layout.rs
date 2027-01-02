@@ -1590,6 +1590,11 @@ struct LayoutState {
     header_distance_wpu: i32,
     footer_distance_wpu: i32,
     headers_footers: [Option<(HeaderFooterOccurrence, u16)>; 4],
+    /// Top margin of the page on which Header A and B were set.
+    header_tops: [Option<i32>; 2],
+    /// While a header is laid out: that margin and the one of this page. What stands at a set place on
+    /// the paper moves with it.
+    header_margins: Option<(i32, i32)>,
     page_number_pos: PageNumberPosition,
     page_number_size_50pt: u32,
     page_number_font_family: Option<FontName>,
@@ -1814,6 +1819,8 @@ impl LayoutState {
             header_distance_wpu: DEFAULT_HEADER_FOOTER_DISTANCE_WPU,
             footer_distance_wpu: DEFAULT_HEADER_FOOTER_DISTANCE_WPU,
             headers_footers: [None; 4],
+            header_tops: [None; 2],
+            header_margins: None,
             page_number_pos: PageNumberPosition::None,
             page_number_size_50pt: size,
             page_number_font_family: None,
@@ -2080,6 +2087,9 @@ impl LayoutState {
             Token::RawVariable(raw) => {
                 let mut handled = false;
                 if let Some((kind, occ, pid)) = raw.header_footer_def() {
+                    if let Some(top) = self.header_tops.get_mut(hf_slot(kind)) {
+                        *top = None;
+                    }
                     let slot = hf_slot(kind);
                     if occ == HeaderFooterOccurrence::Discontinue {
                         self.headers_footers[slot] = None;
@@ -4098,6 +4108,8 @@ fn layout_subdocument(
         header_distance_wpu: page_state.header_distance_wpu,
         footer_distance_wpu: page_state.footer_distance_wpu,
         headers_footers: [None; 4],
+        header_tops: [None; 2],
+        header_margins: None,
         page_number_pos: PageNumberPosition::None,
         page_number_size_50pt: initial_size_50pt.max(50),
         page_number_font_family: None,
@@ -4168,6 +4180,7 @@ fn layout_subdocument(
         is_web: false,
     };
 
+    state.header_margins = page_state.header_margins;
     state.footer_origin_wpu = page_state.footer_origin_wpu.map(|_| start_y_wpu - state.margin_top_wpu);
     if let Some((x, width)) = state.note_column {
         state.margin_left_wpu = x;
@@ -4838,6 +4851,8 @@ fn build_page_number_line(
         header_distance_wpu: state.header_distance_wpu,
         footer_distance_wpu: state.footer_distance_wpu,
         headers_footers: [None; 4],
+        header_tops: [None; 2],
+        header_margins: None,
         page_number_pos: effective_pos,
         page_number_size_50pt: state.page_number_size_50pt.max(50),
         page_number_font_family: None,
@@ -4986,10 +5001,12 @@ fn compute_page_chrome(
         if let Some((occ, pid)) = state.headers_footers[hf_slot(kind)] {
             if occ.matches_page(disp_num) {
                 if let Some(sub_toks) = doc.subdocument_tokens(pid) {
+                    let set_at = state.header_tops.get(hf_slot(kind)).copied().flatten().unwrap_or(state.margin_top_wpu);
+                    let in_header = LayoutState { header_margins: Some((set_at, state.margin_top_wpu)), ..state.clone() };
                     let mut header = layout_subdocument(
                         doc,
                         &sub_toks,
-                        state,
+                        &in_header,
                         initial_font_family,
                         initial_size_50pt,
                         disp_num,
@@ -8312,6 +8329,9 @@ fn layout_single_page(
 
         // The page has its number now, which decides the side of the binding offset.
         state.bind();
+        for top in &mut state.header_tops {
+            top.get_or_insert(state.margin_top_wpu);
+        }
 
         if state.footnote_options.restart_each_page {
             state.footnote_seq = 1;

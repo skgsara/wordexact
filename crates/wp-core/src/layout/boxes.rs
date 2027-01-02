@@ -21,6 +21,9 @@ const FIXED_X: i32 = i32::MIN;
 /// that is fixed to the page is kept inside it.
 const PAGE_EDGE: [i32; 4] = [348, 300, 300, 264];
 
+/// The same at the top and the bottom for a line that is as thick as the page is high (print of `e6dc`).
+const LINE_EDGE: i32 = 360;
+
 /// A graphics code met in the text.
 pub(super) enum Graphics {
     Box(Box<BoxSpec>),
@@ -431,7 +434,13 @@ pub(super) fn style_rules(out: &mut Vec<LayoutRule>, style: &LineStyle, vertical
     for l in &style.lines {
         let (x, y) = if vertical { (x + at, y) } else { (x, y + at) };
         let part = (style.lines.len() > 1).then_some(RulePart { offset_wpu: at, total_wpu, far: false, insets: [0; 2] });
-        let rule = LayoutRule::new(vertical, x, y, length, i32::from(l.width).max(1), l.rgb);
+        let width = i32::from(l.width).max(1);
+        // A line thicker than it is long (the rules beside pleading paper of WP 5.x) is one the other way.
+        let rule = if length < width && l.dash == 0 {
+            LayoutRule::new(!vertical, x, y, width, length, l.rgb)
+        } else {
+            LayoutRule::new(vertical, x, y, length, width, l.rgb)
+        };
         out.push(LayoutRule { dash: l.dash, part, ..rule });
         at += i32::from(l.width).max(1) + i32::from(l.gap);
     }
@@ -475,10 +484,17 @@ fn place_line(s: &LineSpec, at: &Place) -> Placed {
         length = length.min(state.page_width_wpu - PAGE_EDGE[1] - x);
     }
     let in_text = s.v_flags & 3 == 2;
+    // A rule as high as the page ends where the printer does.
+    let printable = state.page_height_wpu - 2 * LINE_EDGE;
+    let cut = !s.vertical && thickness > printable && printable > LINE_EDGE;
+    let (thickness, edge_y) = if cut { (printable, LINE_EDGE) } else { (thickness, i32::MIN) };
+    if let [line] = style.lines.as_mut_slice() {
+        line.width = line.width.min(u16::try_from(thickness).unwrap_or(u16::MAX));
+    }
     let offset = i32::from(s.v_offset);
     let size = if s.vertical { length } else { thickness };
     let y = match (s.v_flags & 3, s.v_flags >> 2 & 3) {
-        (0, 0) => offset,
+        (0, 0) => offset.max(edge_y) + state.header_margins.map_or(0, |(set_at, now)| now - set_at),
         (2, _) => -thickness,
         (_, 0) => top,
         (_, 1) => bottom - size,
@@ -804,7 +820,9 @@ fn place_box(s: &BoxSpec, at: &Place) -> Placed {
             BoxAnchor::Character => 0,
             BoxAnchor::Paragraph => at.paragraph_top + dy,
             BoxAnchor::Page => match (s.v_flags & 3, s.v_flags >> 2 & 3) {
-                (0, 0) => dy,
+                // In a header no higher than the top margin of the page where the header was set; on
+                // pages with another margin it moves with that (live probe).
+                (0, 0) => at.state.header_margins.map_or(dy, |(set_at, now)| dy.max(set_at) + now - set_at),
                 (_, 1) => at.page.1 - total_h + dy,
                 (_, 2) => at.page.0 + (page_h - total_h) / 2 + dy,
                 _ => at.page.0 + dy,
