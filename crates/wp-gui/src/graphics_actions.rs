@@ -182,9 +182,21 @@ impl AppState {
                 [x, y]
             })
             .collect();
-        if page.page_index != self.current_page_index() {
-            self.click_at(corners[0][0], corners[0][1], 0, false);
+        // WP puts the code in front of the paragraph beside the top of the shape.
+        let index = page.page_index;
+        let top = corners.iter().map(|c| c[1]).min().unwrap_or(corners[0][1]);
+        let min = self.document().min_cursor();
+        let beside = self.rendered().hit_test_document_only(corners[0][0], top.max(page.y), min);
+        let start = self.document().paragraph_start_at(beside);
+        let scroll = self.scroll_metrics();
+        for at in [start, beside] {
+            self.move_quietly(at);
+            if self.current_page_index() == index {
+                break;
+            }
         }
+        self.set_scroll_x(scroll.scroll_x);
+        self.set_scroll_y(scroll.scroll_y);
         let mut at = None;
         self.box_edit_at(d.kind.name(), |doc| {
             at = doc.insert_shape(d.kind, &places);

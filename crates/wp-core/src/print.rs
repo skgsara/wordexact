@@ -122,7 +122,7 @@ pub enum PrintError {
     Export(#[from] ExportError),
     #[error("I/O error during print spooling: {0}")]
     Io(#[from] std::io::Error),
-    #[error("no native print spooler succeeded: {0}")]
+    #[error("The printer could not be reached. Check that a printer is set up on this computer.\n\n{0}")]
     SpoolerFailed(String),
 }
 

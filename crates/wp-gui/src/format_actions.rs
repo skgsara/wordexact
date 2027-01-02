@@ -583,7 +583,8 @@ pub fn run(action: FormatAction, state: &Rc<RefCell<AppState>>) -> bool {
                     baseline: doc.baseline_placement(),
                 }
             };
-            let Some(new) = forms::word_letter_spacing(&now, state.borrow().pitch_at_cursor()).filter(|new| *new != now) else { return false };
+            let pitch = state.borrow().pitch_at_cursor();
+            let Some(new) = forms::word_letter_spacing(&now, pitch).filter(|new| *new != now) else { return false };
             state.borrow_mut().set_typesetting(&now, &new);
         }
         FormatAction::ManualKerning => {

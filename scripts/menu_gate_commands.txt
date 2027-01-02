@@ -33,8 +33,8 @@ File > Internet Publisher... | fi | text | | dialog
 File > Send to > Novell GroupWise... | feg | text | | dialog
 File > Send to > Mail... | fem | text | | dialog
 File > Send to > HTML... | feh | text | | dialog
-Edit > Undo | eu | text | ctrl+Home x | act
-Edit > Redo | er | text | ctrl+Home x ctrl+z | act
+Edit > Undo | eu | text | ctrl+Home shift+End Delete | act
+Edit > Redo | er | text | ctrl+Home shift+End Delete ctrl+z | act
 Edit > Undo/Redo History... | eh | text | ctrl+Home x | dialog
 Edit > Cut | et | text | ctrl+Home shift+End | act
 Edit > Copy | ec | text | ctrl+Home shift+End ~ ctrl+End ctrl+v | act
@@ -74,11 +74,11 @@ Insert > Date/Time... | id | text | | dialog
 Insert > Bullets & Numbering... | in | text | | dialog
 Insert > Table... | it | text | | dialog
 Insert > Header/Footer... | ih | text | | dialog
-Insert > Footnote > Create | ifc | text | ctrl+Home End ~ n o t e | act
+Insert > Footnote > Create | ifc | text | ctrl+Home End ~ n o t e ctrl+F4 | act
 Insert > Footnote > Edit... | ife | parts | | dialog
 Insert > Footnote > New Number... | ifn | parts | | dialog
 Insert > Footnote > Options... | ifo | parts | | dialog
-Insert > Endnote > Create | iec | text | ctrl+Home End ~ n o t e | act
+Insert > Endnote > Create | iec | text | ctrl+Home End ~ n o t e ctrl+F4 | act
 Insert > Endnote > Edit... | iee | parts | | dialog
 Insert > Endnote > New Number... | ien | parts | | dialog
 Insert > Endnote > Options... | ieo | parts | | dialog
@@ -88,19 +88,19 @@ Insert > Graphics > From File... | igf | text | | dialog
 Insert > Graphics > Draw Picture | igd | text | | view
 Insert > Graphics > Chart... | igh | text | | view
 Insert > Graphics > Custom Box... | igb | text | | dialog
-Insert > Shape > Draw Line | iad | text | | view
+Insert > Shape > Draw Line | iad | text | ~ @200,300:400,450 | act
 Insert > Shape > Horizontal Line | iah | text | ctrl+Home | act
 Insert > Shape > Vertical Line | iav | text | ctrl+Home | act
 Insert > Shape > Custom Line... | ial | text | | dialog
-Insert > Shape > Polyline | iap | text | | view
-Insert > Shape > Polygon | iay | text | | view
-Insert > Shape > Rectangle | iar | text | | view
-Insert > Shape > Rounded Rectangle | ian | text | | view
-Insert > Shape > Circle | iac | text | | view
-Insert > Shape > Ellipse | iae | text | | view
-Insert > Shape > Arrow | iaw | text | | view
-Insert > Text Box | ix | text | ctrl+Home | act
-Insert > Comment > Create | imc | text | | view
+Insert > Shape > Polyline | iap | text | ~ @200,300 @400,300 @@300,450 | act
+Insert > Shape > Polygon | iay | text | ~ @200,300 @400,300 @@300,450 | act
+Insert > Shape > Rectangle | iar | text | ~ @200,300:400,450 | act
+Insert > Shape > Rounded Rectangle | ian | text | ~ @200,300:400,450 | act
+Insert > Shape > Circle | iac | text | ~ @200,300:400,450 | act
+Insert > Shape > Ellipse | iae | text | ~ @200,300:400,450 | act
+Insert > Shape > Arrow | iaw | text | ~ @200,300:400,450 | act
+Insert > Text Box | ix | text | ctrl+Home ~ n o t e @150,450 | act
+Insert > Comment > Create | imc | text | ctrl+Home ~ n o t e ctrl+F4 | act
 Insert > Comment > Edit | ime | parts | ctrl+End | view
 Insert > Comment > Convert to Text | imt | parts | ctrl+End | act
 Insert > Equation... | iu | text | | view
@@ -216,4 +216,4 @@ Program > Save All | ps | text | ctrl+End space | act
 Program > File Manager... | pf | text | | dialog
 Program > Printer Control... | pc | text | | dialog
 Program > Exit | pe | text | | view
-Program > Preferences | e | text | | view
+Program > Preferences | e | text | | dialog

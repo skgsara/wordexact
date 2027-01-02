@@ -155,6 +155,7 @@ pub use wp_charsets::{
     unicode_to_wp_extended_char, wp_charset_entries, wp_charset_info, wp_extended_char_to_unicode,
     WpCharsetInfo, WP_CHARSET_COUNT,
 };
+pub use document::table_styles as table_looks;
 pub use document::{
     CaseMode, CellBlock, CellCopy, CopiedCells, DeleteTable, CopiedText, DirtyRange, Document, FindOptions, PageGeometry, TableCursorContext,
     TabKeyPlace, DEFAULT_HIGHLIGHT,

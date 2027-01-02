@@ -75,7 +75,7 @@ A master document holds links to other documents, its subdocuments, such as the 
 <!-- index: Add Compare Markings; compare documents; redline; strikeout; revisions -->
 
 - **Document > Add Compare Markings...** compares the document with an older file. New text is marked with redline, removed text with strikeout.
-- **Document > Remove Compare Markings** accepts the changes: it removes the redline marks and the struck-out text.
+- **Document > Remove Compare Markings...** accepts the changes: it removes the redline marks and the struck-out text. The dialog can also take away only the struck-out text.
 - **Document > Remove Strikeout Only** removes the struck-out text and keeps the redline marks.
 - **Document > Reject Compare Changes** goes back to the older text.
 

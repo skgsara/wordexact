@@ -371,6 +371,7 @@ pub fn menu_entries() -> Vec<MenuEntry> {
     add("Fo&rmat/Table/Split Cell", none, normal, A::TableSplitCell);
     add("Fo&rmat/Table/Header Row", none, div, A::TableToggleHeaderRow);
     add("Fo&rmat/Table/Format...", none, normal, A::ShowTableFormatDialog);
+    add("Fo&rmat/Table/SpeedFormat...", none, normal, A::ShowSpeedFormat);
     add("Fo&rmat/Table/Borders\\/Fill...", none, normal, A::ShowTableBordersShadingDialog);
     add("Fo&rmat/Table/Formula...", none, normal, A::ShowTableFormulaDialog);
     add("Fo&rmat/Table/Calculate", none, normal, A::RecalculateTables);
@@ -542,7 +543,7 @@ mod tests {
     #[test]
     fn a_plain_path_finds_the_path_with_its_marks() {
         assert_eq!(real_path("View/Reveal Codes"), "&View/Reveal &Codes");
-        assert_eq!(real_path("Tools/Proofread/Off"), "&Tools/Proof&read/&Off");
+        assert_eq!(real_path("Tools/Proofread/Off"), "&Tools/Proo&fread/&Off");
         assert_eq!(real_path("&Window/1 Document1"), "&Window/1 Document1");
     }
 

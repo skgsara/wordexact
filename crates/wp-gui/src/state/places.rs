@@ -41,6 +41,12 @@ impl AppState {
         self.re_render_at_caret();
     }
 
+    /// Put the cursor to a token on behalf of a command; Go To does not come back to the old place.
+    pub(crate) fn move_quietly(&mut self, at: usize) {
+        self.active_mut().document.set_cursor(at);
+        self.re_render_at_caret();
+    }
+
     /// Select what lies between two tokens.
     pub fn select_between(&mut self, from: usize, to: usize) {
         self.remember_position();

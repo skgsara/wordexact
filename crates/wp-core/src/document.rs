@@ -40,6 +40,7 @@ mod places;
 pub use places::{TablePlace, TextCounts};
 mod search;
 mod settings_at;
+pub mod table_styles;
 mod copied_text;
 pub use copied_text::CopiedText;
 
@@ -1941,6 +1942,44 @@ impl Document {
         self.cursor = self.cursor.clamp(self.min_cursor(), self.tokens.len());
     }
 
+    /// The place at or behind `pos` whose next token is seen: not a mark, and no text WP keeps for its Undo.
+    fn seen_forward(&mut self, mut pos: usize) -> usize {
+        loop {
+            let from = pos;
+            pos = self.skip_undo_text_forward(pos);
+            while self.tokens.get(pos).is_some_and(Token::is_unseen_mark) {
+                pos += 1;
+            }
+            if pos == from {
+                return pos;
+            }
+        }
+    }
+
+    /// The place at or in front of `pos` whose last token is seen.
+    fn seen_backward(&mut self, mut pos: usize) -> usize {
+        let min = self.min_cursor();
+        loop {
+            let from = pos;
+            pos = self.skip_undo_text_backward(pos);
+            while pos > min && self.tokens[pos - 1].is_unseen_mark() {
+                pos -= 1;
+            }
+            if pos == from {
+                return pos;
+            }
+        }
+    }
+
+    /// A code that can stand within a word.
+    fn is_code_in_word(tok: &Token) -> bool {
+        match &*tok.typed() {
+            Token::AttrOn(_) | Token::AttrOff(_) => true,
+            Token::RawVariable(v) => matches!(v.group, 0xD4 | 0xDD),
+            _ => false,
+        }
+    }
+
     /// Move the cursor one place left (never crossing before `min_cursor()`). The marks WP keeps
     /// for itself are no places, and a run of due delayed codes is one.
     pub fn move_cursor_left(&mut self) -> bool {
@@ -1950,10 +1989,7 @@ impl Document {
             self.cursor = min;
             return false;
         }
-        let mut pos = self.cursor;
-        while pos > min && self.tokens[pos - 1].is_unseen_mark() {
-            pos -= 1;
-        }
+        let mut pos = self.seen_backward(self.cursor);
         if pos > min {
             pos = self.due_delay_run_ending_at(pos - 1).map_or(pos - 1, |run| run.start.max(min));
         }
@@ -1971,10 +2007,7 @@ impl Document {
         }
         // The cursor can stand in front of a mark, behind text typed at the end of centred
         // text; that is the same place as behind the mark.
-        let mut from = self.cursor;
-        while from < len && self.tokens[from].is_unseen_mark() {
-            from += 1;
-        }
+        let from = self.seen_forward(self.cursor);
         if from >= len {
             self.cursor = len;
             return false;
@@ -2066,12 +2099,19 @@ impl Document {
             self.cursor = min;
             return false;
         }
-        while self.cursor > min && !Self::is_word_token(&self.tokens[self.cursor - 1]) {
-            self.cursor -= 1;
+        let mut pos = self.seen_backward(self.cursor);
+        while pos > min && !Self::is_word_token(&self.tokens[pos - 1]) {
+            pos = self.seen_backward(pos - 1);
         }
-        while self.cursor > min && Self::is_word_token(&self.tokens[self.cursor - 1]) {
-            self.cursor -= 1;
+        let mut word = pos;
+        while pos > min && (Self::is_word_token(&self.tokens[pos - 1]) || Self::is_code_in_word(&self.tokens[pos - 1])) {
+            pos -= 1;
+            if Self::is_word_token(&self.tokens[pos]) {
+                word = pos;
+            }
+            pos = self.seen_backward(pos);
         }
+        self.cursor = word;
         self.cursor != old
     }
 
@@ -2083,12 +2123,14 @@ impl Document {
         if self.cursor >= len {
             return false;
         }
-        while self.cursor < len && Self::is_word_token(&self.tokens[self.cursor]) {
-            self.cursor += 1;
+        let mut pos = self.seen_forward(self.cursor);
+        while pos < len && (Self::is_word_token(&self.tokens[pos]) || Self::is_code_in_word(&self.tokens[pos])) {
+            pos = self.seen_forward(pos + 1);
         }
-        while self.cursor < len && !Self::is_word_token(&self.tokens[self.cursor]) {
-            self.cursor += 1;
+        while pos < len && !Self::is_word_token(&self.tokens[pos]) {
+            pos = self.seen_forward(pos + 1);
         }
+        self.cursor = pos;
         self.cursor != old
     }
 

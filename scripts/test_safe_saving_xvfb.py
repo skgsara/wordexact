@@ -31,7 +31,7 @@ class Gui:
     def __init__(self, t: "Suite", *args: str):
         self.env = t.env
         self.shots = t.shots
-        self.proc = subprocess.Popen([str(t.gui), *map(str, args)], env=t.env)
+        self.proc = subprocess.Popen([str(t.gui), "--reveal-codes", *map(str, args)], env=t.env)
         self.main = self.wait_windows(lambda w: any("wordexact" in self.name(x) for x in w))
         self.main = next(x for x in self.main if "wordexact" in self.name(x))
         time.sleep(0.8)

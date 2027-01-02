@@ -393,7 +393,7 @@ impl Default for DisplayPrefs {
             web_page_warning: true,
             toolbars: Vec::new(),
             blinking_cursor: true,
-            show_reveal_codes_on_new: true,
+            show_reveal_codes_on_new: false,
             reveal_codes_ratio_pct: 28,
             reveal_wrap_lines: false,
             reveal_show_spaces_as_diamonds: true,

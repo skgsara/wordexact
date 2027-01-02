@@ -12,7 +12,10 @@ use fltk::frame::Frame;
 use fltk::group::{Scroll, ScrollType};
 use fltk::input::{Input, IntInput, MultilineInput};
 use fltk::menu::{Choice, MenuButton};
+use fltk::draw;
+use fltk::enums::Color;
 use fltk::prelude::*;
+use wp_core::table_looks::TABLE_LOOKS;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -839,7 +842,7 @@ pub fn bullets(last: usize, go_on: bool) -> Option<BulletAnswer> {
 /// What the Create Table dialog answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableAnswer {
-    Table { columns: usize, rows: usize },
+    Table { columns: usize, rows: usize, look: Option<usize> },
     FloatingCell,
 }
 
@@ -851,10 +854,96 @@ pub fn create_table() -> Option<TableAnswer> {
     form.frame(104, 18, 106, 64, "Table Size");
     let columns = form.spin(154, 26, 50, "Columns:", 3, (1, 64));
     let rows = form.spin(154, 54, 50, "Rows:", 1, (1, 32766));
-    form.run(92).then(|| {
+    let mut speed = form.button(8, 96, 82, "SpeedFormat...");
+    form.note(98, 98, 70, 18, "Table style:");
+    let mut named = Frame::new(8, 120, 200, 18, "<None>");
+    named.set_align(fltk::enums::Align::Right | fltk::enums::Align::Inside);
+    named.set_label_size(12);
+    let look: Rc<Cell<Option<usize>>> = Rc::default();
+    {
+        let look = look.clone();
+        speed.set_callback(move |_| {
+            if let Some((new, _)) = speed_format(look.get(), false) {
+                look.set(new);
+                named.set_label(new.and_then(|i| TABLE_LOOKS.get(i)).map_or("<None>", |l| l.name));
+            }
+        });
+    }
+    form.run(146).then(|| {
         let (columns, rows) = (whole(&columns, 1, 64, 3) as usize, whole(&rows, 1, 32766, 1) as usize);
-        if kind.chosen() == 1 { TableAnswer::FloatingCell } else { TableAnswer::Table { columns, rows } }
+        if kind.chosen() == 1 { TableAnswer::FloatingCell } else { TableAnswer::Table { columns, rows, look: look.get() } }
     })
+}
+
+/// WP's Table SpeedFormat: the look, `None` for plain single lines, and whether to take away the lines and
+/// fills that cells have. `here`: for the table of the cursor.
+pub fn speed_format(now: Option<usize>, here: bool) -> Option<(Option<usize>, bool)> {
+    let form = Form::new("Table SpeedFormat", 480, 300);
+    form.note(8, 4, 120, 18, "Available Styles");
+    let names: Vec<&str> = std::iter::once("<None>").chain(TABLE_LOOKS.iter().map(|l| l.name)).collect();
+    let list = form.list(8, 24, 150, 218, &names, now.map_or(0, |i| i + 1));
+    let shown = list.clone();
+    let picture = form.preview(168, 24, 304, 160, move |x, y, w, h| {
+        draw::draw_rect_fill(x, y, w, h, Color::White);
+        draw::set_draw_color(Color::Black);
+        draw::draw_rect(x, y, w, h);
+        let look = usize::try_from(shown.value() - 2).ok().and_then(|i| TABLE_LOOKS.get(i)).unwrap_or(&TABLE_LOOKS[6]);
+        let (rows, cols) = (6, 5);
+        let (cw, rh, left, top) = (54, 22, x + 16, y + 13);
+        let text = ["", "Jan", "Feb", "Mar", "Total", "Nuts", "72", "91", "81", "244", "Bolts", "35", "47", "38", "120", "Nails", "77", "98", "89", "264", "Nuts", "12", "20", "31", "63", "Total", "196", "256", "239", "691"];
+        draw::set_font(fltk::enums::Font::Times, 12);
+        let color = |c: [u8; 3]| Color::from_rgb(c[0], c[1], c[2]);
+        for r in 0..rows {
+            for c in 0..cols {
+                let cell = look.cell(r, c, rows, cols);
+                let (cx, cy) = (left + cw * c as i32, top + rh * r as i32);
+                if let Some(fill) = cell.fill_rgb {
+                    draw::draw_rect_fill(cx, cy, cw + 1, rh + 1, color(fill));
+                }
+            }
+        }
+        for r in 0..rows {
+            for c in 0..cols {
+                let cell = look.cell(r, c, rows, cols);
+                let (cx, cy) = (left + cw * c as i32, top + rh * r as i32);
+                draw::set_draw_color(Color::Black);
+                draw::draw_text2(text[r * cols + c], cx + 4, cy, cw - 8, rh, if c == 0 { fltk::enums::Align::Left } else { fltk::enums::Align::Right });
+                let inner = look.joined_head() && r == 0;
+                for (side, edge) in [cell.border_left, cell.border_right, cell.border_top, cell.border_bottom].into_iter().enumerate() {
+                    if (inner && side == 0 && c > 0) || (inner && side == 1 && c + 1 < cols) {
+                        continue;
+                    }
+                    let Some(edge) = edge else { continue };
+                    let (wide, gap) = match edge.style {
+                        wp_core::BorderLineStyle::None => continue,
+                        wp_core::BorderLineStyle::Thick => (2, 0),
+                        wp_core::BorderLineStyle::Double => (1, 2),
+                        _ => (1, 0),
+                    };
+                    for o in [0, gap] {
+                        match side {
+                            0 => draw::draw_rectf(cx + o, cy, wide, rh + 1),
+                            1 => draw::draw_rectf(cx + cw + o, cy, wide, rh + 1),
+                            2 => draw::draw_rectf(cx, cy + o, cw + 1, wide),
+                            _ => draw::draw_rectf(cx, cy + rh + o, cw + 1, wide),
+                        }
+                    }
+                }
+            }
+        }
+    });
+    {
+        let mut picture = picture;
+        list.clone().set_callback(move |_| picture.redraw());
+    }
+    let mut by_cell = form.check(168, 192, "Apply Style on a Cell by Cell Basis", true);
+    by_cell.deactivate();
+    form.note(188, 212, 284, 18, "(Style will not update if table size changes)");
+    let mut clear = form.check(168, 230, "Clear Current Table Settings Before Applying", false);
+    if !here {
+        clear.deactivate();
+    }
+    form.run_as(254, Some("Apply"), "Close").then(|| (usize::try_from(list.value() - 2).ok(), clear.value()))
 }
 
 /// WP's Endnote Placement dialog: whether the numbers begin again.

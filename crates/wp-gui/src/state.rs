@@ -1936,9 +1936,17 @@ impl AppState {
         self.re_render_at_caret();
     }
 
+    /// SpeedFormat for the table of the cursor.
+    pub fn set_table_look(&mut self, look: &wp_core::table_looks::TableLook, clear: bool) {
+        self.apply_m1_edit("SpeedFormat", |doc, sel| {
+            *sel = None;
+            doc.set_table_look(look, clear);
+        });
+    }
+
     pub fn insert_table(&mut self, cols: usize, rows: usize) {
-        let c = cols.clamp(1, 32);
-        let r = rows.clamp(1, 100);
+        let c = cols.clamp(1, 64);
+        let r = rows.clamp(1, 32_766);
         let area = self.selected_area();
         let (inserted, changed) = self.edit_with_undo(|doc, sel| {
             select::take_out(&area, doc, sel);

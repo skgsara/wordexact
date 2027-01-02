@@ -102,6 +102,28 @@ class Screen:
     def click(self, x: int, y: int) -> None:
         self.xdo("mousemove", x, y, "click", 1)
 
+    def press(self, keys: list[str], page: tuple[int, int], pause: float) -> None:
+        """Keys by name, and the mouse at places in hundredths of an inch from the corner of the page:
+        `@x,y` a click, `@@x,y` two, `@x,y:x,y` a drag. `page` is where that corner is on the screen."""
+        for k in keys:
+            if k[0] != "@" or len(k) == 1:
+                self.xdo("key", k)
+                time.sleep(pause)
+                continue
+            places = [[a + int(b) for a, b in zip(page, at.split(","))] for at in k.strip("@").split(":")]
+            self.xdo("mousemove", *places[0])
+            time.sleep(0.15)
+            if len(places) == 1:
+                self.xdo("click", *(["--repeat", 2, "--delay", 60] if k[1] == "@" else []), 1)
+            else:
+                self.xdo("mousedown", 1)
+                for x, y in ((places[0][i] + (places[1][i] - places[0][i]) * n // 4 for i in (0, 1)) for n in range(1, 5)):
+                    time.sleep(0.05)
+                    self.xdo("mousemove", x, y)
+                time.sleep(0.1)
+                self.xdo("mouseup", 1)
+            time.sleep(0.35)
+
     def windows(self) -> dict[str, str]:
         """The windows with a title."""
         out = {}
@@ -191,9 +213,7 @@ class WordPerfect:
             time.sleep(0.25)
 
     def press(self, keys: list[str]) -> None:
-        for k in keys:
-            self.s.xdo("key", k)
-            time.sleep(0.08)
+        self.s.press(keys, (6, 99), 0.08)
 
     def run(self, c: Command, out: Path) -> str:
         """Returns what was seen: the title of the new window, or nothing."""
@@ -419,9 +439,7 @@ class Ours:
         main = next(w for w, n in self.s.windows().items() if "doc.wpd" in n)
         self.s.xdo("mousemove", 850, 600, "windowfocus", "--sync", main)
         before, after = (c.keys[:c.keys.index("~")], c.keys[c.keys.index("~") + 1:]) if "~" in c.keys else (c.keys, [])
-        for k in before:
-            self.s.xdo("key", k)
-            time.sleep(0.03)
+        self.s.press(before, (3, 106), 0.03)
         time.sleep(0.4)
         rows = read_rows(names)
         steps = menu_steps(rows, RENAMED.get(c.path, c.path.replace("/", "\\/").replace(" > ", "/")))
@@ -445,9 +463,7 @@ class Ours:
         self.s.xdo("key", "Return")
         time.sleep(0.4)
         self.s.still(4)
-        for k in after:
-            self.s.xdo("key", k)
-            time.sleep(0.03)
+        self.s.press(after, (3, 106), 0.03)
         if after:
             self.s.still(4)
         time.sleep(0.2)

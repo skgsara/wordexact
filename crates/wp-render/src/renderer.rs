@@ -156,7 +156,12 @@ impl ViewMode {
 }
 
 fn workspace_color(config: &RenderConfig) -> [u8; 4] {
-    if config.view_mode == ViewMode::WebPage { WEB_GROUND } else { [211, 211, 211, 255] }
+    match config.view_mode {
+        ViewMode::WebPage => WEB_GROUND,
+        // Draft has no paper: the window is white, as in WP.
+        ViewMode::Draft => [255, 255, 255, 255],
+        _ => [211, 211, 211, 255],
+    }
 }
 
 /// The ground of a page of the Web.
@@ -1601,7 +1606,7 @@ impl PageRenderer {
                         doc_clip,
                     );
                 }
-                if !draw_gap_after && !draw_draft_break {
+                if !draw_gap_after && !draw_draft_break && !is_draft {
                     buf.fill_rect_clipped(
                         sheet_x - 1,
                         sheet_y + sheet_h,

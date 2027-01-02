@@ -106,9 +106,9 @@ Tools > Address Book... | Address Book | Close
 Tools > Merge... | Merge | Data...; Place Records in a Table; Form...; Merge...; Cancel; Help
 Tools > Sort... | Sort | Input File:; Output File:; Line; Paragraph; Merge Record; Table Row; Column; Key Definitions:; Type; Sort Order; Field; Word; Uppercase First; Add Key; Insert Key; Delete Key; Select Records:; Select Without Sorting; View Input File...; OK; Cancel; Help
 Tools > Define Outline... | Outline Define | Name; Create...; Edit...; Options; Search/Selection; Description:; Location:; Start New Outline; OK; Cancel; Help
-Tools > Hyperlink... | Create Hypertext Link | Go To Bookmark:; Go To Other Document:; file button = Browse; Bookmark:; Run Macro:; Make text appear as a button; Activate hyperlinks; OK; Cancel; Help
+Tools > Hyperlink... | Create Hypertext Link | Go To Bookmark:; Go To Other Document:; file button = Browse; Bookmark:; Run Macro:; Make text appear as a button ! the box that holds such a link is not built; Activate hyperlinks; OK; Cancel; Help
 Tools > Bookmark... | Bookmark | Bookmarks:; Type; Go To; Go To & Select; Create...; Move; Rename...; Delete...; Set QuickMark; Find QuickMark; Set QuickMark on file save; Go to QuickMark on file open; Close; Help
-Tools > Reference > Generate... | Generate | Options...; OK; Cancel; Help
+Tools > Reference > Generate... | Generate | Options... ! saving subdocuments and making links of the entries are not built; OK; Cancel; Help
 Help > Contents... | Corel WordPerfect Help | Contents; Search; History; Back; Print; Close
 Help > Search for Help on... | Search | Keywords:; Search for:; Go To; Find Topics; Cancel
 Help > PerfectExpert | Corel PerfectExpert | Start; Write a Draft; Set Up the Document; Typing; Formatting; Add Visual Elements; Edit and Proofread; Finish
@@ -117,3 +117,7 @@ Help > About Corel WordPerfect... | About WP | OK; License...; Copyright...
 Program > Open Window... | Open | Files; Display; Search; Current Selection:; Current Directory:; File List; Directory List; Name Search:; View...; QuickFinder...; QuickList; Open; Cancel; Help
 Program > Remote Window... | Remote Display | Enter Remote Display; OK; Cancel; Help
 Program > File Manager... | File Manager | Files; Display; Search; Current Selection:; Current Directory:; File List; Directory List; Name Search:; View...; QuickFinder...; QuickList; Open; Cancel; Help
+Edit > Undo/Redo History... | Undo/Redo History | Undo:; Redo:; Undo; Redo; Options...; Close; Help
+Edit > Paste Special... | Paste Special | WordPerfect formatted text; Unformatted Text Only; OK; Cancel; Help
+Insert > Symbol... | Symbols | Set; Number; Symbols:; OK; Insert; Close; Help
+Format > Typesetting > Manual Kerning... | Manual Kerning | Amount; Units; OK; Cancel; Help

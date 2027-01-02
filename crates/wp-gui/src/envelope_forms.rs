@@ -506,7 +506,8 @@ pub fn labels(state: &State) -> bool {
         } else if fill.get() {
             // A document of its own with an address on each label.
             let Some(k) = now else { continue };
-            let Some(entries) = address_forms::address_book(address_forms::book_path(&state.borrow()), "Choose") else { continue };
+            let path = address_forms::book_path(&state.borrow());
+            let Some(entries) = address_forms::address_book(path, "Choose") else { continue };
             let texts: Vec<String> = entries.iter().map(Entry::address).collect();
             state.borrow_mut().create_labels_into_new_tab(&k.form, &texts);
             return true;

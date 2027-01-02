@@ -1479,6 +1479,7 @@ mod tests {
             mailing_address: "Alice Smith\n100 Main St\nBoston, MA 02110".to_string(),
             include_postnet: true,
             postnet_zip: None,
+            ..EnvelopeSpec::default()
         });
         assert_eq!(env.page().width, Wpu(11_400));
         assert!(env.reveal_codes_string().contains("[Bar Code]"));

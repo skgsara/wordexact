@@ -101,6 +101,7 @@ These commands work on the table, or the cell, the cursor is in.
 - **Table > Join Cells** joins the cell with the one beside it, **Table > Split Cell** divides it.
 - **Table > Header Row** repeats the row at the top of every page the table runs onto.
 - **Table > Format...** has the alignment, margins, number format and size of cells, columns and the table.
+- **Table > SpeedFormat...** gives the whole table one of 40 ready looks: lines, fills and a joined first row. **Insert > Table...** has the same list for a new table.
 - **Table > Borders/Fill...** has its lines and shades.
 - **Table > Formula...** puts a formula into the cell, such as `A1+B1` or `SUM(A1:A5)`.
 - **Table > Calculate** works out all formulas again.

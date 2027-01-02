@@ -1,6 +1,7 @@
 //! What the dialogs of [`crate::document_forms`] ask for, done to the document. Every function says whether the
 //! window is to be drawn again.
 
+use wp_core::table_looks::TABLE_LOOKS;
 use crate::canvas::UiAction;
 use crate::dialogs::{self, show_error_dialog};
 use crate::document_forms::{self as forms, BookmarkAct, BulletAnswer, Counts, DateAnswer, Destination, LinkAnswer, SummaryWish, TableAnswer};
@@ -309,11 +310,28 @@ pub fn create_table(state: &State) -> bool {
             state.borrow_mut().insert_floating_cell(&res.name, &res.formula, res.num_format);
             true
         }
-        Some(TableAnswer::Table { columns, rows }) => {
-            state.borrow_mut().insert_table(columns, rows);
+        Some(TableAnswer::Table { columns, rows, look }) => {
+            let mut st = state.borrow_mut();
+            st.insert_table(columns, rows);
+            if let Some(look) = look.and_then(|i| TABLE_LOOKS.get(i)) {
+                st.set_table_look(look, false);
+            }
             true
         }
     }
+}
+
+/// Format > Table > SpeedFormat for the table of the cursor.
+pub fn speed_format(state: &State) -> bool {
+    if state.borrow().document().table_context_at_cursor().is_none() {
+        dialogs::show_error_dialog("The cursor is in no table.");
+        return false;
+    }
+    let Some((look, clear)) = forms::speed_format(None, true) else { return false };
+    // No style: plain single lines without a fill.
+    let look = look.and_then(|i| TABLE_LOOKS.get(i)).unwrap_or(&TABLE_LOOKS[6]);
+    state.borrow_mut().set_table_look(look, clear);
+    true
 }
 
 pub fn endnote_placement(state: &State) -> bool {
@@ -401,6 +419,7 @@ pub fn run(action: &UiAction, state: &State) -> Option<bool> {
         UiAction::ShowOutlineBulletsDialog => bullets(state),
         UiAction::InsertLastBullet => last_bullet(state),
         UiAction::ShowCreateTableDialog => create_table(state),
+        UiAction::ShowSpeedFormat => speed_format(state),
         UiAction::InsertEndnotePlacement => endnote_placement(state),
         UiAction::ShowRepeatDialog => repeat(state),
         UiAction::ShowSortDialog => sort(state),

@@ -218,6 +218,8 @@ pub enum UiAction {
     TableSplitCell,
     TableToggleHeaderRow,
     ShowTableFormatDialog,
+    /// Format > Table > SpeedFormat.
+    ShowSpeedFormat,
     ShowTableBordersShadingDialog,
     ShowTableFormulaDialog,
     ShowFloatingCellDialog,

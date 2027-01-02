@@ -140,7 +140,8 @@ struct CliOptions {
     dpi: u32,
     canvas_w: u32,
     canvas_h: u32,
-    show_reveal_codes: bool,
+    /// `None`: as the preferences say.
+    show_reveal_codes: Option<bool>,
     show_ruler: bool,
     show_tabs: bool,
     cascade: bool,
@@ -165,7 +166,7 @@ impl Default for CliOptions {
             dpi: 100,
             canvas_w: DEFAULT_CANVAS_W,
             canvas_h: DEFAULT_CANVAS_H,
-            show_reveal_codes: true,
+            show_reveal_codes: None,
             show_ruler: false,
             show_tabs: false,
             cascade: false,
@@ -270,8 +271,8 @@ fn parse_cli_args() -> Result<CliOptions, String> {
                     .map_err(|_| format!("invalid canvas height: {hs}"))?
                     .max(100);
             }
-            "--reveal-codes" => opts.show_reveal_codes = true,
-            "--no-reveal-codes" => opts.show_reveal_codes = false,
+            "--reveal-codes" => opts.show_reveal_codes = Some(true),
+            "--no-reveal-codes" => opts.show_reveal_codes = Some(false),
             "--ruler" => opts.show_ruler = true,
             "--tabs" => opts.show_tabs = true,
             "--cascade" => opts.cascade = true,
@@ -385,7 +386,8 @@ fn build_initial_state(opts: &CliOptions) -> Result<Startup, String> {
         dpi: opts.dpi,
         width_px: opts.canvas_w,
         height_px: opts.canvas_h,
-        show_reveal_codes: opts.show_reveal_codes,
+        // Captures without a word about it keep showing them.
+        show_reveal_codes: opts.show_reveal_codes.unwrap_or(!may_ask),
         view_mode: if opts.two_page {
             ViewMode::TwoPage
         } else if opts.draft {
@@ -433,6 +435,9 @@ fn build_initial_state(opts: &CliOptions) -> Result<Startup, String> {
         if !opts.show_margin_guides && state.config().show_margin_guides {
             state.toggle_margin_guides();
         }
+    }
+    if opts.show_reveal_codes.is_none() && may_ask && state.preferences().display.show_reveal_codes_on_new != state.config().show_reveal_codes {
+        state.toggle_reveal_codes();
     }
     if opts.show_spell_as_you_go && !state.show_spell_as_you_go() {
         state.toggle_spell_as_you_go();
@@ -2919,6 +2924,7 @@ fn main() {
                 | UiAction::ShowOutlineBulletsDialog
                 | UiAction::InsertLastBullet
                 | UiAction::ShowCreateTableDialog
+                | UiAction::ShowSpeedFormat
                 | UiAction::InsertEndnotePlacement
                 | UiAction::ShowRepeatDialog
                 | UiAction::ShowSortDialog => need_full_redraw |= document_actions::run(&action, &st_rc).unwrap_or(false),
