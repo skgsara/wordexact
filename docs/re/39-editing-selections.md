@@ -307,3 +307,8 @@ Differences:
   Browser, and others). wordexact keeps its own.
 - WP asks for name and format at the first Save. wordexact saves the file as it is.
 - Notes and headers are edited in a window of their own, as in Draft view.
+
+## Narrow pages and the draft view (reviewer, 2027-01-02)
+A page narrower than the window stands at its left edge in WP (75 %, page view and draft view), and now here too. In the draft view
+WP's guide lines step where a margin changes, as in the page view; wordexact does the same. Not done: WP's draft view has white
+ground instead of a page with edges, and shows the text of a comment in a gray band between the lines.

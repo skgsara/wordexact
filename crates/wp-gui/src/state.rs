@@ -3491,6 +3491,8 @@ impl AppState {
         self.macro_recorder
             .record(RecordedAction::RevealCodes(next));
         self.note_activity();
+        // The window over the pane has another height now; the caret must come into that one.
+        self.re_render();
         self.clamp_scroll();
         self.re_render_at_caret();
     }
@@ -6219,6 +6221,20 @@ mod tests {
         assert!(state.config().show_reveal_codes);
         assert!(state.status_mode_text().contains("Reveal Codes: On"));
         assert_ne!(state.framebuffer().as_bytes(), initial_bytes.as_slice());
+    }
+
+    #[test]
+    fn the_caret_stays_in_view_when_the_pane_opens() {
+        let mut state = test_state("", false);
+        let high = state.rendered().split_y_px as i32;
+        while state.rendered().cursor_screen_rect().is_some_and(|(_, y, _, h)| y + 2 * h < high) {
+            state.insert_token(Token::HardReturn);
+            state.flush_render();
+        }
+        state.toggle_reveal_codes();
+        let (_, y, _, h) = state.rendered().cursor_screen_rect().unwrap();
+        let split = state.rendered().split_y_px as i32;
+        assert!(split < high && y >= 0 && y + h <= split, "{y} {h} {split} {high}");
     }
 
     #[test]

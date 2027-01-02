@@ -764,36 +764,12 @@ impl FontCatalog {
         Some(self.slots[slot_id].header.font_name.clone())
     }
 
-    /// Recommended Reveal Codes UI font style (small crisp sans or monospace face).
+    /// The font of the Reveal Codes pane.
     pub fn reveal_codes_style(&self) -> FontStyle {
-        if self.uses_bundled {
-            return FontStyle {
-                family: bundled_fonts::SANS_FAMILY.into(),
-                bold: false,
-                italic: false,
-                size_50pt: REVEAL_CODES_SIZE_50PT,
-            };
-        }
-        for cand in ["helve-wp", "bitstream charter", "courier-wp", "courier"] {
-            if self.entries.keys().any(|(f, _, _)| f.contains(cand)) {
-                return FontStyle {
-                    family: cand.into(),
-                    bold: false,
-                    italic: false,
-                    size_50pt: REVEAL_CODES_SIZE_50PT,
-                };
-            }
-        }
-        FontStyle {
-            family: self
-                .default_family
-                .clone()
-                .unwrap_or_else(|| wp_core::DEFAULT_FONT_FAMILY.to_string())
-                .into(),
-            bold: false,
-            italic: false,
-            size_50pt: REVEAL_CODES_SIZE_50PT,
-        }
+        // Helvetica as in WP: its own where it is installed, else the free one, also where other fonts are found.
+        let has_own = !self.uses_bundled && self.entries.keys().any(|(f, _, _)| f.contains("helve-wp"));
+        let family = if has_own { "helve-wp" } else { bundled_fonts::SANS_FAMILY };
+        FontStyle { family: family.into(), bold: false, italic: false, size_50pt: REVEAL_CODES_SIZE_50PT }
     }
 
     fn scan_dir(&mut self, dir: &Path) {

@@ -153,7 +153,8 @@ fn bullets_are_paragraph_styles() {
     doc.insert_str("Tail");
     let rt = reload(&doc);
     // Return goes on with the bullet, as WP 8.1 does.
-    assert_eq!(lines(&rt), ["•One", "◦Two", "•Tail"]);
+    // WP's 4,1, the larger hollow bullet; the small one is 4,45.
+    assert_eq!(lines(&rt), ["•One", "⚬Two", "•Tail"]);
     assert_no_private_codes(&rt);
     let names: Vec<String> = rt.styles().into_iter().map(|s| s.name).collect();
     assert!(names.contains(&"Bullet 1".to_string()) && names.contains(&"Bullet 2".to_string()));
